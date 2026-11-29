@@ -1,0 +1,20 @@
+# Audit protocol: Zero-rewrite command wrapper and post-hoc external result ingest
+
+- **Slug:** `external-command-wrap-and-ingest-missing`
+- **Priority:** `P0`
+- **Origin:** 10-agent audit `LL-01..LL-10` (2026-11-29), mapped to `LL01-01, LL02-02, LL09-02, LL09-03, LL10-F04, LL10-F05` (see [doc 85](../85-external-agent-audit-skills-synergy-and-open-reconciliation-2026-11-29.md)).
+- **Status:** protocol open; no live runtime change or deployment is claimed here.
+
+## Problem
+
+Нет штатного пути запустить существующую многостадийную команду (torchrun/DDP/eval) под нативным управлением попыткой без переписывания пайплайна и нет безопасного post-hoc подключения уже завершённых внешних запусков с сохранением provenance и привязки к графу.
+
+## Required acceptance evidence
+
+1. Добавить управляемую обёртку существующей команды (без переписывания скрипта задачи) с привязкой attempt/lease/GPU-gate и контрактом пост-фактум регистрации внешних артефактов (SHA256, конфиг, метрики, статус comparability).
+2. Внешняя multi-GPU команда регистрируется и управляется одной командой без ручной пересборки скриптов; уже завершённый внешний запуск импортируется в граф с честным флагом provenance и не путается с native-verified прогоном.
+3. Include both positive path and at least one negative/failure-injection verification proving the guard rejects invalid states without silent fallback.
+
+## Recording closure
+
+Append one dated line per verified acceptance run (`RESULT <date>: commit=<sha> tests=<passed>/<total> scope=<summary>`).

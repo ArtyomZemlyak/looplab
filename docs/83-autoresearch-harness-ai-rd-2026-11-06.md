@@ -318,7 +318,7 @@ Citation rate остаётся диагностикой использовани
   **Исправление:** Evaluation Contract из §6.1, независимый semantic review и явный статус comparability.
   Приёмка по [протоколу](audit/evaluation-faithfulness.md): намеренно изменённые target/label, cohort,
   availability или scoring policy выявляются до научного вывода; technical retry может обойтись без
-  literature review; число с неизвестной сопоставимостью не попадает в общий ranking как сравнимое.
+  literature review; число с неизвестной сопоставимостью не попадает в общий ranking как сравнимое. *(Уточнение 29.11, [doc 85](85-external-agent-audit-skills-synergy-and-open-reconciliation-2026-11-29.md): включает проверку реального сдвига курсора в canary и связку с composite multi-cohort gate.)*
 
 - **OPEN[external-harness-version-and-spend-unrecorded].** Existing diagnostic checkpoints now record
   bounded, non-secret revision fingerprints and delta usage with exact run/node/attempt identity;
@@ -358,7 +358,7 @@ Citation rate остаётся диагностикой использовани
   **Исправление:** проекция evidence graph с конкретными remediation actions, единое чтение notice
   dispositions и непротиворечивые статусы; не создавать обязательную литературу для технических jobs.
   Приёмка: question/card/arm/metric/claim/report проходят по ссылкам в обе стороны; отсутствующие связи
-  видны как N/A или blocker с причиной; текст не утверждает отсутствие уже существующего journal.
+  видны как N/A или blocker с причиной; текст не утверждает отсутствие уже существующего journal. *(Уточнение 29.11, [doc 85](85-external-agent-audit-skills-synergy-and-open-reconciliation-2026-11-29.md): включает сквозной evidence-манифест от внешней/native попытки до строки отчёта и обратные ссылки инвалидации.)*
 
 - **OPEN[memory-injection-outcome-unmeasured].** Citation utility показывает использование prior в
   rationale, но не улучшение/ухудшение результата и не цену контекста.
