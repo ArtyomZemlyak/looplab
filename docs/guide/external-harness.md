@@ -853,8 +853,9 @@ The normal control cycle is:
    timeout. No automatic answer or agent-death detection is provided.
    The train observer checks at the configured adaptive cadence during a command
    evaluation. If an evaluation finishes before its first tick, LoopLab checks
-   its final attributed training log before committing the node result and waits
-   for the external agent's answer. ASHA asks when an intermediate metric and
+   its final attributed training log before committing the node result. Unanswered
+   observations become `ended_before_decision` and never hold execution terminal.
+   ASHA asks when an intermediate metric and
    enough eligible completed siblings exist; same-rung comparability is additionally
    required for stop authority. Evaluators without an
    attributed training log cannot produce a training-monitor question.

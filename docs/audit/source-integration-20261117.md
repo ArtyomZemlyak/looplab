@@ -24,6 +24,8 @@ is provenance, not a claim that its commits were previously published.
 
 ## Remaining work
 
+> **Актуальность 2026-11-30:** это снимок на 17 ноября, не текущий реестр. Оба названных ниже implementation gap закрыты 18 ноября (`evaluator_digest` и `resume_inputs`); текущий индекс содержит 50 маркеров после [doc 85](../85-external-agent-audit-skills-synergy-and-open-reconciliation-2026-11-29.md). Оставшиеся measurement/platform/end-to-end вопросы этой записью не закрыты.
+
 The canonical registry has **40 OPEN** declarations. The accepted source baseline retains 19
 measurement, 6 platform, 7 end-to-end and 6 conservative-contract questions. Two confirmed gaps
 from the new audit remain: `external-launch-lacks-attempt-bound-evaluator` and

@@ -9,6 +9,8 @@
 
 Аудит коммитов до `b3981cd5b` и живого прогона выявил остаточные дефекты: отклонение валидного 4-rank DDP REC-архива как неполного, конкуренцию `spans.jsonl` (348 MiB) и `events.jsonl` (с битым хвостом из 1 неполной строки) за tmpfs, стирание GPU HOLD из памяти при ошибке чтения метаданных, непривязанный generation/status в event gate, неблокируемый 30s thread timeout, неполный контроль дочерних DDP-рангов по lease, риски блокировки/ротации fullstate и алиасы ролей в мониторинге.
 
+> **Аудит 2026-11-30:** базовый torn-tail контракт уже существует: `events/eventstore.py::read_all` игнорирует неполную последнюю строку, append восстанавливает границу (`tests/test_events_replay.py::test_torn_final_line_is_ignored`, `tests/test_append_critical_section_parity.py::test_torn_tail_is_healed_before_the_record_is_written`). Остаток надо принимать на проблемном tmpfs/mirror пути и с явной source-health диагностикой, а не переизобретать этот контракт. Пакет объединяет независимые дефекты: одна строка `RESULT` закрывает его только с перечислением доказательств по КАЖДОМУ пункту приёмки.
+
 ## Required acceptance evidence
 
 1. Закрыть пакет надёжности рантайма: поддержать 4-rank DDP-архивы, ввести ограничение/ротацию `spans.jsonl` и безопасное чтение неполного хвоста `events.jsonl`, сохранять GPU HOLD при ошибке чтения, привязать event gate к `(node_id, generation, terminal_status)`, унифицировать канонические `job_role` и обезопасить ротацию/копирование fullstate и проверку дочерних рангов.

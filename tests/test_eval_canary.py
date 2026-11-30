@@ -1213,4 +1213,3 @@ def test_the_canary_runs_on_the_attempt_s_own_env_and_lease(tmp_path):
     assert cdir == eng.run_dir / "canary" / "node_0" and fdir == eng.run_dir / "nodes" / "node_0"
     assert cenv is pinned and fenv is pinned
     assert cspec is not None and cspec["env"]["LOOPLAB_CANARY"] == "1" and fspec is None
-

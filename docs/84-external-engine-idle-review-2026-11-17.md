@@ -6,6 +6,8 @@
 как **неопубликованная реализация на момент исходного аудита**. Последующее прямое поручение USER разрешило source-интеграцию; см. addendum ниже. Она не считается
 развёрнутой. Никакой live service, ML-процесс, hook, lease или scientific protocol не изменён.
 
+> **Аудит актуальности 2026-11-30:** разделы 3, 6.3 и 8 сохраняют исходный снимок ДО публикации. Принятая серия интегрирована в `c4acb2d29`; post-eval исправления добавлены в `b3981cd5b`. Поэтому «неопубликовано» и «implementation-unpublished» ниже не являются текущим статусом исходников. Два integration gap §6.1–6.2 закрыты 18 ноября. Это по-прежнему не доказывает live deployment или целевую приёмку; актуальный OPEN-индекс сверян в [doc 85](85-external-agent-audit-skills-synergy-and-open-reconciliation-2026-11-29.md).
+
 ## 1. Что произошло и что числа не доказывают
 
 В наблюдавшейся кампании от поручения до следующего большого fit прошло17ч12м.
@@ -38,7 +40,9 @@ credentials, hidden reasoning, персональные raw-данные, вес
 Это не двенадцать дефектов движка. Ответственность за роль, очередность действий,
 неполную подготовку и позднее обнаружение остаётся у ведущего и исполнителя.
 
-## 3. Что уже исправлено, но не попало в remote master
+## 3. Что уже исправлено, но не попало в remote master (на исходную дату аудита)
+
+> **Актуально на 2026-11-30:** таблица историческая; серия опубликована в `c4acb2d29`, а не осталась isolated.
 
 Предыдущая серия существует в отдельном checkout. Сравнение её кода/acceptance не делает
 её безопасно развёрнутой и не доказывает product utility. Нельзя снова придумывать те же fixes.
@@ -118,7 +122,9 @@ Absence выбранного символа — временный structural fa
 ссылка проходит; symlink/attempt drift/refused integrity; declared missing input отличён от
 необъявленного произвольного output. Legacy поведение и stage reuse проверяются отдельно.
 
-### 6.3. Известный completion barrier, реализация ещё не опубликована
+### 6.3. Известный completion barrier, реализация на исходную дату ещё не опубликована
+
+> **Актуально на 2026-11-30:** source integration состоялась в `c4acb2d29`; в `b3981cd5b` unanswered advisory observation больше не удерживает execution terminal. Физический GPU release на живой установке этим не аттестован.
 
 *Source integration 2026-11-17:* `completed-eval-waits-for-advisory-monitor` is implemented by the existing `ab76e01` source change; integrated acceptance is recorded in the integration receipt. This is not a statement about live runtime adoption or physical GPU release.
 
@@ -150,7 +156,9 @@ Absence выбранного символа — временный structural fa
 [audit evidence](audit/external-engine-idle-probes-20261117.json). Пробы не запускали модель,
 не выполняли raw score, не меняли live API и не измеряли причинный вклад смены агентной модели.
 
-## 8. Повторная проверка всех исходных OPEN
+## 8. Повторная проверка всех исходных OPEN (historical baseline)
+
+> **Актуально на 2026-11-30:** таблица фиксирует baseline `7c45d5d9`, не post-integration инвентарь. Например, `report-review-nominates-no-experiment` и `canary-never-reused-across-nodes` уже закрыты, а `eval-parallelism-is-in-process-only` объединён с `no-cluster-executor`; «unpublished» в других строках тоже относится к дате исходного аудита. Не использовать таблицу как текущий список OPEN.
 
 Исходный remote census содержит **58** пунктов. Все собственные predicates проходят. Это структурная проверка, а не доказательство результата; семантика и остаточная приёмка разобраны для каждого пункта в [машинном census](audit/external-engine-open-census-20261117.json). Из них один диагноз 69.1 опровергнут настоящей регрессией. Все остальные исходные пункты сохраняются; новые пункты §6 имеют отдельные slugs.
 

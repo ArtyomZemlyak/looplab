@@ -180,4 +180,3 @@ def test_the_tool_using_finalize_keeps_the_fields_only_when_on(on):
                         "concept_mode": "full", "node_kind": "artifact", "uses": [4]}, [])
     assert (idea.node_kind == "artifact" and idea.uses == [4]) is on
     assert idea.rationale == "prep", "OFF is a normal idea, never the fallback draft"
-

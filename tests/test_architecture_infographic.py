@@ -30,7 +30,12 @@ def test_part_iv_v_flows_are_present_in_architecture_infographic():
 def test_research_claim_one_pager_names_current_receipts_and_defaults():
     text = ONE_PAGER.read_text(encoding="utf-8")
     assert "v3 scoped evidence + receipts" in text
-    assert "product flag ON · library default OFF" in text
+    assert "structured claim identity · scoped by default" in text
+    assert "product flag ON · library default OFF" not in text
+    assert "LLM stage: starts immediately by default · literature/web tools ON" in text
+    assert "draft · improve · ablate→refine/simplify · merge / ensemble" in text
+    assert "(inline · debug)" not in text
+    assert "draft · improve · debug" not in text
     assert "v2 scoped evidence store" not in text
     assert "reads opt-in" not in text
 

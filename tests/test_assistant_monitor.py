@@ -312,4 +312,3 @@ def test_an_edit_that_would_fire_after_the_lifetime_is_refused_not_silently_expi
         store.configure(record["id"], session="s1", changes={"every_s": 86400},
                         now=record["expires_at"] - 3600)
     assert store.get(record["id"]) == record
-

@@ -265,4 +265,3 @@ def test_an_inject_may_name_the_question_it_answers_and_a_wrong_name_is_refused(
     plain = normalize_control(srv, rd, EV_INJECT_NODE,
                               {"idea": {"operator": "inject", "rationale": "try z"}})
     assert not plain["idea"].get("parent_card_id"), "an inject naming none is unchanged"
-

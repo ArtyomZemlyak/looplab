@@ -367,4 +367,3 @@ Four leftovers of this document, closed in `fix/engine-remaining-20261014`:
   Landlock nothing runs.
   `harness-progress.canary_preflight` states which preflight a candidate gets and, when none, the
   contract warning.
-
