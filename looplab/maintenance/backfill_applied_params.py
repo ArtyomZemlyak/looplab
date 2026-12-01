@@ -237,5 +237,3 @@ def backfill(root: Path, *, dry_run: bool = True, only: Optional[str] = None,
 def run_store(run_dir: Path) -> EventStore:
     """This run's store. One spelling, so the horizon and the plan cannot read different files."""
     return EventStore(str(run_dir / "events.jsonl"))
-
-
