@@ -105,7 +105,8 @@ async def observe_external_eval(engine, a, cancel, phase: str, *, final_pass: bo
             }
 
         try:
-            observed = await anyio.to_thread.run_sync(observe, limiter=_watch_limiter())
+            observed = await anyio.to_thread.run_sync(
+                observe, limiter=_watch_limiter(), abandon_on_cancel=final_pass)
             if observed is None or cancel.is_set():
                 if final_pass:
                     return
@@ -121,16 +122,18 @@ async def observe_external_eval(engine, a, cancel, phase: str, *, final_pass: bo
             # Truncating the combined string from the end erased ASHA's stop conditions.
             prefix = details[:3000] + "\n" if details else ""
             observation = prefix + text[-(6000 - len(prefix)):]
-            # The evaluator can finish while ask() is in the worker thread. Keep the durable
-            # question and its in-process tracking together: cancellation between them would
-            # otherwise commit a node whose newly opened question was never accounted for.
-            with anyio.CancelScope(shield=True):
+            # The evaluator can finish while ask() is in the worker thread. Live observation keeps
+            # the durable question and its in-process tracking together. A post-eval deadline instead
+            # abandons the worker; `ask` revalidates the lifecycle under its write lock, so a late
+            # question cannot land in the terminalized or reset generation.
+            with anyio.CancelScope(shield=not final_pass):
                 question = await anyio.to_thread.run_sync(
                     lambda: ask(engine.run_dir, a.node_id, a.generation, phase,
                                 stage=stage, observation=observation,
                                 kill_enabled=(eligible and watching and bool(
                                     engine._train_monitor_kill if phase == "train_monitor"
-                                    else engine._asha_live_kill))), limiter=_watch_limiter())
+                                    else engine._asha_live_kill))), limiter=_watch_limiter(),
+                    abandon_on_cancel=final_pass)
                 observed_phases = getattr(a, "_external_observed_phases", set())
                 observed_phases.add(phase)
                 a._external_observed_phases = observed_phases
@@ -265,14 +268,36 @@ async def settle_external_observations(engine, a) -> None:
         try:
             await anyio.to_thread.run_sync(
                 lambda: close_unanswered(engine.run_dir, list(a._live_questions), reason),
-                limiter=_watch_limiter())
+                limiter=_watch_limiter(), abandon_on_cancel=True)
         except Exception:  # noqa: BLE001 — a ledger failure must not hold a failed terminal back
             pass
         return
     try:
         await anyio.to_thread.run_sync(
             lambda: close_completed_observations(engine.run_dir, list(a._live_questions),
-                                                 a.node_id, a.generation), limiter=_watch_limiter())
+                                                 a.node_id, a.generation), limiter=_watch_limiter(),
+            abandon_on_cancel=True)
         a.advisory_review_status = "recorded"
     except Exception:  # noqa: BLE001 — unavailable evidence is not review approval or a terminal barrier
+        a.advisory_review_status = "evidence_unavailable"
+
+
+async def settle_post_eval_watch(engine, a, failed_attempt: bool, timeout: float) -> None:
+    """Bound every final observation without waiting for an abandoned I/O worker.
+
+    The worker may remain stuck in uninterruptible storage I/O after the async deadline. Its writes
+    are fenced by the checkpoint ledger's lifecycle recheck; the attempt itself proceeds with an
+    explicit unavailable-evidence record rather than treating the missing review as approval.
+    """
+    import threading
+
+    with anyio.move_on_after(timeout) as post_watch:
+        if getattr(engine, "_eval_spec", None) and not a._seen.get("kind") and not failed_attempt:
+            for phase, enabled in (("train_monitor", getattr(engine, "_train_monitor", False)),
+                                   ("asha_live", getattr(engine, "_asha_live", False))):
+                if enabled:
+                    await observe_external_eval(engine, a, threading.Event(), phase, final_pass=True)
+        if a._live_questions:
+            await settle_external_observations(engine, a)
+    if post_watch.cancelled_caught:
         a.advisory_review_status = "evidence_unavailable"

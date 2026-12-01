@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
+from looplab.core.execution_scope import JOB_ROLES
 from looplab.core.node_evidence import open_untrusted_regular
 from looplab.engine.loss_trajectory import (
     LossTrajectory,
@@ -58,6 +59,17 @@ from looplab.runtime.command_eval import STAGE_ROLE_TRAINING
 # ------------------------------------------------------------------ which log belongs to which stage
 _SETUP_LOG = "setup.log"
 _SINGLE_COMMAND_LOG = "eval.log"
+# Canonical harness `job_role` is an AUTHORITY boundary, not a filename hint. Every declared role is
+# mapped explicitly; only fit may carry the training monitor's kill authority. Unknown/legacy empty
+# values retain the historical single-command training behaviour below.
+JOB_ROLE_LOG_ROLES = {
+    "prepare": LOG_ROLE_WORK,
+    "profile": LOG_ROLE_WORK,
+    "fit": LOG_ROLE_TRAINING,
+    "score": LOG_ROLE_SCORE,
+    "recovery": LOG_ROLE_WORK,
+}
+assert set(JOB_ROLE_LOG_ROLES) == set(JOB_ROLES)
 # `score` is RESERVED for the engine-appended protected scoring stage (`engine/eval_stages.py`
 # appends it to every Developer manifest, and `command_eval.validate_stages(reserved=("score",))`
 # refuses it to the agent). An operator-declared pipeline MAY own the name, and there it means the
@@ -266,7 +278,8 @@ def eval_log_plan(stages, *, job_role: Optional[str] = None) -> EvalLogPlan:
         roles[key] = value if roles.get(key, value) == value else (None, LOG_ROLE_AMBIGUOUS)
 
     _jr = str(job_role or "").strip().lower()
-    single_role = (LOG_ROLE_SCORE if _jr in ("score", "eval", "audit")
+    single_role = (JOB_ROLE_LOG_ROLES[_jr] if _jr in JOB_ROLE_LOG_ROLES
+                   else LOG_ROLE_SCORE if _jr in ("eval", "audit")
                    else LOG_ROLE_WORK if _jr in ("prep", "smoke", "gate")
                    else LOG_ROLE_TRAINING)
     _claim(_log_name_key(_SETUP_LOG), (None, LOG_ROLE_SETUP))

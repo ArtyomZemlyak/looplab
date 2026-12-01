@@ -1120,7 +1120,8 @@ def run_argv(argv: list[str], workdir: str, timeout: float,
              log_path: Optional[str] = None, mem_bytes: Optional[int] = None,
              fsize_bytes: Optional[int] = None, health_check: bool = False,
              stall_timeout: Optional[float] = None, signals: Optional[dict] = None,
-             on_deadline=None, deadline_grace_max_s: Optional[float] = None):
+             on_deadline=None, deadline_grace_max_s: Optional[float] = None,
+             process_ownership: Optional[dict] = None):
     """Run one subprocess (argv, no shell) in `workdir` with timeout + process-tree kill +
     capped UTF-8/replace capture. Returns (returncode, stdout, stderr, timed_out). The single
     place process management lives — SubprocessSandbox, DockerSandbox, and command_eval all
@@ -1357,7 +1358,8 @@ def run_argv(argv: list[str], workdir: str, timeout: float,
         rc, out, err, timed_out = _tee_drain(proc, log_path, timeout, max_output_bytes, cancel,
                                              health_check=health_check, stall_timeout=stall_timeout,
                                              signals=signals, on_deadline=on_deadline,
-                                             deadline_grace_max_s=deadline_grace_max_s)
+                                             deadline_grace_max_s=deadline_grace_max_s,
+                                             process_ownership=process_ownership)
     except BudgetExceeded:
         # The deadline judge met the operator's spend ceiling; `_tee_drain` has already tree-killed
         # the client at its wall. The daemon-owned container is the timeout path's to remove and
@@ -1602,7 +1604,8 @@ def _granted_grace(on_deadline, tail: str, cap) -> float:
 
 
 def _tee_drain(proc, log_path, timeout, max_output_bytes, cancel, health_check=False,
-               stall_timeout=None, signals=None, on_deadline=None, deadline_grace_max_s=None):
+               stall_timeout=None, signals=None, on_deadline=None, deadline_grace_max_s=None,
+               process_ownership=None):
     """Drain `proc`'s stdout+stderr concurrently in fixed-size binary chunks: mirror them to
     `log_path` (a live, tail-able combined log) while accumulating bounded per-stream tails.
     Honors the same wall-clock timeout + cancel-event tree-kill as the buffered path. Reader
@@ -1756,6 +1759,10 @@ def _tee_drain(proc, log_path, timeout, max_output_bytes, cancel, health_check=F
     deadline = _time.monotonic() + timeout
     while True:
         try:
+            # Capture parentage while the leader still has it. After it exits, detached DDP ranks
+            # are reparented and cannot be discovered by a descendant walk; their recorded PID and
+            # starttime remain a precise quarantine identity.
+            _track_process_ownership(proc.pid, process_ownership)
             _wait_without_reaping(proc, 0.25)
             # The child is finished but still UN-REAPED, so its pid — and therefore the process
             # GROUP id — is still reserved. Sweep now: a clean exit 0 is not proof the group is
@@ -2007,6 +2014,92 @@ def _proc_stat_fields(pid: int) -> Optional[tuple[int, int]]:
         return int(fields[1]), int(fields[19])
     except (OSError, ValueError, IndexError):
         return None
+
+
+def _track_process_ownership(leader_pid: int, record: Optional[dict]) -> None:
+    """Accumulate `(pid, starttime)` descendants while their leader still has them.
+
+    This is a QUARANTINE journal, not a kill list. In particular it retains identities after the
+    leader exits and the ranks are reparented. Linux `/proc` is the supported source; other
+    platforms retain the historical group-based behaviour rather than claiming incomplete proof.
+    """
+    if not isinstance(record, dict):
+        return
+    record.setdefault("version", 1)
+    record.setdefault("descendants", [])
+    if not sys.platform.startswith("linux"):
+        record["supported"] = False
+        return
+    record["supported"] = True
+    try:
+        names = os.listdir("/proc")
+        kids: dict = {}
+        for name in names:
+            if name.isdigit():
+                fields = _proc_stat_fields(int(name))
+                if fields is not None:
+                    kids.setdefault(fields[0], []).append((int(name), fields[1]))
+    except OSError:
+        record["enumeration_incomplete"] = True
+        return
+    record["enumeration_incomplete"] = False
+    known = {(row["pid"], row["starttime"]) for row in record["descendants"]
+             if isinstance(row, dict) and type(row.get("pid")) is int
+             and type(row.get("starttime")) is int}
+    frontier = [leader_pid]
+    seen = set()
+    while frontier:
+        parent = frontier.pop()
+        if parent in seen:
+            continue
+        seen.add(parent)
+        for child_pid, start in kids.get(parent, ()):
+            identity = (child_pid, start)
+            if identity not in known:
+                record["descendants"].append({"pid": child_pid, "starttime": start})
+                known.add(identity)
+            frontier.append(child_pid)
+
+
+def _owned_process_alive(pid: int, starttime: int) -> Optional[bool]:
+    """Whether this exact Linux process identity is still non-zombie; None = cannot prove either."""
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as fh:
+            raw = fh.read()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+    try:
+        fields = raw[raw.rindex(b")") + 2:].split()
+        state, actual_start = fields[0], int(fields[19])
+    except (ValueError, IndexError):
+        return None
+    if actual_start != starttime or state == b"Z":
+        return False                    # exited, or the PID now belongs to somebody else
+    return True
+
+
+def process_ownership_alive(record: Optional[dict]) -> bool:
+    """Fail-closed liveness for a recorded attempt's descendants.
+
+    `False` is returned only when ownership tracking is unsupported (legacy behaviour) or every
+    recorded identity is confirmed gone. An unreadable process table, malformed receipt or PID
+    probe keeps the quarantine. A recycled PID with another starttime is not the old rank.
+    """
+    if not isinstance(record, dict) or record.get("supported") is not True:
+        return False
+    rows = record.get("descendants")
+    if record.get("enumeration_incomplete") or not isinstance(rows, list):
+        return True
+    for row in rows:
+        if not isinstance(row, dict) or type(row.get("pid")) is not int \
+                or type(row.get("starttime")) is not int:
+            return True
+        alive = _owned_process_alive(row["pid"], row["starttime"])
+        if alive is not False:
+            return True
+    return False
 
 
 def _signal_escapee(pid: int, spare: set) -> None:

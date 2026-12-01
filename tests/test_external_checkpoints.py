@@ -439,3 +439,78 @@ def test_asha_stop_requires_same_resource_evidence_and_grace(tmp_path, monkeypat
     assert a.kill_signal["terminal_reason"] == "asha_underperforming"
     assert any(event.type == "asha_rank" and event.data.get("checkpoint_id")
                for event in store.read_all())
+
+
+def test_all_five_canonical_job_roles_map_without_granting_kill_to_prepare_profile_recovery():
+    expected = {"prepare": "work", "profile": "work", "fit": "training",
+                "score": "score", "recovery": "work"}
+    assert set(expected) == {"prepare", "profile", "fit", "score", "recovery"}
+    for role, log_role in expected.items():
+        assert eval_log_plan([], job_role=role).roles["eval.log"][1] == log_role
+
+
+def test_blocked_post_eval_reader_times_out_cleanly_and_fences_late_write(tmp_path, monkeypatch):
+    import looplab.engine.external_watch as watch
+
+    rd, store, _client = seeded(tmp_path)
+    workdir = rd / "nodes" / "node_0"
+    workdir.mkdir(parents=True)
+    snapshot = snapshot_training_logs(workdir)
+    (workdir / "eval.log").write_text("epoch 1 loss=1.5\n")
+    a = SimpleNamespace(workdir=workdir, node_id=0, generation=0,
+                        _log_plan=eval_log_plan([]), _log_snapshot=snapshot,
+                        _live_questions=[], kill_signal={}, _seen={},
+                        _external_observed_phases=set(), res=SimpleNamespace(exit_code=0),
+                        node=SimpleNamespace(kind=None),
+                        state=SimpleNamespace(objective_key="metric", direction="max"),
+                        advisory_review_status="not_required")
+    engine = SimpleNamespace(run_dir=rd, _eval_spec={"metric": {"kind": "stdout_json"}},
+                             _monitor_cadence=lambda: 600.0, _redact=lambda value: value,
+                             _train_monitor=True, _asha_live=False, _train_monitor_kill=False,
+                             store=store, _write_lock=anyio.Lock())
+    entered, release = threading.Event(), threading.Event()
+    real_reader = watch.read_training_tail_raw
+
+    def blocked_reader(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return real_reader(*args, **kwargs)
+
+    monkeypatch.setattr(watch, "read_training_tail_raw", blocked_reader)
+
+    async def scenario():
+        async with anyio.create_task_group() as group:
+            group.start_soon(watch.settle_post_eval_watch, engine, a, False, 0.1)
+            await anyio.to_thread.run_sync(lambda: entered.wait(2))
+            store.append("node_evaluated", {"node_id": 0, "generation": 0, "attempt": 0,
+                                            "metric": 0.5})
+            await anyio.sleep(0.2)
+            release.set()
+
+    started = time.monotonic()
+    anyio.run(scenario)
+    assert time.monotonic() - started < 2
+    assert a.advisory_review_status == "evidence_unavailable"
+    assert not (rd / "harness_checkpoints.jsonl").exists()
+
+
+def test_checkpoint_write_revalidates_the_lifecycle_under_the_event_lock(tmp_path, monkeypatch):
+    import looplab.harness.checkpoints as checkpoints
+    from looplab.core.models import Event
+
+    rd, store, _client = seeded(tmp_path)
+    initial = store.read_all()
+    calls = 0
+
+    def moving_events(path):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return initial
+        return [*initial, Event(seq=len(initial), ts=1.0, type="node_evaluated",
+                                data={"node_id": 0, "generation": 0, "attempt": 0, "metric": 0.5})]
+
+    monkeypatch.setattr(checkpoints, "_events", moving_events)
+    with pytest.raises(CheckpointSubjectGone):
+        ask(rd, 0, 0, "train_monitor", observation="late observation")
+    assert calls == 2 and not (rd / "harness_checkpoints.jsonl").exists()

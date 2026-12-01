@@ -114,14 +114,27 @@ def ask(rd: Path, node_id: int, node_generation: int, phase_id: str,
            "expectation": expectation[:1000], "observation": observation[-6000:],
            "kill_enabled": bool(kill_enabled), "created_at": time.time()}
     path = _path(rd)
-    with interprocess_lock(Path(str(path) + ".lock"), required=True):
-        rows = _rows(path)
-        append_jsonl_bytes_locked(path, orjson.dumps(row))
-        # ROUTINE QUESTIONS ARE ANSWERED BY THE AGENT'S DECLARED RULES, here, in the same critical
-        # section (`harness/monitor_rules.py`, audit 2026-10-14 L-05): the engine never waits on a
-        # question whose answer the agent already wrote down as policy, and the answer says it was
-        # a rule — never an agent decision.
-        _answer_by_rule(rd, path, row, rows)
+    # The event writer's OWN lock closes the last check -> append race. A post-eval reader abandoned
+    # on I/O may wake after a terminal or reset; it must not publish its stale question into that
+    # new lifecycle merely because its earlier fold was valid.
+    with interprocess_lock(Path(str(rd / "events.jsonl") + ".lock"), required=True):
+        latest_events = _events(rd)
+        latest_state = fold(latest_events)
+        latest_node = latest_state.nodes.get(node_id)
+        if (latest_node is None or latest_node.attempt != node_generation
+                or latest_node.status != "pending"
+                or latest_state.run_uid != row["run_uid"]
+                or run_generation_token(latest_events) != row["run_generation"]
+                or _claim_seq(latest_events, node_id, node_generation) != row["claim_seq"]):
+            raise CheckpointSubjectGone("node lifecycle changed before checkpoint write")
+        with interprocess_lock(Path(str(path) + ".lock"), required=True):
+            rows = _rows(path)
+            append_jsonl_bytes_locked(path, orjson.dumps(row))
+            # ROUTINE QUESTIONS ARE ANSWERED BY THE AGENT'S DECLARED RULES, here, in the same critical
+            # section (`harness/monitor_rules.py`, audit 2026-10-14 L-05): the engine never waits on a
+            # question whose answer the agent already wrote down as policy, and the answer says it was
+            # a rule — never an agent decision.
+            _answer_by_rule(rd, path, row, rows)
     return row
 
 

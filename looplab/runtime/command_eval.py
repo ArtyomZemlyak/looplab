@@ -2557,6 +2557,13 @@ class _EvalExec:
     on_stage_event: object = None
 
 
+def _with_process_ownership(result: RunResult, record: dict) -> RunResult:
+    """Attach in-memory quarantine evidence without widening RunResult's durable schema."""
+    if record:
+        result.process_ownership = record
+    return result
+
+
 @dataclass
 class _EvalRun:
     """What one eval path produced, for the metric read that follows it.
@@ -2576,6 +2583,8 @@ class _EvalRun:
     err: str = ""
     timed_out: bool = False
     signals: dict = field(default_factory=dict)
+    # In-memory process identities across every stage, never part of RunResult's serialized schema.
+    process_ownership: dict = field(default_factory=dict)
     stage_results: Optional[list] = None
     early: Optional[RunResult] = None
     # HOST-SIDE SCORING (doc 52 row 10a): the stdout of the last candidate-side stage before the
@@ -3389,7 +3398,8 @@ def _run_stages(stages: list, ex: _EvalExec, *, timeout: float, start_stage: Opt
                 log_path=ex.log(f"{_sname}.log"), health_check=True,
                 stall_timeout=_stall_window_for(ex.stall_timeout, _sto, ex.stall_cap),
                 signals=run.signals, on_deadline=ex.on_deadline,
-                deadline_grace_max_s=ex.deadline_grace_max_s)
+                deadline_grace_max_s=ex.deadline_grace_max_s,
+                process_ownership=run.process_ownership)
             run.timed_out = _timed_out(run.timed_out, run.rc, ex.is_docker)
             run.out_is_this_stage = True
             _close.update(exit_code=run.rc, outcome=_beacon_outcome(run.rc, run.timed_out))
@@ -3639,7 +3649,8 @@ def _run_single(command: list, ex: _EvalExec, *, timeout: float) -> _EvalRun:
             log_path=ex.log("eval.log"), health_check=bool(ex.divergence_watch),
             stall_timeout=_stall_window_for(ex.stall_timeout, timeout, ex.stall_cap),
             signals=run.signals, on_deadline=ex.on_deadline,
-            deadline_grace_max_s=ex.deadline_grace_max_s)
+            deadline_grace_max_s=ex.deadline_grace_max_s,
+            process_ownership=run.process_ownership)
         run.timed_out = _timed_out(run.timed_out, run.rc, ex.is_docker)
         _close.update(exit_code=run.rc, outcome=_beacon_outcome(run.rc, run.timed_out))
         if _h is not None:
@@ -3901,7 +3912,7 @@ def run_command_eval(command: list[str], cwd: str, timeout: float, metric: dict,
         # repairable `needs_failed` into a non-repairable terminal (driven).
         if _run.out_is_this_stage:
             _run.early.declared_reason = declared_failure_reason(_run.early.stdout)
-        return _run.early
+        return _with_process_ownership(_run.early, _run.process_ownership)
     # THE SUBJECT BINDING for the single-command path, and the backstop for a staged one that never
     # reached its final stage. The staged path binds at the SCORE stage's start (see `_run_stages`),
     # which is the reading that makes the record a claim about the number; a single command is BOTH
@@ -3967,11 +3978,13 @@ def run_command_eval(command: list[str], cwd: str, timeout: float, metric: dict,
         #
         # `gate_readers_refused` is the out-of-band half: see `RunResult.gate_readers_refused` for
         # why salvage must not paper over gates that were never evaluated.
-        return RunResult(exit_code=rc, stdout=out, stderr=(err or "") + "\n" + bad_gate,
-                         metric=None, timed_out=to, gate_readers_refused=True,
-                         trials=(json_line_trials(out) if not to else None),
-                         stages=stage_results, stalled=_salvageable_stall(_sig),
-                         diverged=bool(_sig.get("diverged")), metric_subject=_run.metric_subject)
+        return _with_process_ownership(RunResult(
+            exit_code=rc, stdout=out, stderr=(err or "") + "\n" + bad_gate,
+            metric=None, timed_out=to, gate_readers_refused=True,
+            trials=(json_line_trials(out) if not to else None),
+            stages=stage_results, stalled=_salvageable_stall(_sig),
+            diverged=bool(_sig.get("diverged")), metric_subject=_run.metric_subject),
+            _run.process_ownership)
     _fields = captured_result_fields(
         out, str(wd), metric, m, timed_out=to, metrics=metrics, constraints=constraints,
         cross_check=cross_check, enforce_drift=enforce_drift, drift_tolerance=drift_tolerance,
@@ -3986,11 +3999,12 @@ def run_command_eval(command: list[str], cwd: str, timeout: float, metric: dict,
         with _sp("read_self_metric", kind=(self_metric or metric).get("kind", "stdout_json")):
             _self_m = read_metric(_run.self_out, str(wd), self_metric or metric, wrap=wrap,
                                   since=_eval_started, env=env)
-    return RunResult(exit_code=rc, stdout=out, stderr=err, timed_out=to, **_fields,
-                     stages=stage_results, stalled=_salvageable_stall(_sig),
-                     diverged=bool(_sig.get("diverged")), metric_subject=_run.metric_subject,
-                     self_metric=_self_m, host_scorer=_run.host_receipt,
-                     declared_reason=declared_failure_reason(out))
+    return _with_process_ownership(RunResult(
+        exit_code=rc, stdout=out, stderr=err, timed_out=to, **_fields,
+        stages=stage_results, stalled=_salvageable_stall(_sig),
+        diverged=bool(_sig.get("diverged")), metric_subject=_run.metric_subject,
+        self_metric=_self_m, host_scorer=_run.host_receipt,
+        declared_reason=declared_failure_reason(out)), _run.process_ownership)
 
 
 # PUBLIC ALIASES for the three helpers `engine/metric_salvage.py` needs. They were reached as

@@ -990,11 +990,69 @@ class ResourceSchedulingMixin:
         works and takes fresh ones for the next attempt (`_yield_eval_devices`), so what the lane
         holds at its end is the registry's entry, which may be different ids or none at all.
         Releasing the admission ids instead would free a sibling's GPU and leak this lane's own.
-        `admitted` answers only for a lifecycle that never registered."""
+        `admitted` answers only for a lifecycle that never registered. A process quarantine outlives
+        this return; its own monitor performs the deferred registry settlement and device release."""
         self._ensure_resource_state()
+        key = (int(node_id), int(generation))
         with self._gpu_condition:
-            held = self._eval_gpu_reservations.pop((int(node_id), int(generation)), None)
+            current = self._eval_gpu_reservations.get(key)
+            if current is not None and current.get("quarantined"):
+                current["settlement_pending"] = True
+                return
+            held = self._eval_gpu_reservations.pop(key, None)
         self._release_gpus((held if held is not None else (admitted or {})).get("gpu_ids"))
+
+    def _quarantine_eval_devices(self, node_id: int, generation: int, ownership: dict) -> bool:
+        """Keep this lifecycle's devices until every recorded rank is confirmed gone.
+
+        The monitor releases only the reservation token it was started for. If a later attempt
+        reclaims the key, the old monitor cannot release its devices. Unsupported legacy records
+        return False; an unreadable identity probe stays quarantined by `process_ownership_alive`.
+        """
+        if not ownership:
+            return False
+        from looplab.runtime.sandbox import process_ownership_alive
+
+        if not process_ownership_alive(ownership):
+            return False
+        self._ensure_resource_state()
+        key = (int(node_id), int(generation))
+        with self._gpu_condition:
+            held = self._eval_gpu_reservations.get(key)
+            if held is None or not (held.get("gpu_ids") or []):
+                return False
+            if held.get("quarantined"):
+                return True
+            token = object()
+            self._eval_gpu_reservations[key] = {**held, "quarantined": True,
+                                                "quarantine_token": token,
+                                                "process_ownership": ownership}
+            ids = list(held["gpu_ids"])
+        thread = threading.Thread(target=self._release_quarantined_when_exited,
+                                  args=(key, token, ownership, ids), daemon=True)
+        thread.start()
+        return True
+
+    def _release_quarantined_when_exited(self, key, token, ownership, ids) -> None:
+        from looplab.runtime.sandbox import process_ownership_alive
+
+        while process_ownership_alive(ownership):
+            time.sleep(0.1)
+        with self._gpu_condition:
+            held = self._eval_gpu_reservations.get(key)
+            if held is None or held.get("quarantine_token") is not token:
+                return
+            if held.get("settlement_pending"):
+                self._eval_gpu_reservations.pop(key, None)
+            else:
+                # A repair may still need the same lifecycle. It reacquires only after this point;
+                # the terminal path's already-run settlement instead removes the entry above.
+                self._eval_gpu_reservations[key] = {
+                    k: v for k, v in held.items()
+                    if k not in {"quarantined", "quarantine_token", "process_ownership"}}
+                self._eval_gpu_reservations[key].update(
+                    {"gpu_ids": [], "yielded_gpus": len(ids)})
+        self._release_gpus(ids)
 
     def _yield_eval_devices(self, node_id: int, generation: int) -> list:
         """Hand a lifecycle's devices back to the pool while it does work that needs none.
@@ -1009,6 +1067,8 @@ class ResourceSchedulingMixin:
         key = (int(node_id), int(generation))
         with self._gpu_condition:
             held = self._eval_gpu_reservations.get(key)
+            if held is not None and held.get("quarantined"):
+                return []
             ids = list((held or {}).get("gpu_ids") or [])
             if not ids or held.get("admission_unpinnable") or held.get("required_unavailable"):
                 return []

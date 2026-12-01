@@ -3829,14 +3829,23 @@ Historical incident details omitted.
                 raise
             await self._contain_eval_crash(node_id, a.generation, exc, a=a)
 
-    def _yield_devices_after_eval(self, a: "EvalAttempt") -> None:
+    def _yield_devices_after_eval(self, a: "EvalAttempt", *, allow_yield: bool = True) -> None:
         """Return physical GPUs (and the host GPU lease when last) as soon as subprocess work ends.
 
         Post-evaluator checkpoint settlement, activation checks, trust scans and terminal commits are
         pure CPU/IO/LLM work; holding physical GPUs across them stranded multi-GPU nodes at 0%
         utilization whenever post-eval settlement stalled. If a subsequent attempt ever runs (e.g. a
         dependency retry), `_reclaim_devices_for_attempt` re-acquires `yielded_gpus` before launch.
+        A leader's exit is not that boundary when a recorded DDP descendant is still alive.
         """
+        quarantine = getattr(self, "_quarantine_eval_devices", None)
+        ownership = getattr(getattr(a, "res", None), "process_ownership", None)
+        if (a.generation >= 0 and callable(quarantine)
+                and quarantine(a.node_id, a.generation, ownership)):
+            a.sp.set("devices_quarantined_for_descendants", True)
+            return
+        if not allow_yield:
+            return
         yield_fn = getattr(self, "_yield_eval_devices", None)
         if a.generation >= 0 and callable(yield_fn) and yield_fn(a.node_id, a.generation):
             a.sp.set("devices_yielded_after_eval", True)
@@ -5351,25 +5360,10 @@ Historical incident details omitted."""
             objective_key=getattr(a.state, "objective_key", None),
             run_direction=getattr(a.state, "direction", None),
         )
-        if self.external_harness or not _failed_attempt:
-            self._yield_devices_after_eval(a)
+        self._yield_devices_after_eval(a, allow_yield=self.external_harness or not _failed_attempt)
         if self.external_harness:
-            with anyio.move_on_after(_POST_EVAL_WATCH_TIMEOUT_S) as _post_watch:
-                if getattr(self, "_eval_spec", None) and not a._seen.get("kind") and not _failed_attempt:
-                    # A short command evaluation can finish before the first live-monitor tick.
-                    # Inspect its final attributed log once so enabled monitoring cannot vanish merely
-                    # because the configured cadence was longer than the evaluation. A phase already
-                    # observed live is not questioned twice. This still never starts an internal model.
-                    from looplab.engine.external_watch import observe_external_eval
-                    for phase, enabled in (("train_monitor", getattr(self, "_train_monitor", False)),
-                                           ("asha_live", getattr(self, "_asha_live", False))):
-                        if enabled:
-                            await observe_external_eval(self, a, threading.Event(), phase, final_pass=True)
-                if a._live_questions:
-                    from looplab.engine.external_watch import settle_external_observations
-                    await settle_external_observations(self, a)
-            if _post_watch.cancelled_caught:
-                a.advisory_review_status = "evidence_unavailable"
+            from looplab.engine.external_watch import settle_post_eval_watch
+            await settle_post_eval_watch(self, a, _failed_attempt, _POST_EVAL_WATCH_TIMEOUT_S)
         return PHASE_NEXT
 
     async def _eval_settle_outcome(self, a: "EvalAttempt") -> str:
