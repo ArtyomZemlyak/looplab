@@ -31,7 +31,7 @@ def _native(path: Path) -> dict:
     result = {"mode": "native", "trust": None, "status": "unknown"}
     subject = None
     for event in rows:
-        kind, payload = event.get("type"), event.get("payload", {})
+        kind, payload = event.get("type"), event.get("data", {})
         if kind == "trace_export_health":
             result["trace_export_health"] = "degraded"
         if kind == "node_eval_started" or kind in _TERMINALS:

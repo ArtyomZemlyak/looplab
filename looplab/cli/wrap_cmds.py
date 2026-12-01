@@ -72,3 +72,23 @@ def compare(sources: list[str] = typer.Argument(..., help="Run directories or at
     from looplab.harness.status_projection import compare_attempts, encode_status
 
     typer.echo(encode_status(compare_attempts([Path(source) for source in sources])).decode())
+
+
+@app.command("invalidate-evidence")
+def invalidate_evidence(run_dir: str, subject: str, reason: str):
+    """Withdraw a recorded evidence identity while the run is offline."""
+    from pathlib import Path
+
+    from looplab.events.eventstore import EventStore
+    from looplab.events.invalidation import revoke_evidence
+    from looplab.harness.external_attempts import ExternalAttemptRefusal
+    from looplab.maintenance.backfill_applied_params import offline_run
+
+    rd = Path(run_dir).resolve(strict=True)
+    with offline_run(rd, hold=True) as refusal:
+        if refusal:
+            raise ExternalAttemptRefusal("run_not_offline", refusal)
+        store = EventStore(rd / "events.jsonl")
+        store.read_all()
+        result = revoke_evidence(store, subject, reason)
+    typer.echo(json.dumps({"seq": result.seq, "subject": subject, "status": "INVALIDATED"}))

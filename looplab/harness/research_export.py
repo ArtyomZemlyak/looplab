@@ -24,18 +24,31 @@ def export(rd: Path, generation: str, selected: list[int], question_card_id: str
     events = read_event_source(rd)
     if run_generation_token(events) != generation:
         raise HTTPException(409, 'run generation changed')
+    from looplab.events.invalidation import node_evidence, validate_publication
+    from looplab.events.replay import fold
+
+    state = fold(events)
+    evidence = {node_evidence(node.id, node.attempt) for node in state.evaluated_nodes()}
     reports = []
     for seq in selected:
         content = report_version(events, seq)
         if content is None:
             raise HTTPException(404, f'report version {seq} unavailable')
+        refs = (content.get("key_metrics") or {}).get("nodes") or []
+        if refs:
+            subject = f"report:{seq}"
+            producers = [node_evidence(ref.get("node_id"), ref.get("node_generation"))
+                         for ref in refs]
+            try:
+                validate_publication(subject, dependencies={subject: producers},
+                                     evidence=evidence, events=events)
+            except ValueError as exc:
+                raise HTTPException(409, str(exc)) from exc
         reports.append(content)
     direction = None
     if question_card_id is not None:
-        from looplab.events.replay import fold
         from looplab.harness.campaign import experiments_of, read_journal
         from looplab.harness.research_map import _text
-        state = fold(events)
         card = state.cards.get(question_card_id)
         if card is None:
             raise HTTPException(404, 'question card unavailable')

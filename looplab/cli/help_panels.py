@@ -28,6 +28,7 @@ HELP_PANELS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         ("wrap", "Run an existing command without Task YAML, LLM or UI."),
         ("ingest", "Validate or register a completed external attempt."),
         ("status", "Read a compact attempt status."),
+        ("invalidate-evidence", "Withdraw a recorded evidence identity offline."),
         ("compare", "Compare compact attempt statuses."),
         ("tui", "Terminal control plane: start, watch and steer runs by chat."),
         ("inspect", "Show a run's best result, why it stopped, trust and comparability."),

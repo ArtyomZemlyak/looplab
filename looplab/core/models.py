@@ -3097,6 +3097,7 @@ class RunState(BaseModel):
     # Safe scalar used by clients to refresh the bounded comment projection only when it changes.
     comments_revision: int = -1
     promotions: list[dict] = Field(default_factory=list)        # `promote`: solution-registry audit
+    invalidated_evidence: set[str] = Field(default_factory=set)
     champion: Optional[int] = None             # node id the `champion` registry alias points at
     llm_cost: Optional[dict] = None            # run-level LLM cost/token roll-up ({cost,tokens,…})
     ablations: list[dict] = Field(default_factory=list)  # ablate events {parent_id, impacts} (sensitivity)

@@ -3509,3 +3509,7 @@ A missing fact is null. A stalled read may return a recently cached status marke
 SHA256 entries) and a `data_slice` object into the public launch identity. The receipt places
 the sanitized argv, working directory and environment in the resolved launch record, separately
 from subprocess output.
+
+Use `looplab invalidate-evidence RUN_DIR SUBJECT REASON` offline to withdraw evidence.
+A node attempt uses `node:ID:ATTEMPT` and an imported attempt uses `import:ATTEMPT_ID`.
+The event remains in the journal and the original evidence remains available for audit.

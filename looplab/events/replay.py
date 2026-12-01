@@ -92,6 +92,7 @@ from looplab.events.replay_requests import HANDLERS as _REQUEST_HANDLERS
 from looplab.events.replay_requests import (  # noqa: F401 — re-export
     _advance_request_cursor, _on_force_ablate, _on_force_confirm, _queue_forced_request)
 from looplab.events.types import (
+    EV_EVIDENCE_INVALIDATED,
     EV_METRIC_RETARGET,
     EV_ABLATE, EV_AGENT_VALIDATED, EV_APPROVAL_GRANTED,
     EV_ARTIFACT_SYNC_STARTED, EV_ARTIFACT_SYNCED,   # read by `unfinished_syncs` only, never folded
@@ -2862,7 +2863,13 @@ def _on_run_width_settled(st: RunState, e: Event, d: dict, ctx: "_FoldCtx") -> N
 # This table holds the handlers still defined in this module; each handler FAMILY split out of it
 # (review 2026-09-22, EVT-12) owns the rows of the events it folds, beside their bodies, and
 # `_HANDLERS` below is the union `fold` dispatches through.
+def _on_evidence_invalidated(st: RunState, e: Event, d: dict, ctx: _FoldCtx) -> None:
+    if isinstance(d.get("subject"), str):
+        st.invalidated_evidence.add(d["subject"])
+
+
 _OWN_HANDLERS = {
+    EV_EVIDENCE_INVALIDATED: _on_evidence_invalidated,
     EV_RUN_STARTED: _on_run_started,
     EV_RUN_RELOCATED: _on_run_relocated,
     EV_METRIC_RETARGET: _on_metric_retarget,
@@ -2975,6 +2982,16 @@ def _finalize_fold(st: RunState, ctx: _FoldCtx) -> RunState:
         run_base_seen=ctx.run_base_seen,
     )
 
+    if st.invalidated_evidence:
+        from looplab.events.invalidation import node_evidence
+
+        for node in st.nodes.values():
+            if node_evidence(node.id, node.attempt) in st.invalidated_evidence:
+                node.feasible = False
+                if st.best_node_id == node.id:
+                    st.best_node_id = None
+                if st.champion == node.id:
+                    st.champion = None
     flagged = _apply_trust_gate(st)
     _select_best(st, flagged, ctx.best_confirmed, ctx.best_confirmed_significant)
 

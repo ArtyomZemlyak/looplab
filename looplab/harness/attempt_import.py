@@ -10,6 +10,8 @@ import re
 from pathlib import Path
 
 from looplab.core.redact import bounded_redacted_tree
+from looplab.events.eventstore import EventStore
+from looplab.events.invalidation import invalidated
 from looplab.harness.external_attempts import ExternalAttemptRefusal, _digest, _read, _write
 from looplab.maintenance.backfill_applied_params import offline_run
 
@@ -85,10 +87,12 @@ def ingest_attempt(manifest_path: Path, run_dir: Path, *, apply: bool = False) -
         if existing and existing["request_digest"] != digest:
             raise ExternalAttemptRefusal("idempotency_conflict", "attempt already has another manifest")
         row = existing or {**bounded_redacted_tree(result, [65536], [4096]), "request_digest": digest}
+        ledger = invalidated(EventStore(run_dir / "events.jsonl").read_all())
         if apply and not existing:
             path.parent.mkdir(parents=True, exist_ok=True)
             _write(path, row)
-        return {**row, "replayed": bool(existing), "applied": apply}
+        return {**row, "replayed": bool(existing), "applied": apply,
+                "evidence_status": ledger.get(f"import:{result['attempt_id']}")}
 
 
 def _reject_number(value: str):

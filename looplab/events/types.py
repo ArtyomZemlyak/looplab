@@ -512,6 +512,7 @@ EV_RUN_LOOP_EXITED = "run_loop_exited"
 # exporter health snapshot" — was read by no surface in the product. The ENGINE is the one writer
 # that survives a dead exporter, so it publishes that snapshot itself. Diagnostic, dedup'd, and
 # emitted ONLY while the exporter is unhealthy: a run whose spans are fine appends no row at all.
+EV_EVIDENCE_INVALIDATED = "evidence_invalidated"
 EV_TRACE_EXPORT_HEALTH = "trace_export_health"
 
 # THE BOARD'S OWN REFUSALS, written down. `classify_research_beliefs` answers, per memo, how many
@@ -2232,6 +2233,11 @@ EVENT_PAYLOAD_KEYS: dict[str, PayloadContract] = {
         "A node's evaluation was dispatched — the promise `node_created`'s eval-start boundary made.",
         required=("generation", "node_id"),
         optional=("attempt",),
+    ),
+    "evidence_invalidated": PayloadContract(
+        "An operator withdrew one immutable evidence identity from decision and publication use.",
+        required=("reason", "subject"),
+        optional=(),
     ),
     "node_evaluated": PayloadContract(
         "A node's terminal: its metric, the trials behind it, its secondary metrics and any trust violations.",

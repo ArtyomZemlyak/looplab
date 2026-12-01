@@ -52,7 +52,7 @@ def test_http_native_status_uses_same_projection(tmp_path):
     run = tmp_path / "offline"
     run.mkdir()
     with (run / "events.jsonl").open("w") as stream:
-        stream.write(json.dumps({"type": "node_evaluated", "payload": {"node_id": 1}}) + "\n")
+        stream.write(json.dumps({"type": "node_evaluated", "data": {"node_id": 1}}) + "\n")
     response = TestClient(make_app(tmp_path)).get("/api/runs/offline/attempt-status")
     assert response.status_code == 200
     assert response.json() == status.compare_attempts([run])

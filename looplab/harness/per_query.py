@@ -186,6 +186,8 @@ def _manifest_row(row: dict) -> bool:
 def current_uploads(rows: list[dict], state=None) -> list[dict]:
     """The latest upload per (node, test id, experiment, arm), each stamped `stale` when its node lifecycle was
     reset after the upload (the arrays describe an abandoned attempt)."""
+    from looplab.events.invalidation import node_evidence
+
     latest: dict[tuple, dict] = {}
     for row in rows:
         latest[(row["node_id"], row["test_id"], row.get("experiment_id"), row.get("arm"))] = row
@@ -194,7 +196,10 @@ def current_uploads(rows: list[dict], state=None) -> list[dict]:
         node = state.nodes.get(row["node_id"]) if state is not None else None
         stale = bool(node is not None and row.get("node_generation") is not None
                      and getattr(node, "attempt", None) != row.get("node_generation"))
-        out.append({**row, "stale": stale})
+        withdrawn = bool(state is not None and node_evidence(
+            row["node_id"], row.get("node_generation")) in state.invalidated_evidence)
+        out.append({**row, "stale": stale or withdrawn,
+                    **({"evidence_status": "INVALIDATED"} if withdrawn else {})})
     return out
 
 
