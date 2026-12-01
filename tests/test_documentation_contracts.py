@@ -186,7 +186,8 @@ def test_index_mentions_every_numbered_document():
     # 81 -> 82 (2026-11-06): doc 83, autoresearch and harness improvement; index and nav together.
     # 82 -> 83 (2026-11-17): doc84, external-engine idle audit, index/nav together.
     # 83 -> 84 (2026-11-29): doc 85, 10-agent external audit, skills synergy & OPEN reconciliation; index/nav together.
-    assert len(numbered) == 84, "the derived numbered-document inventory changed"
+    # 84 -> 85 (2026-12-01): doc 86, LoopLab vs bash/OpenResearch/Skills/harnesses & OPEN-86 backlog; index/nav together.
+    assert len(numbered) == 85, "the derived numbered-document inventory changed"
     #   51 -> 52 (2026-09-05): the development plan (doc 52). No collision — the number was
     #   claimed by checking the glob AND the index table together.
     #   52 -> 53 (2026-09-06): the agent guide's narratives, archived verbatim when `CLAUDE.md`
