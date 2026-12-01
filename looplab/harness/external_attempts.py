@@ -131,19 +131,19 @@ def _replay(path: Path, digest: str, *, sleep=time.sleep, clock=time.monotonic) 
                 "idempotency_conflict", "this idempotency key already names a different invocation")
         if row.get("status") in _TERMINAL:
             return {**row, "replayed": True, "spawned": False}
-        alive = _pid_alive(row) if row.get("status") == "running" else None
+        alive = _pid_alive(row)
         age = time.time() - float(row.get("claimed_at", time.time()))
         # A child reaps just BEFORE its parent writes the terminal receipt. Do not turn that tiny
         # settlement race into outcome_unknown; only a persistently unreconciled process is unknown.
         if alive is False and age >= _RETRY_UNKNOWN_AFTER_S:
             return {**_mark_unknown(path, row, "the recorded process exited without a terminal receipt"),
                     "replayed": True, "spawned": False}
-        if row.get("status") == "claimed" and age >= _RETRY_UNKNOWN_AFTER_S:
+        if row.get("status") == "claimed" and alive is False and age >= _RETRY_UNKNOWN_AFTER_S:
             return {**_mark_unknown(path, row, "the claimant exited before recording a spawn"),
                     "replayed": True, "spawned": False}
         if clock() - started >= _RETRY_WAIT_CAP_S:
-            return {**_mark_unknown(path, row, "the retry wait expired without a terminal receipt"),
-                    "replayed": True, "spawned": False}
+            return {**row, "replayed": True, "spawned": False,
+                    "unknown_reason": "the retry wait expired without a terminal receipt"}
         sleep(0.05)
 
 
@@ -167,7 +167,7 @@ def _gpu_request(spec: str, allocator):
 
 def _environment(lease) -> dict:
     if lease is None:
-        return {}
+        return {"CUDA_VISIBLE_DEVICES": ""}
     return {"CUDA_VISIBLE_DEVICES": lease.cuda_visible_devices}
 
 
@@ -228,12 +228,14 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
             replay = False
             row = {"version": 1, "trust": "external_observed", "status": "claimed",
                    "request_digest": digest, **public_request,
-                   "claimed_at": time.time(), "runtime_builds": attempt_runtime_builds()}
+                   "claimed_at": time.time(), "runtime_builds": attempt_runtime_builds(),
+                   "pid": os.getpid(), "pid_starttime": process_start_time(os.getpid())}
             _write(path, row)
     if replay:
         return _replay(path, digest, sleep=sleep, clock=clock)
 
     lease = None
+    lease_allocator = None
     try:
         if str(gpus or "auto:0") not in ("0", "auto:0"):
             lease_allocator = allocator_factory(default_gpu_host_lease_path())
@@ -290,5 +292,7 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
         raise ExternalAttemptRefusal("spawn_failed", redact_output_tail(
             f"external attempt failed before terminal: {exc}", entropy=True, env=os.environ)) from exc
     finally:
+        if lease_allocator is not None:
+            lease_allocator.cancel_pending()
         if lease is not None:
             lease.release()

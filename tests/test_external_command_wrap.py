@@ -134,3 +134,10 @@ assert sys.argv[1:] == ['--password', 'short-secret', '--api-key=other-secret', 
     persisted = json.dumps(_one_receipt(tmp_path))
     assert all(value not in persisted for value in ("short-secret", "other-secret",
                                                     "private-retry-key"))
+
+
+def test_cpu_wrap_disables_device_visibility_without_a_lease(tmp_path, monkeypatch):
+    script = _script(tmp_path, "import os; assert os.environ['CUDA_VISIBLE_DEVICES'] == ''")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "fake-device")
+    row = wrap_command(name="cpu", argv=[sys.executable, str(script)], run_root=tmp_path)
+    assert row["exit_code"] == 0

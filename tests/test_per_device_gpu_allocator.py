@@ -163,3 +163,13 @@ def test_disjoint_holders_keep_run_identity_for_release_gates(tmp_path, monkeypa
     owned_b.release()
     gpu_queue.clear_holder(lease, run_dir=run_b)
     assert gpu_queue._holds_lease(run_b) is False
+
+
+def test_unavailable_fifo_does_not_block_safe_unordered_allocation(tmp_path, monkeypatch):
+    from looplab.engine.gpu_queue import GpuQueueTicket
+
+    monkeypatch.setattr(GpuQueueTicket, "ensure", lambda self: False)
+    allocator = PerDeviceGpuAllocator(tmp_path / "pool", inventory=[{"index": 0, "uuid": "GPU-fake"}])
+    lease = allocator.acquire(count=1)
+    assert lease is not None
+    lease.release()

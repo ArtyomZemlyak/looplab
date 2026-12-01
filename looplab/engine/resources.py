@@ -441,6 +441,12 @@ class PerDeviceGpuAllocator:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         return _try_acquire_gpu_host_lease(path)
 
+    def cancel_pending(self) -> None:
+        """Relinquish the caller's FIFO position after giving up admission."""
+        if self._ticket is not None:
+            self._ticket.release()
+            self._ticket = None
+
     def acquire(self, *, devices=None, count: Optional[int] = None, fair: bool = True):
         """Return a `PerDeviceGpuLease`, or None on contention; invalid identity/count raises."""
         requested = self._canonical(devices)
@@ -460,7 +466,7 @@ class PerDeviceGpuAllocator:
         if fair and self._ticket is None:
             self._ticket = GpuQueueTicket(self.lease_path)
         ticket = self._ticket if fair else None
-        if ticket is not None and (not ticket.ensure() or not ticket.is_head()):
+        if ticket is not None and ticket.ensure() and not ticket.is_head():
             return None
         global_handle = _try_acquire_gpu_host_lease(self.lease_path, shared=True)
         if global_handle is None:
