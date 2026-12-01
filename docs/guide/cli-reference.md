@@ -3486,3 +3486,14 @@ Serve a UI over stdio MCP: `codex mcp add looplab -- looplab harness-mcp`. Prote
 ## `run-mirror-restore`
 
 | `[RUN] --src ROOT [--dst DIR] [--as NAME] [--all-missing] [--no-verify]` | Restores a mirrored run (or every mirrored run absent from `--src`) into a staging directory, verifies each file against the manifest, then renames it into place; refuses an existing run. Then `looplab resume`. |
+
+### Register an external attempt
+
+`looplab ingest MANIFEST RUN_DIR` previews a completed external attempt. Pass `--apply`
+to register it under the destination's offline engine lock. The v1 manifest supplies
+`attempt_id`, integer `exit_code`, optional `gpu_hours`, optional `metrics`, and an optional
+`artifacts` list of relative `path` and lowercase `sha256` pairs. Each listed file is checked.
+The receipt distinguishes external claims from verified artifact bytes. An evaluator can
+authenticate the normalized receipt digest with HMAC-SHA256 using the operator-provisioned
+`LOOPLAB_INGEST_EVALUATOR_KEY`. Imports are stored in `imported-attempts/` and do not
+promote native nodes.

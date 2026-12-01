@@ -22,7 +22,7 @@ def wrap(
 ) -> None:
     """Run an existing command without Task YAML, LLM or UI, preserving its exit code.
 
-    The durable receipt records exact argv/cwd, the process and device lease, external_observed
+    The durable receipt records redacted argv/cwd, the process and device lease, external_observed
     trust and redacted output. Repeating the same key returns the original outcome; a different
     body under that key conflicts. `auto:0` is the default, so GPU access is opt-in.
     """
@@ -31,3 +31,18 @@ def wrap(
     typer.echo(json.dumps(result, ensure_ascii=False, sort_keys=True))
     code = result.get("exit_code")
     raise typer.Exit(code if type(code) is int and code >= 0 else 1)
+
+
+@app.command()
+def ingest(
+    manifest: str = typer.Argument(..., help="Version 1 external attempt manifest."),
+    run_dir: str = typer.Argument(..., help="Existing offline run directory."),
+    apply: bool = typer.Option(False, "--apply", help="Register the verified receipt."),
+) -> None:
+    """Validate a completed external attempt and optionally register its evidence."""
+    from pathlib import Path
+
+    from looplab.harness.attempt_import import ingest_attempt
+
+    row = ingest_attempt(Path(manifest), Path(run_dir), apply=apply)
+    typer.echo(json.dumps(row, ensure_ascii=False, sort_keys=True))
