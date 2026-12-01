@@ -24,26 +24,24 @@ def export(rd: Path, generation: str, selected: list[int], question_card_id: str
     events = read_event_source(rd)
     if run_generation_token(events) != generation:
         raise HTTPException(409, 'run generation changed')
-    from looplab.events.invalidation import node_evidence, validate_publication
+    from looplab.events.invalidation import invalidated, node_evidence
     from looplab.events.replay import fold
 
     state = fold(events)
-    evidence = {node_evidence(node.id, node.attempt) for node in state.evaluated_nodes()}
+    withdrawals = invalidated(events)
     reports = []
     for seq in selected:
         content = report_version(events, seq)
         if content is None:
             raise HTTPException(404, f'report version {seq} unavailable')
         refs = (content.get("key_metrics") or {}).get("nodes") or []
-        if refs:
-            subject = f"report:{seq}"
-            producers = [node_evidence(ref.get("node_id"), ref.get("node_generation"))
-                         for ref in refs]
-            try:
-                validate_publication(subject, dependencies={subject: producers},
-                                     evidence=evidence, events=events)
-            except ValueError as exc:
-                raise HTTPException(409, str(exc)) from exc
+        # Historical reports remain inspectable as historical prose. Their explicit references
+        # can never be exported as current evidence after a withdrawal.
+        if f"report:{seq}" in withdrawals or any(
+                node_evidence(ref.get("node_id"), ref.get("node_generation",
+                              getattr(state.nodes.get(ref.get("node_id")), "attempt", None)))
+                in withdrawals for ref in refs):
+            raise HTTPException(409, "report evidence is STALE")
         reports.append(content)
     direction = None
     if question_card_id is not None:

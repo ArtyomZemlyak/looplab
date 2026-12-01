@@ -45,3 +45,19 @@ def test_publication_validator_refuses_unsynced_report_and_posthoc_ingest_cannot
     with pytest.raises(ValueError, match="STALE"):
         validate_publication("report:1", dependencies={"report:1": [key]},
                              evidence={key}, events=store.read_all())
+
+
+def test_external_report_publication_rejects_an_unsynchronized_reference(tmp_path):
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+
+    from looplab.core.models import RunState
+    from looplab.serve.control_validation import _normalize_report_generated
+
+    ctx = SimpleNamespace(data={"content": {"headline": "Result", "key_metrics": {
+        "metrics": [{"key": "score"}], "nodes": [{"node_id": 37}]}}},
+        state=RunState)
+    with pytest.raises(HTTPException, match="unsynchronized evidence") as refusal:
+        _normalize_report_generated(ctx)
+    assert refusal.value.status_code == 409

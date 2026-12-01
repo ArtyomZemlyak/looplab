@@ -50,6 +50,23 @@ def validate_publication(subject: str, *, dependencies: dict, evidence: set, eve
     tuple(TopologicalSorter(graph).static_order())
 
 
+def bind_report_nodes(state, key_metrics: dict) -> None:
+    """Require each published node reference to identify current, eligible evidence."""
+    evaluated = {node.id: node for node in state.evaluated_nodes()}
+    references = list(key_metrics.get("nodes", []))
+    baseline = key_metrics.get("baseline_node_id")
+    if baseline is not None and not any(ref["node_id"] == baseline for ref in references):
+        references.append({"node_id": baseline, "label": "baseline"})
+    for ref in references:
+        node = evaluated.get(ref["node_id"])
+        if node is None or ref.get("node_generation", node.attempt) != node.attempt:
+            raise ValueError(f"node {ref['node_id']}: unsynchronized evidence")
+        if node_evidence(node.id, node.attempt) in state.invalidated_evidence:
+            raise ValueError(f"node {node.id}: INVALIDATED")
+        ref["node_generation"] = node.attempt
+    key_metrics["nodes"] = references
+
+
 def revoke_evidence(store, subject: str, reason: str):
     """Append a withdrawal under the caller's offline run fence."""
     from looplab.core.redact import redact_persisted_text

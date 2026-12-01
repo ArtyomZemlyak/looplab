@@ -1893,10 +1893,18 @@ def _normalize_report_generated(ctx: _ControlIntake) -> dict:
         raw["figures"] = _report_figure_refs(ctx, raw["figures"])
     publisher = {"kind": "external_agent", **({"author_claim": author_claim}
                                               if author_claim else {})}
-    at_node = len(ctx.state().nodes)
-    return {"content": sanitize_report_payload({**raw, "at_node": at_node,
-                                                "trigger": "external", "publisher": publisher}),
-            "at_node": at_node, "trigger": "external"}
+    state = ctx.state()
+    at_node = len(state.nodes)
+    content = sanitize_report_payload({**raw, "at_node": at_node, "trigger": "external",
+                                       "publisher": publisher})
+    if content.get("key_metrics"):
+        from looplab.events.invalidation import bind_report_nodes
+
+        try:
+            bind_report_nodes(state, content["key_metrics"])
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+    return {"content": content, "at_node": at_node, "trigger": "external"}
 
 
 # ------------------------------------------------------------------ collaboration normalizers

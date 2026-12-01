@@ -194,6 +194,11 @@ def test_an_agent_report_keeps_its_body_metric_refs_and_server_stamped_publisher
         tmp_path, monkeypatch):
     from looplab.events.replay import fold
     client, rd = _client(tmp_path, monkeypatch)
+    store = EventStore(rd / "events.jsonl")
+    for node_id in (1, 3):
+        store.append("node_created", {"node_id": node_id, "operator": "draft",
+                                      "idea": {"operator": "draft"}, "parent_ids": []})
+        store.append("node_evaluated", {"node_id": node_id, "metric": 0.25})
     content = {"headline": "D3 beats the base on all four metrics",
                "body_markdown": "| Metric | D3 |\n|---|---:|\n| IC200 | 0.25 |",
                "key_metrics": {"metrics": ["IC200", {"key": "NB20", "label": "New@20"}],
@@ -207,7 +212,8 @@ def test_an_agent_report_keeps_its_body_metric_refs_and_server_stamped_publisher
     assert report["body_markdown"].startswith("| Metric | D3 |")
     assert report["key_metrics"] == {
         "metrics": [{"key": "IC200", "label": ""}, {"key": "NB20", "label": "New@20"}],
-        "nodes": [{"node_id": 3, "label": ""}, {"node_id": 1, "label": "base"}],
+        "nodes": [{"node_id": 3, "label": "", "node_generation": 0},
+                  {"node_id": 1, "label": "base", "node_generation": 0}],
         "baseline_node_id": 1}
     assert report["publisher"] == {"kind": "external_agent", "author_claim": "Codex CLI"}
     # The publisher is the server's statement: an author cannot claim to be LoopLab's model.
