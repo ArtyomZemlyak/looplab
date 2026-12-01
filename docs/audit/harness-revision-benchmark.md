@@ -58,3 +58,5 @@ calls, higher score alone, a model-judged preference or one successful task is i
 Report exact coverage, missing arms, model/harness identity, quality and costs, confidence intervals,
 limitations and contamination checks. Distinguish observed provider usage from agent-declared usage. Do not
 claim universal optimality, component additivity or transfer to unseen domains.
+
+RESULT 2026-12-01: tests=2/2 scope=executable paired shadow revision benchmark (`direct-bash-v1` vs `looplab-wrap` runtime build digest, frozen scorer/protocol digests, task-clustered wall mean/SEM, `keep_current` enforced whenever external/GPU spend is UNKNOWN, protocol differs, or non-inferiority fails; synthetic CPU fixture, no production prompt/default change).

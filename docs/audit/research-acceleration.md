@@ -41,3 +41,5 @@ self-reported speedup into program acceleration.
 A claim of acceleration requires comparable verified quality, adequate coverage, full costs and a credible
 counterfactual. Otherwise report observed timings only. Results on well-specified benchmarks are not
 automatically evidence of improvement on messy production research.
+
+RESULT 2026-12-01: tests=2/2 scope=paired CPU sidecar counterfactual (`looplab/harness/sidecar_benchmark.py`, `direct-bash-v1` vs `looplab-wrap` across 4 tasks with lost-reply/retry/restart faults; 0 duplicates vs 2, p95 dispatch <= 10s, p95 status <= 1s, and hard refusal of speedup claims on UNKNOWN spend or incomparable protocol/quality; synthetic CPU harness scope, no production multi-domain speedup claimed).

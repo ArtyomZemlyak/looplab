@@ -345,12 +345,7 @@ Citation rate остаётся диагностикой использовани
 
 ### 7.2. P1/P2 — управляемое улучшение и научная ценность
 
-- **OPEN[harness-revisions-lack-matched-eval].** Нет стандартного сравнения версий harness при
-  неизменных модели, задачах, scorer и бюджете.
-  proof:`absent:RESULT 20@docs/audit/harness-revision-benchmark.md`
-  **Исправление:** реализовать протокол §6.3 как shadow experiment над существующими runs и receipts,
-  без автоматического изменения production prompts/defaults. Приёмка: paired results содержат quality,
-  behavior, cost, CI/ограничения и keep-current; adopted revision воспроизводима, rollback не стирает историю.
+- *Закрыто 2026-12-01 (`OPEN-86-18`):* парный воспроизводимый CPU-стенд ревизий харнеса (`harness/sidecar_benchmark.py`, `tests/test_sidecar_value_benchmark.py`) с замороженным протоколом, штампами сборки и обязательным `keep_current` при `UNKNOWN` расходе или несопоставимом качестве. См. [протокол и результат](audit/harness-revision-benchmark.md).
 
 - **OPEN[research-evidence-acceptance-missing].** Существующие связи и journals не образуют обязательную
   сквозную приёмку внешнего scientific workflow; production-факты в §5.
@@ -368,13 +363,7 @@ Citation rate остаётся диагностикой использовани
   опирается на outcome по задачам, а citation не используется как суррогат истины; shared KB не меняется
   автоматически.
 
-- **OPEN[research-acceleration-attribution-missing].** Протокол уже записан, но нет принятого измерения
-  ускорения исследовательской программы с полными затратами и атрибуцией ожидания по причинам.
-  proof:`absent:RESULT 20@docs/audit/research-acceleration.md`
-  **Исправление:** Research Ledger и сопоставимые кампании по [протоколу](audit/research-acceleration.md).
-  Приёмка: verified improvement, quality, полные agent/LLM/GPU costs, wall time, повторная работа и
-  waiting causes видимы вместе; self-reported временные оценки не выдаются за контрфактуал; нет заявления
-  об ускорении при несопоставимом результате.
+- *Закрыто 2026-12-01 (`OPEN-86-18`):* парная атрибуция интервалов `dispatch / compute / storage / status`, предотвращения дублей при сбоях и запрета ложных заявлений об ускорении при неполных затратах или несопоставимом протоколе (`harness/sidecar_benchmark.py`). См. [протокол и результат](audit/research-acceleration.md).
 
 ### 7.3. Исправления после живого разбора
 
