@@ -327,9 +327,11 @@ def _release_gpu_host_lease(handle: BinaryIO) -> None:
 
 def physical_gpu_identities() -> list[dict]:
     """Visible physical GPUs as canonical ``{index, uuid}`` rows, or fail closed on ambiguity."""
-    rows = query_nvidia_smi("index,uuid", no_devices_empty=True) or []
     visible = os.environ.get("CUDA_VISIBLE_DEVICES")
     tokens = cuda_visible_device_tokens(visible) if visible is not None else None
+    if tokens == []:
+        return []
+    rows = query_nvidia_smi("index,uuid", no_devices_empty=True) or []
     allowed = None if tokens is None else {token.lower() for token in tokens}
     out = []
     for fields in rows:

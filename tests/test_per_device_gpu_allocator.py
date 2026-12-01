@@ -173,3 +173,14 @@ def test_unavailable_fifo_does_not_block_safe_unordered_allocation(tmp_path, mon
     lease = allocator.acquire(count=1)
     assert lease is not None
     lease.release()
+
+
+def test_explicit_cpu_visibility_skips_the_physical_inventory_probe(monkeypatch):
+    from looplab.engine import resources
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("explicit CPU-only visibility must not probe Nvidia hardware")
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    monkeypatch.setattr(resources, "query_nvidia_smi", unexpected)
+    assert resources.physical_gpu_identities() == []
