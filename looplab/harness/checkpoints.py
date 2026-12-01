@@ -207,17 +207,28 @@ def close_unanswered(rd: Path, checkpoint_ids, reason: str) -> list[str]:
     live-monitor questions are closed; returns the ids answered here."""
     path = _path(rd)
     closed = []
-    with interprocess_lock(Path(str(path) + ".lock"), required=True):
-        questions, answers = _projection(_rows(path))
-        for cid in checkpoint_ids:
-            q = questions.get(cid)
-            if q is None or cid in answers or q.get("phase_id") not in ("train_monitor", "asha_live"):
-                continue
-            append_jsonl_bytes_locked(path, orjson.dumps({
-                "type": "answer", "checkpoint_id": cid, "verdict": "continue",
-                "failure_kind": "", "reason": reason[:1000], "action_id": f"engine:{cid}",
-                "answered_at": time.time(), "answerer": "engine"}))
-            closed.append(cid)
+    with interprocess_lock(Path(str(rd / "events.jsonl") + ".lock"), required=True):
+        events = _events(rd)
+        state = fold(events)
+        generation = run_generation_token(events)
+        with interprocess_lock(Path(str(path) + ".lock"), required=True):
+            questions, answers = _projection(_rows(path))
+            for cid in checkpoint_ids:
+                q = questions.get(cid)
+                if q is None or cid in answers or q.get("phase_id") not in ("train_monitor", "asha_live"):
+                    continue
+                node = state.nodes.get(q["node_id"])
+                if (q.get("run_uid") != state.run_uid or q.get("run_generation") != generation
+                        or node is None or node.attempt != q["node_generation"]
+                        or node.status != "pending"
+                        or q.get("claim_seq") != _claim_seq(events, q["node_id"],
+                                                            q["node_generation"])):
+                    continue
+                append_jsonl_bytes_locked(path, orjson.dumps({
+                    "type": "answer", "checkpoint_id": cid, "verdict": "continue",
+                    "failure_kind": "", "reason": reason[:1000], "action_id": f"engine:{cid}",
+                    "answered_at": time.time(), "answerer": "engine"}))
+                closed.append(cid)
     return closed
 
 
@@ -227,31 +238,33 @@ def close_completed_observations(rd: Path, checkpoint_ids, node_id: int, node_ge
     The observation stays immutable. This is neither a healthy verdict nor permission for another
     attempt; stage/deadline gates are never eligible, and reset/reclaim fences are retained.
     """
-    events = _events(rd)
-    state = fold(events)
-    node = state.nodes.get(node_id)
-    if node is None or node.attempt != node_generation or node.status != "pending":
-        return []
-    generation = run_generation_token(events)
-    claim_seq = _claim_seq(events, node_id, node_generation)
     path = _path(rd)
     closed = []
-    with interprocess_lock(Path(str(path) + ".lock"), required=True):
-        questions, resolutions = _projection(_rows(path))
-        for cid in checkpoint_ids:
-            q = questions.get(cid)
-            if (q is None or cid in resolutions or q["phase_id"] not in ("train_monitor", "asha_live")
-                    or q["node_id"] != node_id or q["node_generation"] != node_generation
-                    or q["run_uid"] != state.run_uid or q["run_generation"] != generation
-                    or q["claim_seq"] != claim_seq):
-                continue
-            append_jsonl_bytes_locked(path, orjson.dumps({
-                "type": "closure", "checkpoint_id": cid, "disposition": "ended_before_decision",
-                "review_status": "unreviewed", "answerer": "engine", "closed_at": time.time(),
-                "action_id": f"ended:{cid}",
-                "reason": "The evaluator returned before a decision; its observation remains unreviewed."
-            }))
-            closed.append(cid)
+    with interprocess_lock(Path(str(rd / "events.jsonl") + ".lock"), required=True):
+        events = _events(rd)
+        state = fold(events)
+        node = state.nodes.get(node_id)
+        if node is None or node.attempt != node_generation or node.status != "pending":
+            return []
+        generation = run_generation_token(events)
+        claim_seq = _claim_seq(events, node_id, node_generation)
+        with interprocess_lock(Path(str(path) + ".lock"), required=True):
+            questions, resolutions = _projection(_rows(path))
+            for cid in checkpoint_ids:
+                q = questions.get(cid)
+                if (q is None or cid in resolutions
+                        or q["phase_id"] not in ("train_monitor", "asha_live")
+                        or q["node_id"] != node_id or q["node_generation"] != node_generation
+                        or q["run_uid"] != state.run_uid or q["run_generation"] != generation
+                        or q["claim_seq"] != claim_seq):
+                    continue
+                append_jsonl_bytes_locked(path, orjson.dumps({
+                    "type": "closure", "checkpoint_id": cid, "disposition": "ended_before_decision",
+                    "review_status": "unreviewed", "answerer": "engine", "closed_at": time.time(),
+                    "action_id": f"ended:{cid}",
+                    "reason": "The evaluator returned before a decision; its observation remains unreviewed."
+                }))
+                closed.append(cid)
     return closed
 
 

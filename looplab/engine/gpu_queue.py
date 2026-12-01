@@ -46,7 +46,7 @@ import time
 from pathlib import Path
 from typing import NamedTuple, Optional
 
-from looplab.core.atomicio import file_identity, same_file_entry
+from looplab.core.atomicio import atomic_write_text, file_identity, same_file_entry
 
 _LOG = logging.getLogger(__name__)
 
@@ -336,47 +336,49 @@ class GpuQueueTicket:
             pass
 
 
+def _holder_rows(described: Optional[dict]) -> list[dict]:
+    if not isinstance(described, dict):
+        return []
+    rows = described.get("holders")
+    if isinstance(rows, list):
+        return [row for row in rows if isinstance(row, dict) and type(row.get("pid")) is int]
+    return [described] if type(described.get("pid")) is int else []
+
+
 def write_holder(lease_path, *, run_dir=None, run_id: str = "") -> None:
-    """Describe the lease holder for status readers. Diagnostic only — the flock is the truth."""
+    """Describe every disjoint holder for status readers; the flocks remain the truth."""
+    from looplab.events.eventstore import interprocess_lock
+
     body = {"pid": os.getpid(), "run_dir": str(run_dir or ""),
             "run_id": run_id or (Path(str(run_dir)).name if run_dir else ""),
             "acquired_at": time.time()}
     path = holder_path(lease_path)
-    # The description lives in the shared `/tmp` beside the lease, so its temporary name must not be
-    # one another user can predict and pre-plant as a link: `<path>.<pid>.tmp` + a link-following
-    # `write_text` let a squatter aim our write at any file we can write (review g5 #6). A random
-    # suffix, created EXCLUSIVELY and never through a link, then `os.replace` (which renames over a
-    # planted link at `path` itself rather than following it).
-    tmp = Path(f"{path}.{os.getpid()}-{os.urandom(4).hex()}.tmp")
-    fd = None
-    try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-                     | getattr(os, "O_BINARY", 0), 0o600)
-        os.write(fd, json.dumps(body).encode("utf-8"))
-        os.close(fd)
-        fd = None
-        os.replace(tmp, path)
-    except OSError:
-        if fd is not None:
+    with interprocess_lock(Path(str(path) + ".lock"), required=True):
+        rows = [row for row in _holder_rows(_read_json(path, _TICKET_MAX_BYTES))
+                if (row.get("run_dir") != body["run_dir"] if body["run_dir"]
+                    else row["pid"] != os.getpid())]
+        rows.append(body)
+        # Top-level fields keep the legacy single-holder readers working; the list prevents a later
+        # disjoint run from erasing an earlier run's identity.
+        atomic_write_text(path, json.dumps({**body, "holders": rows}), mode=0o600)
+
+
+def clear_holder(lease_path, *, run_dir=None) -> None:
+    from looplab.events.eventstore import interprocess_lock
+
+    path = holder_path(lease_path)
+    target = str(run_dir or "")
+    with interprocess_lock(Path(str(path) + ".lock"), required=True):
+        rows = [row for row in _holder_rows(_read_json(path, _TICKET_MAX_BYTES))
+                if (row.get("run_dir") != target if target else row["pid"] != os.getpid())]
+        if not rows:
             try:
-                os.close(fd)
+                path.unlink()
             except OSError:
                 pass
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
-
-
-def clear_holder(lease_path) -> None:
-    path = holder_path(lease_path)
-    body = _read_json(path, _TICKET_MAX_BYTES)
-    if body is not None and body.get("pid") != os.getpid():
-        return      # someone else's description; never erase it
-    try:
-        path.unlink()
-    except OSError:
-        pass
+            return
+        latest = rows[-1]
+        atomic_write_text(path, json.dumps({**latest, "holders": rows}), mode=0o600)
 
 
 def lease_holder_pids(lease_path) -> Optional[set[int]]:
@@ -387,7 +389,7 @@ def lease_holder_pids(lease_path) -> Optional[set[int]]:
         text = Path("/proc/locks").read_text()
     except OSError:
         return None
-    return _flock_holders(lease_path, text)
+    return _flock_holders(lease_path, text, include_shared=True)
 
 
 def queue_status(lease_path) -> dict:
@@ -804,10 +806,14 @@ def _holds_lease(run_dir: Path) -> Optional[bool]:
     holder = status.get("holder") or {}
     if status.get("lease_held") is None or holder.get("unverified"):
         return None
-    if not holder.get("run_dir"):
+    described = _read_json(
+        holder_path(resources.default_gpu_host_lease_path()), _TICKET_MAX_BYTES)
+    rows = _holder_rows(described)
+    if not rows:
         return None
     try:
-        return Path(holder["run_dir"]).resolve() == Path(run_dir).resolve()
+        target = Path(run_dir).resolve()
+        return any(row.get("run_dir") and Path(row["run_dir"]).resolve() == target for row in rows)
     except OSError:
         return None
 

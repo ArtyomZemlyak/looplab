@@ -61,7 +61,8 @@ def test_leader_crash_keeps_device_quarantined_until_all_rank_descendants_exit(t
     assert pool._eval_gpu_reservations[(0, 0)]["settlement_pending"] is True
 
     deadline = time.monotonic() + 10
-    while pool._free_gpus != [0, 1, 2, 3] and time.monotonic() < deadline:
+    while ((pool._free_gpus != [0, 1, 2, 3] or pool._gpu_host_lease_handle is not None)
+           and time.monotonic() < deadline):
         time.sleep(0.05)
     assert pool._free_gpus == [0, 1, 2, 3]
     assert pool._gpu_host_lease_handle is None

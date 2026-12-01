@@ -514,3 +514,15 @@ def test_checkpoint_write_revalidates_the_lifecycle_under_the_event_lock(tmp_pat
     with pytest.raises(CheckpointSubjectGone):
         ask(rd, 0, 0, "train_monitor", observation="late observation")
     assert calls == 2 and not (rd / "harness_checkpoints.jsonl").exists()
+
+
+def test_completed_and_unanswered_closures_cannot_write_after_terminal(tmp_path):
+    from looplab.harness.checkpoints import close_completed_observations, close_unanswered
+
+    rd, store, _client = seeded(tmp_path)
+    question = ask(rd, 0, 0, "train_monitor", observation="before terminal")
+    store.append("node_evaluated", {"node_id": 0, "generation": 0, "attempt": 0, "metric": 0.5})
+    assert close_completed_observations(rd, [question["checkpoint_id"]], 0, 0) == []
+    assert close_unanswered(rd, [question["checkpoint_id"]], "late") == []
+    rows = [json.loads(line) for line in (rd / "harness_checkpoints.jsonl").read_text().splitlines()]
+    assert [row["type"] for row in rows] == ["question"]

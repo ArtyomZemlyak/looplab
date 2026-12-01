@@ -138,3 +138,28 @@ def test_crash_releases_only_owned_device_and_unknown_identity_fails_closed(tmp_
             allocator.acquire(devices=["GPU-does-not-exist"])
     finally:
         _stop([first, second])
+
+
+@FLOCK
+def test_disjoint_holders_keep_run_identity_for_release_gates(tmp_path, monkeypatch):
+    from looplab.engine import gpu_queue
+    from looplab.engine import resources
+
+    lease = tmp_path / "pool.lock"
+    monkeypatch.setattr(resources, "default_gpu_host_lease_path", lambda: lease)
+    first = PerDeviceGpuAllocator(lease, inventory=_INVENTORY)
+    second = PerDeviceGpuAllocator(lease, inventory=_INVENTORY)
+    run_a, run_b = tmp_path / "run-a", tmp_path / "run-b"
+    owned_a = first.acquire(devices=["0"])
+    owned_b = second.acquire(devices=["1"])
+    gpu_queue.write_holder(lease, run_dir=run_a)
+    gpu_queue.write_holder(lease, run_dir=run_b)
+    assert gpu_queue.queue_status(lease)["lease_held"] is True
+    assert gpu_queue._holds_lease(run_a) is True and gpu_queue._holds_lease(run_b) is True
+    owned_a.release()
+    gpu_queue.clear_holder(lease, run_dir=run_a)
+    assert gpu_queue._holds_lease(run_a) is False
+    assert gpu_queue._holds_lease(run_b) is True
+    owned_b.release()
+    gpu_queue.clear_holder(lease, run_dir=run_b)
+    assert gpu_queue._holds_lease(run_b) is False

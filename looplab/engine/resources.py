@@ -234,8 +234,8 @@ def describe_gpu_host_lease_holder(path) -> str:
 _ABANDONED_LEASE_SUFFIX = ".abandoned"
 
 
-def _flock_holders(path, locks_text: str) -> set[int]:
-    """Pids the kernel lock table (`/proc/locks` text) says hold a WRITE flock on `path`'s inode."""
+def _flock_holders(path, locks_text: str, *, include_shared: bool = False) -> set[int]:
+    """Pids holding `path`'s flock; shared per-device locks included only when requested."""
     try:
         st = os.stat(path)
     except OSError:
@@ -244,7 +244,9 @@ def _flock_holders(path, locks_text: str) -> set[int]:
     for line in locks_text.splitlines():
         parts = line.split()
         # "8: FLOCK  ADVISORY  WRITE 2496 00:95b:404254346 0 EOF"
-        if len(parts) < 6 or parts[1] != "FLOCK" or parts[3] != "WRITE" or not parts[4].isdecimal():
+        if (len(parts) < 6 or parts[1] != "FLOCK"
+                or (parts[3] != "WRITE" and not (include_shared and parts[3] == "READ"))
+                or not parts[4].isdecimal()):
             continue
         fields = parts[5].split(":")
         if len(fields) != 3:
@@ -1054,7 +1056,7 @@ class ResourceSchedulingMixin:
                 self._gpu_host_lease_handle = None
                 if self._gpu_host_lease_path is not None:
                     from looplab.engine.gpu_queue import clear_holder
-                    clear_holder(self._gpu_host_lease_path)
+                    clear_holder(self._gpu_host_lease_path, run_dir=getattr(self, "run_dir", None))
             self._gpu_epoch += 1
             self._gpu_condition.notify_all()
 
