@@ -33,7 +33,7 @@ class _FoldCtx:
     __slots__ = (
         "best_confirmed", "best_confirmed_significant", "llm_usage_seen", "llm_usage_ids",
         "charged_terminal_generations", "charged_confirm_seeds", "charged_ablation_ids",
-        "charged_noise_seeds", "charged_holdout_keys",
+        "charged_noise_seeds", "charged_holdout_keys", "holdout_provenance",
         "pending_finish_report", "concept_subject_invalidated", "concept_mode_untrusted",
         "concept_input_capped", "concept_input_invalid", "run_base_capped",
         "run_base_invalid", "run_base_seen", "event_index",
@@ -72,6 +72,7 @@ class _FoldCtx:
         # scorer / the private grade, one per (node, generation, search_epoch) — the key the phase
         # gates each launch on, so a duplicated row cannot charge twice.
         self.charged_holdout_keys: set[tuple] = set()
+        self.holdout_provenance: dict[tuple[int, int], set[str]] = {}
         # (node_id, seq) of every `node_repaired` row already charged to the repair epoch. What
         # carries invariant #5 for that counter now that it advances rather than max-ing: a
         # duplicate or re-folded row shares its SEQ, a per-process ordinal restart does not.

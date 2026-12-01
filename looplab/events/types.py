@@ -2052,7 +2052,10 @@ EVENT_PAYLOAD_KEYS: dict[str, PayloadContract] = {
         # `partition_disclosed`: `false` on the rows that scored none of the engine's hidden
         # partition — the private grade and the withheld scorer (doc 68 68.3d) — so a reopen after
         # them re-carves no split and re-measures no incumbent. Absent = it did (every older row).
-        optional=("attempt", "eval_seconds", "partition_disclosed", "program_sha256", "protocol"),
+        optional=(
+            "attempt", "disclosure_id", "eval_seconds", "gate_receipt_sha256", "lockbox_status",
+            "partition_disclosed", "program_sha256", "protocol"
+        ),
     ),
     "host_grading": PayloadContract(
         "The host-side scorer's grade over the candidate's predictions.",

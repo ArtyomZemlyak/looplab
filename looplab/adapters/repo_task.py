@@ -1169,6 +1169,7 @@ class HoldoutScorerSpec(BaseModel):
     timeout: float = 1800.0
     env: dict[str, str] = Field(default_factory=dict)
     metric: Optional[dict] = None           # reader for its stdout; None = eval.metric
+    lockbox: Optional[dict] = None          # optional one-shot sealed lockbox protocol config
 
     @field_validator("command")
     @classmethod

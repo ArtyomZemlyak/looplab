@@ -321,12 +321,14 @@ class HoldoutGrader:
         from looplab.events.replay_selection import simpler_slots, simpler_tie
         fit = SearchFitness(state.direction, verifier_tiebreak=state.select_verifier_tiebreak)
         pool = fit.rank_promotion(promotion_eligible_nodes(state))
-        if self._e._host_grader is not None and self._e._host_grader.get("kind") == "mlebench":
-            # ONE private grade, by protocol: the search champion alone. Grading the top-k and
-            # letting `holdout_select` pick among them is the test-selection the split exists to
-            # end, one order of magnitude smaller. The champion is the node the selector would
-            # crown — "on a tie, simpler" (doc 67 67.5) included, or a simplification that holds
-            # the tie is never graded and can never win.
+        hs = self.holdout_scorer()
+        is_sealed_lockbox = isinstance(hs, dict) and isinstance(hs.get("lockbox"), dict)
+        if (self._e._host_grader is not None and self._e._host_grader.get("kind") == "mlebench") or is_sealed_lockbox:
+            # ONE private grade / ONE sealed lockbox disclosure, by protocol: the search champion
+            # alone. Grading the top-k and letting `holdout_select` pick among them is the
+            # test-selection the split / one-shot lockbox exists to end. The champion is the node
+            # the selector would crown — "on a tie, simpler" (doc 67 67.5) included, or a
+            # simplification that holds the tie is never graded and can never win.
             return [simpler_tie(state, pool[0], pool).id] if pool else []
         # "On a tie, simpler" gets an EXTRA slot, never a better node's (`simpler_slots`).
         return [n.id for n in simpler_slots(state, pool, self._e._holdout_top_k)]
@@ -387,6 +389,45 @@ class HoldoutGrader:
                 continue
             n = state.nodes[nid]
             if scorer is not None:
+                if isinstance(scorer.get("lockbox"), dict):
+                    from looplab.events.invalidation import invalidated
+                    events_snapshot = self._e.store.read_all()
+                    revoked = set(
+                        invalidated(
+                            events_snapshot,
+                            dependencies=scorer["lockbox"].get("evidence_dependencies"),
+                        )
+                    ) | set(state.invalidated_evidence)
+                    started = time.monotonic()
+                    sealed_res = await anyio.to_thread.run_sync(
+                        self._run_sealed_lockbox_scorer, n, scorer, revoked
+                    )
+                    seconds = round(time.monotonic() - started, 3)
+                    m = sealed_res["metric"]
+                    gap = None
+                    if m is not None and n.metric is not None:
+                        gap = (n.metric - m) if state.direction == "max" else (m - n.metric)
+                    row = {
+                        "node_id": nid,
+                        "generation": n.attempt,
+                        "search_epoch": state.search_epoch,
+                        "metric": m,
+                        "gap": gap,
+                        "n_holdout": 0,
+                        "protocol": "sealed_lockbox",
+                        "partition_disclosed": False,
+                        "eval_seconds": seconds,
+                        "lockbox_status": sealed_res["lockbox_status"],
+                    }
+                    if sealed_res.get("program_sha256"):
+                        row["program_sha256"] = sealed_res["program_sha256"]
+                    if sealed_res.get("disclosure_id"):
+                        row["disclosure_id"] = sealed_res["disclosure_id"]
+                    if sealed_res.get("gate_receipt_sha256"):
+                        row["gate_receipt_sha256"] = sealed_res["gate_receipt_sha256"]
+                    async with self._e._write_lock:
+                        self._e.store.append(EV_HOLDOUT_EVALUATED, row)
+                    continue
                 # THE WITHHELD REPO SCORER (doc 52 row 10a slice (b)): the operator's own program
                 # over the split it holds, run ONCE here and never during the search, against the
                 # node's existing artifacts. Its number is the node's `holdout_metric` — the fold
@@ -509,6 +550,214 @@ class HoldoutGrader:
         if not isinstance(reader, dict):
             reader = (self._e._eval_spec or {}).get("metric") or {}
         return read_metric(out, str(workdir), reader), digest
+
+    def _run_sealed_lockbox_scorer(self, n, scorer: dict, revoked_subjects: set[str]) -> dict:
+        """Execute a one-shot sealed lockbox evaluation guarded by ``LockboxDisclosureGuard``.
+
+        Binds the candidate artifact SHA256, recomputes the live ``evaluate_gate_contract`` verdict
+        against the declared Dev Composite Gate contract + evidence, enforces the fresh
+        ``Invalidation Ledger`` projection, and runs the withheld scorer over an ephemeral 0o600
+        unsealed file outside every candidate workdir.
+        """
+        import hashlib
+        import json as _json
+        import os
+        import shutil
+        import tempfile
+
+        from looplab.core.gate_contract import evaluate_gate_contract
+        from looplab.core.lockbox import LockboxAccessDenied, LockboxDisclosureGuard
+        from looplab.events.invalidation import node_evidence
+        from looplab.runtime.command_eval import expand_params, host_program_token, read_metric
+        from looplab.runtime.sandbox import run_argv
+        from looplab.trust import paired
+
+        lb = scorer["lockbox"]
+        workdir = self._e.run_dir / "nodes" / f"node_{n.id}"
+        if not workdir.is_dir():
+            return {"metric": None, "lockbox_status": "missing_workdir"}
+
+        argv = expand_params(
+            [str(a) for a in (scorer.get("command") or [])],
+            dict(getattr(n.idea, "params", {}) or {}),
+        )
+        program = host_program_token(argv)
+        program_digest = None
+        if program:
+            try:
+                program_digest = hashlib.sha256(Path(program).read_bytes()).hexdigest()
+            except OSError:
+                program_digest = None
+
+        artifact_rel = lb.get("producer_artifact")
+        if artifact_rel:
+            art_path = _candidate_output(workdir, str(artifact_rel), str(artifact_rel))
+            if art_path is None:
+                return {
+                    "metric": None,
+                    "program_sha256": program_digest,
+                    "lockbox_status": "denied:producer_artifact_missing",
+                }
+            weights_sha = hashlib.sha256(art_path.read_bytes()).hexdigest()
+        else:
+            canonical_node = _json.dumps(
+                {"code": getattr(n, "code", "") or "", "files": getattr(n, "files", {}) or {}},
+                sort_keys=True,
+            ).encode("utf-8")
+            weights_sha = hashlib.sha256(canonical_node).hexdigest()
+
+        producer_id = str(lb.get("producer_id") or node_evidence(n.id, n.attempt))
+        evidence_refs = [
+            node_evidence(n.id, n.attempt),
+            producer_id,
+            *[str(r) for r in (lb.get("evidence_refs") or ()) if str(r)],
+        ]
+        producer = {
+            "producer_id": producer_id,
+            "weights_sha256": weights_sha,
+            "evidence_refs": sorted(set(evidence_refs)),
+        }
+
+        def _contrast(kind: str, vectors: dict, clusters) -> dict:
+            if kind == "mean":
+                return paired.paired_mean_delta(vectors["treatment"], vectors["control"], clusters)
+            if kind == "ratio":
+                return paired.paired_ratio_delta(
+                    vectors["num_t"], vectors["den_t"], vectors["num_c"], vectors["den_c"], clusters
+                )
+            raise paired.PairedInputError(f"unknown composite metric kind {kind!r}")
+
+        def _load_json_or_dict(val):
+            if isinstance(val, dict):
+                return val
+            if isinstance(val, str) and val:
+                return _json.loads(Path(val).read_text(encoding="utf-8"))
+            return None
+
+        try:
+            gate_contract = _load_json_or_dict(lb.get("gate_contract"))
+            gate_evidence = _load_json_or_dict(lb.get("gate_evidence"))
+            signed_receipt = _load_json_or_dict(lb.get("signed_gate_receipt"))
+            operator_override = _load_json_or_dict(lb.get("operator_override"))
+        except (OSError, ValueError):
+            return {
+                "metric": None,
+                "program_sha256": program_digest,
+                "lockbox_status": "denied:gate_inputs_unreadable",
+            }
+        if not isinstance(gate_contract, dict) or not isinstance(gate_evidence, dict) or not isinstance(signed_receipt, dict):
+            return {
+                "metric": None,
+                "program_sha256": program_digest,
+                "lockbox_status": "denied:gate_inputs_missing",
+            }
+
+        computed_verdict = evaluate_gate_contract(
+            gate_contract,
+            gate_evidence,
+            contrast=_contrast,
+            holm=paired.holm,
+            validator_keys=lb.get("validator_keys"),
+        )
+
+        creds_env = lb.get("credentials_env") if isinstance(lb.get("credentials_env"), dict) else {}
+        seal_key = os.environ.get(str(creds_env.get("seal_key") or "LOOPLAB_LOCKBOX_SEAL_KEY"), "")
+        gate_key = os.environ.get(str(creds_env.get("gate_signing_key") or "LOOPLAB_LOCKBOX_GATE_KEY"), "")
+        eval_token = os.environ.get(str(creds_env.get("evaluator_token") or "LOOPLAB_LOCKBOX_EVALUATOR_TOKEN"), "")
+        override_env_name = creds_env.get("override_signing_key")
+        override_key = os.environ.get(str(override_env_name), "") if override_env_name else None
+        if not seal_key or not gate_key or not eval_token:
+            return {
+                "metric": None,
+                "program_sha256": program_digest,
+                "lockbox_status": "denied:credentials_unavailable",
+            }
+
+        vault_dir = Path(str(lb.get("vault_dir") or ""))
+        holdout_id = str(lb.get("holdout_id") or "")
+        claim_key = str(lb.get("claim_key") or f"holdout-n{n.id}-g{n.attempt}")
+
+        guard = LockboxDisclosureGuard(
+            vault_dir,
+            seal_key=seal_key,
+            gate_signing_key=gate_key,
+            evaluator_token=eval_token,
+            override_signing_key=override_key or None,
+        )
+
+        def _score_bytes(plaintext: bytes) -> dict:
+            tmp_dir = Path(tempfile.mkdtemp(prefix="looplab-sealed-holdout-"))
+            try:
+                os.chmod(tmp_dir, 0o700)
+                holdout_file = tmp_dir / "holdout.unsealed"
+                fd = os.open(str(holdout_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(plaintext)
+                env = self._e._declared_eval_env(None, self._e._eval_spec)
+                if isinstance(scorer.get("env"), dict) and scorer["env"]:
+                    env = {**(env or {}), **{str(k): str(v) for k, v in scorer["env"].items()}}
+                env = {**(env or {}), "LOOPLAB_SEALED_HOLDOUT_PATH": str(holdout_file)}
+                rc, out, _err, timed_out = run_argv(
+                    argv, str(workdir), float(scorer.get("timeout") or 1800.0), env, 256_000
+                )
+                if rc != 0 or timed_out:
+                    raise RuntimeError(f"sealed holdout scorer failed (rc={rc}, timed_out={timed_out})")
+                reader = scorer.get("metric")
+                if not isinstance(reader, dict):
+                    reader = (self._e._eval_spec or {}).get("metric") or {}
+                val = read_metric(out, str(workdir), reader)
+                if val is None:
+                    raise RuntimeError("sealed holdout scorer produced no valid metric")
+                return {"metric": float(val)}
+            finally:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+
+        gate_sha = signed_receipt.get("signed_payload_sha256")
+        try:
+            outcome = guard.disclose_and_score_once(
+                claim_key=claim_key,
+                principal="lockbox_evaluator",
+                evaluator_token=eval_token,
+                producer=producer,
+                holdout_id=holdout_id,
+                signed_gate_receipt=signed_receipt,
+                scorer_fn=_score_bytes,
+                invalidated_subjects=revoked_subjects,
+                computed_gate_verdict=computed_verdict,
+                require_invalidation_ledger=True,
+                operator_override=operator_override,
+            )
+        except LockboxAccessDenied as exc:
+            return {
+                "metric": None,
+                "program_sha256": program_digest,
+                "gate_receipt_sha256": gate_sha if isinstance(gate_sha, str) else None,
+                "lockbox_status": f"denied:{exc.code}",
+            }
+        except RuntimeError:
+            return {
+                "metric": None,
+                "program_sha256": program_digest,
+                "gate_receipt_sha256": gate_sha if isinstance(gate_sha, str) else None,
+                "lockbox_status": "outcome_unknown",
+            }
+
+        if outcome.get("outcome_unknown"):
+            return {
+                "metric": None,
+                "program_sha256": program_digest,
+                "disclosure_id": outcome.get("disclosure_id"),
+                "gate_receipt_sha256": gate_sha if isinstance(gate_sha, str) else None,
+                "lockbox_status": "outcome_unknown",
+            }
+        metrics_map = outcome.get("metrics") or {}
+        return {
+            "metric": metrics_map.get("metric"),
+            "program_sha256": program_digest,
+            "disclosure_id": outcome.get("disclosure_id"),
+            "gate_receipt_sha256": gate_sha if isinstance(gate_sha, str) else None,
+            "lockbox_status": "disclosed",
+        }
 
     def _private_grade(self, n, state: RunState) -> tuple:
         """Grade ONE node's submission, restricted to the public test ids, against the private

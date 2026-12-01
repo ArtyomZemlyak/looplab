@@ -2253,6 +2253,13 @@ def _on_holdout_evaluated(st: RunState, e: Event, d: dict, ctx: "_FoldCtx") -> N
         st.holdout_partition_disclosed = True
     metric = _finite_metric(d.get("metric"))
     if n is not None and metric is not None:
+        refs: set[str] = set()
+        if isinstance(d.get("gate_receipt_sha256"), str) and d["gate_receipt_sha256"]:
+            refs.add(f"gate:{d['gate_receipt_sha256']}")
+        if isinstance(d.get("disclosure_id"), str) and d["disclosure_id"]:
+            refs.add(f"lockbox:{d['disclosure_id']}")
+        if refs:
+            ctx.holdout_provenance[(n.id, n.attempt)] = refs
         prior_evidence = verifier_evidence_digest(st.direction, n)
         n.holdout_metric = metric
         if verifier_evidence_digest(st.direction, n) != prior_evidence:
@@ -2986,7 +2993,13 @@ def _finalize_fold(st: RunState, ctx: _FoldCtx) -> RunState:
         from looplab.events.invalidation import node_evidence
 
         for node in st.nodes.values():
-            if node_evidence(node.id, node.attempt) in st.invalidated_evidence:
+            node_revoked = node_evidence(node.id, node.attempt) in st.invalidated_evidence
+            holdout_refs = ctx.holdout_provenance.get((node.id, node.attempt), set())
+            holdout_revoked = bool(holdout_refs & st.invalidated_evidence)
+            if node_revoked or holdout_revoked:
+                node.holdout_metric = None
+                node.generalization_gap = None
+            if node_revoked:
                 node.feasible = False
                 if st.best_node_id == node.id:
                     st.best_node_id = None
