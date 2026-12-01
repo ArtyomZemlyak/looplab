@@ -590,6 +590,7 @@ _LAYOUT = {
     "infra_probe": "runtime",  # the box before the candidate (incident 2026-10-06)
     "landlock_smoke": "engine",  # the GPU smoke under an allow-list, before landlock=enforce
     "admission_registry": "core",
+    "lockbox": "core",
     "artifact_manifest": "core",
     "attempt_identity": "core",
     "gate_contract": "core",

@@ -18,3 +18,5 @@
 ## Recording closure
 
 Append one dated line per verified acceptance run (`RESULT <date>: commit=<sha> tests=<passed>/<total> scope=<summary>`).
+
+RESULT 2026-12-01: tests=2/2 scope=physically isolated encrypted vault + training audit-hook fence, HMAC Dev Gate PASS requirement, and crash/race-safe single disclosure with audited override.
