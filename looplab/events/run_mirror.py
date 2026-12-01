@@ -72,6 +72,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable, Optional
 
+from looplab.core.atomicio import atomic_write_text
+
 STATE_DIR = ".looplab-mirror"
 STATE_FILE = "state.json"
 LOCK_FILE = "mirror.lock"
@@ -479,10 +481,7 @@ def _read_json(path: Path, default):
 
 
 def _write_json_atomic(path: Path, data) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(data, sort_keys=True), encoding="utf-8")
-    os.replace(tmp, path)
+    atomic_write_text(path, json.dumps(data, sort_keys=True))
 
 
 def _write_manifest_atomic(path: Path, data: dict) -> None:
@@ -666,6 +665,11 @@ def mirror_run(run_dir: Path, cfg: MirrorConfig, state: dict, *, pass_no: int,
             _deadline_call(lambda: _write_manifest_atomic(dst_run / MANIFEST, manifest),
                            cfg.op_timeout_s, f"writing {dst_run / MANIFEST}")
         except MirrorStaleManifest as exc:
+            # Drop optimistic rows and use the generation that the competing publisher committed.
+            current_files, current_extras, current_generation = _manifest_rows(cfg, run)
+            rstate["files"] = {} if current_files is not None else copied
+            rstate["extras"] = current_extras
+            rstate["manifest_generation"] = max(current_generation, generation)
             rstate["manifest_stale"] = True
             errors.append({"run": run, "path": MANIFEST,
                            "error": f"{type(exc).__name__}: {exc}"[:300]})

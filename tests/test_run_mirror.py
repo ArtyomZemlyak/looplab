@@ -475,3 +475,21 @@ def test_mirror_status_surfaces_skipped_large_files_and_seq_watermark_honestly(t
     assert status["covered_seq"] == 0 and status["source_seq"] == 1
     assert status["lag_seq"] == 1 and status["covered"] is False
     assert status["readback"] == "source_only" and status["remote_flush"] == "unconfirmed"
+
+
+def test_mirror_reconciles_generation_after_late_manifest_wins(tmp_path):
+    rd = _fake_run(tmp_path / "src")
+    cfg = _cfg(tmp_path)
+    mirror_pass(cfg)
+    path = cfg.dst_root / "r1" / run_mirror.MANIFEST
+    published = json.loads(path.read_text())
+    published["generation"] += 1
+    run_mirror._write_manifest_atomic(path, published)
+    with (rd / "events.jsonl").open("a") as stream:
+        stream.write('{"seq":1,"type":"pause","data":{}}\n')
+    mirror_pass(cfg)
+    assert json.loads(path.read_text())["generation"] == published["generation"]
+    mirror_pass(cfg)
+    current = json.loads(path.read_text())
+    assert current["generation"] == published["generation"] + 1
+    assert current["files"]["events.jsonl"]["last_seq"] == 1
