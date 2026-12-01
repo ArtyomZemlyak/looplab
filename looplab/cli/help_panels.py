@@ -50,6 +50,7 @@ HELP_PANELS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         ("harness", "Print the external-agent capability contract as JSON."),
         ("research-map", "Read registered questions, experiments and report history."),
         ("harness-mcp", "Serve the UI's API to a coding agent over stdio MCP."),
+        ("doctor", "Verify live MCP stdio wiring, event delivery and generation-bound ACK."),
         ("skill-distill", "Validate a pinned external technique against a supported native lesson."),
         ("agent-notify", "Configure the command that wakes an external agent on run events."),
         ("agent-events", "Print the actionable events derived for external agents."),

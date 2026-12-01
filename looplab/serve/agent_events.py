@@ -46,6 +46,7 @@ import hashlib
 import logging
 import os
 import re
+import signal
 import string
 import subprocess
 import threading
@@ -1455,14 +1456,41 @@ Historical incident details omitted."""
     @staticmethod
     def _run_command(argv: list[str], timeout: float) -> dict:
         try:
-            proc = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True,
-                                  timeout=timeout, env=_child_env(), start_new_session=True,
-                                  check=False)
-        except subprocess.TimeoutExpired:
-            return {"ok": False, "exit_code": None, "error": f"timed out after {timeout:.0f}s"}
+            proc = subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=_child_env(),
+                start_new_session=True,
+            )
         except OSError as exc:
-            return {"ok": False, "exit_code": None, "error": f"could not start: {exc.strerror}"}
-        tail = (proc.stderr or b"")[-400:].decode("utf-8", "replace")
+            return {"ok": False, "exit_code": None, "code": "notify_spawn_failed",
+                    "error": f"could not start: {exc.strerror}"}
+        try:
+            _, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            # Reap the entire session/process group so backgrounded hook descendants never leak.
+            killpg = getattr(os, "killpg", None)
+            if callable(killpg):
+                try:
+                    killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    pipe.close()
+            return {"ok": False, "exit_code": None, "timed_out": True,
+                    "code": "notify_timeout", "error": f"timed out after {timeout:.1f}s"}
+        tail = (stderr or b"")[-400:].decode("utf-8", "replace")
         return {"ok": proc.returncode == 0, "exit_code": proc.returncode,
                 "error": "" if proc.returncode == 0 else tail}
 

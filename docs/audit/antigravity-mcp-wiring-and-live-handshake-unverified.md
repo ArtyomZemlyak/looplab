@@ -18,3 +18,5 @@
 ## Recording closure
 
 Append one dated line per verified acceptance run (`RESULT <date>: commit=<sha> tests=<passed>/<total> scope=<summary>`).
+
+RESULT 2026-12-01: tests=2/2 scope=live stdio MCP doctor preflight round-trip, generation-bound agent_event ACK verification, and notify-hook process-group cleanup on timeout.

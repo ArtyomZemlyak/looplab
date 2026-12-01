@@ -333,3 +333,35 @@ def skill_distill(
     except (ValueError, OSError) as exc:
         # Paths, Git stderr and validation-source text are not a usage-error payload.
         raise CliRefusal("External skill request refused: check pinned source, bounded inputs and required options") from exc
+
+
+@app.command(name="doctor")
+def doctor(
+    run_id: str = typer.Option(..., "--run", help="External-harness run ID to verify."),
+    client: str = typer.Option("antigravity", "--client",
+                               help="External client profile: antigravity, codex, claude, or kimi."),
+    url: str = typer.Option("", "--url", help="LoopLab UI/API base URL (defaults to LOOPLAB_HARNESS_URL or 127.0.0.1:8765)."),
+    run_root: str = typer.Option("runs", "--run-root", help="Run root for outbox/ACK audit verification."),
+    await_external_ack: bool = typer.Option(False, "--await-external-ack",
+                                            help="Require an external notify client rather than self-ACK over stdio."),
+) -> None:
+    """Verify end-to-end stdio MCP tool discovery, connection_check, event delivery and generation-bound ACK."""
+    import os
+    from pathlib import Path
+    from looplab.harness.client_doctor import run_client_doctor
+    from looplab.harness.mcp_server import stdio_credential
+
+    token = stdio_credential()
+    target_url = (url or os.environ.get("LOOPLAB_HARNESS_URL")
+                  or f"http://127.0.0.1:{int(os.environ.get('LOOPLAB_UI_PORT') or 8765)}")
+    result = run_client_doctor(
+        client=client,
+        run_id=run_id,
+        server_url=target_url,
+        token=token,
+        run_root=Path(run_root),
+        ack_behavior="await_external_ack" if await_external_ack else "send_ack",
+    )
+    typer.echo(json.dumps(result, ensure_ascii=False, sort_keys=True))
+    if not result.get("ready"):
+        raise typer.Exit(2)

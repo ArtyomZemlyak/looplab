@@ -41,7 +41,9 @@ The default UI runs without owner login, so the coding agent connects with **no 
 4. Open the coding client in a trusted project (Codex: inspect `/mcp`; Claude: review the
    project MCP approval prompt — **Pending approval** means the process has not connected).
    **Connected** only proves the stdio process, even when the UI/API is unreachable, so ask
-   the agent to call MCP `connection_check` for an operator's run: on an open UI it answers `ok` with
+   the agent to call MCP `connection_check` for an operator's run (or run
+   `looplab doctor --run my-run --client antigravity` to verify the full live stdio round-trip
+   including addressed event delivery and generation-bound `ACK`): on an open UI it answers `ok` with
    `credential: "anonymous"`. **Progress → Agent obligations → Connect external agent** shows
    the same commands and an instruction to copy. Without the UI handoff, give the agent this
    instruction, replacing the run ID:

@@ -3536,3 +3536,9 @@ coordinate or audited `operator_override` is supplied in `--launch-inputs`.
 `looplab config-ssot [RUN_ROOT] [--architecture NAME] [--dataset NAME] [--feature TAG] [--protocol-digest HEX]`
 queries the unified Experiment Config & Lineage SSOT Index across native, wrapped and imported
 runs, keeping incompatible protocols separate and excluding invalidated evidence from valid priors.
+
+`looplab doctor --run RUN_ID [--client antigravity|codex|claude|kimi] [--url URL] [--run-root DIR]`
+runs an end-to-end stdio MCP preflight handshake: tool discovery, `connection_check`, addressed
+outbox event delivery and verified generation-bound `acknowledge_agent_event` receipt, cleaning up
+any timed-out notification process group without blind retries while keeping MCP optional for
+`looplab wrap`.
