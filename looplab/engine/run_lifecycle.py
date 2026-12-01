@@ -26,7 +26,7 @@ import os
 import stat
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Iterator, Optional
 
@@ -35,7 +35,8 @@ from looplab.core.pathsafe import is_reparse
 from looplab.core.run_deletion import assert_run_deletion_write_allowed
 from looplab.core.run_relocation import assert_run_relocation_write_allowed
 from looplab.core.run_reset import assert_run_reset_write_allowed
-from looplab.events.eventstore import interprocess_lock
+from looplab.events.eventstore import (EventStoreLockError, InterprocessLockContended,
+                                       interprocess_lock)
 
 
 # --------------------------------------------------------------------------- engine.lock liveness
@@ -153,6 +154,61 @@ def engine_liveness(rd: Path) -> Optional[bool]:
     finally:
         f.close()
 
+
+@contextmanager
+def offline_run(run_dir: Path, *, hold: bool) -> Iterator[Optional[str]]:
+    """Fence one run for a backfill pass: yield None to proceed, or the reason to skip it.
+
+    With ``hold`` (an ``--apply`` pass) the run's `engine.lock` is HELD while the block runs, so no
+    engine can start until the last append is on disk — an engine starts by taking that lock without
+    waiting (`cli/__init__.py::_engine_singleton`), and `repair-log` holds it the same way for its
+    rewrite. A dry run writes nothing, so it only asks.
+
+    THE VERDICT IS THE ENGINE'S OWN RULE, `engine/run_lifecycle.py::engine_liveness`, not a copy
+    (review 2026-09-22, EVT-14). This module used to carry one, `_lock_is_live`, and it had drifted:
+    it asked `Path.exists`, which follows links, so a dangling `engine.lock` symlink read as "no
+    engine here" and the pass wrote. The shared rule answers a link or special inode as
+    INCONCLUSIVE, and an append-only writer refuses on inconclusive: the cost of a false "live" is
+    that the operator runs the command again, the cost of a false "idle" is a second writer of
+    FOLDED events into a log the engine owns (invariant #1). The copy's one hard-won lesson is kept
+    because the shared rule already embodies it: `engine.lock` is an EMPTY file holding an flock,
+    not a pid file, so only contending for the lock answers the question — a first version parsed
+    it for a pid, failed on every zero-byte file and, failing closed, reported all eight runs as
+    live. And the shared rule contends with the ENGINE's primitive on each platform — `msvcrt` on
+    Windows, where the copy's `import fcntl` had refused every run (WIN-BACKFILL, the Windows CI leg).
+
+    AND THE VERDICT IS HELD, NOT JUST TAKEN. The copy contended for the lock and released it at
+    once — right for a probe, which "must never itself become the thing that blocks an engine from
+    starting", and wrong for a WRITER: the pass then planned and appended with nothing held, so an
+    engine that started in that window (a `resume`, the UI's auto-reopen of a finished run) shared
+    the log with it. The lock is now taken non-blocking right after the verdict — a contended take
+    is an engine that started in between — and released only when the block exits.
+    """
+    liveness = engine_liveness(run_dir)
+    if liveness is True:
+        yield "a live engine holds this run"
+        return
+    if liveness is None:
+        yield ("its engine.lock could not be verified (a link, a special file, or a probe that "
+               "failed), which is treated as a live engine")
+        return
+    if not hold:
+        yield None
+        return
+    with ExitStack() as fence:
+        # Only the TAKE is guarded here. The block's own exceptions must propagate through the
+        # `yield` untouched — catching them would make this generator yield twice.
+        try:
+            fence.enter_context(
+                interprocess_lock(run_dir / "engine.lock", required=True, blocking=False))
+        except InterprocessLockContended:
+            refusal: Optional[str] = "a live engine holds this run (it started after the check)"
+        except EventStoreLockError as exc:
+            refusal = (f"engine.lock cannot be held here ({exc}), so an engine starting mid-pass "
+                       "could not be fenced")
+        else:
+            refusal = None
+        yield refusal
 
 def engine_alive(rd: Path) -> bool:
     """Conservative boolean compatibility API: only a proven-free lock is treated as stopped."""

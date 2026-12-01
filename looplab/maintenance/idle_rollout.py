@@ -2,14 +2,15 @@
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-from looplab.core.errors import ConfigRefusal
-from looplab.core.runtime_build import runtime_build_info
-from looplab.maintenance.backfill_applied_params import offline_run
+from looplab.engine.run_lifecycle import offline_run
 
 
 @contextmanager
 def idle_rollout(run_dirs: list[Path], *, expected_old: str, expected_new: str):
     """Fence an operator-declared, complete run set while admissions are externally stopped."""
+    from looplab.core.errors import ConfigRefusal
+    from looplab.core.runtime_build import runtime_build_info
+
     if not run_dirs or expected_old == expected_new:
         raise ConfigRefusal("rollout needs explicit run coverage and two distinct build stamps")
     if runtime_build_info()["package_sha256"] != expected_old:

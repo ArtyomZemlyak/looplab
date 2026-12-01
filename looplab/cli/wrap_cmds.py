@@ -82,7 +82,7 @@ def invalidate_evidence(run_dir: str, subject: str, reason: str):
     from looplab.events.eventstore import EventStore
     from looplab.events.invalidation import revoke_evidence
     from looplab.harness.external_attempts import ExternalAttemptRefusal
-    from looplab.maintenance.backfill_applied_params import offline_run
+    from looplab.engine.run_lifecycle import offline_run
 
     rd = Path(run_dir).resolve(strict=True)
     with offline_run(rd, hold=True) as refusal:

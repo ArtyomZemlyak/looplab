@@ -13,7 +13,7 @@ from looplab.core.redact import bounded_redacted_tree
 from looplab.events.eventstore import EventStore
 from looplab.events.invalidation import invalidated
 from looplab.harness.external_attempts import ExternalAttemptRefusal, _digest, _read, _write
-from looplab.maintenance.backfill_applied_params import offline_run
+from looplab.engine.run_lifecycle import offline_run
 
 
 def _validate(manifest: dict, base: Path) -> dict:
