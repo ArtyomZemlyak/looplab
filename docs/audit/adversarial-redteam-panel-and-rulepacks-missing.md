@@ -18,3 +18,5 @@
 ## Recording closure
 
 Append one dated line per verified acceptance run (`RESULT <date>: commit=<sha> tests=<passed>/<total> scope=<summary>`).
+
+RESULT 2026-12-01: tests=2/2 scope=domain-neutral versioned Rulepack negative self-tests, pre-export lineage/cohort/link gating, and generation-bound CPU Red-Team panel receipts without GPU or skill mutation.

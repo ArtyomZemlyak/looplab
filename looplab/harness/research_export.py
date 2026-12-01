@@ -15,7 +15,9 @@ from looplab.harness.journals import read_event_source
 from looplab.harness.research_map import snapshot
 
 
-def export(rd: Path, generation: str, selected: list[int], question_card_id: str | None = None, *, root: Path | None = None) -> dict:
+def export(rd: Path, generation: str, selected: list[int], question_card_id: str | None = None, *,
+           root: Path | None = None, rulepack: dict | None = None,
+           extra_dependencies: dict[str, list[str]] | None = None) -> dict:
     root = root if root is not None else rd.parent
     from looplab.serve.report_history import report_version, report_digest
     if len(selected) > 10 or len(set(selected)) != len(selected) or any(type(s) is not int or s < 0 for s in selected):
@@ -46,6 +48,19 @@ def export(rd: Path, generation: str, selected: list[int], question_card_id: str
                               getattr(state.nodes.get(ref.get("node_id")), "attempt", None)))
                 in withdrawals for ref in refs):
             raise HTTPException(409, "report evidence is STALE")
+        if rulepack is not None:
+            from looplab.harness.rulepacks import RulepackValidationError, validate_report_against_rulepack
+            try:
+                validate_report_against_rulepack(
+                    {**content, "report_id": f"report:{seq}"},
+                    rulepack=rulepack,
+                    run_dir=rd,
+                    events=events,
+                    extra_dependencies=extra_dependencies,
+                )
+            except RulepackValidationError as exc:
+                raise HTTPException(409, {"code": exc.code, "message": str(exc),
+                                          "defects": exc.defects}) from exc
         reports.append(content)
     direction = None
     if question_card_id is not None:
