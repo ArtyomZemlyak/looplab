@@ -111,7 +111,16 @@
       {
         "node_id": 0,
         "generation": 0,
+        "attempt": 1,
         "metric": 0.1,
+        "runtime_builds": {
+          "api": null,
+          "worker": {
+            "git_head": "<git_head>",
+            "package_sha256": "<package_sha256>",
+            "package_version": "<package_version>"
+          }
+        },
         "stdout_tail": "{\"metric\": 0.1}\n",
         "eval_seconds": "<volatile>",
         "extra_metrics": {},
@@ -234,7 +243,15 @@
           "quote": ""
         },
         "triage_action": "abandon",
-        "triage_rationale": "nothing left"
+        "triage_rationale": "nothing left",
+        "runtime_builds": {
+          "api": null,
+          "worker": {
+            "git_head": "<git_head>",
+            "package_sha256": "<package_sha256>",
+            "package_version": "<package_version>"
+          }
+        }
       }
     ]
   ],
@@ -283,7 +300,15 @@
           "quote": ""
         },
         "triage_action": "reject_idea",
-        "triage_rationale": "wrong model"
+        "triage_rationale": "wrong model",
+        "runtime_builds": {
+          "api": null,
+          "worker": {
+            "git_head": "<git_head>",
+            "package_sha256": "<package_sha256>",
+            "package_version": "<package_version>"
+          }
+        }
       }
     ]
   ],
@@ -338,7 +363,15 @@
           "quote": ""
         },
         "triage_action": "abandon",
-        "triage_rationale": "the repair-stop judge could not be reached — treating it as a provider failure, not as permission to keep repairing"
+        "triage_rationale": "the repair-stop judge could not be reached — treating it as a provider failure, not as permission to keep repairing",
+        "runtime_builds": {
+          "api": null,
+          "worker": {
+            "git_head": "<git_head>",
+            "package_sha256": "<package_sha256>",
+            "package_version": "<package_version>"
+          }
+        }
       }
     ]
   ],
@@ -387,7 +420,15 @@
           "quote": ""
         },
         "triage_action": "abandon",
-        "triage_rationale": "the repair-stop judge answered something the engine could not read as a verdict, so this node stopped rather than repairing blind — the triage model returned no usable verdict ({'action': 'keep-going', 'failure_kind': 'crash'})"
+        "triage_rationale": "the repair-stop judge answered something the engine could not read as a verdict, so this node stopped rather than repairing blind — the triage model returned no usable verdict ({'action': 'keep-going', 'failure_kind': 'crash'})",
+        "runtime_builds": {
+          "api": null,
+          "worker": {
+            "git_head": "<git_head>",
+            "package_sha256": "<package_sha256>",
+            "package_version": "<package_version>"
+          }
+        }
       }
     ]
   ],
@@ -436,7 +477,15 @@
           "quote": ""
         },
         "triage_action": "abandon",
-        "triage_rationale": "the Developer declared it does not know how to fix this — no idea left"
+        "triage_rationale": "the Developer declared it does not know how to fix this — no idea left",
+        "runtime_builds": {
+          "api": null,
+          "worker": {
+            "git_head": "<git_head>",
+            "package_sha256": "<package_sha256>",
+            "package_version": "<package_version>"
+          }
+        }
       }
     ]
   ],
@@ -491,7 +540,15 @@
           "quote": ""
         },
         "triage_action": "abandon",
-        "triage_rationale": "the repair CALL failed at the provider — no repaired code was produced"
+        "triage_rationale": "the repair CALL failed at the provider — no repaired code was produced",
+        "runtime_builds": {
+          "api": null,
+          "worker": {
+            "git_head": "<git_head>",
+            "package_sha256": "<package_sha256>",
+            "package_version": "<package_version>"
+          }
+        }
       }
     ]
   ],
@@ -546,7 +603,15 @@
           "quote": ""
         },
         "triage_action": "abandon",
-        "triage_rationale": "the repair CALL failed at the provider — no repaired code was produced"
+        "triage_rationale": "the repair CALL failed at the provider — no repaired code was produced",
+        "runtime_builds": {
+          "api": null,
+          "worker": {
+            "git_head": "<git_head>",
+            "package_sha256": "<package_sha256>",
+            "package_version": "<package_version>"
+          }
+        }
       }
     ]
   ],
@@ -698,7 +763,15 @@
           "quote": ""
         },
         "triage_action": "abandon",
-        "triage_rationale": "the last 2 repair attempts changed nothing at all — the engine compared the repaired files against the ones already on disk and they are byte-identical, so re-evaluating would re-run inputs this node has already run; abandoning in-node repair — the node ends here, and the loop's next proposal is fre"
+        "triage_rationale": "the last 2 repair attempts changed nothing at all — the engine compared the repaired files against the ones already on disk and they are byte-identical, so re-evaluating would re-run inputs this node has already run; abandoning in-node repair — the node ends here, and the loop's next proposal is fre",
+        "runtime_builds": {
+          "api": null,
+          "worker": {
+            "git_head": "<git_head>",
+            "package_sha256": "<package_sha256>",
+            "package_version": "<package_version>"
+          }
+        }
       }
     ]
   ],
@@ -918,7 +991,15 @@
           "quote": ""
         },
         "triage_action": "abandon",
-        "triage_rationale": "the repair critic stopped this chain — same cause"
+        "triage_rationale": "the repair critic stopped this chain — same cause",
+        "runtime_builds": {
+          "api": null,
+          "worker": {
+            "git_head": "<git_head>",
+            "package_sha256": "<package_sha256>",
+            "package_version": "<package_version>"
+          }
+        }
       }
     ]
   ],
@@ -1106,7 +1187,15 @@
         "engine_reason": "crash",
         "error_evidence": "ValueError: boom\n",
         "triage_action": "abandon",
-        "triage_rationale": "inline repair has spent its hard limit of 2 attempt(s) on this node (inline_repair_attempts)"
+        "triage_rationale": "inline repair has spent its hard limit of 2 attempt(s) on this node (inline_repair_attempts)",
+        "runtime_builds": {
+          "api": null,
+          "worker": {
+            "git_head": "<git_head>",
+            "package_sha256": "<package_sha256>",
+            "package_version": "<package_version>"
+          }
+        }
       }
     ]
   ],
@@ -1148,7 +1237,15 @@
         "eval_seconds": "<volatile>",
         "reason_source": "engine",
         "engine_reason": "crash",
-        "error_evidence": "ValueError: boom\n"
+        "error_evidence": "ValueError: boom\n",
+        "runtime_builds": {
+          "api": null,
+          "worker": {
+            "git_head": "<git_head>",
+            "package_sha256": "<package_sha256>",
+            "package_version": "<package_version>"
+          }
+        }
       }
     ]
   ],
@@ -1190,7 +1287,15 @@
         "eval_seconds": "<volatile>",
         "reason_source": "engine",
         "engine_reason": "crash",
-        "error_evidence": "ValueError: boom\n"
+        "error_evidence": "ValueError: boom\n",
+        "runtime_builds": {
+          "api": null,
+          "worker": {
+            "git_head": "<git_head>",
+            "package_sha256": "<package_sha256>",
+            "package_version": "<package_version>"
+          }
+        }
       }
     ]
   ],
@@ -1232,7 +1337,15 @@
         "eval_seconds": "<volatile>",
         "reason_source": "engine",
         "engine_reason": "crash",
-        "error_evidence": "ValueError: boom\n"
+        "error_evidence": "ValueError: boom\n",
+        "runtime_builds": {
+          "api": null,
+          "worker": {
+            "git_head": "<git_head>",
+            "package_sha256": "<package_sha256>",
+            "package_version": "<package_version>"
+          }
+        }
       }
     ]
   ],
@@ -1286,7 +1399,16 @@
       {
         "node_id": 0,
         "generation": 0,
+        "attempt": 0,
         "metric": 0.74325,
+        "runtime_builds": {
+          "api": null,
+          "worker": {
+            "git_head": "<git_head>",
+            "package_sha256": "<package_sha256>",
+            "package_version": "<package_version>"
+          }
+        },
         "stdout_tail": "RECALL@100: 0.743250\n",
         "eval_seconds": "<volatile>",
         "extra_metrics": {},
@@ -1463,7 +1585,16 @@
       {
         "node_id": 0,
         "generation": 0,
+        "attempt": 0,
         "metric": 0.74325,
+        "runtime_builds": {
+          "api": null,
+          "worker": {
+            "git_head": "<git_head>",
+            "package_sha256": "<package_sha256>",
+            "package_version": "<package_version>"
+          }
+        },
         "stdout_tail": "RECALL@100: 0.743250\n",
         "eval_seconds": "<volatile>",
         "extra_metrics": {},
@@ -1640,7 +1771,16 @@
       {
         "node_id": 0,
         "generation": 0,
+        "attempt": 0,
         "metric": 0.74325,
+        "runtime_builds": {
+          "api": null,
+          "worker": {
+            "git_head": "<git_head>",
+            "package_sha256": "<package_sha256>",
+            "package_version": "<package_version>"
+          }
+        },
         "stdout_tail": "RECALL@100: 0.743250\n",
         "eval_seconds": "<volatile>",
         "extra_metrics": {},
@@ -1817,7 +1957,16 @@
       {
         "node_id": 0,
         "generation": 0,
+        "attempt": 0,
         "metric": 0.74325,
+        "runtime_builds": {
+          "api": null,
+          "worker": {
+            "git_head": "<git_head>",
+            "package_sha256": "<package_sha256>",
+            "package_version": "<package_version>"
+          }
+        },
         "stdout_tail": "RECALL@100: 0.743250\n",
         "eval_seconds": "<volatile>",
         "extra_metrics": {},
@@ -1993,7 +2142,16 @@
       {
         "node_id": 0,
         "generation": 0,
+        "attempt": 0,
         "metric": 0.99,
+        "runtime_builds": {
+          "api": null,
+          "worker": {
+            "git_head": "<git_head>",
+            "package_sha256": "<package_sha256>",
+            "package_version": "<package_version>"
+          }
+        },
         "stdout_tail": "{\"metric\": 0.99}\n",
         "eval_seconds": "<volatile>",
         "extra_metrics": {
@@ -2158,7 +2316,16 @@
       {
         "node_id": 0,
         "generation": 0,
+        "attempt": 0,
         "metric": 0.99,
+        "runtime_builds": {
+          "api": null,
+          "worker": {
+            "git_head": "<git_head>",
+            "package_sha256": "<package_sha256>",
+            "package_version": "<package_version>"
+          }
+        },
         "stdout_tail": "{\"metric\": 0.99}\n",
         "eval_seconds": "<volatile>",
         "extra_metrics": {},
@@ -2409,7 +2576,15 @@
           "quote": ""
         },
         "triage_action": "abandon",
-        "triage_rationale": "the last 2 repair attempts changed nothing at all — the engine compared the repaired files against the ones already on disk and they are byte-identical, so re-evaluating would re-run inputs this node has already run; abandoning in-node repair — the node ends here, and the loop's next proposal is fre"
+        "triage_rationale": "the last 2 repair attempts changed nothing at all — the engine compared the repaired files against the ones already on disk and they are byte-identical, so re-evaluating would re-run inputs this node has already run; abandoning in-node repair — the node ends here, and the loop's next proposal is fre",
+        "runtime_builds": {
+          "api": null,
+          "worker": {
+            "git_head": "<git_head>",
+            "package_sha256": "<package_sha256>",
+            "package_version": "<package_version>"
+          }
+        }
       }
     ]
   ]

@@ -35,6 +35,9 @@ WHAT THE SCENARIOS COVER, by the rule each one reaches:
 2026-11-12: the new metric-behavior observation and the earlier execution-timing metadata were
 added to the record. Removing only those additive fields/events reproduces every previous row
 and payload key order exactly. Clock values remain masked with their keys retained.
+2026-12-01: `node_evaluated` gained the explicit inline-repair `attempt` beside `generation`
+(strict GPU-gate terminal binding), and both terminals gained `runtime_builds` (`api` + `worker`
+build stamps; variable tree SHA/commit/version leaves normalized after schema verification).
 
 REGENERATE ONLY FOR AN INTENDED CHANGE TO WHAT THE LOOP WRITES, and read the diff first — this file
 exists to notice the unintended one:
@@ -44,6 +47,7 @@ exists to notice the unintended one:
 from __future__ import annotations
 
 import os
+import re
 import tempfile
 from pathlib import Path
 
@@ -329,9 +333,44 @@ SCENARIOS = {
 }
 
 
+def _normalize_runtime_builds(value):
+    """Pin the structure and valid hex/version invariants of `runtime_builds` while normalizing
+    only the process-dependent code digest, git commit stamp, and installed package version."""
+    assert isinstance(value, dict) and list(value.keys()) == ["api", "worker"], value
+    api = value["api"]
+    if api is not None:
+        assert isinstance(api, dict) and set(api.keys()) == {"git_head", "package_sha256"}, api
+        assert isinstance(api["package_sha256"], str) and re.fullmatch(
+            r"[a-f0-9]{64}", api["package_sha256"]), api
+        assert api["git_head"] is None or (
+            isinstance(api["git_head"], str) and re.fullmatch(r"[a-f0-9]{40,64}", api["git_head"])
+        ), api
+        norm_api = {k: ("<git_head>" if k == "git_head" else "<package_sha256>") for k in api}
+    else:
+        norm_api = None
+    worker = value["worker"]
+    assert isinstance(worker, dict) and set(worker.keys()) == {
+        "git_head", "package_sha256", "package_version"}, worker
+    assert isinstance(worker["package_sha256"], str) and re.fullmatch(
+        r"[a-f0-9]{64}", worker["package_sha256"]), worker
+    assert worker["git_head"] is None or (
+        isinstance(worker["git_head"], str) and re.fullmatch(r"[a-f0-9]{40,64}", worker["git_head"])
+    ), worker
+    assert isinstance(worker["package_version"], str) and worker["package_version"], worker
+    norm_worker = {
+        k: ("<git_head>" if k == "git_head"
+            else "<package_sha256>" if k == "package_sha256"
+            else "<package_version>")
+        for k in worker
+    }
+    return {"api": norm_api, "worker": norm_worker}
+
+
 def _normalize(value, run_dir: str):
     if isinstance(value, dict):
-        return {k: ("<volatile>" if k in _VOLATILE else _normalize(v, run_dir))
+        return {k: ("<volatile>" if k in _VOLATILE
+                    else _normalize_runtime_builds(v) if k == "runtime_builds"
+                    else _normalize(v, run_dir))
                 for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [_normalize(v, run_dir) for v in value]

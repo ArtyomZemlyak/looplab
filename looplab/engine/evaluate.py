@@ -7136,10 +7136,18 @@ Historical incident details omitted."""
                 # No paid call, selection gate, lesson verdict, or evaluation is created here.
                 from looplab.core.metric_behavior import metric_behavior_scan
                 from looplab.events.types import EV_METRIC_BEHAVIOR_SCAN
-                observed = a.node.model_copy(update={**{key: value for key, value in _eval_payload.items()
-                    if key in type(a.node).model_fields}, 'status': NodeStatus.evaluated,
+                # `_eval_payload['attempt']` is the inline-repair ordinal (`a.attempt`), whereas
+                # `Node.attempt` is the node's lifecycle generation (`a.generation`). Bind `attempt`
+                # explicitly to `a.generation` so `metric_behavior_scan` observes the exact canonical
+                # generation `replay.fold` keeps on `Node`.
+                observed = a.node.model_copy(update={
+                    **{key: value for key, value in _eval_payload.items()
+                       if key in type(a.node).model_fields and key != 'attempt'},
+                    'attempt': a.generation,
+                    'status': NodeStatus.evaluated,
                     'terminal_event_seq': _evaluated_event.seq,
-                    'feasible': not bool(_eval_payload['violations'])})
+                    'feasible': not bool(_eval_payload['violations']),
+                })
                 _behavior = metric_behavior_scan(
                     observed, a.state.nodes.values(), aborted=a.state.aborted_nodes)
                 self.store.append(EV_METRIC_BEHAVIOR_SCAN, {

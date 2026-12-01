@@ -166,6 +166,7 @@
   "hypothesis_ranking": null,
   "inject_requests": [],
   "injects_done": 0,
+  "invalidated_evidence": [],
   "lane_op_requests": [],
   "lane_ops_done": 0,
   "last_finish_seq": 43,

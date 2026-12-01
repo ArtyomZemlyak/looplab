@@ -98,6 +98,9 @@ the diff that justified it:
 * 2026-11-03 — `Node.job_role` (`core/models.py`, external engineering roles). The diff was
   8 insertions and 0 deletions — `"job_role": null` per node, what an older `node_created`
   without the declaration folds to — and no shared leaf changed.
+* 2026-12-01 — `RunState.invalidated_evidence` (`core/models.py`, Invalidation Ledger). The diff
+  was 1 insertion and 0 deletions — `"invalidated_evidence": []`, what a legacy log without
+  `evidence_invalidated` folds to — and no shared leaf changed.
 """
 from __future__ import annotations
 

@@ -258,3 +258,84 @@ def test_large_finite_reference_median_does_not_overflow():
     scan = metric_behavior_scan(target, refs)
     assert scan['checked_metrics'] == 3 and scan['status'] == 'regime_shift'
     assert all(row['reference_median'] == 1e308 for row in scan['strongest_shifts'])
+
+
+def test_inline_repair_and_post_reset_evaluations_bind_scan_to_lifecycle_generation(tmp_path):
+    """`node_evaluated.attempt` is the inline-repair counter, while `Node.attempt` is the lifecycle
+    generation. Verify `metric_behavior_scan` emitted by `Engine._evaluate` keeps `generation`
+    (and `subject.attempt`) equal to `a.generation` both when `repair_counter != generation` after
+    inline repair (`generation=0, attempt=1`) and after `node_reset` (`generation=2, attempt=0`),
+    so `replay.fold` accepts the scan in `state.metric_behavior_scans`."""
+    import anyio
+    from pathlib import Path
+    from looplab.adapters.toytask import ToyTask
+    from looplab.core.models import Idea
+    from looplab.engine.orchestrator import Engine
+    from looplab.runtime.sandbox import SubprocessSandbox
+    from looplab.search.policy import GreedyTree
+
+    task = ToyTask.load(Path(__file__).resolve().parents[1] / 'examples' / 'toy_task.json')
+    crash = "import sys; sys.stderr.write('ValueError: boom\\n'); sys.exit(1)\n"
+    good = "import json; print(json.dumps({'metric': 0.1}))\n"
+
+    class Judge:
+        def propose(self, state, parent):
+            return Idea(operator='x', params={'x': 1.0, 'y': 1.0})
+
+        def triage_crash(self, node, error, attempt, **_kw):
+            return {'action': 'repair', 'rationale': 'fix', 'failure_kind': 'crash'}
+
+    class RepairDev:
+        def __init__(self, first, repaired=good):
+            self.first = first
+            self.repaired = repaired
+
+        def implement(self, idea):
+            return self.first
+
+        def repair(self, idea, code, error):
+            return self.repaired
+
+    # Case 1: generation 0, repaired on inline attempt 1 (`attempt=1 != generation=0`).
+    rd_repair = tmp_path / 'repaired'
+    eng_repair = Engine(rd_repair, task=task, researcher=Judge(), developer=RepairDev(crash),
+                        sandbox=SubprocessSandbox(), policy=GreedyTree(n_seeds=1, max_nodes=1),
+                        auto_install_deps=False)
+    eng_repair.store.append('run_started', {'run_id': 'r1', 'task_id': 't', 'goal': 'g', 'direction': 'min'})
+    eng_repair.store.append('node_created', {
+        'node_id': 0, 'parent_ids': [], 'operator': 'draft',
+        'idea': {'operator': 'draft', 'params': {'x': 1.0, 'y': 1.0}, 'rationale': 'seed'},
+        'code': crash,
+    })
+    anyio.run(eng_repair._evaluate, 0, anyio.CapacityLimiter(1), None)
+    evs_repair = eng_repair.store.read_all()
+    term_repair = next(e.data for e in evs_repair if e.type == 'node_evaluated')
+    scan_repair = next(e.data for e in evs_repair if e.type == 'metric_behavior_scan')
+    assert term_repair['generation'] == 0 and term_repair['attempt'] == 1
+    assert scan_repair['generation'] == 0 and scan_repair['subject']['attempt'] == 0
+    folded_repair = fold(evs_repair)
+    assert 0 in folded_repair.metric_behavior_scans
+    assert folded_repair.metric_behavior_scans[0]['generation'] == 0
+
+    # Case 2: generation 2 after two resets, evaluated cleanly with zero repairs (`attempt=0 != generation=2`).
+    rd_reset = tmp_path / 'reset'
+    eng_reset = Engine(rd_reset, task=task, researcher=Judge(), developer=RepairDev(good),
+                       sandbox=SubprocessSandbox(), policy=GreedyTree(n_seeds=1, max_nodes=1),
+                       auto_install_deps=False)
+    eng_reset.store.append('run_started', {'run_id': 'r2', 'task_id': 't', 'goal': 'g', 'direction': 'min'})
+    eng_reset.store.append('node_created', {
+        'node_id': 0, 'parent_ids': [], 'operator': 'draft',
+        'idea': {'operator': 'draft', 'params': {'x': 1.0, 'y': 1.0}, 'rationale': 'seed'},
+        'code': good,
+    })
+    eng_reset.store.append('node_reset', {'node_id': 0, 'from_stage': 'eval'})
+    eng_reset.store.append('node_reset', {'node_id': 0, 'from_stage': 'eval'})
+    anyio.run(eng_reset._evaluate, 0, anyio.CapacityLimiter(1), None)
+    evs_reset = eng_reset.store.read_all()
+    term_reset = next(e.data for e in evs_reset if e.type == 'node_evaluated')
+    scan_reset = next(e.data for e in evs_reset if e.type == 'metric_behavior_scan')
+    assert term_reset['generation'] == 2 and term_reset['attempt'] == 0
+    assert scan_reset['generation'] == 2 and scan_reset['subject']['attempt'] == 2
+    folded_reset = fold(evs_reset)
+    assert 0 in folded_reset.metric_behavior_scans
+    assert folded_reset.metric_behavior_scans[0]['generation'] == 2
