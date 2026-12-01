@@ -210,7 +210,12 @@ def test_strict_dependency_requires_exact_uid_generation_attempt_and_evaluated_t
                                ("node_evaluated", {**identity, "attempt": 1})])
     assert gate_blockers(gate, liveness=lambda p: False)
     _append_rows(predecessor, [("node_evaluated", identity)])
-    assert gate_blockers(gate, liveness=lambda p: False) == []
+    assert gate_blockers(gate, liveness=lambda p: False), "a duplicate terminal cannot release the gate"
+
+    next_attempt = {**identity, "attempt": 3}
+    write_gate(successor, hold=False, start_after=[{**condition, **next_attempt}])
+    _append_rows(predecessor, [("node_evaluated", next_attempt)])
+    assert gate_blockers(read_gate(successor), liveness=lambda p: False) == []
 
     other, other_successor = tmp_path / "other", tmp_path / "other-b"
     _append_rows(other, [("run_started", {"run_uid": "uid-other"})])
@@ -583,3 +588,18 @@ def test_write_holder_never_writes_through_a_planted_link(tmp_path):
     assert victim.read_text() == "precious"
     assert not holder.is_symlink()
     assert json.loads(holder.read_text())["pid"] == os.getpid()
+
+
+def test_strict_gate_cannot_open_from_an_unfenced_receipt_or_dangling_symlink(tmp_path):
+    run = tmp_path / "run"
+    run.mkdir()
+    path = gpu_queue.gate_path(run)
+    path.write_text(json.dumps({"hold": False, "start_after": [{
+        "run": str(tmp_path / "other"), "until": "node_evaluated", "strict": True,
+        "run_uid": "uid", "node_id": 0, "generation": 0, "attempt": 0,
+        "required_terminal": "node_evaluated",
+    }]}))
+    assert read_gate(run)["hold"]
+    path.unlink()
+    path.symlink_to(tmp_path / "absent")
+    assert GateReader(run).blockers()[0]["kind"] == "hold"

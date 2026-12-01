@@ -42,6 +42,7 @@ import logging
 import os
 import stat
 import threading
+import stat
 import time
 from pathlib import Path
 from typing import NamedTuple, Optional
@@ -497,7 +498,10 @@ def read_gate(run_dir) -> Optional[dict]:
     it. Only a confirmed `FileNotFoundError` means that no gate exists."""
     path = gate_path(run_dir)
     try:
-        path.stat()
+        info = path.stat(follow_symlinks=False)
+        if not stat.S_ISREG(info.st_mode):
+            return {"hold": True, "start_after": [], "reason": "gpu_gate.json is not a regular file",
+                    "malformed": True}
     except FileNotFoundError:
         return None
     except OSError:
@@ -513,7 +517,9 @@ def read_gate(run_dir) -> Optional[dict]:
     conditions = ([_normalize_condition(item) for item in after]
                   if isinstance(after, list) else [None])
     if (not isinstance(hold, bool) or not isinstance(drain, bool) or not isinstance(after, list)
-            or any(c is None for c in conditions) or len(after) > MAX_START_AFTER):
+            or any(c is None or (c.get("strict") and (
+                c["after_seq"] is None or c["after_seq"] < -1)) for c in conditions)
+            or len(after) > MAX_START_AFTER):
         return {"hold": True, "start_after": [], "reason": "gpu_gate.json has an invalid shape",
                 "malformed": True}
     reason = data.get("reason") if isinstance(data.get("reason"), str) else ""
@@ -755,7 +761,8 @@ class _LogScan:
             return
         if etype == EV_RUN_STARTED:
             uid = data.get("run_uid")
-            self.run_uid = uid if isinstance(uid, str) and uid else None
+            if self.run_uid is None:
+                self.run_uid = uid if isinstance(uid, str) and uid else None
             return
         node = data.get("node_id")
         node = node if type(node) is int else None
@@ -763,7 +770,7 @@ class _LogScan:
             self.terminals[node] = seq
             generation = data.get("generation") if type(data.get("generation")) is int else None
             attempt = data.get("attempt") if type(data.get("attempt")) is int else None
-            self.terminal_identities[(node, generation, attempt)] = (etype, seq)
+            self.terminal_identities.setdefault((node, generation, attempt), (etype, seq))
             return
         if etype == EV_STAGE_FINISHED:
             name = data.get("stage") or data.get("name")
@@ -910,7 +917,7 @@ class GateReader:
             return []
         path = gate_path(self.run_dir)
         try:
-            st = path.stat()
+            st = path.stat(follow_symlinks=False)
             stamp = file_identity(st)
         except FileNotFoundError:
             stamp = None
