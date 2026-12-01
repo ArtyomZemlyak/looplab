@@ -20,3 +20,5 @@
 ## Recording closure
 
 Append one dated line per verified acceptance run (`RESULT <date>: commit=<sha> tests=<passed>/<total> scope=<summary>`).
+
+PROGRESS 2026-12-01: commit=<pending> tests=21/21 mirror+storage, 90/90 documentation scope=OPEN-86-03+04+05 strict GPU gates, descendant quarantine, post-eval fences, canonical roles, trace quotas and mirror generation/RPO; generic DDP artifact/fullstate validation remains OPEN-86-10, so this canonical item is not closed.

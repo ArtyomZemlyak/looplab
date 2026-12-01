@@ -341,6 +341,12 @@ looplab run-mirror-restore --src /dev/shm/looplab-runs --all-missing
 looplab resume /dev/shm/looplab-runs/<run>
 ```
 
+Each manifest has a monotonically increasing `generation`, compared under the destination lock
+before publication. A worker abandoned on a FUSE timeout cannot overwrite a newer generation when
+it wakes. `run-mirror-status` reports per-file `covered` / `stale` / `skipped_oversize`, plus the
+`events.jsonl` `covered_seq` / `source_seq` / `lag_seq` watermark. Its readback is source-local;
+`remote_flush=unconfirmed` never turns a successful local rename into an S3 durability claim.
+
 Monitor health through `GET /api/run-mirror`: a running child is not proof that copying
 progresses. `last_pass_finished_at` also advances on a failed pass; use
 `last_successful_pass_finished_at` and `diagnostic` for clean-pass freshness. Older
@@ -400,8 +406,13 @@ restored copy folded to the identical `RunState`.
 
 ## Observability export
 
-Spans are always written to `spans.jsonl` (files-as-truth, zero-dep). To forward the *same* spans to
-an OTLP collector (Jaeger / Tempo / Honeycomb), install the extra and set the standard env:
+Spans are always written to `spans.jsonl` (files-as-truth, zero-dep). Diagnostic storage is capped
+at 512 MiB per run across the span log, `spans.index.jsonl` and `.spans-append.jsonl`; the writer
+also keeps 64 MiB free for `events.jsonl` and command receipts. At either boundary the optional
+trace enters degraded mode instead of truncating its history or taking space from the control
+plane. Embedders can lower these bounds with `max_total_bytes` and `control_reserve_bytes` on the
+JSONL exporter. To forward the *same* spans to an OTLP collector (Jaeger / Tempo / Honeycomb),
+install the extra and set the standard env:
 
 ```bash
 pip install -e ".[otel]"

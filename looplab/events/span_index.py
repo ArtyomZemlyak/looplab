@@ -42,7 +42,8 @@ from looplab.core.run_deletion import RunDeletionStorageError, load_run_deletion
 from looplab.core.run_reset import RunResetStorageError, load_run_reset_marker
 from looplab.core.trace_append import (
     SPAN_APPEND_JOURNAL_MAX_BYTES, SPAN_APPEND_JOURNAL_NAME,
-    SPAN_APPEND_RECEIPT_SCHEMA, SPAN_APPEND_RECEIPT_SCHEMA_V1)
+    SPAN_APPEND_RECEIPT_SCHEMA, SPAN_APPEND_RECEIPT_SCHEMA_V1, TraceQuotaExceeded,
+    assert_trace_storage_admission)
 from looplab.core.trace_files import (
     TRACE_JSONL_ROW_MAX_BYTES, TRACE_WRITER_LOCK_NAME, assert_private_trace_file,
     iter_bounded_trace_jsonl_lines as _iter_bounded_trace_jsonl_lines,
@@ -1318,9 +1319,21 @@ class SpanIndex:
         for light, (off, length), digest in zip(self.light, self.meta, self.row_digests):
             payload.extend(orjson.dumps({**light, "_o": off, "_l": length, "_h": digest}))
             payload.append(0x0A)
+        index_path = self.path.with_name(_INDEX_NAME)
         try:
-            atomic_write_bytes(self.path.with_name(_INDEX_NAME), payload)
+            prior_size = index_path.lstat().st_size
+        except FileNotFoundError:
+            prior_size = 0
+        except OSError:
+            return
+        try:
+            assert_trace_storage_admission(
+                self.path, added_bytes=max(0, len(payload) - prior_size),
+                temporary_bytes=len(payload))
+            atomic_write_bytes(index_path, payload)
             self._persisted_covers = self.covers
+        except TraceQuotaExceeded:
+            return  # optional diagnostics yield before the control plane's reserved bytes
         except OSError:
             pass  # a derived cache; a failed persist just means the next cold open rebuilds
 

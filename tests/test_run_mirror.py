@@ -439,3 +439,39 @@ def test_a_real_run_survives_mirror_wipe_restore_and_folds_identically(tmp_path)
     back = {q.relative_to(src / "run").as_posix(): q.read_bytes()
             for q in (src / "run").rglob("*") if q.is_file()}
     assert back == kept
+
+
+def test_late_timed_out_mirror_worker_cannot_clobber_newer_manifest_generation(tmp_path):
+    rd = _fake_run(tmp_path / "src")
+    cfg = _cfg(tmp_path)
+    mirror_pass(cfg)
+    with open(rd / "events.jsonl", "a", encoding="utf-8") as fh:
+        fh.write('{"seq":1,"type":"pause","data":{}}\n')
+    mirror_pass(cfg)
+    path = cfg.dst_root / "r1" / MANIFEST
+    newer = json.loads(path.read_text())
+    assert newer["generation"] == 2
+    stale = {"version": 1, "generation": 1, "run": "r1", "files": {}, "skipped": {}}
+    with pytest.raises(run_mirror.MirrorStaleManifest):
+        run_mirror._write_manifest_atomic(path, stale)
+    assert json.loads(path.read_text()) == newer
+    restored = restore_run(cfg.dst_root, "r1", cfg.src_root, as_name="r1-back")
+    assert not restored["failures"]
+    assert (cfg.src_root / "r1-back" / "events.jsonl").read_bytes() == (
+        rd / "events.jsonl").read_bytes()
+
+
+def test_mirror_status_surfaces_skipped_large_files_and_seq_watermark_honestly(tmp_path):
+    rd = _fake_run(tmp_path / "src")
+    (rd / "spans.jsonl").write_bytes(b"x" * 4096)
+    cfg = _cfg(tmp_path, max_file_bytes=1024)
+    mirror_pass(cfg)
+    with open(rd / "events.jsonl", "a", encoding="utf-8") as fh:
+        fh.write('{"seq":1,"type":"pause","data":{}}\n')
+    status = mirror_status(cfg)["runs"]["r1"]
+    assert status["skipped_oversize"] == ["spans.jsonl"]
+    assert status["file_status"]["spans.jsonl"]["status"] == "skipped_oversize"
+    assert status["file_status"]["events.jsonl"]["status"] == "stale"
+    assert status["covered_seq"] == 0 and status["source_seq"] == 1
+    assert status["lag_seq"] == 1 and status["covered"] is False
+    assert status["readback"] == "source_only" and status["remote_flush"] == "unconfirmed"

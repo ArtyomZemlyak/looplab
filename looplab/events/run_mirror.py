@@ -110,6 +110,10 @@ class MirrorBusy(RuntimeError):
     """Another mirror holds this source root's mirror lock."""
 
 
+class MirrorStaleManifest(RuntimeError):
+    """A timed-out worker tried to publish an older manifest generation."""
+
+
 @dataclass
 class MirrorConfig:
     src_root: Path
@@ -338,6 +342,34 @@ def _jsonl_cut(path: Path, size: int) -> int:
     return last
 
 
+def _jsonl_last_seq(path: Path, size: int) -> Optional[int]:
+    """Last complete row's integer seq in the mirrored prefix, or None when not established."""
+    if size <= 0:
+        return None
+    window = 64 * 1024
+    with open(path, "rb") as fh:
+        while True:
+            start = max(0, size - window)
+            fh.seek(start)
+            data = fh.read(size - start)
+            cut = data.rfind(b"\n")
+            if cut >= 0:
+                lines = data[:cut].split(b"\n")
+                if start > 0:
+                    lines = lines[1:]
+                for line in reversed(lines):
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    seq = row.get("seq") if isinstance(row, dict) else None
+                    if type(seq) is int:
+                        return seq
+            if start == 0:
+                return None
+            window *= 2
+
+
 def _read_source(path: Path, size: int, bucket: _Bucket, chunk: int = 1 << 20):
     """Yield the first `size` bytes of `path` in chunks, paced by `bucket` (bytes)."""
     with open(path, "rb") as fh:
@@ -431,8 +463,10 @@ def copy_one(src: Path, dst: Path, *, size: int, mtime_ns: int, cfg: MirrorConfi
         raise
     if streamed:
         cut = written[0]
+    last_seq = _jsonl_last_seq(src, cut) if src.name == "events.jsonl" else None
     return {"size": cut, "mtime_ns": mtime_ns, "sha256": digest.hexdigest(),
-            **({"source_size": size} if cut != size else {})}
+            **({"source_size": size} if cut != size else {}),
+            **({"last_seq": last_seq} if last_seq is not None else {})}
 
 
 # ------------------------------------------------------------------------------------- state
@@ -451,6 +485,32 @@ def _write_json_atomic(path: Path, data) -> None:
     os.replace(tmp, path)
 
 
+def _write_manifest_atomic(path: Path, data: dict) -> None:
+    """Publish one manifest generation, never over an equal/newer one.
+
+    The destination lock covers read-compare-write-rename, including a worker abandoned by
+    `_deadline_call` and a replacement mirror process. The old worker may still wake, but its older
+    generation is refused before its temp file can replace the restore authority.
+    """
+    from looplab.events.eventstore import interprocess_lock
+
+    generation = data.get("generation")
+    if type(generation) is not int or generation < 1:
+        raise ValueError("a mirror manifest needs a positive generation")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with interprocess_lock(Path(str(path) + ".lock"), required=True):
+        current = _read_json(path, {})
+        if path.exists() and not current:
+            raise OSError(f"cannot verify the current mirror manifest {path}")
+        current_generation = current.get("generation", 0)
+        if type(current_generation) is not int:
+            raise OSError(f"invalid manifest generation in {path}")
+        if current_generation >= generation:
+            raise MirrorStaleManifest(
+                f"manifest generation {generation} is older than {current_generation} at {path}")
+        _write_json_atomic(path, data)
+
+
 def load_state(cfg: MirrorConfig) -> dict:
     state = _read_json(cfg.state_path, {})
     if state.get("version") != _STATE_VERSION or state.get("dst_root") != str(cfg.dst_root):
@@ -465,7 +525,7 @@ def save_state(cfg: MirrorConfig, state: dict) -> None:
     _write_json_atomic(cfg.state_path, state)
 
 
-def _manifest_rows(cfg: MirrorConfig, run: str) -> tuple[Optional[dict], list]:
+def _manifest_rows(cfg: MirrorConfig, run: str) -> tuple[Optional[dict], list, int]:
     """The destination manifest's `files` map for `run` (None if absent or unreadable) and the rels
     it marks as `extras`, read once under a deadline. Seeds a missing local state so a restart
     does not re-upload everything — and still knows which rows a `run_extras` producer owns."""
@@ -475,13 +535,14 @@ def _manifest_rows(cfg: MirrorConfig, run: str) -> tuple[Optional[dict], list]:
     except MirrorStuck:
         raise
     except OSError:
-        return None, []
+        return None, [], 0
     files = data.get("files") if isinstance(data, dict) else None
     if not isinstance(files, dict):
-        return None, []
+        return None, [], 0
     extras = data.get("extras")
-    return files, [r for r in extras if isinstance(r, str) and r in files] if isinstance(
-        extras, list) else []
+    generation = data.get("generation", 0)
+    return (files, [r for r in extras if isinstance(r, str) and r in files] if isinstance(
+        extras, list) else [], generation if type(generation) is int else 0)
 
 
 # ------------------------------------------------------------------------------------- one pass
@@ -504,10 +565,11 @@ def mirror_run(run_dir: Path, cfg: MirrorConfig, state: dict, *, pass_no: int,
     rstate = state["runs"].setdefault(run, {})
     copied = rstate.get("files")
     if not isinstance(copied, dict):
-        seeded, seeded_extras = _manifest_rows(cfg, run)
+        seeded, seeded_extras, seeded_generation = _manifest_rows(cfg, run)
         copied = seeded or {}
         rstate["files"] = copied
         rstate["extras"] = seeded_extras
+        rstate["manifest_generation"] = seeded_generation
     errors = []
     extras, extras_failed = {}, False
     if cfg.run_extras is not None:
@@ -592,31 +654,38 @@ def mirror_run(run_dir: Path, cfg: MirrorConfig, state: dict, *, pass_no: int,
             or skipped != rstate.get("skipped", {})):
         # `extras` names the rows a `run_extras` producer owns, so a mirror whose state file was
         # lost still retires an old one (and never reads it as a deleted run file).
-        manifest = {"version": 1, "run": run, "source": str(run_dir), "updated_at": time.time(),
+        generation = int(rstate.get("manifest_generation", 0)) + 1
+        manifest = {"version": 1, "generation": generation, "run": run,
+                    "source": str(run_dir), "updated_at": time.time(),
                     "files": copied, "skipped": skipped,
                     "extras": [rel for rel in owned if rel in copied]}
         ops_bucket.take(1)
-        # `_write_json_atomic` creates the run's destination directory itself (an unchanged run
-        # seeded from a state file may never have made it in this process).
-        _deadline_call(lambda: _write_json_atomic(dst_run / MANIFEST, manifest),
-                       cfg.op_timeout_s, f"writing {dst_run / MANIFEST}")
-        rstate["changed"] = True
-        rstate["manifest_written"] = True
-        rstate.pop("manifest_stale", None)
-        rstate["skipped"] = skipped
-        # The one exception to "stale copies stay": an EXTRA the producer stopped returning. It is
-        # the mirror's own derived file, not the run's — the agent backup's plain files carry
-        # their version in their name, so a checkpoint rewritten every step would otherwise leave
-        # every version behind in the destination. Deleted only AFTER the manifest that no longer
-        # lists it is written (a restore never reads a manifest naming a missing file); a delete
-        # that fails leaves one more unreferenced copy, which is what every other removal leaves.
-        for rel in retired_extras:
-            ops_bucket.take(1)
-            try:
-                _deadline_call(lambda rel=rel: (dst_run / rel).unlink(missing_ok=True),
-                               cfg.op_timeout_s, f"removing {dst_run / rel}")
-            except OSError as exc:
-                errors.append({"run": run, "path": rel, "error": f"{type(exc).__name__}: {exc}"})
+        # The manifest is a generation-CAS, not a blind rename: an abandoned old worker cannot
+        # roll restore back over a newer mirror's authority.
+        try:
+            _deadline_call(lambda: _write_manifest_atomic(dst_run / MANIFEST, manifest),
+                           cfg.op_timeout_s, f"writing {dst_run / MANIFEST}")
+        except MirrorStaleManifest as exc:
+            rstate["manifest_stale"] = True
+            errors.append({"run": run, "path": MANIFEST,
+                           "error": f"{type(exc).__name__}: {exc}"[:300]})
+        else:
+            rstate["manifest_generation"] = generation
+            rstate["changed"] = True
+            rstate["manifest_written"] = True
+            rstate.pop("manifest_stale", None)
+            rstate["skipped"] = skipped
+            # The one exception to "stale copies stay": an EXTRA the producer stopped returning. It
+            # is deleted only AFTER the manifest that no longer lists it is written (a restore never
+            # reads a manifest naming a missing file); a stale manifest authorizes no such delete.
+            for rel in retired_extras:
+                ops_bucket.take(1)
+                try:
+                    _deadline_call(lambda rel=rel: (dst_run / rel).unlink(missing_ok=True),
+                                   cfg.op_timeout_s, f"removing {dst_run / rel}")
+                except OSError as exc:
+                    errors.append({"run": run, "path": rel,
+                                   "error": f"{type(exc).__name__}: {exc}"})
     newest = max((row.get("mtime_ns", 0) for row in copied.values()), default=0)
     rstate.update({"last_mirrored_at": time.time(), "newest_copied_mtime_ns": newest,
                    "file_count": len(copied)})
@@ -752,8 +821,11 @@ def _mirror_loop_locked(cfg, *, passes, exit_on_stuck, log, sleep, stop) -> int:
 
 # ------------------------------------------------------------------------------------- status
 def mirror_status(cfg: MirrorConfig) -> dict:
-    """Read-only: last pass, stuck flag, recent errors and per-run LAG — how much newer the source
-    is than the last copy (seconds), from the source alone (never the destination)."""
+    """Read-only per-file RPO: covered/stale/skipped rows and event-seq watermark lag.
+
+    All observations are source-local. A local manifest/readback is reported separately from an S3
+    flush, which this function cannot confirm and therefore always leaves unconfirmed.
+    """
     state = load_state(cfg)
     runs = {}
     for run_dir in list_runs(cfg):
@@ -763,14 +835,45 @@ def mirror_status(cfg: MirrorConfig) -> dict:
                               if p.exists()), default=0)
         except OSError:
             newest_src = 0
-        copied = (rstate.get("files") or {})
+        copied = rstate.get("files") or {}
+        skipped = rstate.get("skipped") or {}
         ev = copied.get("events.jsonl") or {}
-        lag = None
-        if ev:
-            lag = max(0.0, (newest_src - int(ev.get("mtime_ns", 0))) / 1e9)
-        runs[run_dir.name] = {"mirrored": bool(ev), "files": len(copied),
-                              "last_mirrored_at": rstate.get("last_mirrored_at"),
-                              "lag_s": lag, "skipped": rstate.get("skipped") or {}}
+        lag = max(0.0, (newest_src - int(ev.get("mtime_ns", 0))) / 1e9) if ev else None
+        event_source = run_dir / "events.jsonl"
+        source_size = event_source.stat().st_size if event_source.is_file() else 0
+        source_seq = _jsonl_last_seq(event_source, source_size)
+        covered_seq = ev.get("last_seq") if type(ev.get("last_seq")) is int else None
+        lag_seq = (max(0, source_seq - covered_seq)
+                   if source_seq is not None and covered_seq is not None else None)
+        file_status = {}
+        for rel in sorted(set(copied) | set(skipped)):
+            if rel in skipped:
+                file_status[rel] = {"status": "skipped_oversize", "reason": skipped[rel]}
+                continue
+            row = copied[rel]
+            entry = {"status": "covered", "bytes": row.get("size")}
+            try:
+                st = (run_dir / rel).lstat()
+                prior_size = row.get("source_size", row.get("size"))
+                if prior_size != st.st_size or row.get("mtime_ns") != st.st_mtime_ns:
+                    entry["status"] = "stale"
+            except OSError:
+                entry["status"] = "stale"
+            if rel == "events.jsonl":
+                entry.update({"covered_seq": covered_seq, "source_seq": source_seq,
+                              "lag_seq": lag_seq})
+            file_status[rel] = entry
+        covered = bool(file_status.get("events.jsonl", {}).get("status") == "covered"
+                       and lag_seq == 0 and not skipped)
+        runs[run_dir.name] = {
+            "mirrored": bool(ev), "files": len(copied),
+            "last_mirrored_at": rstate.get("last_mirrored_at"), "lag_s": lag,
+            "skipped": skipped, "skipped_oversize": sorted(skipped),
+            "covered": covered, "covered_seq": covered_seq, "source_seq": source_seq,
+            "lag_seq": lag_seq, "file_status": file_status,
+            "readback": "source_only", "remote_flush": "unconfirmed",
+            "manifest_generation": rstate.get("manifest_generation", 0),
+        }
     return {"src_root": str(cfg.src_root), "dst_root": str(cfg.dst_root),
             "passes": state.get("pass", 0), "last_pass": state.get("last_pass"),
             "last_pass_finished_at": state.get("last_pass_finished_at"),

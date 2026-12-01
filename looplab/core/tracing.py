@@ -53,7 +53,9 @@ from looplab.core.redact import (_persisted_input, _rebound_redacted_text, bound
                                  redact_persisted_text)
 from looplab.core.trace_append import (
     SPAN_APPEND_JOURNAL_MAX_BYTES, SPAN_APPEND_JOURNAL_NAME,
-    SPAN_APPEND_RECEIPT_SCHEMA)
+    SPAN_APPEND_RECEIPT_SCHEMA, TRACE_APPEND_RECEIPT_RESERVE_BYTES,
+    TRACE_CONTROL_RESERVE_BYTES, TRACE_TOTAL_MAX_BYTES, TraceQuotaExceeded,
+    assert_trace_storage_admission)
 from looplab.core.trace_files import (
     TRACE_JSONL_ROW_MAX_BYTES, TRACE_WRITER_LOCK_NAME, open_private_trace_file,
     trace_file_change_token)
@@ -1574,9 +1576,18 @@ class JsonlSpanExporter:
 
     def __init__(
         self, path: str | os.PathLike, *, lifecycle_fence: bool = False,
+        max_total_bytes: int = TRACE_TOTAL_MAX_BYTES,
+        control_reserve_bytes: int = TRACE_CONTROL_RESERVE_BYTES,
     ):
+        if type(max_total_bytes) is not int or max_total_bytes <= 0:
+            raise ValueError("max_total_bytes must be a positive int")
+        if type(control_reserve_bytes) is not int or control_reserve_bytes < 0:
+            raise ValueError("control_reserve_bytes must be a non-negative int")
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._max_total_bytes = max_total_bytes
+        self._control_reserve_bytes = control_reserve_bytes
+        self._quota_exhausted = False
         # Only Engine-owned canonical traces participate in reset/clear/archive fencing. Defaulting
         # off preserves custom embedders, including ones whose unrelated file is named spans.jsonl.
         self._lifecycle_fence = bool(lifecycle_fence)
@@ -1641,6 +1652,8 @@ class JsonlSpanExporter:
             # No bytes to append is no ladder, no receipt and no file creation: an empty drain must
             # not look like a zero-length append to the receipt chain.
             return
+        if self._quota_exhausted:
+            raise TraceQuotaExceeded("trace storage quota is exhausted; exporter is degraded")
         # An exporter object can survive ``fork()``.  Never acquire the inherited process-local lock:
         # its owner may have been another thread that does not exist in the child.
         pid = os.getpid()
@@ -1673,6 +1686,15 @@ class JsonlSpanExporter:
             # while holding the exporter's writer lock, leaving every committed byte untouched.
             before_size = _heal_torn_jsonl_tail(f)
             before_stat = os.fstat(f.fileno())
+            charge = sum(len(line) for line in lines) + TRACE_APPEND_RECEIPT_RESERVE_BYTES
+            try:
+                assert_trace_storage_admission(
+                    self.path, added_bytes=charge, temporary_bytes=charge,
+                    max_total_bytes=self._max_total_bytes,
+                    control_reserve_bytes=self._control_reserve_bytes)
+            except TraceQuotaExceeded:
+                self._quota_exhausted = True
+                raise
             # Read the mutation token through the SAME descriptor that is about to be appended to, so
             # the proof and the bytes cannot belong to two generations of the path. `None` here (an
             # unsupported filesystem or an API failure) keeps the receipt honest: the reader then has
@@ -1739,6 +1761,8 @@ class AsyncJsonlSpanExporter:
         lifecycle_fence: bool = False,
         max_queue_spans: int = TRACE_EXPORT_QUEUE_MAX_SPANS,
         max_queue_bytes: int = TRACE_EXPORT_QUEUE_MAX_BYTES,
+        max_total_bytes: int = TRACE_TOTAL_MAX_BYTES,
+        control_reserve_bytes: int = TRACE_CONTROL_RESERVE_BYTES,
         worker_idle_s: float = _TRACE_EXPORT_WORKER_IDLE_S,
         loss_receipt_interval_s: float = _TRACE_EXPORT_LOSS_RECEIPT_INTERVAL_S,
     ):
@@ -1759,7 +1783,8 @@ class AsyncJsonlSpanExporter:
         self.path = Path(path)
         self._lifecycle_fence = bool(lifecycle_fence)
         self._writer = JsonlSpanExporter(
-            self.path, lifecycle_fence=self._lifecycle_fence)
+            self.path, lifecycle_fence=self._lifecycle_fence,
+            max_total_bytes=max_total_bytes, control_reserve_bytes=control_reserve_bytes)
         self._run_id = redact_persisted_identity(run_id, max_chars=_TRACE_RUN_ID_CAP)
         self._max_queue_spans = max_queue_spans
         self._max_queue_bytes = max_queue_bytes
@@ -1814,7 +1839,9 @@ class AsyncJsonlSpanExporter:
         self._pid = pid
         self._instance_id = _hex(8)
         self._writer = JsonlSpanExporter(
-            self.path, lifecycle_fence=self._lifecycle_fence)
+            self.path, lifecycle_fence=self._lifecycle_fence,
+            max_total_bytes=self._writer._max_total_bytes,
+            control_reserve_bytes=self._writer._control_reserve_bytes)
         self._reset_process_state(accepting=accepting)
 
     @staticmethod
