@@ -28,11 +28,11 @@ WHAT, two independent mechanisms, both owned by LoopLab:
     so releasing a hold takes effect within one poll. It delays only GPU admission: CPU-only work
     (`footprint {"gpus": 0}`), setup and the external agent's own commands proceed.
 
-NOT HERE: which devices a run gets (that stays the engine's process-local free list), and any
-fairness BETWEEN the evaluations of ONE engine (they share one lease). On Windows the queue is off
-(the lease there is an `msvcrt` byte lock and the ticket liveness rule is a flock rule); the gate
-works everywhere. Every failure of the queue's bookkeeping degrades to the historical unordered
-lease — order is a courtesy, the lease is the safety property.
+NOT HERE: which logical devices a run gets (its process-local free list, then canonical physical
+UUID leases in `engine/resources.py`), and fairness BETWEEN evaluations of ONE engine. On Windows
+the queue is off (the lease there is an `msvcrt` byte lock and ticket liveness is a flock rule);
+the gate works everywhere. Bookkeeping failure degrades to unordered admission; per-device locks,
+not queue order, remain the collision-safety property.
 """
 from __future__ import annotations
 

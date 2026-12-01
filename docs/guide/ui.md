@@ -827,7 +827,8 @@ node workspaces.
   receipt-owned declared `footprint` separate from the configured `resource_pin`; the browser sends
   only quantitative values and the server stamps operator provenance and validates the current GPU
   envelope. The eventual scheduler allocation may still be smaller or re-clamped, and a local
-  GPU-owning Run may wait behind the conservative pool-wide host lease. The UI shows the configured
+  GPU-owning Run may wait behind a colliding physical UUID lease or an exclusive legacy holder.
+  The UI shows the configured
   request, not a live allocation or queue position. Dropping a Card is
   the explicit stop-now affordance for its matching in-flight eval; engine/freshness drops still burn
   to a valid terminal result. **A drop is no longer terminal.** `st.cards_dropped` was an

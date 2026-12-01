@@ -89,11 +89,10 @@ other work items that test the same hypothesis), **cross-run memory**
     paid report are never computed over a metric that does not exist yet.
 
     GPU packing is concurrent inside one Run. Separate local Engine processes that share an OS-user
-    filesystem namespace conservatively serialize GPU ownership through one crash-released pool lease;
-    this avoids treating ordinal, GPU-UUID, and MIG aliases as different hardware. Different OS users,
-    containers, or hosts do not share that lease and require an external scheduler. Because that lease
-    is pool-wide, a blocked wait is announced — the lease file and the holding process id — rather than
-    looking like a stalled Run.
+    filesystem namespace reserve canonical physical UUIDs through crash-released, all-or-nothing
+    per-device locks, so ordinal/GPU-UUID/MIG aliases collide while disjoint work overlaps. Different
+    OS users, containers, or hosts do not share those locks and require an external scheduler. A
+    blocked wait is announced — the lease file and holding process id — rather than looking stalled.
 
     An **undeclared** footprint resolves against the task as well as the box. A task adapter may
     declare itself CPU-locked (`gpu_capable() -> False`; the shipped toy, regression, classification,

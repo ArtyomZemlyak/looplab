@@ -89,12 +89,12 @@ _UNRESOLVED_FENCE = object()
 
 
 def default_gpu_host_lease_path() -> Path:
-    """Return the per-OS-user lease that serializes local Engine GPU pools.
+    """Return the per-OS-user legacy interlock for local physical GPU allocation.
 
-    A single lease is deliberately more conservative than one file per selector.  Two processes can
-    name the same device by ordinal, GPU UUID, or MIG UUID; one pool-wide file cannot accidentally
-    treat those aliases as distinct hardware.  Container/OS-user boundaries still require their own
-    external scheduler because they need not share this filesystem namespace.
+    PerDeviceGpuAllocator holds this file SHARED beside sorted per-UUID locks in ``.devices/``;
+    historical whole-pool writers hold it EXCLUSIVELY. Canonicalizing ordinal/UUID aliases before
+    locking preserves collision safety without serializing disjoint work. Container/OS-user
+    boundaries still need an external scheduler because they need not share this filesystem.
     """
     suffix = str(os.getuid()) if hasattr(os, "getuid") else "user"
     return Path(tempfile.gettempdir()) / f"looplab-gpu-pool-{suffix}.lock"
@@ -406,6 +406,7 @@ class PerDeviceGpuAllocator:
         self.lease_path = Path(lease_path) if lease_path is not None else default_gpu_host_lease_path()
         rows = physical_gpu_identities() if inventory is None else inventory
         self.inventory = _normalize_gpu_inventory(rows)
+        self._ticket = None
         self._aliases = {}
         for row in self.inventory:
             self._aliases[str(row["index"])] = row["uuid"]
@@ -454,7 +455,9 @@ class PerDeviceGpuAllocator:
             raise GpuPinUnenforceable(f"requested {wanted} GPUs from {len(self.inventory)} visible")
         from looplab.engine.gpu_queue import GpuQueueTicket
 
-        ticket = GpuQueueTicket(self.lease_path) if fair else None
+        if fair and self._ticket is None:
+            self._ticket = GpuQueueTicket(self.lease_path)
+        ticket = self._ticket if fair else None
         if ticket is not None and (not ticket.ensure() or not ticket.is_head()):
             return None
         global_handle = _try_acquire_gpu_host_lease(self.lease_path, shared=True)
@@ -491,6 +494,7 @@ class PerDeviceGpuAllocator:
             raise
         if ticket is not None:
             ticket.release()
+            self._ticket = None
         return PerDeviceGpuLease(acquired, handles, global_handle)
 
 
@@ -901,11 +905,10 @@ class ResourceSchedulingMixin:
             return
         self._gpu_host_lease_notice_at = now
         _LOG.warning(
-            "waiting for the host GPU pool lease %s (%s) — waited %.0fs so far. That lease is "
-            "pool-wide and exclusive ACROSS PROCESSES, so this run cannot start an evaluation until "
-            "the other LoopLab process releases every GPU it reserved. If this work needs no GPU, "
-            "declare footprint {\"gpus\": 0} on the idea/Card, or fence the run with "
-            "CUDA_VISIBLE_DEVICES= to leave the pool entirely.",
+            "waiting for physical GPU devices through lease %s (%s) — waited %.0fs so far. A "
+            "colliding UUID or an exclusive legacy holder blocks admission; disjoint devices can "
+            "still run. If this work needs no GPU, declare footprint {\"gpus\": 0} on the idea/Card, "
+            "or fence the run with CUDA_VISIBLE_DEVICES= to leave the pool entirely.",
             lease_path, describe_gpu_host_lease_holder(lease_path),
             now - self._gpu_host_lease_wait_since)
 
@@ -920,6 +923,36 @@ class ResourceSchedulingMixin:
             # see the hang end on the same stream, or the last thing in the log stays a scary warning.
             _LOG.warning("acquired the host GPU pool lease %s after %.0fs",
                          lease_path, time.monotonic() - waited_since)
+
+    def _device_allocator(self, lease_path) -> PerDeviceGpuAllocator:
+        existing = getattr(self, "_device_allocator_instance", None)
+        if existing is not None and existing.lease_path == Path(lease_path):
+            return existing
+        physical = dict(getattr(self, "_gpu_physical_ids", {}) or {})
+        actual = physical_gpu_identities()
+        if actual:
+            aliases = {}
+            for row in actual:
+                aliases[str(row["index"])] = row["uuid"]
+                aliases[row["uuid"].lower()] = row["uuid"]
+            missing = [token for token in physical.values()
+                       if (str(int(token)) if str(token).isdecimal()
+                           else str(token).lower()) not in aliases]
+            if missing:
+                raise GpuPinUnenforceable(
+                    f"physical GPU selectors are absent from the UUID inventory: {missing}")
+            inventory = actual
+        else:
+            # Focused tests and older Engine constructions carry an explicit physical map. It is
+            # already their inventory of record; production takes the nvidia-smi branch above.
+            inventory = []
+            for logical in self._gpu_ids:
+                token = str(physical.get(logical, logical))
+                index = int(token) if token.isdecimal() else int(logical)
+                uuid = token if token.lower().startswith(("gpu-", "mig-")) else f"GPU-{token}"
+                inventory.append({"index": index, "uuid": uuid})
+        self._device_allocator_instance = PerDeviceGpuAllocator(lease_path, inventory=inventory)
+        return self._device_allocator_instance
 
     def _acquire_gpus(self, n: int, mem: Optional[int] = None) -> Optional[list[int]]:
         """Atomically reserve the first ``n`` fitting logical devices.
@@ -960,36 +993,17 @@ class ResourceSchedulingMixin:
             # that yield had released the lease.
             if self._gpu_gate_blocked():
                 return None
+            chosen = fitting[:count]
             lease_path = self._gpu_host_lease_path
-            if lease_path is not None and self._gpu_host_lease_handle is None:
-                # KNOWN LIMITATION (accepted tradeoff, not a bug): this is ONE pool-wide lease, so
-                # it serializes independent runs even when they want disjoint physical GPUs, and the
-                # immediate non-blocking reacquisition below gives no fairness — a lightly-loaded
-                # holder can starve co-hosted neighbours. Deliberate, per
-                # `default_gpu_host_lease_path`'s docstring ("A single lease is deliberately more
-                # conservative than one file per selector"). Lifting it means stable per-device
-                # leases (ordered by UUID) or a fair cross-process allocator; until someone needs
-                # that, conservative beats clever here.
-                # `_try_acquire_gpu_host_lease` returns None when the lease is HELD by another live
-                # holder (retryable contention → wait/re-scan) but RAISES GpuPinUnenforceable when the
-                # lease cannot even be OPENED (EACCES on a squatted/stale /tmp/looplab-gpu-pool-<uid>.lock,
-                # ELOOP, read-only fs). That raise is a non-retryable host-infra failure; the admission
-                # boundary `_try_reserve_node_resources` catches it and converts it into a durable
-                # `admission_unpinnable` reservation marker, so `_resource_eval_env` re-raises it into
-                # each caller's existing node-terminal / retry contract instead of aborting the run mid
-                # task-group with no terminal and re-crashing on every resume.
-                # THE GPU GATE (asked above) and THE QUEUE (`engine/gpu_queue.py`, audit
-                # 2026-10-14 L-02) come before the lease: a gated run does not even take a place in
-                # the queue, and only the queue's HEAD may try the lease, so a release hands the
-                # pool to the run that waited longest — never to whichever process polled first.
-                ticket = self._gpu_queue_place(lease_path)
-                if ticket is not None and not ticket.is_head():
-                    self._note_gpu_host_lease_contention(lease_path)
-                    return None
-                handle = _try_acquire_gpu_host_lease(Path(lease_path))
-                if handle is None:
-                    # A holder that can never release (see `abandoned_gpu_host_lease_holder`) would
-                    # keep this run waiting forever; move its file aside and try once more.
+            if lease_path is not None:
+                # Cross-process ownership is now the SAME physical set as this process-local choice.
+                # Per-device FIFO admission preserves fairness; disjoint holders overlap, while the
+                # shared legacy lock still excludes an old whole-pool writer. Unknown aliases and an
+                # incomplete inventory fail before any logical device is consumed.
+                allocator = self._device_allocator(lease_path)
+                requested = [self._gpu_physical_ids[gpu] for gpu in chosen]
+                lease = allocator.acquire(devices=requested)
+                if lease is None:
                     dead = abandoned_gpu_host_lease_holder(lease_path)
                     aside = (set_aside_abandoned_gpu_host_lease(lease_path, dead)
                              if dead is not None else None)
@@ -997,17 +1011,19 @@ class ResourceSchedulingMixin:
                         _LOG.warning("the host GPU pool lease %s was held by pid %d, a ZOMBIE with no "
                                      "GPU context that can never release it; moved it aside to %s "
                                      "and retried", lease_path, dead, aside)
-                        handle = _try_acquire_gpu_host_lease(Path(lease_path))
-                if handle is None:
+                        lease = allocator.acquire(devices=requested)
+                if lease is None:
                     self._note_gpu_host_lease_contention(lease_path)
                     return None
                 self._note_gpu_host_lease_acquired(lease_path)
-                self._gpu_host_lease_handle = handle
-                if ticket is not None:
-                    ticket.release()
+                if self._gpu_host_lease_handle is None:
+                    self._gpu_host_lease_handle = lease._global_handle
+                if not hasattr(self, "_gpu_device_leases"):
+                    self._gpu_device_leases = {}
+                for gpu in chosen:
+                    self._gpu_device_leases[gpu] = lease
                 from looplab.engine.gpu_queue import write_holder
                 write_holder(lease_path, run_dir=getattr(self, "run_dir", None))
-            chosen = fitting[:count]
             chosen_set = set(chosen)
             self._free_gpus[:] = [gpu for gpu in self._free_gpus if gpu not in chosen_set]
             self._gpu_epoch += 1
@@ -1019,19 +1035,26 @@ class ResourceSchedulingMixin:
         if not released:
             return
         with self._gpu_condition:
+            leases = getattr(self, "_gpu_device_leases", None)
+            completed = set()
             for gpu in released:
+                if leases is not None and gpu in leases:
+                    lease = leases.pop(gpu)
+                    if lease not in completed and gpu not in leases.values():
+                        completed.add(lease)
                 if gpu not in self._free_gpus:
                     self._free_gpus.append(gpu)
+            for lease in completed:
+                lease.release()
             order = {gpu: pos for pos, gpu in enumerate(self._gpu_ids)}
             self._free_gpus.sort(key=lambda gpu: order[gpu])
             if (len(self._free_gpus) == len(self._gpu_ids)
                     and self._gpu_host_lease_handle is not None):
-                handle = self._gpu_host_lease_handle
+                # PerDeviceGpuLease.release above already closed this shared legacy interlock.
                 self._gpu_host_lease_handle = None
                 if self._gpu_host_lease_path is not None:
                     from looplab.engine.gpu_queue import clear_holder
                     clear_holder(self._gpu_host_lease_path)
-                _release_gpu_host_lease(handle)
             self._gpu_epoch += 1
             self._gpu_condition.notify_all()
 

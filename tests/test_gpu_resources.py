@@ -130,16 +130,17 @@ def test_all_or_nothing_first_fit_and_overdeclaration_clamp():
     assert pool._acquire_gpus(99, 99_999) == [0, 1, 2]
 
 
-def test_host_gpu_pool_lease_serializes_engines_and_releases_after_last_device(tmp_path):
+def test_device_lease_releases_only_the_returned_device(tmp_path):
     lease = tmp_path / "gpu-pool.lock"
     first = _Pool(ids=(0, 1), lease_path=lease)
     second = _Pool(ids=(0, 1), lease_path=lease)
 
     assert first._acquire_gpus(1) == [0]
     assert first._acquire_gpus(1) == [1]       # one Engine may still fill its own visible pool
-    assert second._acquire_gpus(1) is None     # a separate Engine cannot double-allocate it
+    assert second._acquire_gpus(1) is None     # a separate Engine cannot double-allocate GPU 0
     first._release_gpus([0])
-    assert second._acquire_gpus(1) is None     # lease lives until the final local reservation ends
+    assert second._acquire_gpus(1) == [0]      # GPU 1 remains first's, GPU 0 is now independent
+    second._release_gpus([0])
     first._release_gpus([1])
     assert second._acquire_gpus(1) == [0]
     second._release_gpus([0])

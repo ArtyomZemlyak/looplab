@@ -278,10 +278,10 @@ Eval subprocesses cap their BLAS/OpenMP threads to the CPUs the pod may use — 
 cpuset and its cgroup CFS quota (`cpu.max`, which hides no core and only throttles); and an OOM-killed eval
 is recognised and repaired (reduce batch/model size) instead of dying silently. These are no-ops on a
 local box. On a local box, GPU-owning Engine processes running as the same OS user and sharing the
-same temporary-filesystem namespace instead coordinate through one crash-released, pool-wide lease:
-packing remains concurrent inside a Run, while a sibling GPU-owning Run waits. The lease deliberately
-does not claim cross-user, cross-container, or cross-host isolation; deployments with those boundaries
-must use their external scheduler for GPU admission.
+same temporary-filesystem namespace coordinate through crash-released, all-or-nothing physical UUID
+leases: packing remains concurrent inside a Run, disjoint sibling Runs overlap, and only colliding
+devices or an exclusive legacy holder wait. The leases deliberately do not claim cross-user,
+cross-container, or cross-host isolation; those boundaries need an external scheduler.
 
 ### Shared JupyterHub origin (important)
 

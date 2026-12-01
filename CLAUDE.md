@@ -303,12 +303,13 @@ refused — is in `docs/64-agent-guide-narratives-2026-09-06.md` ("Engine invari
   `tests/test_pin_budget.py` re-evaluates every positive pin over `_source_scan.code_text` (comments
   and docstrings removed): one only prose satisfies is red, unless its own test's docstring names the
   prose as the subject and a shrink-only `DOCUMENTATION_PINS` row quotes that sentence.
-- **The host GPU-pool lease is ONE file per OS user** (`/tmp/looplab-gpu-pool-<uid>.lock`,
-  `engine/resources.py`), exclusive ACROSS PROCESSES on purpose, so a GPU-owning run waits for
-  every co-hosted one — it logs the lease path and the holding PID at WARNING. An UNSPECIFIED
-  footprint resolves against the TASK (`adapters/tasks.py::gpu_capable`) as well as the box, so
-  the offline adapters never take the lease. A run that stalls before its first eval: check that
-  lock before suspecting the engine.
+- **Physical GPU leases are per canonical UUID** (`engine/resources.py::PerDeviceGpuAllocator`),
+  with sorted all-or-nothing locks under `/tmp/looplab-gpu-pool-<uid>.devices/` and a SHARED legacy
+  interlock (`/tmp/looplab-gpu-pool-<uid>.lock`); historical whole-pool writers take that interlock
+  EXCLUSIVELY. FIFO admission prevents starvation; disjoint runs overlap and aliases collide. An
+  UNSPECIFIED footprint resolves against the TASK (`adapters/tasks.py::gpu_capable`) as well as the
+  box, so offline adapters take no lease. A run that stalls before its first eval: check the lease
+  and the holding PID logged at WARNING before suspecting the engine.
 - **`extra_metrics` has THREE producers and they are not equally trustworthy** — anything that
   writes a secondary metric writes its CHANNEL beside it: `declared` (operator-owned
   `EvalSpec.metrics`), `auto` (every other numeric key off the candidate's own stdout, no gate),

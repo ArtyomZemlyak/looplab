@@ -3,7 +3,7 @@
 - **Slug:** `independent-runs-share-pool-wide-local-gpu-lock`
 - **Priority:** `P0`
 - **Origin:** Multi-model Wave 1–2 audit (2026-12-01), mapped to `OPEN-86-02` and `looplab/engine/resources.py:791-798` (see [doc 86](../86-looplab-vs-bash-openresearch-skills-harnesses-and-open-2026-12-01.md)).
-- **Status:** protocol open; no live runtime change or deployment is claimed here.
+- **Status:** implemented and verified on CPU; no live GPU deployment is claimed here.
 
 ## Problem
 
@@ -18,3 +18,5 @@
 ## Recording closure
 
 Append one dated line per verified acceptance run (`RESULT <date>: commit=<sha> tests=<passed>/<total> scope=<summary>`).
+
+RESULT 2026-12-01: commit=<pending> tests=76/76 scope=canonical ordinal/UUID aliases, fair all-or-nothing per-device leases, 4x1 overlap with fifth queued, 2+2 to 4 without starvation, crash-scoped release and legacy exclusive interlock; engine and wrap share the allocator.
