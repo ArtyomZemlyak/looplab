@@ -18,3 +18,5 @@
 ## Recording closure
 
 Append one dated line per verified acceptance run (`RESULT <date>: commit=<sha> tests=<passed>/<total> scope=<summary>`).
+
+RESULT 2026-12-01: tests=1/1 scope=token-authenticated Director/SoleExecutor/CPUAuditor campaign RBAC and atomic budget-reserving Next-Step Queue with single-dispatch race and crash recovery.

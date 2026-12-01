@@ -18,3 +18,5 @@
 ## Recording closure
 
 Append one dated line per verified acceptance run (`RESULT <date>: commit=<sha> tests=<passed>/<total> scope=<summary>`).
+
+RESULT 2026-12-01: tests=1/1 scope=attempt-bound per-UUID SM%/mem%/VRAM telemetry, device-reservation GPU-hour integral excluding queue wait, and advisory low-SM warnings without auto-kill.

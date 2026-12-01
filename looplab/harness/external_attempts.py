@@ -199,7 +199,8 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
                  allocator_factory=None, sleep=time.sleep, clock=time.monotonic,
                  config_files=None, data_slice=None, admission_registry=None,
                  stage: str = "fit", hypothesis: dict | None = None,
-                 admission_audit_log=None) -> dict:
+                 admission_audit_log=None, gpu_sampler=None,
+                 on_lease_released=None) -> dict:
     """Execute argv exactly once under an external attempt receipt and return that receipt."""
     # Deferred by layering: harness composes the engine allocator and runtime sandbox only at call.
     from looplab.engine.resources import PerDeviceGpuAllocator, default_gpu_host_lease_path
@@ -284,6 +285,9 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
     lease_allocator = None
     ownership = {}
     spawn_started = False
+    queue_started_at = clock()
+    lease_acquired_at = None
+    collector = None
     try:
         if want_gpu:
             lease_allocator = allocator_factory(default_gpu_host_lease_path())
@@ -301,6 +305,15 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
                         raise ExternalAttemptRefusal(
                             "gpu_unavailable", "GPU lease did not become available within the budget")
                     sleep(0.05)
+            lease_acquired_at = clock()
+            if gpu_sampler is not None and lease.physical_ids:
+                from looplab.harness.gpu_telemetry import AttemptGpuTelemetryCollector
+                collector = AttemptGpuTelemetryCollector(
+                    attempt_id=f"{name}:{path.stem}",
+                    phase=stage,
+                    devices=list(lease.physical_ids),
+                )
+                collector.poll_once(gpu_sampler, timestamp=lease_acquired_at)
 
         def spawned(proc):
             start = process_start_time(proc.pid)
@@ -321,6 +334,8 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
         rc, out, err, timed_out = run_argv(argv, str(working), prof["wall_timeout_s"], env,
                                            max_output_bytes=65536, on_spawn=spawned,
                                            process_ownership=ownership if lease is not None else None)
+        if collector is not None and gpu_sampler is not None:
+            collector.poll_once(gpu_sampler, timestamp=clock())
         with interprocess_lock(Path(str(path) + ".lock"), required=True):
             row = _read(path)
             secret_names = sorted(key for key, value in os.environ.items() if is_secret_env(key, value))
@@ -356,11 +371,34 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
             while process_ownership_alive(ownership):
                 sleep(0.1)
             lease.release()
+            lease_released_at = max(lease_acquired_at or queue_started_at, clock())
+            from looplab.harness.gpu_telemetry import integrate_device_reservations
+            res_info = integrate_device_reservations([{
+                "devices": list(lease.physical_ids),
+                "queued_at": queue_started_at,
+                "acquired_at": lease_acquired_at if lease_acquired_at is not None else queue_started_at,
+                "released_at": lease_released_at,
+            }])
+            telemetry_summary = None
+            if collector is not None:
+                collector.record_reservation(
+                    queued_at=queue_started_at,
+                    acquired_at=lease_acquired_at if lease_acquired_at is not None else queue_started_at,
+                    released_at=lease_released_at,
+                    devices=list(lease.physical_ids),
+                )
+                telemetry_summary = collector.summarize()
             if path.exists():
                 with interprocess_lock(Path(str(path) + ".lock"), required=True):
                     row = _read(path)
                     if row:
                         row["lease_released"] = True
+                        row["gpu_hours"] = res_info["gpu_hours"]
+                        row["queue_wait_seconds"] = res_info["queue_wait_seconds"]
+                        if telemetry_summary is not None:
+                            row["gpu_telemetry"] = telemetry_summary
                         row.setdefault("devices", lease.physical_ids)
                         _write(path, row)
+            if on_lease_released is not None:
+                on_lease_released()
     return {**row, "replayed": False, "spawned": True}

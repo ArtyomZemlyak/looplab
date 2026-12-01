@@ -13,7 +13,8 @@ def _subtotal(records, key):
             "unknown_count": len(values) - len(known), "complete": bool(values) and len(known) == len(values)}
 
 
-def project(events, state, generation, *, offset=0, limit=20, include_items=False):
+def project(events, state, generation, *, offset=0, limit=20, include_items=False,
+            gpu_reservations=None):
     records, digests, conflicts, malformed, identity_keys = {}, {}, set(), 0, {}
     for event in events:
         if event.type != "agent_checkpointed" or "external_telemetry" not in event.data:
@@ -60,9 +61,19 @@ def project(events, state, generation, *, offset=0, limit=20, include_items=Fals
     native_keys = ("cost", "calls", "priced_calls", "prompt_tokens", "completion_tokens", "total_tokens", "tokens", "cached_tokens")
     native_totals = ({key: state.llm_cost[key] for key in native_keys if key in state.llm_cost
                       and type(state.llm_cost[key]) in (int, float)} if state.llm_cost is not None else None)
+    if gpu_reservations is not None:
+        from looplab.harness.gpu_telemetry import integrate_device_reservations
+        integrated = integrate_device_reservations(gpu_reservations)
+        gpu_hours_row = {
+            "value": integrated["gpu_hours"],
+            "queue_wait_seconds": integrated["queue_wait_seconds"],
+            "coverage": integrated["coverage"],
+        }
+    else:
+        gpu_hours_row = {"value": None, "coverage": "not_derived_from_wall_seconds"}
     native = {"llm": {"source": "existing_native_llm_ledger", "totals": native_totals, "currency": None},
               "evaluation_wall_seconds": {"source": "existing_native_eval_ledger", "value": state.total_eval_seconds},
-              "gpu_hours": {"value": None, "coverage": "not_derived_from_wall_seconds"}}
+              "gpu_hours": gpu_hours_row}
     result = {"version": 1, "run_uid": state.run_uid, "generation": generation,
         "event_seq": events[-1].seq if events else None,
         "state": "unavailable" if malformed or conflicts else ("recorded" if records else "not_recorded"),
