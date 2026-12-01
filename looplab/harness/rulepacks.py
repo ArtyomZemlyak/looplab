@@ -26,7 +26,7 @@ from looplab.core.atomicio import append_jsonl_bytes_locked
 from looplab.core.errors import ConfigRefusal
 from looplab.core.gate_contract import canonical_digest
 from looplab.core.redact import bounded_redacted_tree
-from looplab.events.eventstore import EventStore, interprocess_lock
+from looplab.events.eventstore import Event, EventStore, interprocess_lock
 from looplab.events.invalidation import invalidated, node_evidence, validate_publication
 from looplab.events.replay import fold
 from looplab.events.run_generation import run_generation_token
@@ -218,13 +218,17 @@ def run_rulepack_negative_selftests(rulepack_raw: dict) -> dict:
 
     with tempfile.TemporaryDirectory(prefix="looplab-rulepack-selftest-") as tmp:
         ws = Path(tmp)
-        store = EventStore(ws / "events.jsonl")
-        store.append("run_started", {"direction": "max", "run_id": "selftest", "run_uid": "u-self"})
-        store.append("node_created", {"node_id": 0, "idea": {"operator": "draft"},
-                                      "code": "", "files": {}, "operator": "draft", "parent_ids": []})
-        store.append("node_evaluated", {"node_id": 0, "metric": 0.50})
-        store.append("evidence_invalidated", {"subject": "node:0:0", "reason": "synthetic revocation"})
-        events = store.read_all()
+        events = [
+            Event(seq=0, ts=1.0, type="run_started",
+                  data={"direction": "max", "run_id": "selftest", "run_uid": "u-self"}),
+            Event(seq=1, ts=2.0, type="node_created",
+                  data={"node_id": 0, "idea": {"operator": "draft"},
+                        "code": "", "files": {}, "operator": "draft", "parent_ids": []}),
+            Event(seq=2, ts=3.0, type="node_evaluated",
+                  data={"node_id": 0, "metric": 0.50}),
+            Event(seq=3, ts=4.0, type="evidence_invalidated",
+                  data={"subject": "node:0:0", "reason": "synthetic revocation"}),
+        ]
         state = fold(events)
 
         if rules["require_resolvable_links"]:
@@ -357,7 +361,7 @@ def record_cpu_panel_receipt(
     withdrawals = invalidated(events)
     for ref in refs:
         if ref in withdrawals:
-            raise RulepackValidationError("evidence_invalidated",
+            raise RulepackValidationError("cited_evidence_invalidated",
                                           f"CPU panel receipt cites already-invalidated evidence {ref!r}")
 
     nomination = None
