@@ -18,6 +18,7 @@ def wrap(
     idempotency_key: str = typer.Option("", "--idempotency-key",
                                         help="Retry this exact invocation without spawning twice."),
     run_root: str = typer.Option("runs", "--run-root", help="Directory for external receipts."),
+    launch_inputs: str = typer.Option("", "--launch-inputs", help="JSON file of config_files and data_slice."),
     argv: list[str] = typer.Argument(..., help="Exact command and arguments after --."),
 ) -> None:
     """Run an existing command without Task YAML, LLM or UI, preserving its exit code.
@@ -26,8 +27,13 @@ def wrap(
     trust and redacted output. Repeating the same key returns the original outcome; a different
     body under that key conflicts. `auto:0` is the default, so GPU access is opt-in.
     """
+    from pathlib import Path
+
+    inputs = json.loads(Path(launch_inputs).read_text(encoding="utf-8")) if launch_inputs else {}
+    if not isinstance(inputs, dict) or set(inputs) - {"config_files", "data_slice"}:
+        raise typer.BadParameter("launch inputs must contain only config_files and data_slice")
     result = wrap_command(name=name, argv=argv, run_root=run_root, gpus=gpus,
-                          profile=profile, idempotency_key=idempotency_key)
+                          profile=profile, idempotency_key=idempotency_key, **inputs)
     typer.echo(json.dumps(result, ensure_ascii=False, sort_keys=True))
     code = result.get("exit_code")
     raise typer.Exit(code if type(code) is int and code >= 0 else 1)

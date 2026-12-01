@@ -1301,3 +1301,12 @@ Quick start requires neither. See [Deployment](deployment.md#what-an-unset-loopl
 for open/protected mode, harness credentials and shared deployment boundaries.
 
 Retired key `cross_run_structured_claims`: always uses the structured projection; old snapshots stay readable, new snapshots/UI omit it, and v1 calibration retains its historical digest slot.
+
+### External artifact manifests
+
+The v1 DDP artifact manifest declares `world_size`, `layout` (`consolidated` or `sharded`),
+explicitly ranked `weights` entries and `weights_sha256`. Consolidated means one rank-0 weights
+file. Sharded means one file per rank and the SHA256 of the canonical JSON list of individual
+digests ordered by rank. A fullstate manifest adds `optimizer`, `scheduler` and every rank's
+`rng` file. An entry contains `path` and lowercase `sha256`. Use the artifact manifest
+publisher to copy and verify a new generation before advancing `current.json`.

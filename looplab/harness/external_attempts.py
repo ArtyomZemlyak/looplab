@@ -16,6 +16,7 @@ import sys
 import time
 from pathlib import Path
 
+from looplab.core.attempt_identity import redact_argv, resolved_launch
 from looplab.core.atomicio import atomic_write_text
 from looplab.core.envsafe import is_secret_env
 from looplab.core.errors import ConfigRefusal
@@ -33,22 +34,6 @@ class ExternalAttemptRefusal(ConfigRefusal):
     def __init__(self, code, message):
         self.code = code
         super().__init__(message)
-
-
-def _public_argv(argv: list[str]) -> list[str]:
-    public = []
-    secret_next = False
-    for arg in argv:
-        flag, separator, _ = arg.partition("=")
-        secret_flag = flag.startswith("-") and is_secret_env(flag.lstrip("-").replace("-", "_"))
-        if secret_next:
-            public.append("***")
-        elif secret_flag and separator:
-            public.append(f"{flag}=***")
-        else:
-            public.append(redact_output_tail(arg, entropy=True, env=os.environ))
-        secret_next = secret_flag and not separator and not secret_next
-    return public
 
 
 def _digest(value) -> str:
@@ -199,7 +184,8 @@ def process_start_time(pid: int):
 
 def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "auto:0",
                  profile: str = "default", idempotency_key: str = "", cwd=None,
-                 allocator_factory=None, sleep=time.sleep, clock=time.monotonic) -> dict:
+                 allocator_factory=None, sleep=time.sleep, clock=time.monotonic,
+                 config_files=None, data_slice=None) -> dict:
     """Execute argv exactly once under an external attempt receipt and return that receipt."""
     # Deferred by layering: harness composes the engine allocator and runtime sandbox only at call.
     from looplab.engine.resources import PerDeviceGpuAllocator, default_gpu_host_lease_path
@@ -224,8 +210,11 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
         raise ExternalAttemptRefusal("key_invalid", "idempotency key is empty or too long")
     request = {"name": name, "argv": list(argv), "cwd": str(working),
                "gpus": str(gpus or "auto:0"), "profile": prof}
-    digest = _digest(request)
-    public_request = {**request, "argv": _public_argv(argv),
+    config_files = config_files or []
+    data_slice = data_slice or {}
+    digest = _digest({**request, "config_files": config_files, "data_slice": data_slice}
+                     if config_files or data_slice else request)
+    public_request = {**request, "argv": redact_argv(argv, os.environ),
                       "cwd": redact_output_tail(str(working), entropy=True, env=os.environ),
                       "profile": {**prof, "name": redact_output_tail(
                           prof["name"], entropy=True, env=os.environ)}}
@@ -270,6 +259,12 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
                 _write(path, row)
 
         env = _environment(lease)
+        launch = resolved_launch(argv=argv, cwd=working, env={**os.environ, **env},
+                                 config_files=config_files, data_slice=data_slice)
+        with interprocess_lock(Path(str(path) + ".lock"), required=True):
+            row = _read(path)
+            row["resolved_launch"] = launch
+            _write(path, row)
         rc, out, err, timed_out = run_argv(argv, str(working), prof["wall_timeout_s"], env,
                                            max_output_bytes=65536, on_spawn=spawned)
         with interprocess_lock(Path(str(path) + ".lock"), required=True):

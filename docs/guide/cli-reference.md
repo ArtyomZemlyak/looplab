@@ -3504,3 +3504,8 @@ Use `looplab status SOURCE` for one run directory or receipt and `looplab compar
 for several. The commands return at most 4 KiB of compact JSON, with omitted rows counted.
 Process exit, lease release, artifact durability and gate verdict are independent fields.
 A missing fact is null. A stalled read may return a recently cached status marked stale.
+
+`looplab wrap --launch-inputs INPUTS ...` binds optional `config_files` (relative path and
+SHA256 entries) and a `data_slice` object into the public launch identity. The receipt places
+the sanitized argv, working directory and environment in the resolved launch record, separately
+from subprocess output.
