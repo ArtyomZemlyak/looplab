@@ -526,3 +526,32 @@ def test_completed_and_unanswered_closures_cannot_write_after_terminal(tmp_path)
     assert close_unanswered(rd, [question["checkpoint_id"]], "late") == []
     rows = [json.loads(line) for line in (rd / "harness_checkpoints.jsonl").read_text().splitlines()]
     assert [row["type"] for row in rows] == ["question"]
+
+
+def test_stalled_advisory_journal_does_not_hold_event_append_lock(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    import looplab.harness.checkpoints as checkpoints
+
+    rd, store, _client = seeded(tmp_path)
+    entered, release, cancelled = [threading.Event() for _ in range(3)]
+    real = checkpoints._rows
+
+    def stall(path):
+        entered.set()
+        assert release.wait(5)
+        return real(path)
+
+    monkeypatch.setattr(checkpoints, "_rows", stall)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        question = pool.submit(ask, rd, 0, 0, "train_monitor", advisory_cancel=cancelled)
+        assert entered.wait(2)
+        terminal = pool.submit(store.append, "node_evaluated", {"node_id": 0, "metric": 1})
+        try:
+            assert terminal.result(timeout=1).type == "node_evaluated"
+        finally:
+            cancelled.set()
+            release.set()
+        with pytest.raises(CheckpointSubjectGone, match="deadline"):
+            question.result(timeout=2)
+    assert not (rd / "harness_checkpoints.jsonl").exists()

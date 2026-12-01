@@ -132,7 +132,8 @@ async def observe_external_eval(engine, a, cancel, phase: str, *, final_pass: bo
                                 stage=stage, observation=observation,
                                 kill_enabled=(eligible and watching and bool(
                                     engine._train_monitor_kill if phase == "train_monitor"
-                                    else engine._asha_live_kill))), limiter=_watch_limiter(),
+                                    else engine._asha_live_kill)),
+                                advisory_cancel=cancel if final_pass else None), limiter=_watch_limiter(),
                     abandon_on_cancel=final_pass)
                 observed_phases = getattr(a, "_external_observed_phases", set())
                 observed_phases.add(phase)
@@ -242,7 +243,7 @@ def attempt_failed(res, node=None, objective_key=None, run_direction=None) -> bo
         return True
 
 
-async def settle_external_observations(engine, a) -> None:
+async def settle_external_observations(engine, a, advisory_cancel) -> None:
     """A returned evaluator preserves unanswered observations without waiting for advisory review."""
     # the external agent's checkpoints: an engine reach into the harness taken only in an
     # external_harness run (`tests/test_package_layering.py` DEFERRED, engine -> harness)
@@ -267,7 +268,8 @@ async def settle_external_observations(engine, a) -> None:
                   f"{bool(getattr(res, 'timed_out', False))}); this live question is moot")
         try:
             await anyio.to_thread.run_sync(
-                lambda: close_unanswered(engine.run_dir, list(a._live_questions), reason),
+                lambda: close_unanswered(engine.run_dir, list(a._live_questions), reason,
+                                         advisory_cancel=advisory_cancel),
                 limiter=_watch_limiter(), abandon_on_cancel=True)
         except Exception:  # noqa: BLE001 — a ledger failure must not hold a failed terminal back
             pass
@@ -275,7 +277,8 @@ async def settle_external_observations(engine, a) -> None:
     try:
         await anyio.to_thread.run_sync(
             lambda: close_completed_observations(engine.run_dir, list(a._live_questions),
-                                                 a.node_id, a.generation), limiter=_watch_limiter(),
+                                                 a.node_id, a.generation, advisory_cancel=advisory_cancel),
+            limiter=_watch_limiter(),
             abandon_on_cancel=True)
         a.advisory_review_status = "recorded"
     except Exception:  # noqa: BLE001 — unavailable evidence is not review approval or a terminal barrier
@@ -291,13 +294,15 @@ async def settle_post_eval_watch(engine, a, failed_attempt: bool, timeout: float
     """
     import threading
 
+    advisory_cancel = threading.Event()
     with anyio.move_on_after(timeout) as post_watch:
         if getattr(engine, "_eval_spec", None) and not a._seen.get("kind") and not failed_attempt:
             for phase, enabled in (("train_monitor", getattr(engine, "_train_monitor", False)),
                                    ("asha_live", getattr(engine, "_asha_live", False))):
                 if enabled:
-                    await observe_external_eval(engine, a, threading.Event(), phase, final_pass=True)
+                    await observe_external_eval(engine, a, advisory_cancel, phase, final_pass=True)
         if a._live_questions:
-            await settle_external_observations(engine, a)
+            await settle_external_observations(engine, a, advisory_cancel)
     if post_watch.cancelled_caught:
+        advisory_cancel.set()
         a.advisory_review_status = "evidence_unavailable"

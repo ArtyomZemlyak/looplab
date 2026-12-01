@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import time
 import uuid
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Optional
 
@@ -92,10 +93,21 @@ def _events(rd: Path):
     return events
 
 
+def _event_write_fence(rd, advisory_cancel):
+    # A deadline-bound observer owns no execution verdict. Its possibly stuck sidecar I/O
+    # cannot hold the engine event append lock. Readers independently fence its question ID
+    # against the current pending lifecycle, including a write already in kernel I/O at expiry.
+    if advisory_cancel is not None:
+        return nullcontext()
+    return interprocess_lock(Path(str(rd / "events.jsonl") + ".lock"), required=True)
+
+
 def ask(rd: Path, node_id: int, node_generation: int, phase_id: str,
         *, stage: str = "", expectation: str = "", observation: str = "",
-        kill_enabled: bool = False) -> dict:
+        kill_enabled: bool = False, advisory_cancel=None) -> dict:
     """Open one question; the engine calls this in the eval worker or observer."""
+    if advisory_cancel is not None and (kill_enabled or phase_id not in ("train_monitor", "asha_live")):
+        raise ValueError("only an advisory monitor can use the post-eval deadline")
     if phase_id not in _PHASES:
         raise ValueError("unknown external checkpoint phase")
     events = _events(rd)
@@ -117,7 +129,7 @@ def ask(rd: Path, node_id: int, node_generation: int, phase_id: str,
     # The event writer's OWN lock closes the last check -> append race. A post-eval reader abandoned
     # on I/O may wake after a terminal or reset; it must not publish its stale question into that
     # new lifecycle merely because its earlier fold was valid.
-    with interprocess_lock(Path(str(rd / "events.jsonl") + ".lock"), required=True):
+    with _event_write_fence(rd, advisory_cancel):
         latest_events = _events(rd)
         latest_state = fold(latest_events)
         latest_node = latest_state.nodes.get(node_id)
@@ -129,6 +141,8 @@ def ask(rd: Path, node_id: int, node_generation: int, phase_id: str,
             raise CheckpointSubjectGone("node lifecycle changed before checkpoint write")
         with interprocess_lock(Path(str(path) + ".lock"), required=True):
             rows = _rows(path)
+            if advisory_cancel is not None and advisory_cancel.is_set():
+                raise CheckpointSubjectGone("advisory observer deadline expired")
             append_jsonl_bytes_locked(path, orjson.dumps(row))
             # ROUTINE QUESTIONS ARE ANSWERED BY THE AGENT'S DECLARED RULES, here, in the same critical
             # section (`harness/monitor_rules.py`, audit 2026-10-14 L-05): the engine never waits on a
@@ -201,19 +215,21 @@ def _answer_by_rule(rd: Path, path: Path, question: dict, rows: list[dict]) -> N
         "answerer": "rule", "rule_id": verdict["rule_id"], "rule_facts": verdict["facts"]}))
 
 
-def close_unanswered(rd: Path, checkpoint_ids, reason: str) -> list[str]:
+def close_unanswered(rd: Path, checkpoint_ids, reason: str, *, advisory_cancel=None) -> list[str]:
     """Record an ENGINE answer for live questions that can no longer matter — the evaluation they
     asked about already ended (a failed stage must not wait for an advisory answer). Only advisory
     live-monitor questions are closed; returns the ids answered here."""
     path = _path(rd)
     closed = []
-    with interprocess_lock(Path(str(rd / "events.jsonl") + ".lock"), required=True):
+    with _event_write_fence(rd, advisory_cancel):
         events = _events(rd)
         state = fold(events)
         generation = run_generation_token(events)
         with interprocess_lock(Path(str(path) + ".lock"), required=True):
             questions, answers = _projection(_rows(path))
             for cid in checkpoint_ids:
+                if advisory_cancel is not None and advisory_cancel.is_set():
+                    break
                 q = questions.get(cid)
                 if q is None or cid in answers or q.get("phase_id") not in ("train_monitor", "asha_live"):
                     continue
@@ -232,7 +248,8 @@ def close_unanswered(rd: Path, checkpoint_ids, reason: str) -> list[str]:
     return closed
 
 
-def close_completed_observations(rd: Path, checkpoint_ids, node_id: int, node_generation: int) -> list[str]:
+def close_completed_observations(rd: Path, checkpoint_ids, node_id: int,
+                                 node_generation: int, *, advisory_cancel=None) -> list[str]:
     """Close only the operational stop question of a returned evaluator, without answering review.
 
     The observation stays immutable. This is neither a healthy verdict nor permission for another
@@ -240,7 +257,7 @@ def close_completed_observations(rd: Path, checkpoint_ids, node_id: int, node_ge
     """
     path = _path(rd)
     closed = []
-    with interprocess_lock(Path(str(rd / "events.jsonl") + ".lock"), required=True):
+    with _event_write_fence(rd, advisory_cancel):
         events = _events(rd)
         state = fold(events)
         node = state.nodes.get(node_id)
@@ -251,6 +268,8 @@ def close_completed_observations(rd: Path, checkpoint_ids, node_id: int, node_ge
         with interprocess_lock(Path(str(path) + ".lock"), required=True):
             questions, resolutions = _projection(_rows(path))
             for cid in checkpoint_ids:
+                if advisory_cancel is not None and advisory_cancel.is_set():
+                    break
                 q = questions.get(cid)
                 if (q is None or cid in resolutions
                         or q["phase_id"] not in ("train_monitor", "asha_live")
