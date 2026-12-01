@@ -88,10 +88,11 @@ def _write(path: Path, row: dict) -> None:
     atomic_write_text(path, json.dumps(row, sort_keys=True, ensure_ascii=False), mode=0o600)
 
 
-def _mark_unknown(path: Path, row: dict, reason: str) -> dict:
+def _mark_unknown(path: Path, row: dict, reason: str, *, only_if_same=False) -> dict:
     with interprocess_lock(Path(str(path) + ".lock"), required=True):
         current = _read(path)
-        if current.get("status") in _TERMINAL:
+        if current.get("status") in _TERMINAL or (only_if_same and any(
+                current.get(key) != row.get(key) for key in ("status", "pid", "pid_starttime"))):
             return current
         current.update({"status": "outcome_unknown", "exit_code": None,
                         "unknown_reason": reason[:500], "finished_at": time.time()})
@@ -136,10 +137,12 @@ def _replay(path: Path, digest: str, *, sleep=time.sleep, clock=time.monotonic) 
         # A child reaps just BEFORE its parent writes the terminal receipt. Do not turn that tiny
         # settlement race into outcome_unknown; only a persistently unreconciled process is unknown.
         if alive is False and age >= _RETRY_UNKNOWN_AFTER_S:
-            return {**_mark_unknown(path, row, "the recorded process exited without a terminal receipt"),
+            return {**_mark_unknown(path, row, "the recorded process exited without a terminal receipt",
+                                     only_if_same=True),
                     "replayed": True, "spawned": False}
         if row.get("status") == "claimed" and alive is False and age >= _RETRY_UNKNOWN_AFTER_S:
-            return {**_mark_unknown(path, row, "the claimant exited before recording a spawn"),
+            return {**_mark_unknown(path, row, "the claimant exited before recording a spawn",
+                                     only_if_same=True),
                     "replayed": True, "spawned": False}
         if clock() - started >= _RETRY_WAIT_CAP_S:
             return {**row, "replayed": True, "spawned": False,
@@ -189,6 +192,7 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
     """Execute argv exactly once under an external attempt receipt and return that receipt."""
     # Deferred by layering: harness composes the engine allocator and runtime sandbox only at call.
     from looplab.engine.resources import PerDeviceGpuAllocator, default_gpu_host_lease_path
+    from looplab.runtime.sandbox import process_ownership_alive
 
     if allocator_factory is None:
         allocator_factory = PerDeviceGpuAllocator
@@ -236,6 +240,7 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
 
     lease = None
     lease_allocator = None
+    ownership = {}
     try:
         if str(gpus or "auto:0") not in ("0", "auto:0"):
             lease_allocator = allocator_factory(default_gpu_host_lease_path())
@@ -268,21 +273,22 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
             row["resolved_launch"] = launch
             _write(path, row)
         rc, out, err, timed_out = run_argv(argv, str(working), prof["wall_timeout_s"], env,
-                                           max_output_bytes=65536, on_spawn=spawned)
+                                           max_output_bytes=65536, on_spawn=spawned,
+                                           process_ownership=ownership if lease is not None else None)
         with interprocess_lock(Path(str(path) + ".lock"), required=True):
             row = _read(path)
             secret_names = sorted(key for key, value in os.environ.items() if is_secret_env(key, value))
             public_env = {key: redact_output_tail(value, entropy=True, env=os.environ)
                           for key, value in os.environ.items() if not is_secret_env(key, value)}
             row.update({"status": "failed" if rc or timed_out else "succeeded",
-                        "exit_code": rc, "timed_out": bool(timed_out),
+                        "exit_code": rc, "timed_out": bool(timed_out), "process_exited": True,
+                        "lease_released": None if lease is None else False,
                         "finished_at": time.time(),
                         "stdout_tail": redact_output_tail(out, entropy=True, env=os.environ),
                         "stderr_tail": redact_output_tail(err, entropy=True, env=os.environ),
                         "environment": public_env, "secret_env_names": secret_names,
                         "devices": lease.physical_ids if lease is not None else []})
             _write(path, row)
-        return {**row, "replayed": False, "spawned": True}
     except BaseException as exc:
         if path.exists():
             _mark_unknown(path, _read(path), redact_output_tail(
@@ -295,4 +301,12 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
         if lease_allocator is not None:
             lease_allocator.cancel_pending()
         if lease is not None:
+            while process_ownership_alive(ownership):
+                sleep(0.1)
             lease.release()
+    if lease is not None:
+        with interprocess_lock(Path(str(path) + ".lock"), required=True):
+            row = _read(path)
+            row["lease_released"] = True
+            _write(path, row)
+    return {**row, "replayed": False, "spawned": True}

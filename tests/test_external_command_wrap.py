@@ -141,3 +141,39 @@ def test_cpu_wrap_disables_device_visibility_without_a_lease(tmp_path, monkeypat
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "fake-device")
     row = wrap_command(name="cpu", argv=[sys.executable, str(script)], run_root=tmp_path)
     assert row["exit_code"] == 0
+
+
+def test_wrap_holds_fake_device_until_owned_descendants_exit(tmp_path, monkeypatch):
+    from looplab.harness import external_attempts
+
+    calls = []
+
+    class Lease:
+        cuda_visible_devices = "GPU-fake"
+        physical_ids = ["GPU-fake"]
+
+        def release(self):
+            calls.append("release")
+
+    class Allocator:
+        def acquire(self, **kwargs):
+            return Lease()
+
+        def cancel_pending(self):
+            pass
+
+    def execute(*args, process_ownership, **kwargs):
+        process_ownership["tracked"] = True
+        return 0, "", "", False
+
+    def alive(record):
+        assert record["tracked"] is True
+        calls.append("probe")
+        return calls.count("probe") == 1
+
+    monkeypatch.setattr(external_attempts, "run_argv", execute)
+    monkeypatch.setattr("looplab.runtime.sandbox.process_ownership_alive", alive)
+    result = wrap_command(name="tracked", argv=["example"], run_root=tmp_path, gpus="auto:1",
+                          allocator_factory=lambda _: Allocator(), sleep=lambda _: None)
+    assert calls == ["probe", "probe", "release"]
+    assert result["process_exited"] is True and result["lease_released"] is True
