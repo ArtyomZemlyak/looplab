@@ -16,6 +16,7 @@ log and finds a completed charge or nothing at all).
 from __future__ import annotations
 
 import errno
+import hashlib
 import logging
 import os
 import stat
@@ -29,7 +30,7 @@ from typing import BinaryIO, Optional
 import anyio
 
 from looplab.core.atomicio import same_file_entry
-from looplab.core.hardware import detect_gpus, gpu_compute_pids
+from looplab.core.hardware import detect_gpus, gpu_compute_pids, query_nvidia_smi
 from looplab.core.models import effective_card_footprint, normalize_researcher_footprint
 from looplab.runtime import landlock, read_allowlist, read_fence, seccomp
 from looplab.runtime.sandbox import GpuPinUnenforceable, is_secret_env
@@ -99,12 +100,13 @@ def default_gpu_host_lease_path() -> Path:
     return Path(tempfile.gettempdir()) / f"looplab-gpu-pool-{suffix}.lock"
 
 
-def _try_acquire_gpu_host_lease(path: Path) -> Optional[BinaryIO]:
+def _try_acquire_gpu_host_lease(path: Path, *, shared: bool = False) -> Optional[BinaryIO]:
     """Try to lock ``path`` without blocking; return its live descriptor or ``None`` on contention.
 
     The descriptor is the ownership token: a normal release closes it explicitly and an abrupt process
     exit lets the OS release it.  Unsupported or untrustworthy locking fails closed because silently
-    falling back to the process-local free list would reintroduce GPU over-allocation.
+    falling back to the process-local free list would reintroduce GPU over-allocation. ``shared`` is
+    the per-device mode's interlock with the historical exclusive whole-pool lease.
     """
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
@@ -135,7 +137,8 @@ def _try_acquire_gpu_host_lease(path: Path) -> Optional[BinaryIO]:
             else:
                 import fcntl
 
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(handle.fileno(),
+                            (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
         except OSError as exc:
             contention = (
                 isinstance(exc, BlockingIOError)
@@ -318,6 +321,177 @@ def _release_gpu_host_lease(handle: BinaryIO) -> None:
             handle.close()
         except OSError:
             pass
+
+
+def physical_gpu_identities() -> list[dict]:
+    """Visible physical GPUs as canonical ``{index, uuid}`` rows, or fail closed on ambiguity."""
+    rows = query_nvidia_smi("index,uuid", no_devices_empty=True) or []
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    tokens = cuda_visible_device_tokens(visible) if visible is not None else None
+    allowed = None if tokens is None else {token.lower() for token in tokens}
+    out = []
+    for fields in rows:
+        if len(fields) < 2:
+            continue
+        try:
+            index = int(fields[0])
+        except ValueError as exc:
+            raise GpuPinUnenforceable(f"invalid GPU ordinal in inventory: {fields[0]!r}") from exc
+        uuid = fields[-1].strip()
+        if allowed is not None and str(index).lower() not in allowed and uuid.lower() not in allowed:
+            continue
+        out.append({"index": index, "uuid": uuid})
+    return _normalize_gpu_inventory(out)
+
+
+def _normalize_gpu_inventory(rows) -> list[dict]:
+    out, aliases = [], {}
+    for row in rows:
+        index, uuid = row.get("index"), str(row.get("uuid") or "").strip()
+        if type(index) is not int or index < 0 or not uuid:
+            raise GpuPinUnenforceable(f"incomplete physical GPU identity: {row!r}")
+        canonical = uuid if uuid.lower().startswith(("gpu-", "mig-")) else f"GPU-{uuid}"
+        for alias in (str(index), uuid.lower()):
+            if alias in aliases and aliases[alias] != canonical:
+                raise GpuPinUnenforceable(f"GPU alias {alias!r} is ambiguous")
+            aliases[alias] = canonical
+        out.append({"index": index, "uuid": canonical})
+    out.sort(key=lambda row: row["uuid"])
+    if len({row["index"] for row in out}) != len(out) or len({row["uuid"].lower() for row in out}) != len(out):
+        raise GpuPinUnenforceable("duplicate physical GPU identity in inventory")
+    return out
+
+
+class PerDeviceGpuLease:
+    """OS-owned reservation of specific physical UUIDs and the shared legacy interlock."""
+
+    def __init__(self, devices: list[dict], handles: list, global_handle):
+        self.devices = list(devices)
+        self._handles = list(handles)
+        self._global_handle = global_handle
+
+    @property
+    def physical_ids(self) -> list[str]:
+        return [row["uuid"] for row in self.devices]
+
+    @property
+    def cuda_visible_devices(self) -> str:
+        return ",".join(self.physical_ids)
+
+    def release(self) -> None:
+        handles, self._handles = self._handles, []
+        for handle in reversed(handles):
+            _release_gpu_host_lease(handle)
+        if self._global_handle is not None:
+            _release_gpu_host_lease(self._global_handle)
+            self._global_handle = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.release()
+
+
+class PerDeviceGpuAllocator:
+    """Fair all-or-nothing cross-process reservation by canonical physical UUID.
+
+    One FIFO ticket admits one request at a time, preventing partial-set starvation. Device locks
+    are taken in sorted UUID order; independent holders overlap, aliases collide, and every holder
+    shares the global lock that the historical whole-pool mode takes exclusively. A process crash
+    closes exactly its own descriptors, never a neighbour's.
+    """
+
+    def __init__(self, lease_path=None, *, inventory=None):
+        self.lease_path = Path(lease_path) if lease_path is not None else default_gpu_host_lease_path()
+        rows = physical_gpu_identities() if inventory is None else inventory
+        self.inventory = _normalize_gpu_inventory(rows)
+        self._aliases = {}
+        for row in self.inventory:
+            self._aliases[str(row["index"])] = row["uuid"]
+            self._aliases[row["uuid"].lower()] = row["uuid"]
+
+    def _canonical(self, devices) -> list[str]:
+        if devices is None:
+            return []
+        if isinstance(devices, (str, int)):
+            devices = [devices]
+        out = []
+        for value in devices:
+            token = str(value).strip()
+            if token.isdecimal():
+                token = str(int(token))
+            canonical = self._aliases.get(token.lower())
+            if canonical is None:
+                raise GpuPinUnenforceable(f"unknown physical GPU identity: {value!r}")
+            if canonical in out:
+                raise GpuPinUnenforceable(f"GPU {canonical} was requested twice through aliases")
+            out.append(canonical)
+        return sorted(out)
+
+    def _device_path(self, uuid: str) -> Path:
+        digest = hashlib.sha256(uuid.encode("utf-8")).hexdigest()[:32]
+        return self.lease_path.with_name(f"{self.lease_path.name}.devices") / f"{digest}.lock"
+
+    def _try_device(self, uuid: str):
+        path = self._device_path(uuid)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return _try_acquire_gpu_host_lease(path)
+
+    def acquire(self, *, devices=None, count: Optional[int] = None, fair: bool = True):
+        """Return a `PerDeviceGpuLease`, or None on contention; invalid identity/count raises."""
+        requested = self._canonical(devices)
+        if devices is not None and not requested:
+            raise GpuPinUnenforceable("an explicit GPU request may not be empty")
+        if count is not None and (type(count) is not int or count <= 0):
+            raise GpuPinUnenforceable("GPU count must be a positive integer")
+        if requested and count is not None and len(requested) != count:
+            raise GpuPinUnenforceable("GPU selectors and count disagree")
+        wanted = len(requested) if requested else count
+        if wanted is None:
+            raise GpuPinUnenforceable("name GPU UUIDs/ordinals or a positive count")
+        if wanted > len(self.inventory):
+            raise GpuPinUnenforceable(f"requested {wanted} GPUs from {len(self.inventory)} visible")
+        from looplab.engine.gpu_queue import GpuQueueTicket
+
+        ticket = GpuQueueTicket(self.lease_path) if fair else None
+        if ticket is not None and (not ticket.ensure() or not ticket.is_head()):
+            return None
+        global_handle = _try_acquire_gpu_host_lease(self.lease_path, shared=True)
+        if global_handle is None:
+            return None
+        handles, acquired = [], []
+        try:
+            candidates = requested
+            if not candidates:
+                candidates = []
+                for row in self.inventory:
+                    probe = self._try_device(row["uuid"])
+                    if probe is not None:
+                        candidates.append(row["uuid"])
+                        _release_gpu_host_lease(probe)
+                    if len(candidates) == wanted:
+                        break
+            if len(candidates) < wanted:
+                _release_gpu_host_lease(global_handle)
+                return None
+            for uuid in candidates[:wanted]:
+                handle = self._try_device(uuid)
+                if handle is None:
+                    for owned in reversed(handles):
+                        _release_gpu_host_lease(owned)
+                    _release_gpu_host_lease(global_handle)
+                    return None
+                handles.append(handle)
+                acquired.append(next(row for row in self.inventory if row["uuid"] == uuid))
+        except BaseException:
+            for owned in reversed(handles):
+                _release_gpu_host_lease(owned)
+            _release_gpu_host_lease(global_handle)
+            raise
+        if ticket is not None:
+            ticket.release()
+        return PerDeviceGpuLease(acquired, handles, global_handle)
 
 
 def cuda_visible_device_tokens(value: object) -> Optional[list[str]]:

@@ -71,6 +71,7 @@ and [`AGENTS.md`](AGENTS.md).
 
 ```bash
 looplab init                       # scaffold a documented looplab.yaml
+looplab wrap --name JOB -- CMD…    # run an existing command, no Task YAML/LLM/UI
 looplab run CONFIG|TASK [-s k=v]   # start a run; -s sets any non-secret setting
 looplab ui                         # web UI with Assistant (needs the [ui] extra)
 looplab inspect RUN_DIR            # best result first; --config adds the raw launch snapshot
@@ -81,6 +82,11 @@ looplab smoke                      # check the configured model endpoint
 
 `looplab --help` groups all commands, starting with these. Every flag is in the
 [CLI reference](docs/guide/cli-reference.md), and every setting in [Configuration](docs/guide/configuration.md).
+
+`looplab wrap` is the zero-rewrite sidecar for an existing bash/Python/torchrun command. It keeps
+exact `argv`, working directory and exit code, redacts secrets, reserves requested physical GPUs,
+and writes an idempotent `external_observed` receipt under `--run-root`. Repeating the same
+`--idempotency-key` returns that outcome without spawning again. See [`wrap`](docs/guide/cli-reference.md#wrap).
 
 ## Good to know
 

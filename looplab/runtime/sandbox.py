@@ -1121,7 +1121,7 @@ def run_argv(argv: list[str], workdir: str, timeout: float,
              fsize_bytes: Optional[int] = None, health_check: bool = False,
              stall_timeout: Optional[float] = None, signals: Optional[dict] = None,
              on_deadline=None, deadline_grace_max_s: Optional[float] = None,
-             process_ownership: Optional[dict] = None):
+             process_ownership: Optional[dict] = None, on_spawn=None):
     """Run one subprocess (argv, no shell) in `workdir` with timeout + process-tree kill +
     capped UTF-8/replace capture. Returns (returncode, stdout, stderr, timed_out). The single
     place process management lives — SubprocessSandbox, DockerSandbox, and command_eval all
@@ -1350,6 +1350,14 @@ def run_argv(argv: list[str], workdir: str, timeout: float,
         if docker_cidfile is not None:
             docker_cidfile.unlink(missing_ok=True)
         return -1, "", f"failed to launch: {e}", False
+    if on_spawn is not None:
+        try:
+            on_spawn(proc)
+        except BaseException:
+            # A receipt that could not be recorded must not leave an invisible process behind.
+            _kill_tree(proc)
+            proc.wait(timeout=10)
+            raise
     # ALWAYS drain through the memory-bounded reader (log_path=None keeps no file but still caps the
     # in-memory tail): `communicate()` buffered the ENTIRE stdout/stderr before clamping, so an
     # adversarial/buggy fast printer on the untrusted solution.py path (which never sets log_path)
@@ -2014,6 +2022,12 @@ def _proc_stat_fields(pid: int) -> Optional[tuple[int, int]]:
         return int(fields[1]), int(fields[19])
     except (OSError, ValueError, IndexError):
         return None
+
+
+def process_start_time(pid: int) -> Optional[int]:
+    """Linux starttime for an external attempt receipt, or None when identity is unavailable."""
+    fields = _proc_stat_fields(pid)
+    return fields[1] if fields is not None else None
 
 
 def _track_process_ownership(leader_pid: int, record: Optional[dict]) -> None:

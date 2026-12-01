@@ -3,13 +3,14 @@
 Every command is available as `looplab <command>` (after `pip install -e .`) or, equivalently,
 `python -m looplab.cli <command>`.
 
-**Start here:** most work needs seven commands — [`init`](#init), [`run`](#run), [`ui`](#ui),
-[`inspect`](#inspect), [`resume`](#resume), [`stop`](#stop) and [`smoke`](#smoke). `looplab --help`
-lists them first; the rest of this page covers every command, including the maintainers' research
-instruments.
+**Start here:** most work needs eight commands — [`init`](#init), [`wrap`](#wrap), [`run`](#run),
+[`ui`](#ui), [`inspect`](#inspect), [`resume`](#resume), [`stop`](#stop) and [`smoke`](#smoke).
+`looplab --help` lists them first; the rest of this page covers every command, including the
+maintainers' research instruments.
 
 ```text
 looplab init            Scaffold a documented looplab.yaml config template
+looplab wrap            Run an existing command as an idempotent external attempt (no Task/LLM/UI)
 looplab run             Start (or continue) a run from a config/task file or --goal/--kind
 looplab resume          Resume/continue a run (crash, stopped, or finished) by replay
 looplab stop            Stop a run: freeze it, NO wrap-up (resumable)
@@ -156,6 +157,30 @@ typo in an exported variable is visible rather than silently running at a level 
 A deployment variable rather than a setting or a flag, for the same reason as `LOOPLAB_TRACEBACK`:
 it is a property of the shell you are debugging in, it has to work on every command including the
 ones with no settings surface, and it must never be snapshotted into a run.
+
+---
+
+## `wrap`
+
+Run an existing command unchanged — no Task YAML, LLM, UI server or candidate ceremony:
+
+```bash
+looplab wrap --name pilot --gpus auto:1 --idempotency-key pilot-v1 -- \
+  torchrun --standalone --nproc_per_node=4 train.py --config exp.yaml "argument with spaces"
+```
+
+`--gpus auto:0` is the default. Other forms are `auto:N`, `all`, or a comma-separated list of
+physical ordinals/UUIDs. `--profile` accepts `default`, `agent-minimal`, `cpu`, `gpu-smoke`, or a
+JSON file with positive `wall_timeout_s` and `max_gpu_seconds`; a GPU timeout above its budget is
+refused before lease or spawn. `--run-root` defaults to `runs`.
+
+The receipt under `<run-root>/<name>/attempts/` records exact `argv` and `cwd`, the child PID and
+start time, device UUIDs, exit code, redacted output/environment and trust `external_observed`.
+Secret-named variables are withheld from the child; secret values are masked at the persistence
+boundary. The CLI exits with the child's code. A retry with the same `--idempotency-key` and body
+returns the original receipt without a second spawn. A changed body conflicts. If the claimant or
+its reply is lost, a retry reconciles to the original outcome or `outcome_unknown`, never to a
+second launch.
 
 ---
 
