@@ -184,3 +184,40 @@ def test_explicit_cpu_visibility_skips_the_physical_inventory_probe(monkeypatch)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
     monkeypatch.setattr(resources, "query_nvidia_smi", unexpected)
     assert resources.physical_gpu_identities() == []
+
+
+def test_allocator_refuses_symlinked_open_mode_or_foreign_devices_directory(tmp_path, monkeypatch):
+    """P1-06 regression: `.devices` must be a plain 0700 directory owned by current UID, opened via
+    `O_NOFOLLOW` directory descriptor; symlinked or world-writable `.devices` fail closed."""
+    import os
+    from looplab.runtime.sandbox import GpuPinUnenforceable
+
+    outside = tmp_path / "outside_locks"
+    outside.mkdir()
+
+    # 1. Symlinked `<lease>.devices` -> outside directory
+    lease_sym = tmp_path / "pool_sym.lock"
+    (tmp_path / "pool_sym.lock.devices").symlink_to(outside)
+    alloc_sym = PerDeviceGpuAllocator(lease_sym, inventory=[{"index": 0, "uuid": "GPU-fake-0"}])
+    with pytest.raises(GpuPinUnenforceable, match="plain directory"):
+        alloc_sym.acquire(devices=["0"], fair=False)
+    assert list(outside.iterdir()) == []
+
+    # 2. Loose mode bits (`0o777`) on `<lease>.devices` -> fail closed
+    if os.name != "nt":
+        lease_open = tmp_path / "pool_open.lock"
+        dev_open = tmp_path / "pool_open.lock.devices"
+        dev_open.mkdir(mode=0o700)
+        os.chmod(dev_open, 0o777)
+        alloc_open = PerDeviceGpuAllocator(lease_open, inventory=[{"index": 0, "uuid": "GPU-fake-0"}])
+        with pytest.raises(GpuPinUnenforceable, match="open to other users"):
+            alloc_open.acquire(devices=["0"], fair=False)
+
+        # 3. Foreign owner UID -> fail closed
+        lease_uid = tmp_path / "pool_uid.lock"
+        dev_uid = tmp_path / "pool_uid.lock.devices"
+        dev_uid.mkdir(mode=0o700)
+        monkeypatch.setattr(os, "geteuid", lambda: os.stat(dev_uid).st_uid + 1000)
+        alloc_uid = PerDeviceGpuAllocator(lease_uid, inventory=[{"index": 0, "uuid": "GPU-fake-0"}])
+        with pytest.raises(GpuPinUnenforceable, match="belongs to uid"):
+            alloc_uid.acquire(devices=["0"], fair=False)

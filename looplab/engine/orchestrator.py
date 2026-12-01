@@ -1038,6 +1038,8 @@ class Engine(ConfirmPhaseMixin, NoiseFloorMixin, AblationMixin, NoveltyGateMixin
         self._gpu_host_lease_path = (
             default_gpu_host_lease_path() if self._gpu_ids else None)
         self._gpu_host_lease_handle = None
+        self._device_allocator_instance = None
+        self._gpu_device_leases: dict = {}
         # The cross-run FIFO ticket and this run's GPU gate reader (`engine/gpu_queue.py`): both
         # minted on the first admission that needs the host lease.
         self._gpu_queue_ticket = None

@@ -11,7 +11,7 @@ from looplab.harness.external_attempts import wrap_command
 
 @app.command(context_settings={"allow_interspersed_args": False})
 def wrap(
-    name: str = typer.Option(..., "--name", help="Safe external-attempt slug."),
+    name: str = typer.Option("", "--name", help="Safe external-attempt slug."),
     gpus: str = typer.Option("auto:0", "--gpus", help="auto:N, all, or ordinal/UUID selectors."),
     profile: str = typer.Option("default", "--profile",
                                 help="default, agent-minimal, cpu, gpu-smoke, or a JSON profile."),
@@ -22,24 +22,135 @@ def wrap(
     admission_registry: str = typer.Option("", "--admission-registry",
                                            help="JSON Bug Registry and Kill-List checked before lease."),
     stage: str = typer.Option("fit", "--stage", help="Target stage role for pre-lease bug checks."),
-    argv: list[str] = typer.Argument(..., help="Exact command and arguments after --."),
+    campaign_dir: str = typer.Option("", "--campaign-dir",
+                                     help="Campaign directory enabling RBAC, budget ledger, and release dispatch."),
+    campaign_mode: str = typer.Option(
+        "direct",
+        "--campaign-mode",
+        help="Campaign action when --campaign-dir is set: direct, enqueue, dispatch, reconcile, or snapshot.",
+    ),
+    role_token_env: str = typer.Option(
+        "LOOPLAB_CAMPAIGN_TOKEN",
+        "--role-token-env",
+        help="Environment variable holding the campaign role token.",
+    ),
+    declared_role: str = typer.Option(
+        "", "--declared-role", help="Optional declared campaign role verified against token."
+    ),
+    step_id: str = typer.Option("", "--step-id", help="Campaign step identifier for enqueue or direct."),
+    reserved_gpu_hours: float = typer.Option(
+        0.0, "--reserved-gpu-hours", help="Reserved GPU-hour budget envelope in campaign mode."
+    ),
+    cpu_validation_receipt: str = typer.Option(
+        "", "--cpu-validation-receipt", help="CPU validation receipt required to enqueue a step."
+    ),
+    credential_refs: str = typer.Option(
+        "", "--credential-refs", help="JSON mapping of `{credential:key}` placeholders to executor env names."
+    ),
+    argv: list[str] = typer.Argument(None, help="Exact command and arguments after --."),
 ) -> None:
     """Run an existing command without Task YAML, LLM or UI, preserving its exit code.
 
-    The durable receipt records redacted argv/cwd, the process and device lease, external_observed
-    trust and redacted output. Repeating the same key returns the original outcome; a different
-    body under that key conflicts. `auto:0` is the default, so GPU access is opt-in.
+    Without `--campaign-dir`, runs in standalone `external_observed` trust scope. With
+    `--campaign-dir`, enforces campaign RBAC role tokens, atomic GPU-hour budget reservations,
+    bounded profiles, and release-driven next-step dispatch (`direct`, `enqueue`, `dispatch`,
+    `reconcile`, `snapshot`).
     """
+    import os
     from pathlib import Path
 
+    argv_list = list(argv or [])
     inputs = json.loads(Path(launch_inputs).read_text(encoding="utf-8")) if launch_inputs else {}
     if not isinstance(inputs, dict) or set(inputs) - {"config_files", "data_slice", "hypothesis"}:
         raise typer.BadParameter(
             "launch inputs must contain only config_files, data_slice and hypothesis")
-    result = wrap_command(name=name, argv=argv, run_root=run_root, gpus=gpus,
-                          profile=profile, idempotency_key=idempotency_key,
-                          admission_registry=Path(admission_registry) if admission_registry else None,
-                          stage=stage, **inputs)
+    cred_map = json.loads(credential_refs) if credential_refs else None
+
+    if not campaign_dir:
+        result = wrap_command(
+            name=name,
+            argv=argv_list,
+            run_root=run_root,
+            gpus=gpus,
+            profile=profile,
+            idempotency_key=idempotency_key,
+            admission_registry=Path(admission_registry) if admission_registry else None,
+            stage=stage,
+            **inputs,
+        )
+        result.setdefault("trust_scope", "standalone_wrap")
+        typer.echo(json.dumps(result, ensure_ascii=False, sort_keys=True))
+        code = result.get("exit_code")
+        raise typer.Exit(code if type(code) is int and code >= 0 else 1)
+
+    from looplab.harness.campaign_rbac import CampaignNextStepQueue
+
+    cdir = Path(campaign_dir)
+    queue = CampaignNextStepQueue(cdir)
+    token = os.environ.get(role_token_env, "")
+    role_hdr = declared_role or None
+    effective_run_root = Path(run_root) if run_root != "runs" else (cdir / "runs")
+    mode = campaign_mode.strip().lower()
+
+    if mode == "snapshot":
+        snap = queue.snapshot(token=token, declared_role_header=role_hdr)
+        typer.echo(json.dumps(snap, ensure_ascii=False, sort_keys=True))
+        raise typer.Exit(0)
+    if mode == "reconcile":
+        rec = queue.reconcile_settlements(
+            token=token, run_root=effective_run_root, declared_role_header=role_hdr
+        )
+        typer.echo(json.dumps({"reconciled": rec}, ensure_ascii=False, sort_keys=True))
+        raise typer.Exit(0)
+    if mode == "enqueue":
+        enq = queue.enqueue_prepared_step(
+            token=token,
+            step_id=step_id,
+            name=name,
+            argv=argv_list,
+            gpus=gpus,
+            reserved_gpu_hours=reserved_gpu_hours,
+            profile=profile,
+            cpu_validation_receipt=cpu_validation_receipt,
+            credential_refs=cred_map,
+            declared_role_header=role_hdr,
+        )
+        typer.echo(json.dumps(enq, ensure_ascii=False, sort_keys=True))
+        raise typer.Exit(0)
+    if mode == "dispatch":
+        disp = queue.dispatch_next_on_release(
+            token=token,
+            run_root=effective_run_root,
+            declared_role_header=role_hdr,
+            admission_registry=Path(admission_registry) if admission_registry else None,
+            stage=stage,
+            **inputs,
+        )
+        typer.echo(json.dumps({"dispatched": disp}, ensure_ascii=False, sort_keys=True))
+        if disp is None:
+            raise typer.Exit(0)
+        rc = (disp.get("receipt") or {}).get("exit_code")
+        raise typer.Exit(rc if type(rc) is int and rc >= 0 else 1)
+    if mode != "direct":
+        raise typer.BadParameter(f"unknown --campaign-mode {campaign_mode!r}")
+
+    result = queue.launch_gpu_direct(
+        token=token,
+        declared_role_header=role_hdr,
+        step_id=step_id or None,
+        reserved_gpu_hours=reserved_gpu_hours if reserved_gpu_hours > 0 else None,
+        credential_refs=cred_map,
+        name=name,
+        argv=argv_list,
+        run_root=effective_run_root,
+        gpus=gpus,
+        profile=profile,
+        idempotency_key=idempotency_key,
+        admission_registry=Path(admission_registry) if admission_registry else None,
+        stage=stage,
+        **inputs,
+    )
+    result["trust_scope"] = "campaign_rbac"
     typer.echo(json.dumps(result, ensure_ascii=False, sort_keys=True))
     code = result.get("exit_code")
     raise typer.Exit(code if type(code) is int and code >= 0 else 1)

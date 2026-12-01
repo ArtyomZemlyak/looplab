@@ -7,21 +7,25 @@ independently by the standard redactor.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import math
 import os
 import re
+import stat
 import sys
 import time
+import uuid
 from pathlib import Path
 
 from looplab.core.admission_registry import check_pre_lease_admission
 from looplab.core.artifact_manifest import verify_file
 from looplab.core.attempt_identity import redact_argv, resolved_launch
-from looplab.core.atomicio import atomic_write_text
+from looplab.core.atomicio import atomic_write_text, same_file_kind
 from looplab.core.envsafe import is_secret_env
 from looplab.core.errors import ConfigRefusal
+from looplab.core.pathsafe import is_reparse
 from looplab.core.redact import redact_output_tail
 from looplab.core.runtime_build import attempt_runtime_builds
 from looplab.events.eventstore import interprocess_lock
@@ -74,31 +78,250 @@ def _receipt_path(run_root: Path, name: str, key: str) -> Path:
     return run_root / name / "attempts" / f"{_digest(key)[:32]}.json"
 
 
-def _read(path: Path) -> dict:
+def _open_contained_attempts_dir(run_root: Path, name: str) -> tuple[Path, int | None, tuple[int, ...]]:
+    """Create and verify `<run_root>/<name>/attempts` without following symlinks or reparse points."""
+    raw_root = Path(run_root)
     try:
-        row = json.loads(path.read_text(encoding="utf-8"))
+        if raw_root.exists() or raw_root.is_symlink():
+            root_lst = raw_root.lstat()
+            if is_reparse(root_lst) or not stat.S_ISDIR(root_lst.st_mode):
+                raise ExternalAttemptRefusal(
+                    "receipt_path_unsafe", f"run_root {raw_root} must be a plain directory"
+                )
+        else:
+            raw_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        canonical_root = raw_root.resolve(strict=True)
+        canon_lst = canonical_root.lstat()
+        if is_reparse(canon_lst) or not stat.S_ISDIR(canon_lst.st_mode):
+            raise ExternalAttemptRefusal(
+                "receipt_path_unsafe", f"resolved run_root {canonical_root} is not a plain directory"
+            )
+    except ExternalAttemptRefusal:
+        raise
+    except OSError as exc:
+        raise ExternalAttemptRefusal(
+            "receipt_path_unsafe", f"cannot prepare run_root {raw_root}: {exc}"
+        ) from exc
+
+    attempts_path = canonical_root / name / "attempts"
+    if os.name == "nt":
+        cur = canonical_root
+        for comp in (name, "attempts"):
+            cur = cur / comp
+            if cur.exists() or cur.is_symlink():
+                st = cur.lstat()
+                if is_reparse(st) or not stat.S_ISDIR(st.st_mode):
+                    raise ExternalAttemptRefusal(
+                        "receipt_path_unsafe", f"attempt path component {cur} is not a plain directory"
+                    )
+            else:
+                cur.mkdir(mode=0o700)
+        resolved = attempts_path.resolve(strict=True)
+        if canonical_root not in resolved.parents:
+            raise ExternalAttemptRefusal(
+                "receipt_path_unsafe", f"attempts directory {attempts_path} escapes run_root"
+            )
+        return attempts_path, None, same_file_kind(attempts_path.lstat())
+
+    dir_flags = (os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                 | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+    geteuid = getattr(os, "geteuid", None)
+    try:
+        parent_fd = os.open(canonical_root, dir_flags)
+    except OSError as exc:
+        raise ExternalAttemptRefusal(
+            "receipt_path_unsafe", f"cannot open run_root {canonical_root}: {exc}"
+        ) from exc
+    try:
+        for comp in (name, "attempts"):
+            try:
+                os.mkdir(comp, 0o700, dir_fd=parent_fd)
+            except FileExistsError:
+                pass
+            try:
+                lst = os.stat(comp, dir_fd=parent_fd, follow_symlinks=False)
+            except OSError as exc:
+                raise ExternalAttemptRefusal(
+                    "receipt_path_unsafe", f"cannot inspect {comp} under {canonical_root}: {exc}"
+                ) from exc
+            if is_reparse(lst) or not stat.S_ISDIR(lst.st_mode):
+                raise ExternalAttemptRefusal(
+                    "receipt_path_unsafe",
+                    f"attempt directory component {comp!r} must be a plain directory, not a symlink",
+                )
+            child_fd = os.open(comp, dir_flags, dir_fd=parent_fd)
+            os.close(parent_fd)
+            parent_fd = child_fd
+            fst = os.fstat(parent_fd)
+            if (is_reparse(fst) or not stat.S_ISDIR(fst.st_mode)
+                    or same_file_kind(fst) != same_file_kind(lst)):
+                raise ExternalAttemptRefusal(
+                    "receipt_path_unsafe",
+                    f"attempt directory component {comp!r} changed identity during open",
+                )
+            if geteuid is not None and fst.st_uid != geteuid():
+                raise ExternalAttemptRefusal(
+                    "receipt_path_unsafe",
+                    f"attempt directory component {comp!r} belongs to uid {fst.st_uid}",
+                )
+        path_lst = attempts_path.lstat()
+        fst = os.fstat(parent_fd)
+        resolved = attempts_path.resolve(strict=True)
+        if (is_reparse(path_lst) or same_file_kind(path_lst) != same_file_kind(fst)
+                or canonical_root not in resolved.parents):
+            raise ExternalAttemptRefusal(
+                "receipt_path_unsafe",
+                f"attempts directory {attempts_path} failed containment or identity verification",
+            )
+        return attempts_path, parent_fd, same_file_kind(fst)
+    except BaseException:
+        os.close(parent_fd)
+        raise
+
+
+def _verify_attempts_dir_unchanged(
+    path: Path, dir_fd: int | None, dir_kind: tuple[int, ...] | None
+) -> None:
+    if dir_kind is None:
+        return
+    try:
+        lst = path.parent.lstat()
+    except OSError as exc:
+        raise ExternalAttemptRefusal(
+            "receipt_path_unsafe", f"attempts directory {path.parent} became unreadable: {exc}"
+        ) from exc
+    if is_reparse(lst) or not stat.S_ISDIR(lst.st_mode) or same_file_kind(lst) != dir_kind:
+        raise ExternalAttemptRefusal(
+            "receipt_path_unsafe",
+            f"attempts directory {path.parent} was replaced or converted to a link",
+        )
+    for entry_name in (path.name, f"{path.name}.lock"):
+        try:
+            est = (
+                os.stat(entry_name, dir_fd=dir_fd, follow_symlinks=False)
+                if dir_fd is not None and os.name != "nt"
+                else (path.parent / entry_name).lstat()
+            )
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise ExternalAttemptRefusal(
+                "receipt_path_unsafe", f"cannot inspect receipt entry {entry_name}: {exc}"
+            ) from exc
+        if is_reparse(est) or not stat.S_ISREG(est.st_mode):
+            raise ExternalAttemptRefusal(
+                "receipt_path_unsafe",
+                f"receipt entry {entry_name} is not a plain regular file",
+            )
+
+
+def _read(path: Path, *, dir_fd: int | None = None, dir_kind: tuple[int, ...] | None = None) -> dict:
+    _verify_attempts_dir_unchanged(path, dir_fd, dir_kind)
+    try:
+        if dir_fd is not None and os.name != "nt":
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+            fd = os.open(path.name, flags, dir_fd=dir_fd)
+            try:
+                fst = os.fstat(fd)
+                if is_reparse(fst) or not stat.S_ISREG(fst.st_mode):
+                    raise ExternalAttemptRefusal(
+                        "receipt_path_unsafe", f"receipt {path} is not a regular file"
+                    )
+                with os.fdopen(fd, "r", encoding="utf-8") as fh:
+                    fd = -1
+                    raw_text = fh.read()
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+            row = json.loads(raw_text)
+        else:
+            if path.is_symlink():
+                raise ExternalAttemptRefusal(
+                    "receipt_path_unsafe", f"receipt {path} may not be a symlink"
+                )
+            row = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}
+    except ExternalAttemptRefusal:
+        raise
     except (OSError, ValueError) as exc:
+        if isinstance(exc, OSError) and exc.errno in (errno.ELOOP, getattr(errno, "EMLINK", -1)):
+            raise ExternalAttemptRefusal(
+                "receipt_path_unsafe", f"receipt {path} may not be a symlink"
+            ) from exc
         raise ExternalAttemptRefusal("receipt_unreadable", f"cannot read external receipt {path}: {exc}") from exc
     if not isinstance(row, dict) or not isinstance(row.get("request_digest"), str):
         raise ExternalAttemptRefusal("receipt_invalid", f"invalid external receipt {path}")
     return row
 
 
-def _write(path: Path, row: dict) -> None:
-    atomic_write_text(path, json.dumps(row, sort_keys=True, ensure_ascii=False), mode=0o600)
+def _write(
+    path: Path,
+    row: dict,
+    *,
+    dir_fd: int | None = None,
+    dir_kind: tuple[int, ...] | None = None,
+) -> None:
+    _verify_attempts_dir_unchanged(path, dir_fd, dir_kind)
+    payload = json.dumps(row, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    if dir_fd is not None and os.name != "nt":
+        tmp_name = f".{path.name}.{uuid.uuid4().hex}.tmp"
+        flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                 | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+        fd = os.open(tmp_name, flags, 0o600, dir_fd=dir_fd)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fd = -1
+                fh.write(payload)
+                fh.flush()
+                try:
+                    os.fsync(fh.fileno())
+                except OSError:
+                    pass
+            _verify_attempts_dir_unchanged(path, dir_fd, dir_kind)
+            os.replace(tmp_name, path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+        return
+    atomic_write_text(path, payload.decode("utf-8"), mode=0o600)
 
 
-def _mark_unknown(path: Path, row: dict, reason: str, *, only_if_same=False) -> dict:
+def _unlink_receipt(
+    path: Path, *, dir_fd: int | None = None, dir_kind: tuple[int, ...] | None = None
+) -> None:
+    _verify_attempts_dir_unchanged(path, dir_fd, dir_kind)
+    if dir_fd is not None and os.name != "nt":
+        try:
+            os.unlink(path.name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            pass
+    else:
+        path.unlink(missing_ok=True)
+
+
+def _mark_unknown(
+    path: Path,
+    row: dict,
+    reason: str,
+    *,
+    only_if_same=False,
+    dir_fd: int | None = None,
+    dir_kind: tuple[int, ...] | None = None,
+) -> dict:
+    _verify_attempts_dir_unchanged(path, dir_fd, dir_kind)
     with interprocess_lock(Path(str(path) + ".lock"), required=True):
-        current = _read(path)
+        current = _read(path, dir_fd=dir_fd, dir_kind=dir_kind)
         if current.get("status") in _TERMINAL or (only_if_same and any(
                 current.get(key) != row.get(key) for key in ("status", "pid", "pid_starttime"))):
             return current
         current.update({"status": "outcome_unknown", "exit_code": None,
                         "unknown_reason": reason[:500], "finished_at": time.time()})
-        _write(path, current)
+        _write(path, current, dir_fd=dir_fd, dir_kind=dir_kind)
         return current
 
 
@@ -125,10 +348,18 @@ def _pid_alive(row: dict) -> bool | None:
         return None
 
 
-def _replay(path: Path, digest: str, *, sleep=time.sleep, clock=time.monotonic) -> dict:
+def _replay(
+    path: Path,
+    digest: str,
+    *,
+    sleep=time.sleep,
+    clock=time.monotonic,
+    dir_fd: int | None = None,
+    dir_kind: tuple[int, ...] | None = None,
+) -> dict:
     started = clock()
     while True:
-        row = _read(path)
+        row = _read(path, dir_fd=dir_fd, dir_kind=dir_kind)
         if row.get("request_digest") != digest:
             raise ExternalAttemptRefusal(
                 "idempotency_conflict", "this idempotency key already names a different invocation")
@@ -140,11 +371,11 @@ def _replay(path: Path, digest: str, *, sleep=time.sleep, clock=time.monotonic) 
         # settlement race into outcome_unknown; only a persistently unreconciled process is unknown.
         if alive is False and age >= _RETRY_UNKNOWN_AFTER_S:
             return {**_mark_unknown(path, row, "the recorded process exited without a terminal receipt",
-                                     only_if_same=True),
+                                     only_if_same=True, dir_fd=dir_fd, dir_kind=dir_kind),
                     "replayed": True, "spawned": False}
         if row.get("status") == "claimed" and alive is False and age >= _RETRY_UNKNOWN_AFTER_S:
             return {**_mark_unknown(path, row, "the claimant exited before recording a spawn",
-                                     only_if_same=True),
+                                     only_if_same=True, dir_fd=dir_fd, dir_kind=dir_kind),
                     "replayed": True, "spawned": False}
         if clock() - started >= _RETRY_WAIT_CAP_S:
             return {**row, "replayed": True, "spawned": False,
@@ -200,6 +431,7 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
                  config_files=None, data_slice=None, admission_registry=None,
                  stage: str = "fit", hypothesis: dict | None = None,
                  admission_audit_log=None, gpu_sampler=None,
+                 max_gpu_seconds_cap: float | None = None,
                  on_lease_released=None) -> dict:
     """Execute argv exactly once under an external attempt receipt and return that receipt."""
     # Deferred by layering: harness composes the engine allocator and runtime sandbox only at call.
@@ -237,6 +469,10 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
             ) from exc
     gpu_spec = str(gpus if gpus is not None else "auto:0")
     want_gpu = _gpu_request(gpu_spec) is not None
+    if max_gpu_seconds_cap is not None:
+        if (type(max_gpu_seconds_cap) not in (int, float) or isinstance(max_gpu_seconds_cap, bool)
+                or not math.isfinite(max_gpu_seconds_cap) or max_gpu_seconds_cap <= 0):
+            raise ExternalAttemptRefusal("budget_refused", "max_gpu_seconds_cap must be positive")
     if want_gpu and prof["max_gpu_seconds"] < prof["wall_timeout_s"]:
         raise ExternalAttemptRefusal(
             "budget_refused", "GPU wall timeout exceeds the profile's max_gpu_seconds")
@@ -264,141 +500,176 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
                       "cwd": redact_output_tail(str(working), entropy=True, env=os.environ),
                       "profile": {**prof, "name": redact_output_tail(
                           prof["name"], entropy=True, env=os.environ)}}
-    path = _receipt_path(Path(run_root).resolve(), name, key)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with interprocess_lock(Path(str(path) + ".lock"), required=True):
-        existing = _read(path)
-        if existing:
-            replay = True
-        else:
-            replay = False
-            row = {"version": 1, "trust": "external_observed", "status": "claimed",
-                   "request_digest": digest, **public_request,
-                   **({"admission": admission_receipt} if admission_receipt is not None else {}),
-                   "claimed_at": time.time(), "runtime_builds": attempt_runtime_builds(),
-                   "pid": os.getpid(), "pid_starttime": process_start_time(os.getpid())}
-            _write(path, row)
-    if replay:
-        return _replay(path, digest, sleep=sleep, clock=clock)
-
-    lease = None
-    lease_allocator = None
-    ownership = {}
-    spawn_started = False
-    queue_started_at = clock()
-    lease_acquired_at = None
-    collector = None
+    attempts_dir, attempts_fd, attempts_kind = _open_contained_attempts_dir(Path(run_root), name)
+    path = attempts_dir / f"{_digest(key)[:32]}.json"
     try:
-        if want_gpu:
-            lease_allocator = allocator_factory(default_gpu_host_lease_path())
-            request_gpu = _gpu_request(gpu_spec, lease_allocator)
-            deadline = clock() + prof["wall_timeout_s"]
-            while lease is None:
-                try:
-                    lease = lease_allocator.acquire(**request_gpu)
-                except GpuPinUnenforceable as exc:
-                    raise ExternalAttemptRefusal(
-                        "gpu_unavailable" if "visible" in str(exc) else "gpu_spec_invalid",
-                        str(exc)) from exc
-                if lease is None:
-                    if clock() >= deadline:
-                        raise ExternalAttemptRefusal(
-                            "gpu_unavailable", "GPU lease did not become available within the budget")
-                    sleep(0.05)
-            lease_acquired_at = clock()
-            if gpu_sampler is not None and lease.physical_ids:
-                from looplab.harness.gpu_telemetry import AttemptGpuTelemetryCollector
-                collector = AttemptGpuTelemetryCollector(
-                    attempt_id=f"{name}:{path.stem}",
-                    phase=stage,
-                    devices=list(lease.physical_ids),
-                )
-                collector.poll_once(gpu_sampler, timestamp=lease_acquired_at)
-
-        def spawned(proc):
-            start = process_start_time(proc.pid)
-            with interprocess_lock(Path(str(path) + ".lock"), required=True):
-                row = _read(path)
-                row.update({"status": "running", "child_pid": proc.pid,
-                            "pid": proc.pid, "pid_starttime": start, "spawned_at": time.time()})
-                _write(path, row)
-
-        env = _environment(lease)
-        launch = resolved_launch(argv=argv, cwd=working, env={**os.environ, **env},
-                                 config_files=config_files, data_slice=data_slice)
+        _verify_attempts_dir_unchanged(path, attempts_fd, attempts_kind)
         with interprocess_lock(Path(str(path) + ".lock"), required=True):
-            row = _read(path)
-            row["resolved_launch"] = launch
-            _write(path, row)
-        spawn_started = True
-        rc, out, err, timed_out = run_argv(argv, str(working), prof["wall_timeout_s"], env,
-                                           max_output_bytes=65536, on_spawn=spawned,
-                                           process_ownership=ownership if lease is not None else None)
-        if collector is not None and gpu_sampler is not None:
-            collector.poll_once(gpu_sampler, timestamp=clock())
-        with interprocess_lock(Path(str(path) + ".lock"), required=True):
-            row = _read(path)
-            secret_names = sorted(key for key, value in os.environ.items() if is_secret_env(key, value))
-            public_env = {key: redact_output_tail(value, entropy=True, env=os.environ)
-                          for key, value in os.environ.items() if not is_secret_env(key, value)}
-            row.update({"status": "failed" if rc or timed_out else "succeeded",
-                        "exit_code": rc, "timed_out": bool(timed_out), "process_exited": True,
-                        "lease_released": None if lease is None else False,
-                        "finished_at": time.time(),
-                        "stdout_tail": redact_output_tail(out, entropy=True, env=os.environ),
-                        "stderr_tail": redact_output_tail(err, entropy=True, env=os.environ),
-                        "environment": public_env, "secret_env_names": secret_names,
-                        "devices": lease.physical_ids if lease is not None else []})
-            _write(path, row)
-    except BaseException as exc:
-        if path.exists():
-            if not spawn_started and isinstance(exc, ExternalAttemptRefusal):
-                with interprocess_lock(Path(str(path) + ".lock"), required=True):
-                    current = _read(path)
-                    if current.get("status") == "claimed":
-                        path.unlink(missing_ok=True)
+            existing = _read(path, dir_fd=attempts_fd, dir_kind=attempts_kind)
+            if existing:
+                replay = True
             else:
-                _mark_unknown(path, _read(path), redact_output_tail(
-                    f"{type(exc).__name__}: {exc}", entropy=True, env=os.environ))
-        if isinstance(exc, ExternalAttemptRefusal):
-            raise
-        raise ExternalAttemptRefusal("spawn_failed", redact_output_tail(
-            f"external attempt failed before terminal: {exc}", entropy=True, env=os.environ)) from exc
-    finally:
-        if lease_allocator is not None:
-            lease_allocator.cancel_pending()
-        if lease is not None:
-            while process_ownership_alive(ownership):
-                sleep(0.1)
-            lease.release()
-            lease_released_at = max(lease_acquired_at or queue_started_at, clock())
-            from looplab.harness.gpu_telemetry import integrate_device_reservations
-            res_info = integrate_device_reservations([{
-                "devices": list(lease.physical_ids),
-                "queued_at": queue_started_at,
-                "acquired_at": lease_acquired_at if lease_acquired_at is not None else queue_started_at,
-                "released_at": lease_released_at,
-            }])
-            telemetry_summary = None
-            if collector is not None:
-                collector.record_reservation(
-                    queued_at=queue_started_at,
-                    acquired_at=lease_acquired_at if lease_acquired_at is not None else queue_started_at,
-                    released_at=lease_released_at,
-                    devices=list(lease.physical_ids),
-                )
-                telemetry_summary = collector.summarize()
-            if path.exists():
+                replay = False
+                row = {"version": 1, "trust": "external_observed", "status": "claimed",
+                       "request_digest": digest, **public_request,
+                       **({"admission": admission_receipt} if admission_receipt is not None else {}),
+                       "claimed_at": time.time(), "runtime_builds": attempt_runtime_builds(),
+                       "pid": os.getpid(), "pid_starttime": process_start_time(os.getpid())}
+                _write(path, row, dir_fd=attempts_fd, dir_kind=attempts_kind)
+        if replay:
+            return _replay(
+                path, digest, sleep=sleep, clock=clock, dir_fd=attempts_fd, dir_kind=attempts_kind
+            )
+
+        lease = None
+        lease_allocator = None
+        ownership = {}
+        spawn_started = False
+        queue_started_at = clock()
+        lease_acquired_at = None
+        collector = None
+        effective_wall_timeout_s = float(prof["wall_timeout_s"])
+        try:
+            if want_gpu:
+                lease_allocator = allocator_factory(default_gpu_host_lease_path())
+                request_gpu = _gpu_request(gpu_spec, lease_allocator)
+                req_n = int(request_gpu.get("count") or len(request_gpu.get("devices") or ()) or 1)
+                if max_gpu_seconds_cap is not None:
+                    effective_wall_timeout_s = min(
+                        effective_wall_timeout_s,
+                        float(max_gpu_seconds_cap) / float(max(1, req_n)),
+                    )
+                deadline = clock() + effective_wall_timeout_s
+                while lease is None:
+                    try:
+                        lease = lease_allocator.acquire(**request_gpu)
+                    except GpuPinUnenforceable as exc:
+                        raise ExternalAttemptRefusal(
+                            "gpu_unavailable" if "visible" in str(exc) else "gpu_spec_invalid",
+                            str(exc)) from exc
+                    if lease is None:
+                        if clock() >= deadline:
+                            raise ExternalAttemptRefusal(
+                                "gpu_unavailable", "GPU lease did not become available within the budget")
+                        sleep(0.05)
+                lease_acquired_at = clock()
+                if max_gpu_seconds_cap is not None and lease.physical_ids:
+                    effective_wall_timeout_s = min(
+                        float(prof["wall_timeout_s"]),
+                        float(max_gpu_seconds_cap) / float(len(lease.physical_ids)),
+                    )
+                if gpu_sampler is not None and lease.physical_ids:
+                    from looplab.harness.gpu_telemetry import AttemptGpuTelemetryCollector
+                    collector = AttemptGpuTelemetryCollector(
+                        attempt_id=f"{name}:{path.stem}",
+                        phase=stage,
+                        devices=list(lease.physical_ids),
+                    )
+                    collector.poll_once(gpu_sampler, timestamp=lease_acquired_at)
+
+            def spawned(proc):
+                start = process_start_time(proc.pid)
+                _verify_attempts_dir_unchanged(path, attempts_fd, attempts_kind)
                 with interprocess_lock(Path(str(path) + ".lock"), required=True):
-                    row = _read(path)
-                    if row:
-                        row["lease_released"] = True
-                        row["gpu_hours"] = res_info["gpu_hours"]
-                        row["queue_wait_seconds"] = res_info["queue_wait_seconds"]
-                        if telemetry_summary is not None:
-                            row["gpu_telemetry"] = telemetry_summary
-                        row.setdefault("devices", lease.physical_ids)
-                        _write(path, row)
-            if on_lease_released is not None:
-                on_lease_released()
-    return {**row, "replayed": False, "spawned": True}
+                    row = _read(path, dir_fd=attempts_fd, dir_kind=attempts_kind)
+                    row.update({"status": "running", "child_pid": proc.pid,
+                                "pid": proc.pid, "pid_starttime": start, "spawned_at": time.time()})
+                    _write(path, row, dir_fd=attempts_fd, dir_kind=attempts_kind)
+
+            env = _environment(lease)
+            launch = resolved_launch(argv=argv, cwd=working, env={**os.environ, **env},
+                                     config_files=config_files, data_slice=data_slice)
+            _verify_attempts_dir_unchanged(path, attempts_fd, attempts_kind)
+            with interprocess_lock(Path(str(path) + ".lock"), required=True):
+                row = _read(path, dir_fd=attempts_fd, dir_kind=attempts_kind)
+                row["resolved_launch"] = launch
+                _write(path, row, dir_fd=attempts_fd, dir_kind=attempts_kind)
+            spawn_started = True
+            rc, out, err, timed_out = run_argv(argv, str(working), effective_wall_timeout_s, env,
+                                               max_output_bytes=65536, on_spawn=spawned,
+                                               process_ownership=ownership if lease is not None else None)
+            if collector is not None and gpu_sampler is not None:
+                collector.poll_once(gpu_sampler, timestamp=clock())
+            _verify_attempts_dir_unchanged(path, attempts_fd, attempts_kind)
+            with interprocess_lock(Path(str(path) + ".lock"), required=True):
+                row = _read(path, dir_fd=attempts_fd, dir_kind=attempts_kind)
+                secret_names = sorted(key for key, value in os.environ.items() if is_secret_env(key, value))
+                public_env = {key: redact_output_tail(value, entropy=True, env=os.environ)
+                              for key, value in os.environ.items() if not is_secret_env(key, value)}
+                row.update({"status": "failed" if rc or timed_out else "succeeded",
+                            "exit_code": rc, "timed_out": bool(timed_out), "process_exited": True,
+                            "lease_released": None if lease is None else False,
+                            "finished_at": time.time(),
+                            "stdout_tail": redact_output_tail(out, entropy=True, env=os.environ),
+                            "stderr_tail": redact_output_tail(err, entropy=True, env=os.environ),
+                            "environment": public_env, "secret_env_names": secret_names,
+                            "devices": lease.physical_ids if lease is not None else []})
+                _write(path, row, dir_fd=attempts_fd, dir_kind=attempts_kind)
+        except BaseException as exc:
+            try:
+                _verify_attempts_dir_unchanged(path, attempts_fd, attempts_kind)
+                has_receipt = bool(_read(path, dir_fd=attempts_fd, dir_kind=attempts_kind))
+            except ExternalAttemptRefusal:
+                has_receipt = False
+            if has_receipt:
+                if not spawn_started and isinstance(exc, ExternalAttemptRefusal):
+                    with interprocess_lock(Path(str(path) + ".lock"), required=True):
+                        current = _read(path, dir_fd=attempts_fd, dir_kind=attempts_kind)
+                        if current.get("status") == "claimed":
+                            _unlink_receipt(path, dir_fd=attempts_fd, dir_kind=attempts_kind)
+                else:
+                    _mark_unknown(
+                        path,
+                        _read(path, dir_fd=attempts_fd, dir_kind=attempts_kind),
+                        redact_output_tail(f"{type(exc).__name__}: {exc}", entropy=True, env=os.environ),
+                        dir_fd=attempts_fd,
+                        dir_kind=attempts_kind,
+                    )
+            if isinstance(exc, ExternalAttemptRefusal):
+                raise
+            raise ExternalAttemptRefusal("spawn_failed", redact_output_tail(
+                f"external attempt failed before terminal: {exc}", entropy=True, env=os.environ)) from exc
+        finally:
+            if lease_allocator is not None:
+                lease_allocator.cancel_pending()
+            if lease is not None:
+                while process_ownership_alive(ownership):
+                    sleep(0.1)
+                lease.release()
+                lease_released_at = max(lease_acquired_at or queue_started_at, clock())
+                from looplab.harness.gpu_telemetry import integrate_device_reservations
+                res_info = integrate_device_reservations([{
+                    "devices": list(lease.physical_ids),
+                    "queued_at": queue_started_at,
+                    "acquired_at": lease_acquired_at if lease_acquired_at is not None else queue_started_at,
+                    "released_at": lease_released_at,
+                }])
+                telemetry_summary = None
+                if collector is not None:
+                    collector.record_reservation(
+                        queued_at=queue_started_at,
+                        acquired_at=lease_acquired_at if lease_acquired_at is not None else queue_started_at,
+                        released_at=lease_released_at,
+                        devices=list(lease.physical_ids),
+                    )
+                    telemetry_summary = collector.summarize()
+                try:
+                    _verify_attempts_dir_unchanged(path, attempts_fd, attempts_kind)
+                    with interprocess_lock(Path(str(path) + ".lock"), required=True):
+                        row = _read(path, dir_fd=attempts_fd, dir_kind=attempts_kind)
+                        if row:
+                            row["lease_released"] = True
+                            row["gpu_hours"] = res_info["gpu_hours"]
+                            row["queue_wait_seconds"] = res_info["queue_wait_seconds"]
+                            if telemetry_summary is not None:
+                                row["gpu_telemetry"] = telemetry_summary
+                            row.setdefault("devices", lease.physical_ids)
+                            _write(path, row, dir_fd=attempts_fd, dir_kind=attempts_kind)
+                except ExternalAttemptRefusal:
+                    pass
+                if on_lease_released is not None:
+                    on_lease_released()
+        return {**row, "replayed": False, "spawned": True}
+    finally:
+        if attempts_fd is not None:
+            os.close(attempts_fd)

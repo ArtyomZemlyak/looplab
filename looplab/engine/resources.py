@@ -100,7 +100,71 @@ def default_gpu_host_lease_path() -> Path:
     return Path(tempfile.gettempdir()) / f"looplab-gpu-pool-{suffix}.lock"
 
 
-def _try_acquire_gpu_host_lease(path: Path, *, shared: bool = False) -> Optional[BinaryIO]:
+def _ensure_private_devices_dir(directory: Path) -> tuple[os.stat_result, Optional[int]]:
+    """Create `.devices` 0700 or verify an existing one is a plain private directory owned by us.
+
+    Returns `(lstat_info, dir_fd)` where `dir_fd` is a verified `O_DIRECTORY|O_NOFOLLOW` descriptor
+    on POSIX (`None` on Windows). Fails closed with `GpuPinUnenforceable` on symlinks/reparse
+    points, foreign UIDs, loose group/other mode bits, or concurrent replacement races.
+    """
+    from looplab.core.atomicio import same_file_kind
+    from looplab.core.pathsafe import is_reparse
+
+    try:
+        os.mkdir(directory, 0o700)
+    except FileExistsError:
+        pass
+    except OSError as exc:
+        raise GpuPinUnenforceable(
+            f"per-device GPU lease directory {directory} cannot be created: {exc}") from exc
+    try:
+        st = os.lstat(directory)
+    except OSError as exc:
+        raise GpuPinUnenforceable(
+            f"per-device GPU lease directory {directory} cannot be inspected: {exc}") from exc
+    if is_reparse(st) or not stat.S_ISDIR(st.st_mode):
+        raise GpuPinUnenforceable(
+            f"per-device GPU lease directory {directory} is not a plain directory")
+    geteuid = getattr(os, "geteuid", None)
+    if geteuid is not None:
+        if st.st_uid != geteuid():
+            raise GpuPinUnenforceable(
+                f"per-device GPU lease directory {directory} belongs to uid {st.st_uid}")
+        if st.st_mode & 0o077:
+            raise GpuPinUnenforceable(
+                f"per-device GPU lease directory {directory} is open to other users "
+                f"(mode {stat.S_IMODE(st.st_mode):o})")
+    if os.name == "nt":
+        return st, None
+    dir_flags = (os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                 | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+    try:
+        dfd = os.open(directory, dir_flags)
+    except OSError as exc:
+        raise GpuPinUnenforceable(
+            f"per-device GPU lease directory {directory} cannot be opened safely: {exc}") from exc
+    try:
+        fst = os.fstat(dfd)
+        if (is_reparse(fst) or not stat.S_ISDIR(fst.st_mode)
+                or same_file_kind(fst) != same_file_kind(st)):
+            raise GpuPinUnenforceable(
+                f"per-device GPU lease directory {directory} changed identity during open")
+        if geteuid is not None and (fst.st_uid != geteuid() or (fst.st_mode & 0o077)):
+            raise GpuPinUnenforceable(
+                f"per-device GPU lease directory {directory} has untrusted ownership or mode")
+        return fst, dfd
+    except BaseException:
+        os.close(dfd)
+        raise
+
+
+def _try_acquire_gpu_host_lease(
+    path: Path,
+    *,
+    shared: bool = False,
+    dir_fd: Optional[int] = None,
+    entry_name: Optional[str] = None,
+) -> Optional[BinaryIO]:
     """Try to lock ``path`` without blocking; return its live descriptor or ``None`` on contention.
 
     The descriptor is the ownership token: a normal release closes it explicitly and an abrupt process
@@ -108,19 +172,29 @@ def _try_acquire_gpu_host_lease(path: Path, *, shared: bool = False) -> Optional
     falling back to the process-local free list would reintroduce GPU over-allocation. ``shared`` is
     the per-device mode's interlock with the historical exclusive whole-pool lease.
     """
+    from looplab.core.pathsafe import is_reparse
+
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    use_dir_fd = dir_fd is not None and entry_name is not None and os.name != "nt"
     try:
-        descriptor = os.open(path, flags, 0o600)
+        if use_dir_fd:
+            descriptor = os.open(entry_name, flags, 0o600, dir_fd=dir_fd)
+        else:
+            descriptor = os.open(path, flags, 0o600)
     except OSError as exc:
         raise GpuPinUnenforceable(
             f"host GPU allocation lease cannot be opened: {exc}") from exc
     try:
         opened = os.fstat(descriptor)
-        entry = path.lstat()
+        entry = (
+            os.stat(entry_name, dir_fd=dir_fd, follow_symlinks=False)
+            if use_dir_fd
+            else path.lstat()
+        )
         # `same_file_entry` is the REPLACEMENT tier (doc 25 SC-11): the question here is only
         # whether the name we lstat'd is the inode we now hold open, and the lease file's CONTENT
         # legitimately changes under us. A hand-spelled pair is how that vocabulary drifted.
-        if (not stat.S_ISREG(opened.st_mode) or stat.S_ISLNK(entry.st_mode)
+        if (not stat.S_ISREG(opened.st_mode) or is_reparse(entry)
                 or same_file_entry(entry) != same_file_entry(opened)):
             raise GpuPinUnenforceable(
                 "host GPU allocation lease is not a stable regular file")
@@ -440,8 +514,12 @@ class PerDeviceGpuAllocator:
 
     def _try_device(self, uuid: str):
         path = self._device_path(uuid)
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        return _try_acquire_gpu_host_lease(path)
+        _st, dfd = _ensure_private_devices_dir(path.parent)
+        try:
+            return _try_acquire_gpu_host_lease(path, dir_fd=dfd, entry_name=path.name)
+        finally:
+            if dfd is not None:
+                os.close(dfd)
 
     def cancel_pending(self) -> None:
         """Relinquish the caller's FIFO position after giving up admission."""
