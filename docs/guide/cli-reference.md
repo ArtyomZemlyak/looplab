@@ -175,8 +175,9 @@ physical ordinals/UUIDs. `--profile` accepts `default`, `agent-minimal`, `cpu`, 
 JSON file with positive `wall_timeout_s` and `max_gpu_seconds`; a GPU timeout above its budget is
 refused before lease or spawn. `--run-root` defaults to `runs`.
 
-The receipt under `<run-root>/<name>/attempts/` records exact `argv` and `cwd`, the child PID and
-start time, device UUIDs, exit code, redacted output/environment and trust `external_observed`.
+The command receives the original `argv` and `cwd`. Its receipt under
+`<run-root>/<name>/attempts/` records their redacted forms, the child PID and start time, device
+UUIDs, exit code, redacted output/environment and trust `external_observed`.
 Secret-named variables are withheld from the child; secret values are masked at the persistence
 boundary. The CLI exits with the child's code. A retry with the same `--idempotency-key` and body
 returns the original receipt without a second spawn. A changed body conflicts. If the claimant or
@@ -200,6 +201,10 @@ Holm families must be complete before `require_significant` can pass. `factorial
 `2×2` interaction `(Y11-Y10)-(Y01-Y00)`. GT/cohort/weight mismatches, missing evidence, an
 incomplete family, or an invalid validator signature return `UNKNOWN` and refuse promotion.
 `INFO` failures remain in the report without blocking. The scalar champion is selected separately.
+The optional HMAC validator signs the canonical JSON payload containing `status`, `mode`,
+`gt_digest`, `evidence_digest` and `contract_digest`. The latter hashes the contract with
+`validator_receipt` omitted. The receipt repeats the signed verdict and mode and includes the
+payload SHA256 and signature. A missing or mismatched binding produces `UNKNOWN`.
 
 The command prints the deterministic verdict digest and exits `0` for `PASS`, `1` for `FAIL`, `2`
 for `UNKNOWN`. `POST /api/composite-gate` and MCP `composite_gate` return the same verdict/digest.
