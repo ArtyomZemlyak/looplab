@@ -163,6 +163,63 @@ def test_gate_reader_rereads_a_released_hold(tmp_path):
     assert reader.blockers() == []
 
 
+def test_cached_hold_remains_closed_on_stat_eio_or_eacces_and_corrupt_json(tmp_path, monkeypatch):
+    run = tmp_path / "run"
+    write_gate(run, hold=True, start_after=[], reason="scientific hold")
+    reader = GateReader(run, liveness=lambda p: False)
+    assert [b["kind"] for b in reader.blockers()] == ["hold"]
+
+    real_stat = Path.stat
+    failure = {"errno": None}
+
+    def flaky_stat(path, *args, **kwargs):
+        if path == gpu_queue.gate_path(run) and failure["errno"] is not None:
+            raise OSError(failure["errno"], "injected metadata failure")
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", flaky_stat)
+    for error in (5, 13):
+        failure["errno"] = error
+        assert reader.blockers()[0]["reason"] == "scientific hold"
+    cold = GateReader(run, liveness=lambda p: False)
+    assert cold.blockers()[0]["unavailable"] is True
+
+    failure["errno"] = None
+    gpu_queue.gate_path(run).write_text("{broken", encoding="utf-8")
+    assert reader.blockers()[0]["kind"] == "hold"
+    gpu_queue.clear_gate(run)
+    assert reader.blockers() == []
+
+
+def test_strict_dependency_requires_exact_uid_generation_attempt_and_evaluated_terminal(
+        tmp_path, monkeypatch):
+    monkeypatch.setattr(gpu_queue, "_LOG_SCANS", {})
+    predecessor, successor = tmp_path / "a", tmp_path / "b"
+    identity = {"node_id": 7, "generation": 3, "attempt": 2}
+    _append_rows(predecessor, [("run_started", {"run_uid": "uid-a"}),
+                               ("node_evaluated", identity)])
+    condition = {"run": str(predecessor), "until": "node_evaluated", "strict": True,
+                 "run_uid": "uid-a", "required_terminal": "node_evaluated", **identity}
+    write_gate(successor, hold=False, start_after=[condition])
+    gate = read_gate(successor)
+    assert gate["conditions"][0]["after_seq"] == 1
+    # Neither the already logged success nor a predecessor crash opens a strict dependency.
+    assert gate_blockers(gate, liveness=lambda p: False)
+    _append_rows(predecessor, [("node_failed", identity),
+                               ("node_evaluated", {**identity, "generation": 4}),
+                               ("node_evaluated", {**identity, "attempt": 1})])
+    assert gate_blockers(gate, liveness=lambda p: False)
+    _append_rows(predecessor, [("node_evaluated", identity)])
+    assert gate_blockers(gate, liveness=lambda p: False) == []
+
+    other, other_successor = tmp_path / "other", tmp_path / "other-b"
+    _append_rows(other, [("run_started", {"run_uid": "uid-other"})])
+    write_gate(other_successor, hold=False,
+               start_after=[{**condition, "run": str(other), "after_seq": 0}])
+    _append_rows(other, [("node_evaluated", identity)])
+    assert gate_blockers(read_gate(other_successor), liveness=lambda p: False)
+
+
 class _Clock:
     def __init__(self):
         self.t = 1000.0

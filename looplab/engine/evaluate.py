@@ -6997,7 +6997,7 @@ Historical incident details omitted."""
                 # so it cannot drift from whichever rule dropped the values.
                 _extra_dirs = {k: v for k, v in _extra_dirs.items() if k in _extras}
                 _eval_payload = {
-                    "node_id": a.node_id, "generation": a.generation,
+                    "node_id": a.node_id, "generation": a.generation, "attempt": a.attempt,
                     "metric": a.res.metric,
                     # `_SCORED_EVIDENCE_CHARS`, not 500: the eval's metric line is where an eval
                     # that says WHY says it, and 500 cut a measured 745-character one off at the

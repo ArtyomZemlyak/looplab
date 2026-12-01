@@ -446,7 +446,11 @@ _TAIL_WINDOW = 64 * 1024
 
 
 def _normalize_condition(item) -> Optional[dict]:
-    """One `start_after` entry as `{run, until, node_id, stage, after_seq}`, or None if invalid."""
+    """One `start_after` entry as `{run, until, node_id, stage, after_seq}`, or None if invalid.
+
+    A strict node condition additionally binds the run incarnation, lifecycle and inline attempt.
+    Its only satisfying terminal is `node_evaluated`; legacy conditions keep accepting either
+    terminal and an exited predecessor, because that was their documented ordering contract."""
     if isinstance(item, str) and item:
         return {"run": item, "until": "engine_exit", "node_id": None, "stage": None,
                 "after_seq": None}
@@ -464,18 +468,39 @@ def _normalize_condition(item) -> Optional[dict]:
         return None
     if after_seq is not None and type(after_seq) is not int:
         return None
-    return {"run": run, "until": until, "node_id": node_id, "stage": stage, "after_seq": after_seq}
+    out = {"run": run, "until": until, "node_id": node_id, "stage": stage, "after_seq": after_seq}
+    strict = item.get("strict", False)
+    strict_keys = ("run_uid", "generation", "attempt", "required_terminal")
+    if type(strict) is not bool or (not strict and any(item.get(k) is not None for k in strict_keys)):
+        return None
+    if strict:
+        run_uid = item.get("run_uid")
+        generation, attempt = item.get("generation"), item.get("attempt")
+        if (until != "node_evaluated" or node_id is None or not isinstance(run_uid, str)
+                or not run_uid or len(run_uid) > 255 or type(generation) is not int or generation < 0
+                or type(attempt) is not int or attempt < 0
+                or item.get("required_terminal") != "node_evaluated"):
+            return None
+        out.update({"strict": True, "run_uid": run_uid, "generation": generation,
+                    "attempt": attempt, "required_terminal": "node_evaluated"})
+    return out
 
 
 def read_gate(run_dir) -> Optional[dict]:
     """The run's gate as `{hold, drain, start_after: [abs dir], conditions: [...], reason,
     updated_at}`, or None.
 
-    A malformed file is a HOLD with a reason, never "no gate": an operator who wrote a gate meant
-    to stop GPU work, and a typo must not silently start it."""
+    A malformed or unreadable file is a HOLD with a reason, never "no gate": an operator who wrote
+    a gate meant to stop GPU work, and a typo or transient metadata error must not silently start
+    it. Only a confirmed `FileNotFoundError` means that no gate exists."""
     path = gate_path(run_dir)
-    if not path.exists():
+    try:
+        path.stat()
+    except FileNotFoundError:
         return None
+    except OSError:
+        return {"hold": True, "start_after": [], "reason": "gpu_gate.json metadata is unavailable",
+                "unreadable": True}
     data = _read_json(path, _GATE_MAX_BYTES)
     if data is None:
         return {"hold": True, "start_after": [], "reason": "gpu_gate.json is unreadable or malformed",
@@ -500,8 +525,9 @@ def write_gate(run_dir, *, hold: bool, start_after: list, reason: str = "",
                updated_by: str = "", drain: bool = False) -> dict:
     """Atomically publish a gate. `start_after` entries are run DIRECTORIES (wait for the engine to
     exit) or condition objects `{run, until, node_id?, stage?}` (see `START_CONDITIONS`). A
-    condition with no `node_id` is pinned to the predecessor's log as it is NOW (`after_seq`), so
-    only a LATER terminal or stage counts. `drain` = take no new GPU work, finish what runs."""
+    condition with no `node_id`, and every strict condition, is pinned to the predecessor's log as
+    it is NOW (`after_seq`), so only a LATER terminal or stage counts. `drain` = take no new GPU
+    work, finish what runs."""
     if len(start_after) > MAX_START_AFTER:
         raise ValueError(f"start_after names at most {MAX_START_AFTER} runs")
     entries = []
@@ -519,7 +545,11 @@ def write_gate(run_dir, *, hold: bool, start_after: list, reason: str = "",
             out["node_id"] = cond["node_id"]
         if cond["stage"] is not None:
             out["stage"] = cond["stage"]
-        if cond["until"] in ("node_evaluated", "stage_done") and cond["node_id"] is None:
+        if cond.get("strict"):
+            out.update({k: cond[k] for k in ("strict", "run_uid", "generation", "attempt",
+                                             "required_terminal")})
+        if (cond["until"] in ("node_evaluated", "stage_done")
+                and (cond["node_id"] is None or cond.get("strict"))):
             # The predecessor's seq NOW, read off its log's TAIL. It was the incremental scan's
             # cursor, which reads at most `_LOG_SCAN_CHUNK` per call: in a fresh process (the CLI,
             # a just-started server) the first call had seen only the log's first 8 MB, so the
@@ -594,6 +624,8 @@ class _ScanView(NamedTuple):
     last_seq: int
     terminals: dict
     stages: tuple
+    terminal_identities: dict
+    run_uid: Optional[str]
 
 
 class _LogScan:
@@ -617,11 +649,14 @@ class _LogScan:
         self.offset = 0
         self.last_seq = -1
         self.terminals: dict[int, int] = {}            # node_id -> seq of its LATEST terminal
+        self.terminal_identities: dict[tuple, tuple] = {}
+        self.run_uid: Optional[str] = None
         self.stages: list[tuple] = []                  # (node_id, stage name, seq)
         self._skipping = False                         # inside a row longer than `_LOG_ROW_MAX`
 
     def view(self) -> _ScanView:
-        return _ScanView(self.last_seq, dict(self.terminals), tuple(self.stages))
+        return _ScanView(self.last_seq, dict(self.terminals), tuple(self.stages),
+                         dict(self.terminal_identities), self.run_uid)
 
     def advance(self, path: Path) -> None:
         """Parse what was appended since the last call. The caller holds `self.lock`."""
@@ -686,7 +721,7 @@ class _LogScan:
         # envelope (`eventstore.append_many`, which also writes `node_failed`) carries its members'
         # type strings in its bytes, so the same filter admits it; it used to be parsed and then
         # dropped, because its own `type` is the batch marker, not a member's.
-        if not (b'"node_evaluated"' in line or b'"node_failed"' in line
+        if not (b'"run_started"' in line or b'"node_evaluated"' in line or b'"node_failed"' in line
                 or b'"stage_finished"' in line or b'"phase_progress"' in line):
             return
         try:
@@ -711,15 +746,22 @@ class _LogScan:
 
     def _event(self, row: dict) -> None:
         from looplab.events.types import (EV_NODE_EVALUATED, EV_NODE_FAILED, EV_PHASE_PROGRESS,
-                                          EV_STAGE_FINISHED, PROGRESS_STAGE_EVAL)
+                                          EV_RUN_STARTED, EV_STAGE_FINISHED, PROGRESS_STAGE_EVAL)
 
         seq, etype, data = row.get("seq"), row.get("type"), row.get("data")
         if not isinstance(data, dict) or type(seq) is not int:
+            return
+        if etype == EV_RUN_STARTED:
+            uid = data.get("run_uid")
+            self.run_uid = uid if isinstance(uid, str) and uid else None
             return
         node = data.get("node_id")
         node = node if type(node) is int else None
         if etype in (EV_NODE_EVALUATED, EV_NODE_FAILED) and node is not None:
             self.terminals[node] = seq
+            generation = data.get("generation") if type(data.get("generation")) is int else None
+            attempt = data.get("attempt") if type(data.get("attempt")) is int else None
+            self.terminal_identities[(node, generation, attempt)] = (etype, seq)
             return
         if etype == EV_STAGE_FINISHED:
             name = data.get("stage") or data.get("name")
@@ -771,10 +813,21 @@ def _holds_lease(run_dir: Path) -> Optional[bool]:
 
 
 def _condition_open(cond: dict, alive) -> bool:
-    if alive is False:
-        return True
     run = Path(cond["run"])
     until = cond["until"]
+    if cond.get("strict"):
+        # A strict scientific dependency is a fact about an exact successful attempt, never about
+        # the predecessor process being gone. A crash, `node_failed`, an older seq, another run
+        # incarnation, lifecycle or inline attempt all keep the successor closed.
+        scan = _scan_log(run)
+        floor = cond.get("after_seq")
+        floor = -1 if floor is None else floor
+        terminal = scan.terminal_identities.get(
+            (cond["node_id"], cond["generation"], cond["attempt"]))
+        return bool(scan.run_uid == cond["run_uid"] and terminal is not None
+                    and terminal[0] == cond["required_terminal"] and terminal[1] > floor)
+    if alive is False:
+        return True
     if until == "engine_exit":
         return False
     if until == "gpu_released":
@@ -822,9 +875,12 @@ def gate_blockers(gate: Optional[dict], *, liveness=None) -> list[dict]:
                 continue
             row = {"kind": "start_after", "run_dir": cond["run"], "run_id": Path(cond["run"]).name,
                    "engine_running": alive, "until": cond["until"]}
-            for key in ("node_id", "stage"):
+            for key in ("node_id", "stage", "run_uid", "generation", "attempt",
+                        "required_terminal"):
                 if cond.get(key) is not None:
                     row[key] = cond[key]
+            if cond.get("strict"):
+                row["strict"] = True
             blockers.append(row)
     return blockers
 
@@ -850,8 +906,15 @@ class GateReader:
         try:
             st = path.stat()
             stamp = file_identity(st)
-        except OSError:
+        except FileNotFoundError:
             stamp = None
+        except OSError:
+            # Metadata is not the gate: EIO/EACCES must neither clear a cached HOLD nor be read as
+            # an absent file on a cold start. Keep the old stamp so recovery is retried next poll.
+            if not (self._gate and self._gate.get("hold") and self._blockers):
+                self._blockers = [{"kind": "hold", "reason": "gpu_gate.json metadata is unavailable",
+                                   "unavailable": True}]
+            return list(self._blockers)
         if stamp != self._stamp:
             self._stamp = stamp
             self._gate = read_gate(self.run_dir) if stamp is not None else None

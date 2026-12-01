@@ -32,6 +32,11 @@ class StartCondition(BaseModel):
     until: Literal["engine_exit", "node_evaluated", "stage_done", "gpu_released"] = "engine_exit"
     node_id: Optional[int] = Field(default=None, ge=0)
     stage: Optional[str] = Field(default=None, min_length=1, max_length=64)
+    strict: bool = False
+    run_uid: Optional[str] = Field(default=None, min_length=1, max_length=255)
+    generation: Optional[StrictInt] = Field(default=None, ge=0)
+    attempt: Optional[StrictInt] = Field(default=None, ge=0)
+    required_terminal: Optional[Literal["node_evaluated"]] = None
 
 
 class GpuGateBody(BaseModel):
@@ -367,9 +372,11 @@ def build_router(srv) -> APIRouter:
         hold that lets the GPU work already running finish. `{"start_after": ["run-a"]}` waits
         until run-a's engine is no longer running (paused, finished, aborted or crashed); an entry
         `{"run": "run-a", "until": "node_evaluated"|"stage_done"|"gpu_released", "node_id"?,
-        "stage"?}` waits for that event of run-a instead (any condition also opens when run-a's
-        engine exits). `{"clear": true}` removes the gate. CPU-only work is never gated. The engine
-        re-reads the gate on every admission poll; a cycle of start_after edges is refused."""
+        "stage"?}` waits for that event of run-a instead (any legacy condition also opens when
+        run-a's engine exits). A `strict` node condition additionally names `run_uid`, `generation`,
+        `attempt` and `required_terminal="node_evaluated"`; neither failure nor engine exit opens
+        it. `{"clear": true}` removes the gate. CPU-only work is never gated. The engine re-reads
+        the gate on every admission poll; a cycle of start_after edges is refused."""
         from looplab.engine.gpu_queue import clear_gate, gate_blockers, read_gate, write_gate
 
         rd = srv.run_dir(run_id)
@@ -388,7 +395,10 @@ def build_router(srv) -> APIRouter:
             entries.append(str(target) if cond.until == "engine_exit" else
                            {"run": str(target), "until": cond.until,
                             **({"node_id": cond.node_id} if cond.node_id is not None else {}),
-                            **({"stage": cond.stage} if cond.stage else {})})
+                            **({"stage": cond.stage} if cond.stage else {}),
+                            **({"strict": True, "run_uid": cond.run_uid,
+                                "generation": cond.generation, "attempt": cond.attempt,
+                                "required_terminal": cond.required_terminal} if cond.strict else {})})
         edges = {g["run_id"]: set(g["start_after_ids"]) for g in _gates()}
         edges[run_id] = {Path(t).name for t in targets}
         if _has_cycle(edges):
