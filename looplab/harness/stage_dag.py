@@ -12,7 +12,7 @@ from looplab.core.artifact_manifest import verify_file
 from looplab.core.atomicio import atomic_write_text, file_identity
 from looplab.core.gate_contract import canonical_digest
 from looplab.events.eventstore import interprocess_lock
-from looplab.harness.external_attempts import wrap_command
+from looplab.harness.external_attempts import ExternalAttemptRefusal, wrap_command
 
 
 def _graph(manifest: dict) -> dict:
@@ -145,6 +145,11 @@ def run_stage_dag(manifest: dict, workspace: Path, journal: Path, *, parallel: i
                              cwd=workspace, gpus=stage.get("gpus", "auto:0"),
                              profile=stage.get("profile", "default"), idempotency_key=key,
                              data_slice=identity)
+            if (receipt.get("status") in {"claimed", "running", "outcome_unknown"}
+                    or (receipt.get("devices") and receipt.get("lease_released") is not True)):
+                # Keep the started marker and the same key. Retrying an uncertain outcome as a
+                # new invocation could start another producer while the old one still owns it.
+                return {**current, "status": "outcome_unknown", "reused": False}
             if receipt.get("status") != "succeeded" or receipt.get("exit_code") != 0:
                 raise ValueError("stage command failed")
             actual = _output_identity(workspace, stage["outputs"])
@@ -155,6 +160,8 @@ def run_stage_dag(manifest: dict, workspace: Path, journal: Path, *, parallel: i
             row = {**current, "status": "succeeded", "artifacts": artifacts,
                    "producer_sha256": canonical_digest({"input": signature, "outputs": artifacts})}
         except (OSError, ValueError) as exc:
+            if isinstance(exc, ExternalAttemptRefusal) and exc.code == "spawn_failed":
+                return {**current, "status": "outcome_unknown", "reused": False}
             row = {**current, "status": "failed", "error_type": type(exc).__name__}
         atomic_write_text(path, json.dumps(row, sort_keys=True))
         return {**row, "reused": False}

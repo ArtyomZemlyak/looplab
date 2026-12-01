@@ -79,3 +79,19 @@ def test_success_without_republishing_outputs_cannot_claim_old_bytes(tmp_path):
         "status": "succeeded", "exit_code": 0})
     assert result["cache"]["status"] == "failed"
     assert result["fit"]["status"] == "blocked"
+
+
+def test_unknown_outcome_preserves_the_original_invocation_key(tmp_path):
+    manifest = _manifest()
+    journal = tmp_path / "journal"
+    keys = []
+
+    def lost_reply(name, idempotency_key, **kwargs):
+        keys.append(idempotency_key)
+        return {"status": "outcome_unknown", "exit_code": None}
+
+    for _ in range(2):
+        result = run_stage_dag(manifest, tmp_path, journal, runner=lost_reply)
+        assert result["cache"]["status"] == "outcome_unknown"
+        assert result["canary"]["status"] == "blocked"
+    assert len(keys) == 2 and keys[0] == keys[1]
