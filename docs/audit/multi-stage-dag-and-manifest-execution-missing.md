@@ -18,3 +18,5 @@
 ## Recording closure
 
 Append one dated line per verified acceptance run (`RESULT <date>: commit=<sha> tests=<passed>/<total> scope=<summary>`).
+
+RESULT 2026-12-01: tests=3/3 scope=operator Stage-DAG, verified producer reuse and schema, cutoff and checkpoint invalidation.

@@ -26,6 +26,7 @@ HELP_PANELS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         ("run", "Start a run from a config/task file or from --goal."),
         ("ui", "Serve the web UI with Assistant (needs the [ui] extra)."),
         ("wrap", "Run an existing command without Task YAML, LLM or UI."),
+        ("run-stage-dag", "Run or resume a fork/join stage manifest."),
         ("ingest", "Validate or register a completed external attempt."),
         ("status", "Read a compact attempt status."),
         ("invalidate-evidence", "Withdraw a recorded evidence identity offline."),

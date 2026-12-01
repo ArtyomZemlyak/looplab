@@ -92,3 +92,18 @@ def invalidate_evidence(run_dir: str, subject: str, reason: str):
         store.read_all()
         result = revoke_evidence(store, subject, reason)
     typer.echo(json.dumps({"seq": result.seq, "subject": subject, "status": "INVALIDATED"}))
+
+
+@app.command("run-stage-dag")
+def run_stage_dag_command(manifest: str, workspace: str, journal: str,
+                          parallel: int = typer.Option(4, "--parallel")):
+    """Run or resume an operator-authored fork/join stage manifest."""
+    from pathlib import Path
+
+    from looplab.harness.stage_dag import run_stage_dag
+
+    row = run_stage_dag(json.loads(Path(manifest).read_text(encoding="utf-8")),
+                        Path(workspace), Path(journal), parallel=parallel)
+    typer.echo(json.dumps(row, sort_keys=True))
+    if any(stage["status"] != "succeeded" for stage in row.values()):
+        raise typer.Exit(1)
