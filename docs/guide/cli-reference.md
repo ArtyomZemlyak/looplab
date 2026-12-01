@@ -3519,10 +3519,20 @@ Use `looplab invalidate-evidence RUN_DIR SUBJECT REASON` offline to withdraw evi
 A node attempt uses `node:ID:ATTEMPT` and an imported attempt uses `import:ATTEMPT_ID`.
 The event remains in the journal and the original evidence remains available for audit.
 
-`looplab run-stage-dag MANIFEST WORKSPACE JOURNAL [--parallel N]` runs an operator-authored
+Use `looplab run-stage-dag MANIFEST WORKSPACE JOURNAL [--parallel N]` to run an operator-authored
 v1 manifest. Each stage declares an `id`, exact `argv`, `needs` stage IDs, relative `outputs`,
 and optionally the wrapper's `gpus` and `profile`. The top-level `inputs` bind
 `dataset_schema`, `dataset_cutoff`, and `checkpoint` (a checked path/SHA256 pair or null).
 An optional `inputs.files` lists additional checked files. Each output belongs to one stage.
 Use a dedicated workspace and journal for the pipeline. Ready siblings run concurrently.
 A retry reuses completed stages only when the input identity and the output hashes still match.
+
+`looplab wrap --admission-registry REGISTRY [--stage ROLE] ...` checks a structured v1 Bug
+Registry and Kill-List before acquiring any GPU lease. Open critical bugs block only their
+`affected_stages` until both `fix_commit` and `verification_test` are bound; killed hypotheses
+match on title-invariant scientific factor fingerprints unless an explicit `new_factors`
+coordinate or audited `operator_override` is supplied in `--launch-inputs`.
+
+`looplab config-ssot [RUN_ROOT] [--architecture NAME] [--dataset NAME] [--feature TAG] [--protocol-digest HEX]`
+queries the unified Experiment Config & Lineage SSOT Index across native, wrapped and imported
+runs, keeping incompatible protocols separate and excluding invalidated evidence from valid priors.

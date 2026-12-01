@@ -16,6 +16,7 @@ import sys
 import time
 from pathlib import Path
 
+from looplab.core.admission_registry import check_pre_lease_admission
 from looplab.core.artifact_manifest import verify_file
 from looplab.core.attempt_identity import redact_argv, resolved_launch
 from looplab.core.atomicio import atomic_write_text
@@ -196,7 +197,9 @@ def process_start_time(pid: int):
 def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "auto:0",
                  profile: str = "default", idempotency_key: str = "", cwd=None,
                  allocator_factory=None, sleep=time.sleep, clock=time.monotonic,
-                 config_files=None, data_slice=None) -> dict:
+                 config_files=None, data_slice=None, admission_registry=None,
+                 stage: str = "fit", hypothesis: dict | None = None,
+                 admission_audit_log=None) -> dict:
     """Execute argv exactly once under an external attempt receipt and return that receipt."""
     # Deferred by layering: harness composes the engine allocator and runtime sandbox only at call.
     from looplab.engine.resources import PerDeviceGpuAllocator, default_gpu_host_lease_path
@@ -236,6 +239,18 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
     if want_gpu and prof["max_gpu_seconds"] < prof["wall_timeout_s"]:
         raise ExternalAttemptRefusal(
             "budget_refused", "GPU wall timeout exceeds the profile's max_gpu_seconds")
+    admission_receipt = None
+    if admission_registry is not None:
+        h_spec = hypothesis if isinstance(hypothesis, dict) else {}
+        admission_receipt = check_pre_lease_admission(
+            admission_registry,
+            stage=stage,
+            factors=h_spec.get("factors"),
+            new_factors=h_spec.get("new_factors"),
+            operator_override=h_spec.get("operator_override"),
+            technical_retry=bool(h_spec.get("technical_retry", False)),
+            audit_log=admission_audit_log,
+        )
     key = idempotency_key or _digest({"name": name, "argv": argv, "cwd": str(working),
                                       "gpus": gpus, "profile": prof})
     if len(key) > 200 or "\x00" in key:
@@ -258,6 +273,7 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
             replay = False
             row = {"version": 1, "trust": "external_observed", "status": "claimed",
                    "request_digest": digest, **public_request,
+                   **({"admission": admission_receipt} if admission_receipt is not None else {}),
                    "claimed_at": time.time(), "runtime_builds": attempt_runtime_builds(),
                    "pid": os.getpid(), "pid_starttime": process_start_time(os.getpid())}
             _write(path, row)

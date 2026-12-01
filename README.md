@@ -136,3 +136,5 @@ MIT — see [LICENSE](LICENSE).
 
 Use `looplab ingest` to validate and register completed external attempts offline and
 `looplab status` or `looplab compare` to inspect native and external receipts in compact JSON.
+Use `looplab config-ssot` to query tested architectures and configurations across native and
+imported runs without mixing incompatible protocols or invalidated priors.

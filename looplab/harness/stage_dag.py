@@ -8,6 +8,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from looplab.core.admission_registry import AdmissionRefusal, check_pre_lease_admission
 from looplab.core.artifact_manifest import verify_file
 from looplab.core.atomicio import atomic_write_text, file_identity
 from looplab.core.gate_contract import canonical_digest
@@ -101,7 +102,7 @@ def _output_identity(root, outputs):
 
 
 def run_stage_dag(manifest: dict, workspace: Path, journal: Path, *, parallel: int = 4,
-                  runner=wrap_command) -> dict:
+                  runner=wrap_command, admission_registry=None) -> dict:
     """Execute ready stages and reuse a producer only with verified matching inputs and outputs."""
     if type(parallel) is not int or not 1 <= parallel <= 32:
         raise ValueError("parallel limit must be within 1..32")
@@ -117,6 +118,8 @@ def run_stage_dag(manifest: dict, workspace: Path, journal: Path, *, parallel: i
     for entry in identity.get("files", []):
         verify_file(workspace, entry)
     journal.mkdir(parents=True, exist_ok=True)
+    effective_registry = (admission_registry if admission_registry is not None
+                          else manifest.get("admission_registry"))
     completed = {}
 
     def execute(name):
@@ -132,6 +135,23 @@ def run_stage_dag(manifest: dict, workspace: Path, journal: Path, *, parallel: i
         old = _read_receipt(path)
         if _receipt_valid(old, signature, stage["outputs"], workspace):
             return {**old, "reused": True}
+        if effective_registry is not None:
+            try:
+                h_spec = stage.get("hypothesis") if isinstance(stage.get("hypothesis"), dict) else {}
+                check_pre_lease_admission(
+                    effective_registry,
+                    stage=str(stage.get("role") or name),
+                    factors=h_spec.get("factors"),
+                    new_factors=h_spec.get("new_factors"),
+                    operator_override=h_spec.get("operator_override"),
+                    technical_retry=bool(h_spec.get("technical_retry", False)),
+                    audit_log=journal / "admission_audit.jsonl",
+                )
+            except AdmissionRefusal as exc:
+                row = {"status": "blocked_by_admission", "code": exc.code,
+                       "reason": str(exc), "input_sha256": signature}
+                atomic_write_text(path, json.dumps(row, sort_keys=True))
+                return {**row, "reused": False}
         # Persist an invocation key before admission so a crash can recover the same wrap outcome.
         key = (old.get("invocation_key") if old.get("status") == "started"
                and old.get("input_sha256") == signature else None) or uuid.uuid4().hex

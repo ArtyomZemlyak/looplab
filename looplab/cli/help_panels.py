@@ -112,6 +112,7 @@ HELP_PANELS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         ("task-facets", "Ask a model to propose a task's facets (paid)."),
         ("task-facets-set", "Record a task's facets by hand."),
         ("prior-citations", "Whether the cross-run priors a run was shown reached its proposals."),
+        ("config-ssot", "Query tested architectures and configs across native and imported runs."),
     )),
     ("Research instruments (maintainers)", (
         ("bench", "Run tasks end to end and report a capability benchmark."),

@@ -18,3 +18,5 @@
 ## Recording closure
 
 Append one dated line per verified acceptance run (`RESULT <date>: commit=<sha> tests=<passed>/<total> scope=<summary>`).
+
+RESULT 2026-12-01: tests=1/1 scope=protocol-scoped native+imported+wrapped Config SSOT Index excluding invalidated runs from valid priors.

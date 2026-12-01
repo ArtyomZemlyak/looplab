@@ -18,3 +18,5 @@
 ## Recording closure
 
 Append one dated line per verified acceptance run (`RESULT <date>: commit=<sha> tests=<passed>/<total> scope=<summary>`).
+
+RESULT 2026-12-01: tests=2/2 scope=pre-lease Bug Registry stage locks, fix+test reopenings, and title-invariant Kill-List factor admission with technical-retry and audited override semantics.

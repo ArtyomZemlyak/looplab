@@ -19,6 +19,9 @@ def wrap(
                                         help="Retry this exact invocation without spawning twice."),
     run_root: str = typer.Option("runs", "--run-root", help="Directory for external receipts."),
     launch_inputs: str = typer.Option("", "--launch-inputs", help="JSON file of config_files and data_slice."),
+    admission_registry: str = typer.Option("", "--admission-registry",
+                                           help="JSON Bug Registry and Kill-List checked before lease."),
+    stage: str = typer.Option("fit", "--stage", help="Target stage role for pre-lease bug checks."),
     argv: list[str] = typer.Argument(..., help="Exact command and arguments after --."),
 ) -> None:
     """Run an existing command without Task YAML, LLM or UI, preserving its exit code.
@@ -30,10 +33,13 @@ def wrap(
     from pathlib import Path
 
     inputs = json.loads(Path(launch_inputs).read_text(encoding="utf-8")) if launch_inputs else {}
-    if not isinstance(inputs, dict) or set(inputs) - {"config_files", "data_slice"}:
-        raise typer.BadParameter("launch inputs must contain only config_files and data_slice")
+    if not isinstance(inputs, dict) or set(inputs) - {"config_files", "data_slice", "hypothesis"}:
+        raise typer.BadParameter(
+            "launch inputs must contain only config_files, data_slice and hypothesis")
     result = wrap_command(name=name, argv=argv, run_root=run_root, gpus=gpus,
-                          profile=profile, idempotency_key=idempotency_key, **inputs)
+                          profile=profile, idempotency_key=idempotency_key,
+                          admission_registry=Path(admission_registry) if admission_registry else None,
+                          stage=stage, **inputs)
     typer.echo(json.dumps(result, ensure_ascii=False, sort_keys=True))
     code = result.get("exit_code")
     raise typer.Exit(code if type(code) is int and code >= 0 else 1)
@@ -107,3 +113,27 @@ def run_stage_dag_command(manifest: str, workspace: str, journal: str,
     typer.echo(json.dumps(row, sort_keys=True))
     if any(stage["status"] != "succeeded" for stage in row.values()):
         raise typer.Exit(1)
+
+
+@app.command("config-ssot")
+def config_ssot(
+    run_root: str = typer.Argument("runs", help="Run root or single run directory."),
+    architecture: str = typer.Option("", "--architecture", help="Filter by architecture or backbone."),
+    dataset: str = typer.Option("", "--dataset", help="Filter by dataset name."),
+    feature: str = typer.Option("", "--feature", help="Filter by declared feature tag."),
+    protocol_digest: str = typer.Option("", "--protocol-digest",
+                                        help="Require comparability with this 64-hex protocol digest."),
+) -> None:
+    """Query the unified native + imported Experiment Config & Lineage SSOT Index."""
+    from pathlib import Path
+
+    from looplab.harness.config_ssot import query_config_ssot
+
+    result = query_config_ssot(
+        Path(run_root),
+        architecture=architecture or None,
+        dataset=dataset or None,
+        feature=feature or None,
+        protocol_digest=protocol_digest or None,
+    )
+    typer.echo(json.dumps(result, ensure_ascii=False, sort_keys=True))
