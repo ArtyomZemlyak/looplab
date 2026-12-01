@@ -85,12 +85,14 @@ def _receipt_status(contract: dict, evidence: dict, validator_keys) -> tuple[str
     key = (validator_keys or {}).get(validator_id)
     if (not payload or not isinstance(payload, dict) or actual_sha != expected_sha
             or not key or not signature):
-        return "unknown", {"reason": "validator receipt payload, digest or key is unavailable",
-                           "mode": mode}
+        return "unknown", {"reason": "validator receipt payload, digest or key is unavailable"}
     if payload.get("gt_digest") != contract.get("gt_digest"):
-        return "unknown", {"reason": "validator receipt names another GT", "mode": mode}
+        return "unknown", {"reason": "validator receipt names another GT"}
     if payload.get("evidence_digest") != canonical_digest(evidence):
-        return "unknown", {"reason": "validator receipt names another evidence generation", "mode": mode}
+        return "unknown", {"reason": "validator receipt names another evidence generation"}
+    if payload.get("mode") != mode or payload.get("contract_digest") != canonical_digest(
+            {key: value for key, value in contract.items() if key != "validator_receipt"}):
+        return "unknown", {"reason": "validator receipt names another contract or mode"}
     if isinstance(key, str):
         key = key.encode("utf-8")
     expected = hmac.new(key, json.dumps(payload, sort_keys=True, separators=(",", ":"),
@@ -98,10 +100,10 @@ def _receipt_status(contract: dict, evidence: dict, validator_keys) -> tuple[str
                         hashlib.sha256).hexdigest()
     supplied = signature.removeprefix("sha256=")
     if not hmac.compare_digest(expected, supplied):
-        return "unknown", {"reason": "validator receipt signature is invalid", "mode": mode}
+        return "unknown", {"reason": "validator receipt signature is invalid"}
     status = payload.get("status")
     if status not in ("PASS", "FAIL", "UNKNOWN") or receipt.get("status") != status:
-        return "unknown", {"reason": "validator receipt has no valid verdict", "mode": mode}
+        return "unknown", {"reason": "validator receipt has no valid verdict"}
     return status, {"validator_id": validator_id, "signed_payload_sha256": actual_sha,
                     "mode": mode, "status": status}
 

@@ -136,7 +136,7 @@ def test_factorial_2x2_evaluates_interaction_contrast_and_cli_mcp_ui_agree_on_ve
 def test_signed_project_validator_receipt_is_bound_and_tampering_is_unknown(monkeypatch):
     contract, evidence = _contract_and_evidence([_condition("primary")])
     payload = {"gt_digest": contract["gt_digest"], "evidence_digest": canonical_digest(evidence),
-               "status": "PASS"}
+               "status": "PASS", "mode": "BLOCKING", "contract_digest": canonical_digest(contract)}
     key = b"project-validator-secret"
     signature = hmac.new(key, json.dumps(payload, sort_keys=True, separators=(",", ":"))
                          .encode("utf-8"), hashlib.sha256).hexdigest()
@@ -154,7 +154,7 @@ def test_signed_project_validator_receipt_is_bound_and_tampering_is_unknown(monk
 def test_validator_cannot_replace_the_signed_verdict(monkeypatch):
     contract, evidence = _contract_and_evidence([_condition("primary")])
     payload = {"gt_digest": contract["gt_digest"], "evidence_digest": canonical_digest(evidence),
-               "status": "FAIL"}
+               "status": "FAIL", "mode": "BLOCKING", "contract_digest": canonical_digest(contract)}
     key = b"test-signing-key"
     monkeypatch.setenv("LOOPLAB_GATE_VALIDATOR_KEY_PROJECT_V1", key.decode())
     signature = hmac.new(key, json.dumps(payload, sort_keys=True, separators=(",", ":"))
@@ -163,6 +163,9 @@ def test_validator_cannot_replace_the_signed_verdict(monkeypatch):
         "validator_id": "project-v1", "status": "FAIL", "signed_payload": payload,
         "signed_payload_sha256": canonical_digest(payload), "signature": signature}
     assert evaluate_composite_gate(contract, evidence)["gate_verdict"] == "FAIL"
+    contract["validator_receipt"]["mode"] = "INFO"
+    assert evaluate_composite_gate(contract, evidence)["gate_verdict"] == "UNKNOWN"
+    contract["validator_receipt"]["mode"] = "BLOCKING"
     contract["validator_receipt"]["status"] = "PASS"
     assert evaluate_composite_gate(contract, evidence)["gate_verdict"] == "UNKNOWN"
 
