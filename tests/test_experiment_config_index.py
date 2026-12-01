@@ -159,3 +159,108 @@ def test_ssot_query_joins_native_and_imported_runs_and_never_offers_invalidated_
     cli_payload = json.loads(cli_res.output)
     assert cli_payload["match_count"] == 1
     assert cli_payload["matches"][0]["entry_id"] == "imported:native-chrono:ext-dual-enc-fast"
+
+
+def test_ssot_distinguishes_incompatible_scorers_indexes_generation_and_scans_single_wrap_dir(
+    tmp_path,
+):
+    """P1-10 + C5-02 + P2-05 regression: distinct `eval.command` scorers on the same dataset/split
+    produce distinct protocol digests; non-hex or incomplete protocol entries stay `PARTIAL_UNKNOWN`;
+    `effective_config` binds to canonical `generation` across resets; standalone wrapped run root
+    is recognized directly by CLI and index builder."""
+    import sys
+    from looplab.harness.external_attempts import wrap_command
+
+    runs_root = tmp_path / "ssot_reg"
+    for name, scorer_cmd, val in (
+        ("run-scorer-v1", ["python", "scorer_v1.py"], 0.10),
+        ("run-scorer-v2", ["python", "scorer_v2_incompatible.py"], 0.90),
+    ):
+        rd = runs_root / name
+        rd.mkdir(parents=True)
+        (rd / "task.snapshot.json").write_text(
+            json.dumps({
+                "name": "events-v1",
+                "dataset": "events-v1",
+                "split": "chrono-holdout",
+                "metric": "ndcg_at_10",
+                "direction": "max",
+                "eval": {"command": scorer_cmd, "metric": {"kind": "stdout_json", "key": "ndcg_at_10"}},
+            }),
+            encoding="utf-8",
+        )
+        st = EventStore(rd / "events.jsonl")
+        st.append("run_started", {"direction": "max", "run_id": name, "metric_name": "ndcg_at_10"})
+        st.append("node_created", {"node_id": 0, "idea": {"operator": "draft"}, "code": "",
+                                   "files": {}, "operator": "draft", "parent_ids": []})
+        st.append("node_evaluated", {"node_id": 0, "generation": 0, "metric": val})
+
+    # Run with reset + generation-stamped `effective_config` (C5-02)
+    rd_reset = runs_root / "run-reset-gen"
+    rd_reset.mkdir(parents=True)
+    (rd_reset / "task.snapshot.json").write_text(
+        json.dumps({
+            "dataset": "events-v1",
+            "split": "chrono-holdout",
+            "metric": "ndcg_at_10",
+            "direction": "max",
+        }),
+        encoding="utf-8",
+    )
+    st_r = EventStore(rd_reset / "events.jsonl")
+    st_r.append("run_started", {"direction": "max", "run_id": "run-reset-gen", "metric_name": "ndcg_at_10"})
+    st_r.append("node_created", {"node_id": 0, "idea": {"operator": "draft"}, "code": "",
+                                 "files": {}, "operator": "draft", "parent_ids": []})
+    st_r.append("node_evaluated", {"node_id": 0, "generation": 0, "metric": 0.15})
+    st_r.append("effective_config", {"node_id": 0, "generation": 0, "values": {"architecture": "arch-old", "lr": 1e-3}})
+    st_r.append("node_reset", {"node_id": 0, "from_stage": "eval"})
+    st_r.append("node_evaluated", {"node_id": 0, "generation": 1, "metric": 0.28})
+    st_r.append("effective_config", {"node_id": 0, "generation": 1, "values": {"architecture": "arch-gen1", "lr": 5e-5}})
+
+    # Incomplete / non-hex protocol run -> PARTIAL_UNKNOWN
+    rd_bad = runs_root / "run-bad-hex"
+    rd_bad.mkdir(parents=True)
+    (rd_bad / "task.snapshot.json").write_text(
+        json.dumps({
+            "dataset": "events-v1",
+            "metric": "ndcg_at_10",
+            "direction": "max",
+            "protocol_digest": "z" * 64,
+        }),
+        encoding="utf-8",
+    )
+    st_b = EventStore(rd_bad / "events.jsonl")
+    st_b.append("run_started", {"direction": "max", "run_id": "run-bad-hex", "metric_name": "ndcg_at_10"})
+    st_b.append("node_created", {"node_id": 0, "idea": {"operator": "draft"}, "code": "",
+                                 "files": {}, "operator": "draft", "parent_ids": []})
+    st_b.append("node_evaluated", {"node_id": 0, "generation": 0, "metric": 0.99})
+
+    idx = build_config_ssot_index(runs_root)
+    by_id = {r["entry_id"]: r for r in idx["entries"]}
+    r_v1 = by_id["native:run-scorer-v1:node:0:0"]
+    r_v2 = by_id["native:run-scorer-v2:node:0:0"]
+    assert r_v1["protocol_digest"] != r_v2["protocol_digest"]
+    # Neither supersedes the other because their scorer contracts differ!
+    assert r_v1["status"] == "VALID" and r_v2["status"] == "VALID"
+
+    r_gen1 = by_id["native:run-reset-gen:node:0:1"]
+    assert r_gen1["architecture"] == "arch-gen1"
+    assert r_gen1["recipe"]["lr"] == 5e-5
+
+    r_bad = by_id["native:run-bad-hex:node:0:0"]
+    assert r_bad["status"] == "PARTIAL_UNKNOWN" and r_bad["valid_prior"] is False
+
+    # Standalone wrapped run directory detection (P2-05)
+    wrap_root = tmp_path / "wrap_only"
+    wrap_command(
+        name="solo-wrap",
+        argv=[sys.executable, "-c", "print('ok')"],
+        run_root=wrap_root,
+        data_slice={"architecture": "wrap-net", "dataset": "wrap-ds"},
+    )
+    single_wrap_dir = wrap_root / "solo-wrap"
+    cli_wrap = CliRunner().invoke(app, ["config-ssot", str(single_wrap_dir)])
+    assert cli_wrap.exit_code == 0, cli_wrap.output
+    wrap_payload = json.loads(cli_wrap.output)
+    assert wrap_payload["match_count"] == 1
+    assert wrap_payload["matches"][0]["architecture"] == "wrap-net"

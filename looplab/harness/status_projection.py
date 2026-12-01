@@ -1,69 +1,243 @@
 """Bounded read-side status for native event logs and external attempt receipts."""
 from __future__ import annotations
 
+from collections import OrderedDict
+import copy
 import json
+import os
 import threading
 import time
-from collections import OrderedDict
 from pathlib import Path
 
+from looplab.core.models import coerce_node_id
 from looplab.core.redact import redact_persisted_text
+from looplab.events.invalidation import node_evidence
+from looplab.events.replay_ctx import _MISSING, _event_generation
 
 MAX_STATUS_BYTES = 4096
 _READ_BYTES = 512 * 1024
+_CHUNK_BYTES = 64 * 1024
+_ANCHOR_BYTES = 128
 _SLOTS = threading.BoundedSemaphore(8)
-_CACHE = OrderedDict()
-_PENDING = {}
+_CACHE: OrderedDict[Path, tuple[float, dict]] = OrderedDict()
+_LOG_INDEX: OrderedDict[Path, dict] = OrderedDict()
+_PENDING: dict[Path, dict] = {}
 _GUARD = threading.Lock()
 _TERMINALS = {"node_evaluated", "node_failed"}
 _FIELDS = ("process_exited", "lease_released", "artifacts_durable")
 
 
-def _tail_events(log_path: Path):
+def _new_scan_state() -> dict:
+    return {
+        "revoked": set(),
+        "node_gen": {},
+        "aborted": set(),
+        "settled_terminals": set(),
+        "latest": None,
+        "trace_export_health": None,
+    }
+
+
+def _apply_log_event(acc: dict, event: dict) -> None:
+    kind = event.get("type")
+    payload = event.get("data", {})
+    if payload is None:
+        payload = {}
+    if not isinstance(kind, str) or not isinstance(payload, dict):
+        raise ValueError("malformed event envelope in events.jsonl")
+
+    if kind == "trace_export_health":
+        acc["trace_export_health"] = "degraded"
+        return
+    if kind == "evidence_invalidated":
+        subj = payload.get("subject")
+        if isinstance(subj, str) and subj:
+            acc["revoked"].add(subj)
+        return
+    if kind == "node_tombstoned":
+        raw_ids = payload.get("node_ids")
+        if isinstance(raw_ids, list):
+            for raw_id in raw_ids:
+                nid = coerce_node_id({"node_id": raw_id})
+                if nid is not None:
+                    acc["aborted"].add(nid)
+        return
+
+    if kind not in ("node_created", "node_reset", "node_aborted", "node_eval_started", *_TERMINALS):
+        return
+
+    nid = coerce_node_id(payload)
+    if nid is None:
+        if "node_id" in payload:
+            raise ValueError("corrupt node_id in lifecycle event")
+        return
+
+    if kind == "node_created":
+        acc["node_gen"].setdefault(nid, 0)
+        return
+    if kind == "node_aborted":
+        acc["aborted"].add(nid)
+        return
+    if kind == "node_reset":
+        if nid in acc["aborted"]:
+            return
+        cur_gen = acc["node_gen"].get(nid, 0)
+        stamped_gen = _event_generation(payload)
+        if stamped_gen is None:
+            raise ValueError("corrupt generation stamp on node_reset")
+        if stamped_gen is not _MISSING and stamped_gen != cur_gen:
+            return
+        new_gen = cur_gen + 1
+        acc["node_gen"][nid] = new_gen
+        if acc["latest"] is not None and acc["latest"]["nid"] == nid:
+            acc["latest"] = None
+        return
+
+    cur_gen = acc["node_gen"].setdefault(nid, 0)
+    if nid in acc["aborted"] and not (kind == "node_failed" and payload.get("reason") == "aborted"):
+        return
+
+    if kind == "node_eval_started":
+        stamped = _event_generation(payload)
+        if stamped is None:
+            raise ValueError("corrupt generation stamp on node_eval_started")
+        gen = cur_gen if stamped is _MISSING else stamped
+        if gen != cur_gen or (nid, gen) in acc["settled_terminals"]:
+            return
+        raw_att = payload.get("attempt")
+        inline_att = raw_att if type(raw_att) is int and raw_att >= 0 else 0
+        acc["latest"] = {
+            "nid": nid,
+            "generation": gen,
+            "inline_attempt": inline_att,
+            "kind": kind,
+            "extras": {k: payload[k] for k in (*_FIELDS, "gate_verdict") if k in payload},
+        }
+        return
+
+    # Terminal event (`node_evaluated` | `node_failed`):
+    # Decode lifecycle generation via `_event_generation(..., legacy_attempt=True)` so modern
+    # `(generation, attempt)` pairs bind strictly on `generation`, legacy unstamped logs bind to 0,
+    # and corrupt generation stamps fail closed.
+    stamped = _event_generation(payload, legacy_attempt=True)
+    if stamped is None:
+        raise ValueError("corrupt generation stamp on terminal event")
+    if stamped is _MISSING:
+        if cur_gen != 0:
+            return
+        gen = 0
+    else:
+        if stamped != cur_gen:
+            return
+        gen = stamped
+
+    # First-terminal-wins per `(node_id, generation)` (`CLAUDE.md` invariant #2).
+    if (nid, gen) in acc["settled_terminals"]:
+        return
+    acc["settled_terminals"].add((nid, gen))
+
+    if "attempt" in payload and "generation" in payload:
+        raw_att = payload.get("attempt")
+        if raw_att is not None and (type(raw_att) is not int or raw_att < 0):
+            raise ValueError("corrupt inline attempt ordinal on terminal event")
+        inline_att = 0 if raw_att is None else raw_att
+    else:
+        inline_att = 0
+
+    acc["latest"] = {
+        "nid": nid,
+        "generation": gen,
+        "inline_attempt": inline_att,
+        "kind": kind,
+        "extras": {k: payload[k] for k in (*_FIELDS, "gate_verdict") if k in payload},
+    }
+
+
+def _scan_event_log(log_path: Path) -> dict:
+    """Scan `events.jsonl` from byte 0 using a verified incremental watermark, failing closed on corruption."""
     with log_path.open("rb") as stream:
-        size = stream.seek(0, 2)
-        offset = max(0, size - _READ_BYTES)
+        st = os.fstat(stream.fileno())
+        file_id = (int(st.st_dev), int(st.st_ino))
+        size = int(st.st_size)
+
+        with _GUARD:
+            cached_idx = _LOG_INDEX.get(log_path)
+
+        acc = None
+        offset = 0
+        if (
+            cached_idx is not None
+            and cached_idx["file_id"] == file_id
+            and size >= cached_idx["offset"]
+        ):
+            anchor_pos = max(0, cached_idx["offset"] - len(cached_idx["anchor"]))
+            stream.seek(anchor_pos)
+            if stream.read(len(cached_idx["anchor"])) == cached_idx["anchor"]:
+                offset = cached_idx["offset"]
+                acc = copy.deepcopy(cached_idx["state"])
+
+        if acc is None:
+            acc = _new_scan_state()
+            offset = 0
+
         stream.seek(offset)
-        block = stream.read(_READ_BYTES)
-    lines = block.split(b"\n")
-    candidates = lines[bool(offset):-1] if block.endswith(b"\n") else lines[bool(offset):]
-    for line in candidates:
-        if not line:
-            continue
-        try:
-            event = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(event, dict):
-            yield event
+        carry = b""
+        consumed = offset
+        last_window = cached_idx["anchor"] if offset > 0 and cached_idx is not None else b""
+
+        while True:
+            chunk = stream.read(_CHUNK_BYTES)
+            if not chunk:
+                break
+            buf = carry + chunk
+            parts = buf.split(b"\n")
+            carry = parts.pop()
+            for raw_line in parts:
+                consumed += len(raw_line) + 1
+                line = raw_line.rstrip(b"\r")
+                if not line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except ValueError as exc:
+                    raise ValueError("corrupt JSON row in events.jsonl") from exc
+                if not isinstance(event, dict):
+                    raise ValueError("event row must be a JSON object")
+                _apply_log_event(acc, event)
+            # Track trailing committed bytes for the next incremental anchor check.
+            committed_chunk = buf[: len(buf) - len(carry)]
+            if committed_chunk:
+                last_window = (last_window + committed_chunk)[-_ANCHOR_BYTES:]
+
+        with _GUARD:
+            _LOG_INDEX[log_path] = {
+                "file_id": file_id,
+                "offset": consumed,
+                "anchor": last_window,
+                "state": copy.deepcopy(acc),
+            }
+            _LOG_INDEX.move_to_end(log_path)
+            if len(_LOG_INDEX) > 128:
+                _LOG_INDEX.popitem(last=False)
+        return acc
 
 
 def _native(path: Path) -> dict:
-    result = {"mode": "native", "trust": None, "status": "unknown"}
-    subject = None
-    revoked = set()
-    for event in _tail_events(path / "events.jsonl"):
-        kind, payload = event.get("type"), event.get("data", {})
-        if not isinstance(payload, dict):
-            continue
-        if kind == "trace_export_health":
-            result["trace_export_health"] = "degraded"
-        elif kind == "evidence_invalidated" and isinstance(payload.get("subject"), str):
-            revoked.add(payload["subject"])
-        elif kind == "node_eval_started" or kind in _TERMINALS:
-            current = tuple(payload.get(key) for key in ("node_id", "generation", "attempt"))
-            if current != subject or kind == "node_eval_started":
-                for field in (*_FIELDS, "gate_verdict"):
-                    result.pop(field, None)
-            subject = current
-            result["status"] = kind
-            result["trust"] = "evaluator_verified" if kind == "node_evaluated" else None
-            result["attempt_id"] = "/".join(str(value) for value in current)
-            result.update({k: payload[k] for k in (*_FIELDS, "gate_verdict") if k in payload})
-    if subject is not None:
-        node_id, _, attempt = subject
-        evidence_key = f"node:{node_id}:{0 if attempt is None else attempt}"
-        if evidence_key in revoked:
+    scan = _scan_event_log(path / "events.jsonl")
+    result: dict = {"mode": "native", "trust": None, "status": "unknown"}
+    if scan["trace_export_health"]:
+        result["trace_export_health"] = scan["trace_export_health"]
+    latest = scan["latest"]
+    if latest is not None:
+        nid = latest["nid"]
+        gen = latest["generation"]
+        inline_att = latest["inline_attempt"]
+        kind = latest["kind"]
+        result["status"] = kind
+        result["trust"] = "evaluator_verified" if kind == "node_evaluated" else None
+        result["attempt_id"] = f"{nid}/{gen}/{inline_att}"
+        result.update(latest["extras"])
+        if node_evidence(nid, gen) in scan["revoked"]:
             result["status"] = "INVALIDATED"
             result["trust"] = None
             result["gate_verdict"] = None
@@ -89,11 +263,9 @@ def _read_source(path: Path) -> dict:
     elif path.parent.name == "imported-attempts" and isinstance(row.get("attempt_id"), str):
         events_path = path.parent.parent / "events.jsonl"
         if events_path.is_file():
+            scan = _scan_event_log(events_path)
             target = f"import:{row['attempt_id']}"
-            if any(ev.get("type") == "evidence_invalidated"
-                   and isinstance(ev.get("data"), dict)
-                   and ev["data"].get("subject") == target
-                   for ev in _tail_events(events_path)):
+            if target in scan["revoked"]:
                 row = {**row, "status": "INVALIDATED", "trust": None, "gate_verdict": None}
     return row
 
@@ -111,7 +283,7 @@ def _projection(path: Path, row: dict, health: str) -> dict:
 
 
 def attempt_status(path: Path, *, timeout: float = 0.25) -> dict:
-    """Reuse a bounded stale projection while one read of the same source remains stuck."""
+    """Reuse a bounded stale projection on slow I/O, while failing closed on corrupt sources."""
     def read():
         try:
             row = _projection(path, _read_source(path), "fresh")
@@ -121,7 +293,13 @@ def attempt_status(path: Path, *, timeout: float = 0.25) -> dict:
                 if len(_CACHE) > 128:
                     _CACHE.popitem(last=False)
             inflight["row"] = row
-        except (OSError, ValueError, TypeError, AttributeError):
+        except (ValueError, TypeError, AttributeError):
+            inflight["corrupt"] = True
+            inflight["row"] = None
+            with _GUARD:
+                _CACHE.pop(path, None)
+                _LOG_INDEX.pop(path / "events.jsonl", None)
+        except OSError:
             inflight["row"] = None
         finally:
             inflight["done"].set()
@@ -134,12 +312,16 @@ def attempt_status(path: Path, *, timeout: float = 0.25) -> dict:
         cached = _CACHE.get(path)
         inflight = _PENDING.get(path)
         if inflight is None and _SLOTS.acquire(blocking=False):
-            inflight = {"done": threading.Event(), "row": None}
+            inflight = {"done": threading.Event(), "row": None, "corrupt": False}
             _PENDING[path] = inflight
             threading.Thread(target=read, daemon=True).start()
     if inflight is not None and inflight["done"].wait(timeout=max(0.0, timeout)):
         if inflight["row"] is not None:
             return inflight["row"]
+        if inflight.get("corrupt"):
+            return _projection(path, {}, "unavailable")
+    with _GUARD:
+        cached = _CACHE.get(path)
     if cached and time.monotonic() - cached[0] <= 60:
         return {**cached[1], "source_health": "stale"}
     return _projection(path, {}, "unavailable")

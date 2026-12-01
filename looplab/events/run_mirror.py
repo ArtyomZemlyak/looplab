@@ -78,11 +78,12 @@ STATE_DIR = ".looplab-mirror"
 STATE_FILE = "state.json"
 LOCK_FILE = "mirror.lock"
 MANIFEST = ".looplab-mirror.json"
+OBJECTS_DIR = ".looplab-mirror-objects"
 TMP_SUFFIX = ".mirror-tmp"
 _STATE_VERSION = 1
 
-SKIP_SUFFIXES = (".lock", TMP_SUFFIX, ".sqlite", ".sqlite-wal", ".sqlite-shm", ".sqlite-journal",
-                 ".pyc", ".tmp")
+SKIP_SUFFIXES = (".lock", TMP_SUFFIX, ".mirror-obj", ".mirror-gen", ".sqlite", ".sqlite-wal",
+                 ".sqlite-shm", ".sqlite-journal", ".pyc", ".tmp")
 SKIP_NAMES = frozenset({"engine.lock"})
 # Directories of a run that are rebuildable or scratch: the private code repository and its agent
 # worktrees are rebuilt from the log (`engine/code_identity.py::sync_run`), the canary tree is
@@ -90,7 +91,7 @@ SKIP_NAMES = frozenset({"engine.lock"})
 # An agent worktree's UNSUBMITTED work is not in the log either: it is carried by the
 # `code/agent_backup/` bundle a `run_extras` producer derives (the CLI wires one), never by copying
 # these two trees file by file (a live git directory copied mid-write is not a repository).
-SKIP_TOP_DIRS = frozenset({"canary", STATE_DIR})
+SKIP_TOP_DIRS = frozenset({"canary", STATE_DIR, OBJECTS_DIR})
 SKIP_SUBTREES = frozenset({"code/repo.git", "code/worktrees"})
 SKIP_ANY_DIRS = frozenset({"__pycache__", ".git"})
 # The large append-only trace logs: worth keeping, not worth re-uploading every pass.
@@ -394,36 +395,68 @@ def _attempt_tmp(dst: Path) -> Path:
 
 
 def copy_one(src: Path, dst: Path, *, size: int, mtime_ns: int, cfg: MirrorConfig,
-             bytes_bucket: _Bucket) -> dict:
-    """Copy one file and return its manifest row `{size, mtime_ns, sha256}`.
+             bytes_bucket: _Bucket, dst_run: Optional[Path] = None,
+             copy_generation: Optional[int] = None) -> dict:
+    """Copy one file into an immutable versioned object and return its manifest row.
 
     The SOURCE is read in this thread (tmpfs, cannot hang); every DESTINATION operation goes through
-    `_deadline_call`. A `*.jsonl` is cut at its last newline. Every attempt writes its OWN temp
-    file and renames it over `dst`, so the copy a previous pass published stays whole until the new
-    one is complete. An attempt abandoned on its deadline is flagged and, if its worker ever wakes,
-    removes its temp file instead of publishing stale bytes over a later pass's copy (the flag is
-    read just before the rename, so only a worker waking inside that one check can still race)."""
+    `_deadline_call`. A `*.jsonl` is cut at its last newline. Each attempt publishes to its OWN
+    immutable versioned object path (`row["object"]`) rather than overwriting mutable `dst` directly:
+    in `mirror_run`, `dst` is updated atomically inside `_write_manifest_atomic` under the manifest
+    generation-CAS lock, eliminating the race where a timed-out worker waking inside `os.replace`
+    clobbers newer bytes after a later pass already committed its manifest."""
+    from looplab.events.eventstore import interprocess_lock
+
     cut = _jsonl_cut(src, size) if src.name.endswith(".jsonl") else size
     digest = hashlib.sha256()
     timeout = cfg.op_timeout_s + cut / max(1.0, cfg.max_bytes_per_s or 1.0) * 4
-    tmp = _attempt_tmp(dst)
+    attempt_seq = next(_TMP_SEQ)
+    tmp = dst.with_name(f"{dst.name}.{os.getpid()}.{attempt_seq}{TMP_SUFFIX}")
+    if dst_run is not None:
+        rel_str = dst.relative_to(dst_run).as_posix()
+        gen_label = copy_generation if copy_generation is not None else 0
+        object_rel = f"{OBJECTS_DIR}/g{gen_label}.{os.getpid()}.{attempt_seq}/{rel_str}"
+        obj_dst = dst_run / object_rel
+    else:
+        object_rel = f"{OBJECTS_DIR}/standalone.{os.getpid()}.{attempt_seq}/{dst.name}"
+        obj_dst = dst.parent / object_rel
     abandoned = threading.Event()
 
     def publish():
         if abandoned.is_set():
             raise MirrorStuck(f"writing {dst} was abandoned on its deadline")
-        os.replace(tmp, dst)
-        os.utime(dst, ns=(mtime_ns, mtime_ns))
+        obj_dst.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(tmp, obj_dst)
+        os.utime(obj_dst, ns=(mtime_ns, mtime_ns))
+        if abandoned.is_set():
+            raise MirrorStuck(f"writing {dst} was abandoned after staging immutable object")
+        if dst_run is None:
+            # Direct standalone `copy_one` caller without `mirror_run` manifest CAS: guard live `dst`
+            # update with a monotonic generation lock inside `OBJECTS_DIR`.
+            lock_dir = dst.parent / OBJECTS_DIR / ".locks"
+            lock_dir.mkdir(parents=True, exist_ok=True)
+            gen_file = lock_dir / f"{dst.name}.mirror-gen"
+            with interprocess_lock(lock_dir / f"{dst.name}.lock", required=True):
+                if abandoned.is_set():
+                    raise MirrorStuck(f"writing {dst} was abandoned before live pointer switch")
+                prev_seq = _read_json(gen_file, {"seq": -1}).get("seq", -1)
+                if attempt_seq > prev_seq:
+                    view_tmp = dst.with_name(f"{dst.name}.{os.getpid()}.{attempt_seq}.view{TMP_SUFFIX}")
+                    shutil.copyfile(obj_dst, view_tmp)
+                    os.replace(view_tmp, dst)
+                    os.utime(dst, ns=(mtime_ns, mtime_ns))
+                    _write_json_atomic(gen_file, {"seq": attempt_seq, "object": object_rel})
 
     def removing_tmp_on_failure(fn):
         def run():
             try:
                 fn()
             except BaseException:
-                try:
-                    os.unlink(tmp)
-                except OSError:
-                    pass                   # never created, or the destination is failing anyway
+                for p in (tmp, obj_dst):
+                    try:
+                        os.unlink(p)
+                    except OSError:
+                        pass               # never created, or the destination is failing anyway
                 raise
         return run
 
@@ -467,6 +500,7 @@ def copy_one(src: Path, dst: Path, *, size: int, mtime_ns: int, cfg: MirrorConfi
         cut = written[0]
     last_seq = _jsonl_last_seq(src, cut) if src.name == "events.jsonl" else None
     return {"size": cut, "mtime_ns": mtime_ns, "sha256": digest.hexdigest(),
+            "object": object_rel,
             **({"source_size": size} if cut != size else {}),
             **({"last_seq": last_seq} if last_seq is not None else {})}
 
@@ -484,12 +518,15 @@ def _write_json_atomic(path: Path, data) -> None:
     atomic_write_text(path, json.dumps(data, sort_keys=True))
 
 
-def _write_manifest_atomic(path: Path, data: dict) -> None:
-    """Publish one manifest generation, never over an equal/newer one.
+def _write_manifest_atomic(
+    path: Path, data: dict, *, changed_rels: Optional[Iterable[str]] = None
+) -> None:
+    """Publish one manifest generation and its live-view files, never over an equal/newer generation.
 
-    The destination lock covers read-compare-write-rename, including a worker abandoned by
-    `_deadline_call` and a replacement mirror process. The old worker may still wake, but its older
-    generation is refused before its temp file can replace the restore authority.
+    The destination lock covers read-compare-publish-rename, including a worker abandoned by
+    `_deadline_call` and a replacement mirror process. Because `copy_one` writes only to immutable
+    generation-scoped `row["object"]` paths and live `dst_run / rel` files are switched here inside
+    the winning generation lock, a late worker cannot overwrite either the CAS manifest or newer data.
     """
     from looplab.events.eventstore import interprocess_lock
 
@@ -507,6 +544,26 @@ def _write_manifest_atomic(path: Path, data: dict) -> None:
         if current_generation >= generation:
             raise MirrorStaleManifest(
                 f"manifest generation {generation} is older than {current_generation} at {path}")
+        files_map = data.get("files") if isinstance(data.get("files"), dict) else {}
+        for rel in (changed_rels or ()):
+            row = files_map.get(rel)
+            obj_rel = row.get("object") if isinstance(row, dict) else None
+            if not isinstance(obj_rel, str) or not obj_rel:
+                continue
+            obj_src = path.parent / obj_rel
+            live_dst = path.parent / rel
+            live_dst.parent.mkdir(parents=True, exist_ok=True)
+            view_tmp = live_dst.with_name(f"{live_dst.name}.{os.getpid()}.{next(_TMP_SEQ)}{TMP_SUFFIX}")
+            try:
+                shutil.copyfile(obj_src, view_tmp)
+                os.replace(view_tmp, live_dst)
+                if isinstance(row.get("mtime_ns"), int):
+                    os.utime(live_dst, ns=(row["mtime_ns"], row["mtime_ns"]))
+            finally:
+                try:
+                    os.unlink(view_tmp)
+                except OSError:
+                    pass
         _write_json_atomic(path, data)
 
 
@@ -586,6 +643,8 @@ def mirror_run(run_dir: Path, cfg: MirrorConfig, state: dict, *, pass_no: int,
     prior_extras = set(rstate.get("extras") or ())
     todo, skipped = plan_run(run_dir, cfg, copied, pass_no, extras)
     dst_run = cfg.dst_root / run
+    next_generation = int(rstate.get("manifest_generation", 0)) + 1
+    changed_this_pass: list[str] = []
     n = nbytes = 0
     for rel, st in todo:
         size, mtime_ns = st.st_size, st.st_mtime_ns
@@ -599,7 +658,8 @@ def mirror_run(run_dir: Path, cfg: MirrorConfig, state: dict, *, pass_no: int,
         ops_bucket.take(1)
         try:
             row = copy_one(extras.get(rel, run_dir / rel), dst, size=size, mtime_ns=mtime_ns,
-                           cfg=cfg, bytes_bucket=bytes_bucket)
+                           cfg=cfg, bytes_bucket=bytes_bucket, dst_run=dst_run,
+                           copy_generation=next_generation)
         except MirrorStuck:
             raise
         except FileNotFoundError:
@@ -608,6 +668,7 @@ def mirror_run(run_dir: Path, cfg: MirrorConfig, state: dict, *, pass_no: int,
             errors.append({"run": run, "path": rel, "error": f"{type(exc).__name__}: {exc}"[:300]})
             continue
         copied[rel] = row
+        changed_this_pass.append(rel)
         # The state now vouches for bytes the destination MANIFEST does not list yet. Flagged in the
         # state itself, so a pass that dies (stuck, crashed) between this copy and the manifest
         # write still rewrites the manifest next time: the row makes the file "unchanged", and
@@ -662,8 +723,14 @@ def mirror_run(run_dir: Path, cfg: MirrorConfig, state: dict, *, pass_no: int,
         # The manifest is a generation-CAS, not a blind rename: an abandoned old worker cannot
         # roll restore back over a newer mirror's authority.
         try:
-            _deadline_call(lambda: _write_manifest_atomic(dst_run / MANIFEST, manifest),
-                           cfg.op_timeout_s, f"writing {dst_run / MANIFEST}")
+            publish_rels = list(copied) if rstate.get("manifest_stale") else changed_this_pass
+            _deadline_call(
+                lambda: _write_manifest_atomic(
+                    dst_run / MANIFEST, manifest, changed_rels=publish_rels
+                ),
+                cfg.op_timeout_s,
+                f"writing {dst_run / MANIFEST}",
+            )
         except MirrorStaleManifest as exc:
             # Drop optimistic rows and use the generation that the competing publisher committed.
             current_files, current_extras, current_generation = _manifest_rows(cfg, run)
@@ -934,14 +1001,29 @@ def restore_run(dst_root, run: str, src_root, *, as_name: Optional[str] = None,
             if rel.startswith("/") or ".." in rel.split("/"):
                 failures.append({"path": rel, "error": "unsafe path in manifest"})
                 continue
-            src, out = mirror / rel, staging / rel
+            obj_rel = row.get("object") if isinstance(row, dict) else None
+            use_obj = (
+                isinstance(obj_rel, str)
+                and bool(obj_rel)
+                and not obj_rel.startswith("/")
+                and ".." not in obj_rel.split("/")
+                and (mirror / obj_rel).is_file()
+            )
+            src = (mirror / obj_rel) if use_obj else (mirror / rel)
+            out = staging / rel
             out.parent.mkdir(parents=True, exist_ok=True)
             try:
                 shutil.copyfile(src, out)
             except OSError as exc:
                 failures.append({"path": rel, "error": f"{type(exc).__name__}: {exc}"[:300]})
                 continue
-            if verify and _hash_file(out) != row.get("sha256"):
+            live_corrupt = (
+                verify
+                and use_obj
+                and (mirror / rel).is_file()
+                and _hash_file(mirror / rel) != row.get("sha256")
+            )
+            if (verify and _hash_file(out) != row.get("sha256")) or live_corrupt:
                 failures.append({"path": rel, "error": "content does not match the manifest"})
                 continue
             if isinstance(row.get("mtime_ns"), int):

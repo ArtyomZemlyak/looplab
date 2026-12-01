@@ -1189,8 +1189,22 @@ def build_router(srv) -> APIRouter:
                             question_card_id: str | None = Query(default=None, min_length=1, max_length=160)):
         """Export a bounded campaign overview and selected sanitized report versions."""
         from looplab.harness.research_export import export
+        from looplab.harness.rulepacks import RulepackValidationError, resolve_rulepack_for_run
         response.headers["Cache-Control"] = "no-store"
-        return export(_run_dir(run_id), expected_generation, report_seq, question_card_id, root=srv.root)
+        rd = _run_dir(run_id)
+        try:
+            rp_info = resolve_rulepack_for_run(srv.root, rd)
+        except RulepackValidationError as exc:
+            raise HTTPException(409, {"code": exc.code, "message": str(exc), "defects": exc.defects}) from exc
+        return export(
+            rd,
+            expected_generation,
+            report_seq,
+            question_card_id,
+            root=srv.root,
+            rulepack=rp_info.get("rulepack"),
+            extra_dependencies=rp_info.get("extra_dependencies"),
+        )
 
     @router.get("/api/runs/{run_id}/research-map")
     def get_research_map(run_id: str, response: Response,

@@ -493,3 +493,54 @@ def test_mirror_reconciles_generation_after_late_manifest_wins(tmp_path):
     current = json.loads(path.read_text())
     assert current["generation"] == published["generation"] + 1
     assert current["files"]["events.jsonl"]["last_seq"] == 1
+
+
+def test_late_timed_out_os_replace_worker_never_overwrites_newer_mirrored_data(
+    tmp_path, monkeypatch
+):
+    """P1-11 regression: block an abandoned worker right at `os.replace`, publish newer data and
+    CAS manifest with a subsequent pass, then release the old worker — neither the manifest's
+    immutable object nor the restored run receives stale bytes."""
+    rd = _fake_run(tmp_path / "src")
+    train_src = rd / "nodes" / "node_0" / "train.py"
+    train_src.write_text("print('OLD_STALE')\n", encoding="utf-8")
+
+    cfg = _cfg(tmp_path, op_timeout_s=0.25)
+    cfg.max_bytes_per_s = 1e12
+
+    entered_replace = threading.Event()
+    release_replace = threading.Event()
+    real_replace = os.replace
+    hook_state = {"armed": True}
+
+    def blocking_first_replace(src_p, dst_p, *a, **kw):
+        if hook_state["armed"] and "train.py" in str(dst_p):
+            hook_state["armed"] = False
+            entered_replace.set()
+            release_replace.wait(5.0)
+        return real_replace(src_p, dst_p, *a, **kw)
+
+    monkeypatch.setattr(run_mirror.os, "replace", blocking_first_replace)
+    first_report = mirror_pass(cfg)
+    assert entered_replace.is_set()
+    assert first_report.stuck is not None
+
+    # Update source to NEW bytes and complete a clean mirror pass while old worker is still stuck!
+    train_src.write_text("print('NEW_FRESH_V2')\n", encoding="utf-8")
+    second_report = mirror_pass(cfg)
+    assert second_report.stuck is None and not second_report.errors
+
+    # Release the old stuck worker and wait for it to finish unwinding.
+    release_replace.set()
+    for t in threading.enumerate():
+        if t.name == "looplab-mirror-op":
+            t.join(5.0)
+
+    out_live = cfg.dst_root / "r1" / "nodes" / "node_0" / "train.py"
+    assert out_live.read_text(encoding="utf-8") == "print('NEW_FRESH_V2')\n"
+
+    restored = restore_run(cfg.dst_root, "r1", cfg.src_root, as_name="r1-after-race")
+    assert not restored["failures"]
+    assert (
+        cfg.src_root / "r1-after-race" / "nodes" / "node_0" / "train.py"
+    ).read_text(encoding="utf-8") == "print('NEW_FRESH_V2')\n"

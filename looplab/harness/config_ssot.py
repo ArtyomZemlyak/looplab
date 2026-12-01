@@ -12,14 +12,19 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from pathlib import Path
 
 from looplab.core.admission_registry import hypothesis_factor_fingerprint
 from looplab.core.gate_contract import canonical_digest
+from looplab.core.models import coerce_node_id
 from looplab.core.redact import bounded_redacted_tree
 from looplab.events.eventstore import EventStore
 from looplab.events.invalidation import invalidated, node_evidence
 from looplab.events.replay import fold
+from looplab.events.replay_ctx import _MISSING, _event_generation
+
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
 
 def _finite(value) -> bool:
@@ -36,21 +41,51 @@ def _read_json_if_regular(path: Path) -> dict:
         return {}
 
 
-def _protocol_digest(protocol: dict) -> str:
-    if isinstance(protocol.get("protocol_digest"), str) and len(protocol["protocol_digest"]) == 64:
-        return protocol["protocol_digest"]
-    dataset = protocol.get("dataset")
-    metric_name = protocol.get("metric_name")
+def _scorer_contract_token(task_snap: dict) -> str:
+    """Derive a deterministic scorer/evaluator contract token when `eval` or `comparison_contract` exists."""
+    comp = task_snap.get("comparison_contract")
+    if isinstance(comp, dict):
+        comp_clean = {k: v for k, v in comp.items() if v is not None and k != "direction"}
+        if comp_clean:
+            return f"contract:{canonical_digest(comp_clean)}"
+    eval_spec = task_snap.get("eval")
+    if isinstance(eval_spec, dict):
+        relevant = {
+            k: eval_spec.get(k)
+            for k in ("command", "stages", "host_scorer", "metric", "metrics")
+            if eval_spec.get(k) is not None
+        }
+        if relevant:
+            return f"eval:{canonical_digest(relevant)}"
+    return ""
+
+
+def _protocol_digest(protocol: dict, *, allow_trusted_explicit: bool = False) -> str:
+    """Compute a verified 64-hex protocol digest, returning `""` when incomplete or untrusted."""
+    explicit = protocol.get("protocol_digest")
+    dataset = str(protocol.get("dataset") or "").strip()
+    metric_name = str(protocol.get("metric_name") or "").strip()
     direction = protocol.get("direction")
-    evaluator = protocol.get("evaluator_digest") or protocol.get("split") or "default"
-    if not dataset or not metric_name or direction not in ("max", "min"):
+    evaluator = str(protocol.get("evaluator_digest") or "").strip()
+
+    computed = ""
+    if dataset and metric_name and direction in ("max", "min") and evaluator:
+        computed = canonical_digest({
+            "dataset": dataset,
+            "metric_name": metric_name,
+            "direction": direction,
+            "evaluator": evaluator,
+        })
+
+    if explicit is not None and explicit != "":
+        if not isinstance(explicit, str) or not _HEX64.fullmatch(explicit):
+            return ""
+        if computed and explicit == computed:
+            return explicit
+        if allow_trusted_explicit and direction in ("max", "min") and dataset and metric_name:
+            return explicit
         return ""
-    return canonical_digest({
-        "dataset": str(dataset).strip(),
-        "metric_name": str(metric_name).strip(),
-        "direction": direction,
-        "evaluator": str(evaluator).strip(),
-    })
+    return computed
 
 
 def _extract_features(config: dict) -> list[str]:
@@ -62,6 +97,24 @@ def _extract_features(config: dict) -> list[str]:
     return []
 
 
+def _extract_metric_name(task_snap: dict, state) -> str:
+    snap_metric = task_snap.get("metric")
+    if isinstance(snap_metric, str) and snap_metric.strip():
+        return snap_metric.strip()
+    if isinstance(snap_metric, dict) and isinstance(snap_metric.get("key"), str) and snap_metric["key"].strip():
+        return snap_metric["key"].strip()
+    eval_spec = task_snap.get("eval")
+    if isinstance(eval_spec, dict):
+        em = eval_spec.get("metric")
+        if isinstance(em, str) and em.strip():
+            return em.strip()
+        if isinstance(em, dict) and isinstance(em.get("key"), str) and em["key"].strip():
+            return em["key"].strip()
+    if getattr(state, "metric_name", None):
+        return str(state.metric_name).strip()
+    return ""
+
+
 def _native_entries(run_dir: Path) -> tuple[list[dict], dict[str, str]]:
     events_path = run_dir / "events.jsonl"
     if not events_path.is_file() or events_path.is_symlink():
@@ -70,28 +123,39 @@ def _native_entries(run_dir: Path) -> tuple[list[dict], dict[str, str]]:
     state = fold(events)
     withdrawals = invalidated(events)
     task_snap = _read_json_if_regular(run_dir / "task.snapshot.json")
-    direction = state.direction or task_snap.get("direction") or "max"
-    dataset = (task_snap.get("dataset") or task_snap.get("name")
-               or task_snap.get("kind") or state.run_id or run_dir.name)
-    metric_name = task_snap.get("metric") or state.metric_name or "primary"
-    evaluator_digest = task_snap.get("evaluator_digest") or task_snap.get("split") or "native"
+    direction = state.direction or task_snap.get("direction")
+    dataset = str(task_snap.get("dataset") or task_snap.get("name") or "").strip()
+    metric_name = _extract_metric_name(task_snap, state)
+    base_eval = str(task_snap.get("evaluator_digest") or task_snap.get("split") or "").strip()
+    scorer_token = _scorer_contract_token(task_snap)
+    if base_eval and scorer_token:
+        default_eval = f"{base_eval}|{scorer_token}"
+    else:
+        default_eval = base_eval or scorer_token
 
     report_seqs = [ev.seq for ev in events if ev.type == "report_generated"]
     latest_report = f"{run_dir.name}:report:{report_seqs[-1]}" if report_seqs else None
 
-    eff_by_attempt: dict[tuple[int, int], dict] = {}
+    eff_by_generation: dict[tuple[int, int], dict] = {}
     for ev in events:
         if ev.type == "effective_config" and isinstance(ev.data, dict):
-            nid = ev.data.get("node_id")
-            att = ev.data.get("attempt", 0)
-            cfg = ev.data.get("config") or ev.data.get("values")
-            if type(nid) is int and isinstance(cfg, dict):
-                eff_by_attempt[(nid, int(att or 0))] = cfg
+            nid = coerce_node_id(ev.data)
+            stamped_gen = _event_generation(ev.data, legacy_attempt=True)
+            if nid is None or stamped_gen is None:
+                continue
+            gen = 0 if stamped_gen is _MISSING else stamped_gen
+            merged_cfg: dict = {}
+            for key in ("values", "effective", "config"):
+                part = ev.data.get(key)
+                if isinstance(part, dict):
+                    merged_cfg.update(part)
+            if merged_cfg:
+                eff_by_generation[(nid, gen)] = merged_cfg
 
     rows = []
     for node in sorted(state.nodes.values(), key=lambda n: n.id):
         params = dict(getattr(node.idea, "params", None) or {}) if node.idea else {}
-        eff = eff_by_attempt.get((node.id, node.attempt), {})
+        eff = eff_by_generation.get((node.id, node.attempt), {})
         concepts = list(state.node_concepts.get(node.id)
                         or (getattr(node.idea, "concepts", None) if node.idea else []) or [])
         arch_from_concepts = next(
@@ -108,16 +172,21 @@ def _native_entries(run_dir: Path) -> tuple[list[dict], dict[str, str]]:
             or arch_from_concepts or task_snap.get("architecture") or "unspecified"
         ).strip()
         node_dataset = str(eff.get("dataset") or dataset).strip()
-        node_eval = str(eff.get("evaluator_digest") or eff.get("split") or evaluator_digest).strip()
+        eff_eval = str(eff.get("evaluator_digest") or eff.get("split") or "").strip()
+        if eff_eval and scorer_token and eff_eval != default_eval:
+            node_eval = f"{eff_eval}|{scorer_token}"
+        else:
+            node_eval = eff_eval or default_eval
+        node_metric_name = str(eff.get("metric_name") or metric_name).strip()
         features = sorted(set(_extract_features(eff)) | set(feat_from_concepts))
         proto = {
             "dataset": node_dataset,
-            "metric_name": metric_name,
+            "metric_name": node_metric_name,
             "direction": direction,
             "evaluator_digest": node_eval,
-            "protocol_digest": eff.get("protocol_digest"),
+            "protocol_digest": eff.get("protocol_digest") if "protocol_digest" in eff else task_snap.get("protocol_digest"),
         }
-        p_digest = _protocol_digest(proto)
+        p_digest = _protocol_digest(proto, allow_trusted_explicit=True)
         ev_key = node_evidence(node.id, node.attempt)
         is_revoked = ev_key in withdrawals or ev_key in state.invalidated_evidence
         primary_metric = float(node.metric) if _finite(node.metric) else None
@@ -128,31 +197,33 @@ def _native_entries(run_dir: Path) -> tuple[list[dict], dict[str, str]]:
             recipe.setdefault("features", features)
         factors = {
             **recipe,
-            "dataset": node_dataset,
-            "evaluator_digest": node_eval,
+            **({"dataset": node_dataset} if node_dataset else {}),
+            **({"evaluator_digest": node_eval} if node_eval else {}),
         }
         fp = hypothesis_factor_fingerprint(factors)
         if is_revoked:
             status = "INVALIDATED"
-        elif primary_metric is None or not p_digest or str(node.status).endswith("failed"):
+        elif (primary_metric is None or not p_digest or direction not in ("max", "min")
+              or str(node.status).endswith("failed")):
             status = "PARTIAL_UNKNOWN"
         else:
             status = "VALID"
+        display_metric = node_metric_name or "primary"
         rows.append({
             "entry_id": f"native:{run_dir.name}:node:{node.id}:{node.attempt}",
             "run_id": state.run_id or run_dir.name,
             "source_mode": "native",
             "trust": "evaluator_verified" if primary_metric is not None and not is_revoked else None,
             "architecture": architecture,
-            "dataset": node_dataset,
+            "dataset": node_dataset or "unspecified",
             "features": features,
             "recipe": bounded_redacted_tree(recipe, [8192], [256], env={}),
             "factor_fingerprint": fp,
             "protocol_digest": p_digest or None,
-            "direction": direction,
-            "metric_name": metric_name,
+            "direction": direction if direction in ("max", "min") else "max",
+            "metric_name": display_metric,
             "primary_metric": primary_metric,
-            "metrics": ({metric_name: primary_metric} if primary_metric is not None else {}),
+            "metrics": ({display_metric: primary_metric} if primary_metric is not None else {}),
             "status": status,
             "valid_prior": False,
             "report_ref": latest_report,
@@ -175,17 +246,23 @@ def _imported_entries(run_dir: Path, withdrawals: dict[str, str]) -> list[dict]:
         metrics = raw.get("metrics") if isinstance(raw.get("metrics"), dict) else {}
         architecture = str(cfg.get("architecture") or cfg.get("backbone") or "unspecified").strip()
         dataset = str(cfg.get("dataset") or "").strip()
-        metric_name = str(cfg.get("metric_name") or (next(iter(metrics), "primary"))).strip()
-        direction = cfg.get("direction", "max")
+        declared_metric = str(cfg.get("metric_name") or "").strip()
+        metric_key = declared_metric or (str(next(iter(metrics), "primary")).strip() if len(metrics) == 1 else "")
+        direction = cfg.get("direction")
+        eval_id = str(cfg.get("evaluator_digest") or cfg.get("split") or "").strip()
+        trust = raw.get("trust")
         proto = {
             "dataset": dataset,
-            "metric_name": metric_name,
+            "metric_name": metric_key,
             "direction": direction,
-            "evaluator_digest": cfg.get("evaluator_digest") or cfg.get("split") or "imported",
+            "evaluator_digest": eval_id,
             "protocol_digest": cfg.get("protocol_digest"),
         }
-        p_digest = _protocol_digest(proto)
-        primary_val = metrics.get(metric_name)
+        p_digest = _protocol_digest(
+            proto,
+            allow_trusted_explicit=(trust == "evaluator_verified" and bool(raw.get("signature_verified"))),
+        )
+        primary_val = metrics.get(metric_key) if metric_key else None
         primary_metric = float(primary_val) if _finite(primary_val) else None
         ev_key = f"import:{attempt_id}"
         is_revoked = ev_key in withdrawals
@@ -193,10 +270,10 @@ def _imported_entries(run_dir: Path, withdrawals: dict[str, str]) -> list[dict]:
         if not factors:
             factors = {"attempt_id": attempt_id, "architecture": architecture}
         fp = hypothesis_factor_fingerprint(factors)
-        trust = raw.get("trust")
         if is_revoked:
             status = "INVALIDATED"
         elif (raw.get("exit_code") != 0 or primary_metric is None or not p_digest
+              or direction not in ("max", "min")
               or trust not in ("artifact_verified", "evaluator_verified")):
             status = "PARTIAL_UNKNOWN"
         else:
@@ -214,7 +291,7 @@ def _imported_entries(run_dir: Path, withdrawals: dict[str, str]) -> list[dict]:
             "factor_fingerprint": fp,
             "protocol_digest": p_digest or None,
             "direction": direction if direction in ("max", "min") else "max",
-            "metric_name": metric_name,
+            "metric_name": metric_key or "primary",
             "primary_metric": primary_metric,
             "metrics": {k: float(v) for k, v in metrics.items() if _finite(v)},
             "status": status,
@@ -260,19 +337,29 @@ def _wrapped_entries(run_dir: Path, withdrawals: dict[str, str]) -> list[dict]:
             "status": status,
             "valid_prior": False,
             "report_ref": None,
-            "artifact_refs": [c["path"] for c in launch.get("config_files", []) if isinstance(c, dict) and "path" in c],
+            "artifact_refs": [
+                c["path"] for c in launch.get("config_files", [])
+                if isinstance(c, dict) and "path" in c
+            ],
         })
     return rows
 
 
+def _is_single_run_dir(directory: Path) -> bool:
+    return (
+        (directory / "events.jsonl").is_file()
+        or (directory / "imported-attempts").is_dir()
+        or (directory / "attempts").is_dir()
+    )
+
+
 def build_config_ssot_index(run_root: Path) -> dict:
-    """Scan a runs directory and build a protocol-grouped Config & Lineage SSOT Index."""
+    """Scan a runs directory (or single native/imported/wrapped run) into a Config SSOT Index."""
     root = Path(run_root).resolve(strict=True)
     if not root.is_dir():
         raise ValueError("run_root must be an existing directory")
     entries: list[dict] = []
-    candidates = [root] if ((root / "events.jsonl").is_file()
-                            or (root / "imported-attempts").is_dir()) else sorted(
+    candidates = [root] if _is_single_run_dir(root) else sorted(
         p for p in root.iterdir() if p.is_dir() and not p.is_symlink() and not p.name.startswith(".")
     )
     for run_dir in candidates:
@@ -287,6 +374,13 @@ def build_config_ssot_index(run_root: Path) -> dict:
             by_protocol.setdefault(row["protocol_digest"], []).append(row)
 
     for proto_rows in by_protocol.values():
+        directions = {r["direction"] for r in proto_rows}
+        metrics_set = {r["metric_name"] for r in proto_rows}
+        if len(directions) > 1 or len(metrics_set) > 1:
+            for row in proto_rows:
+                row["status"] = "PARTIAL_UNKNOWN"
+                row["valid_prior"] = False
+            continue
         direction = proto_rows[0]["direction"]
         best_val = (max(r["primary_metric"] for r in proto_rows)
                     if direction == "max"
@@ -320,6 +414,9 @@ def query_config_ssot(
     new_factors: dict | None = None,
 ) -> dict:
     """Answer 'have we already tested X?' without conflating protocols or offering invalidated priors."""
+    if protocol_digest is not None:
+        if not isinstance(protocol_digest, str) or not _HEX64.fullmatch(protocol_digest):
+            raise ValueError("protocol_digest must be a valid 64-character lowercase hex SHA-256")
     index = (index_or_root if isinstance(index_or_root, dict)
              else build_config_ssot_index(Path(index_or_root)))
     if not isinstance(index, dict) or index.get("version") != 1 or not isinstance(index.get("entries"), list):

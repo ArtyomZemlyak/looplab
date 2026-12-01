@@ -87,11 +87,81 @@ def test_concurrent_uncached_status_reads_both_receive_fresh_projection_and_surf
     (revoked_run / "events.jsonl").write_text(
         json.dumps({"type": "node_evaluated", "data": {
             "node_id": 2, "generation": 0, "attempt": 1, "gate_verdict": "PASS"}}) + "\n"
-        + "{corrupt-partial-line\n"
         + json.dumps({"type": "evidence_invalidated", "data": {
-            "subject": "node:2:1", "reason": "bad split"}}) + "\n",
+            "subject": "node:2:0", "reason": "bad split"}}) + "\n"
+        + '{"type": "partial_unflushed_tail_without_newline"',
         encoding="utf-8",
     )
     proj = status.attempt_status(revoked_run)
+    assert proj["source_health"] == "fresh"
     assert proj["status"] == "INVALIDATED"
     assert proj["trust"] is None and proj["gate_verdict"] is None
+
+
+def test_status_reads_revocations_past_512kib_uses_generation_key_and_fails_closed_on_corrupt_line(
+    tmp_path,
+):
+    """P1-07 + C5-01 regression: revocations >512 KiB from EOF remain enforced for both native and
+    imported attempts; generation (not repair ordinal) keys `node:<id>:<generation>` across resets;
+    complete corrupt JSON lines fail closed with `source_health == 'unavailable'`."""
+    filler_line = json.dumps({"type": "phase_progress", "data": {"pad": "x" * 1024}}) + "\n"
+    filler_700k = filler_line * 720  # > 700 KiB
+
+    # 1. Native run with node_reset to generation 2, repair attempt 0, revoked >700 KiB before EOF!
+    nat = tmp_path / "native-long"
+    nat.mkdir()
+    (nat / "events.jsonl").write_text(
+        json.dumps({"type": "node_created", "data": {"node_id": 8}}) + "\n"
+        + json.dumps({"type": "node_reset", "data": {"node_id": 8, "generation": 0}}) + "\n"
+        + json.dumps({"type": "node_reset", "data": {"node_id": 8, "generation": 1}}) + "\n"
+        + json.dumps({"type": "node_evaluated", "data": {
+            "node_id": 8, "generation": 2, "attempt": 0, "gate_verdict": "PASS"}}) + "\n"
+        # Late stale terminal from abandoned generation 1 must be ignored:
+        + json.dumps({"type": "node_failed", "data": {
+            "node_id": 8, "generation": 1, "attempt": 0}}) + "\n"
+        + json.dumps({"type": "evidence_invalidated", "data": {
+            "subject": "node:8:2", "reason": "leaky feature"}}) + "\n"
+        + filler_700k,
+        encoding="utf-8",
+    )
+    nat_proj = status.attempt_status(nat, timeout=2.0)
+    assert nat_proj["source_health"] == "fresh"
+    assert nat_proj["status"] == "INVALIDATED"
+    assert nat_proj["trust"] is None and nat_proj["gate_verdict"] is None
+
+    # 2. Imported attempt whose `import:<id>` revocation sits >700 KiB before EOF!
+    imp_run = tmp_path / "imp-long"
+    (imp_run / "imported-attempts").mkdir(parents=True)
+    imp_receipt = imp_run / "imported-attempts" / "ext-a.json"
+    imp_receipt.write_text(
+        json.dumps({
+            "mode": "imported",
+            "attempt_id": "ext-a",
+            "status": "succeeded",
+            "trust": "evaluator_verified",
+            "gate_verdict": "PASS",
+        }),
+        encoding="utf-8",
+    )
+    (imp_run / "events.jsonl").write_text(
+        json.dumps({"type": "evidence_invalidated", "data": {
+            "subject": "import:ext-a", "reason": "corrupt manifest"}}) + "\n"
+        + filler_700k,
+        encoding="utf-8",
+    )
+    imp_proj = status.attempt_status(imp_receipt, timeout=2.0)
+    assert imp_proj["source_health"] == "fresh"
+    assert imp_proj["status"] == "INVALIDATED"
+    assert imp_proj["trust"] is None
+
+    # 3. Malformed complete `\n`-terminated JSON row fails closed (`unavailable`, never `fresh`)!
+    corrupt_run = tmp_path / "corrupt-log"
+    corrupt_run.mkdir()
+    (corrupt_run / "events.jsonl").write_text(
+        json.dumps({"type": "node_evaluated", "data": {"node_id": 1, "generation": 0}}) + "\n"
+        + "{corrupt-complete-row\n",
+        encoding="utf-8",
+    )
+    bad_proj = status.attempt_status(corrupt_run, timeout=1.0)
+    assert bad_proj["source_health"] == "unavailable"
+    assert bad_proj["status"] is None and bad_proj["trust"] is None

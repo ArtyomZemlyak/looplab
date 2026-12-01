@@ -8,6 +8,8 @@ from looplab.events.invalidation import node_evidence, revoke_evidence
 from looplab.events.run_generation import run_generation_token
 from looplab.harness.rulepacks import (
     RulepackValidationError,
+    _make_tiny_valid_png_bytes,
+    evaluate_cpu_panel_trigger,
     project_cpu_panel_receipts,
     record_cpu_panel_receipt,
     run_rulepack_negative_selftests,
@@ -44,7 +46,7 @@ def test_domain_neutral_rulepack_runs_negative_report_selftests_and_blocks_corru
     run_dir = tmp_path / "run"
     run_dir.mkdir()
     valid_chart = run_dir / "chart.png"
-    valid_chart.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR-synthetic-valid-header")
+    valid_chart.write_bytes(_make_tiny_valid_png_bytes())
 
     store = EventStore(run_dir / "events.jsonl")
     store.append("run_started", {"direction": "max", "run_id": "exp-1", "run_uid": "uid-rp-1"})
@@ -177,3 +179,167 @@ def test_cpu_panel_receipt_records_evidence_and_nomination_without_granting_gpu_
     assert stale_view[0]["stale"] is True
     assert stale_view[0]["nomination_usable"] is False
     assert skill_file.read_bytes() == original_skill_bytes
+
+
+def test_rulepack_enforces_body_markdown_http_export_png_decoding_and_panel_evidence_existence(
+    tmp_path, monkeypatch
+):
+    """P1-08 + P1-13 + C5-05 + P2-04 regression:
+    - `body_markdown` is validated directly and through HTTP `GET /api/runs/{id}/research-export`;
+    - truncated signature-only PNG and comparison rows missing cohort_id are rejected;
+    - CPU Red-Team panel rejects non-existent `node:999:0`, self-arbiter/duplicate auditor, and
+      conflicting `panel_id` replay, while `evaluate_cpu_panel_trigger` computes due state."""
+    import json
+    from fastapi.testclient import TestClient
+    from looplab.serve.server import make_app
+
+    monkeypatch.delenv("LOOPLAB_UI_TOKEN", raising=False)
+    monkeypatch.setenv("LOOPLAB_UI_ANONYMOUS", "1")
+
+    rulepack = _sample_rulepack()
+    rd = tmp_path / "exp_http"
+    rd.mkdir()
+    good_png = rd / "valid.png"
+    good_png.write_bytes(_make_tiny_valid_png_bytes())
+    trunc_png = rd / "trunc.png"
+    trunc_png.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR-synthetic-valid-header")
+
+    store = EventStore(rd / "events.jsonl")
+    store.append("run_started", {"direction": "max", "run_id": "exp_http", "run_uid": "u-http-1"})
+    store.append("node_created", {"node_id": 0, "idea": {"operator": "draft"},
+                                  "code": "", "files": {}, "operator": "draft", "parent_ids": []})
+    store.append("node_evaluated", {"node_id": 0, "generation": 0, "metric": 0.44})
+
+    bad_rep = store.append("report_generated", {
+        "content": {
+            "headline": "Bad draft",
+            "body_markdown": "Contains TODO_UNVERIFIED_NUMBER and [bad](trunc.png)",
+            "comparison_tables": [{
+                "table_id": "t1",
+                "rows": [
+                    {"arm": "a", "cohort_id": "c1", "score": 0.44},
+                    {"arm": "b", "score": 0.50},
+                ],
+            }],
+        }
+    })
+    good_rep = store.append("report_generated", {
+        "content": {
+            "headline": "Verified release",
+            "body_markdown": "Clean prose and [valid plot](valid.png).",
+            "comparison_tables": [{
+                "table_id": "t1",
+                "rows": [
+                    {"arm": "a", "cohort_id": "c1", "score": 0.44},
+                ],
+            }],
+            "key_metrics": {"nodes": [{"node_id": 0, "node_generation": 0, "reported_metric": 0.44}]},
+        }
+    })
+    gen = run_generation_token(store.read_all())
+
+    # Configure mandatory run-level rulepack policy (first pointing to missing file -> 409!)
+    (rd / "rulepack_policy.json").write_text(
+        json.dumps({"required": True, "rulepack_path": "missing_pack.json"}), encoding="utf-8"
+    )
+    with TestClient(make_app(tmp_path)) as client:
+        res_missing = client.get(
+            "/api/runs/exp_http/research-export",
+            params=[("expected_generation", gen), ("report_seq", good_rep.seq)],
+        )
+        assert res_missing.status_code == 409
+
+        # Pin real rulepack in run policy: bad report (`body_markdown` + truncated PNG + missing cohort) -> 409!
+        (rd / "rulepack_policy.json").write_text(
+            json.dumps({"required": True, "rulepack": rulepack}), encoding="utf-8"
+        )
+        res_bad = client.get(
+            "/api/runs/exp_http/research-export",
+            params=[("expected_generation", gen), ("report_seq", bad_rep.seq)],
+        )
+        assert res_bad.status_code == 409
+        bad_codes = {d["code"] for d in res_bad.json()["detail"]["defects"]}
+        assert {
+            "forbidden_pattern_matched",
+            "corrupt_media_attachment",
+            "missing_row_cohort",
+        } <= bad_codes
+
+        # Valid report -> 200 with rulepack receipt!
+        res_good = client.get(
+            "/api/runs/exp_http/research-export",
+            params=[("expected_generation", gen), ("report_seq", good_rep.seq)],
+        )
+        assert res_good.status_code == 200, res_good.text
+        assert res_good.json()["rulepack"]["state"] == "enforced"
+
+    # CPU Red-Team panel checks (P1-13):
+    trig_before = evaluate_cpu_panel_trigger(rd, cadence_nodes=1)
+    assert trig_before["due"] is True and trig_before["gpu_launch_granted"] is False
+
+    # 1. Non-existent `node:999:0` -> unsynchronized_evidence!
+    with pytest.raises(RulepackValidationError) as missing_ev_err:
+        record_cpu_panel_receipt(
+            rd,
+            panel_id="panel-bad-ev",
+            rulepack=rulepack,
+            expected_generation=gen,
+            auditor_findings=[{"auditor_id": "aud-1", "role": "cpu_auditor", "finding": "ok"}],
+            arbiter_verdict={"arbiter_id": "arb-1", "summary": "ok"},
+            evidence_refs=["node:999:0"],
+        )
+    assert missing_ev_err.value.code == "unsynchronized_evidence"
+
+    # 2. Arbiter impersonating auditor (or duplicate auditor) -> panel_identity_invalid!
+    with pytest.raises(RulepackValidationError) as self_arb_err:
+        record_cpu_panel_receipt(
+            rd,
+            panel_id="panel-self-arb",
+            rulepack=rulepack,
+            expected_generation=gen,
+            auditor_findings=[{"auditor_id": "same-person", "role": "cpu_auditor", "finding": "ok"}],
+            arbiter_verdict={"arbiter_id": "same-person", "summary": "ok"},
+            evidence_refs=[node_evidence(0, 0)],
+        )
+    assert self_arb_err.value.code == "panel_identity_invalid"
+
+    # 3. Valid panel receipt succeeds, clears trigger, replays identically, and conflicts on tamper!
+    valid_panel = record_cpu_panel_receipt(
+        rd,
+        panel_id="panel-ok-1",
+        rulepack=rulepack,
+        expected_generation=gen,
+        auditor_findings=[{"auditor_id": "aud-1", "role": "cpu_auditor", "finding": "verified"}],
+        arbiter_verdict={"arbiter_id": "arb-1", "summary": "approved"},
+        evidence_refs=[node_evidence(0, 0)],
+    )
+    assert valid_panel["replayed"] is False
+    replay_panel = record_cpu_panel_receipt(
+        rd,
+        panel_id="panel-ok-1",
+        rulepack=rulepack,
+        expected_generation=gen,
+        auditor_findings=[{"auditor_id": "aud-1", "role": "cpu_auditor", "finding": "verified"}],
+        arbiter_verdict={"arbiter_id": "arb-1", "summary": "approved"},
+        evidence_refs=[node_evidence(0, 0)],
+    )
+    assert replay_panel["replayed"] is True
+
+    with pytest.raises(RulepackValidationError) as conflict_err:
+        record_cpu_panel_receipt(
+            rd,
+            panel_id="panel-ok-1",
+            rulepack=rulepack,
+            expected_generation=gen,
+            auditor_findings=[{"auditor_id": "aud-1", "role": "cpu_auditor", "finding": "TAMPERED"}],
+            arbiter_verdict={"arbiter_id": "arb-1", "summary": "approved"},
+            evidence_refs=[node_evidence(0, 0)],
+        )
+    assert conflict_err.value.code == "panel_id_conflict"
+
+    trig_after = evaluate_cpu_panel_trigger(rd, cadence_nodes=4, cadence_seconds=3600.0)
+    assert trig_after["due"] is False
+    trig_sched = evaluate_cpu_panel_trigger(
+        rd, cadence_nodes=4, cadence_seconds=60.0, now=valid_panel["recorded_at"] + 120.0
+    )
+    assert trig_sched["due"] is True and "schedule_window_due" in trig_sched["reasons"]

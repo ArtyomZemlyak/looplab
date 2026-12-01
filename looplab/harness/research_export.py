@@ -31,6 +31,50 @@ def export(rd: Path, generation: str, selected: list[int], question_card_id: str
 
     state = fold(events)
     withdrawals = invalidated(events)
+    from looplab.harness.rulepacks import (
+        RulepackValidationError,
+        resolve_rulepack_for_run,
+        validate_report_against_rulepack,
+        validate_rulepack,
+    )
+    active_rulepack = None
+    effective_deps = dict(extra_dependencies or {})
+    rulepack_meta: dict = {'state': 'unconfigured'}
+    try:
+        if rulepack is not None:
+            active_rulepack = validate_rulepack(rulepack)
+            rulepack_meta = {
+                'state': 'enforced',
+                'source': 'explicit',
+                'rulepack_id': active_rulepack['rulepack_id'],
+                'rulepack_version': active_rulepack['rulepack_version'],
+                'rulepack_sha256': active_rulepack['rulepack_sha256'],
+            }
+        else:
+            resolved_rp = resolve_rulepack_for_run(root, rd)
+            if resolved_rp.get('extra_dependencies'):
+                for k, v in resolved_rp['extra_dependencies'].items():
+                    effective_deps.setdefault(k, list(v))
+            if resolved_rp['state'] == 'enforced' and resolved_rp.get('rulepack') is not None:
+                active_rulepack = resolved_rp['rulepack']
+                rulepack_meta = {
+                    'state': 'enforced',
+                    'source': resolved_rp.get('source'),
+                    'rulepack_id': active_rulepack['rulepack_id'],
+                    'rulepack_version': active_rulepack['rulepack_version'],
+                    'rulepack_sha256': active_rulepack['rulepack_sha256'],
+                }
+    except RulepackValidationError as exc:
+        raise HTTPException(409, {'code': exc.code, 'message': str(exc), 'defects': exc.defects}) from exc
+
+    raw_report_by_seq: dict[int, dict] = {}
+    for ev in events:
+        if getattr(ev, "type", None) == "report_generated" and type(getattr(ev, "seq", None)) is int:
+            ev_data = ev.data if isinstance(ev.data, dict) else {}
+            ev_content = ev_data.get("content") if isinstance(ev_data.get("content"), dict) else ev_data
+            if isinstance(ev_content, dict):
+                raw_report_by_seq[ev.seq] = ev_content
+
     reports = []
     for seq in selected:
         content = report_version(events, seq)
@@ -48,20 +92,40 @@ def export(rd: Path, generation: str, selected: list[int], question_card_id: str
                               getattr(state.nodes.get(ref.get("node_id")), "attempt", None)))
                 in withdrawals for ref in refs):
             raise HTTPException(409, "report evidence is STALE")
-        if rulepack is not None:
-            from looplab.harness.rulepacks import RulepackValidationError, validate_report_against_rulepack
+        if active_rulepack is not None:
+            raw_src = raw_report_by_seq.get(seq, {})
+            report_for_rulepack = {**content, "report_id": f"report:{seq}"}
+            for extra_key in ("comparison_tables", "claim_refs"):
+                if extra_key in raw_src and extra_key not in report_for_rulepack:
+                    report_for_rulepack[extra_key] = raw_src[extra_key]
             try:
                 validate_report_against_rulepack(
-                    {**content, "report_id": f"report:{seq}"},
-                    rulepack=rulepack,
+                    report_for_rulepack,
+                    rulepack=active_rulepack,
                     run_dir=rd,
                     events=events,
-                    extra_dependencies=extra_dependencies,
+                    extra_dependencies=effective_deps or None,
                 )
             except RulepackValidationError as exc:
                 raise HTTPException(409, {"code": exc.code, "message": str(exc),
                                           "defects": exc.defects}) from exc
         reports.append(content)
+
+    overview_for_check = research.get('campaign_overview')
+    if active_rulepack is not None and not selected and isinstance(overview_for_check, dict):
+        ov_content = overview_for_check.get('content')
+        if isinstance(ov_content, dict):
+            try:
+                validate_report_against_rulepack(
+                    {**ov_content, "report_id": f"report:{overview_for_check.get('published_seq', 'overview')}"},
+                    rulepack=active_rulepack,
+                    run_dir=rd,
+                    events=events,
+                    extra_dependencies=effective_deps or None,
+                )
+            except RulepackValidationError as exc:
+                raise HTTPException(409, {"code": exc.code, "message": str(exc),
+                                          "defects": exc.defects}) from exc
     direction = None
     if question_card_id is not None:
         from looplab.harness.campaign import experiments_of, read_journal
@@ -167,13 +231,32 @@ def export(rd: Path, generation: str, selected: list[int], question_card_id: str
     adapter = ({'state': 'configured', **publication, 'operation': 'manual download only'}
                if publication else {'state': 'unconfigured'})
     markdown = '\n'.join(lines).strip() + '\n'
+    if active_rulepack is not None:
+        rendered_rulepack = {
+            **active_rulepack,
+            "report_rules": {
+                **active_rulepack["report_rules"],
+                "max_body_bytes": max(int(active_rulepack["report_rules"]["max_body_bytes"]), 4096),
+                "require_synced_evidence": False,
+            },
+        }
+        try:
+            validate_report_against_rulepack(
+                {"report_id": "export:rendered_markdown", "body_markdown": markdown},
+                rulepack=rendered_rulepack,
+                run_dir=rd,
+                events=events,
+            )
+        except RulepackValidationError as exc:
+            raise HTTPException(409, {"code": exc.code, "message": str(exc),
+                                      "defects": exc.defects}) from exc
     if len(markdown.encode('utf-8')) > 192 * 1024:
         raise HTTPException(413, 'Export exceeds the response limit; select fewer reports.')
     result = {'version': 1, 'run_id': research['run_id'], 'run_uid': research['run_uid'],
             'generation': generation, 'event_seq': events[-1].seq, 'markdown': markdown,
             'map_response_budget': map_budget, 'external_telemetry': telemetry,
             'observation': {'map_event_seq': research['event_seq'], 'same_event_prefix': research['event_seq'] == events[-1].seq, 'atomic_across_sources': False},
-            'markdown_sha256': hashlib.sha256(markdown.encode()).hexdigest(), 'reports': manifest, 'metric_profile': profile, 'direction': direction, 'publication_adapter': adapter,
+            'markdown_sha256': hashlib.sha256(markdown.encode()).hexdigest(), 'reports': manifest, 'metric_profile': profile, 'rulepack': rulepack_meta, 'direction': direction, 'publication_adapter': adapter,
             'limits': 'Figures are references, not copied bytes; sources are independently read, not an atomic snapshot.'}
     if len(json.dumps(result, ensure_ascii=False).encode('utf-8')) > 240 * 1024:
         raise HTTPException(413, 'Export exceeds the response limit; select fewer reports.')

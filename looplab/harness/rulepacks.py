@@ -2,30 +2,35 @@
 
 Provides two tightly integrated governance capabilities without hardcoding project-specific skills:
 1. Versioned Reporting Rulepacks (``validate_rulepack``, ``run_rulepack_negative_selftests``,
-   ``validate_report_against_rulepack``): executes built-in programmatic negative self-tests to
-   prove the rulepack catches broken local links/media, mixed cohorts within a comparison table,
-   size-budget overruns and withdrawn/stale evidence numbers (wired through the Invalidation Ledger
-   including explicit claim and export-receipt dependencies) before permitting report export.
+   ``validate_report_against_rulepack``, ``resolve_rulepack_for_run``): normalizes canonical
+   ``body_markdown`` alongside auxiliary report fields, decodes PNG attachments within strict size
+   and pixel bounds, requires explicit cohort/protocol identity on every comparison-table row, and
+   verifies live ``Invalidation Ledger`` lineage before permitting report export.
 2. External CPU Red-Team Panel Receipts (``record_cpu_panel_receipt``,
-   ``project_cpu_panel_receipts``): records multi-auditor + arbiter receipts bound to exact
-   ``(run_uid, generation, evidence_revision)`` and explicit ``evidence_refs``. Receipts carry
-   ``gpu_launch_granted=False`` and ``skills_mutated=False`` — they never allocate GPUs, never
-   mutate skill files or budgets, and automatically transition to ``STALE`` when run evidence
-   advances or any cited evidence item is invalidated.
+   ``project_cpu_panel_receipts``, ``evaluate_cpu_panel_trigger``): enforces distinct auditor and
+   arbiter identities, verifies that all ``evidence_refs`` exist and remain unrevoked in the run,
+   checks payload digest idempotency on ``panel_id``, exposes deterministic event/schedule triggers,
+   and guarantees ``gpu_launch_granted=False`` and ``skills_mutated=False``.
 """
 from __future__ import annotations
 
+import hmac
+import hashlib
 import json
 import math
 import re
+import struct
 import tempfile
 import time
+import zlib
 from pathlib import Path
 
 from looplab.core.atomicio import append_jsonl_bytes_locked
 from looplab.core.errors import ConfigRefusal
 from looplab.core.gate_contract import canonical_digest
+from looplab.core.node_evidence import read_bounded_regular_file
 from looplab.core.redact import bounded_redacted_tree
+from looplab.core.run_ref import run_address
 from looplab.events.eventstore import Event, EventStore, interprocess_lock
 from looplab.events.invalidation import invalidated, node_evidence, validate_publication
 from looplab.events.replay import fold
@@ -33,8 +38,12 @@ from looplab.events.run_generation import run_generation_token
 from looplab.harness.obligations import evidence_revision
 
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
-_MD_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
+_MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
 PANEL_LEDGER = "cpu_panel_receipts.jsonl"
+_MAX_PNG_BYTES = 32 * 1024 * 1024
+_MAX_PNG_DIM = 16384
+_MAX_PNG_PIXELS = 64_000_000
 
 
 class RulepackValidationError(ConfigRefusal):
@@ -44,6 +53,109 @@ class RulepackValidationError(ConfigRefusal):
         self.code = code
         self.defects = list(defects or [])
         super().__init__(message)
+
+
+def _make_tiny_valid_png_bytes() -> bytes:
+    """Construct a minimal, spec-compliant 1x1 RGB PNG (IHDR + zlib IDAT + IEND with valid CRCs)."""
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    raw_scanline = b"\x00\x10\x20\x30"  # filter=0, R=16, G=32, B=48
+    idat = zlib.compress(raw_scanline)
+    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+
+
+def _verify_png_file(path: Path) -> bool:
+    """Verify that `path` is a genuinely decodable, bounded PNG image (never signature-only)."""
+    try:
+        st = path.stat()
+        if st.st_size < 45 or st.st_size > _MAX_PNG_BYTES:
+            return False
+        raw = path.read_bytes()
+    except OSError:
+        return False
+    if not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return False
+
+    # Structural chunk + CRC + IDAT decompression check first (works even without Pillow).
+    pos = 8
+    seen_ihdr = False
+    seen_iend = False
+    idat_parts: list[bytes] = []
+    width = height = 0
+    while pos < len(raw):
+        if pos + 8 > len(raw):
+            return False
+        length = struct.unpack(">I", raw[pos:pos + 4])[0]
+        ctype = raw[pos + 4:pos + 8]
+        pos += 8
+        if pos + length + 4 > len(raw):
+            return False
+        cdata = raw[pos:pos + length]
+        expected_crc = struct.unpack(">I", raw[pos + length:pos + length + 4])[0]
+        pos += length + 4
+        if (zlib.crc32(ctype + cdata) & 0xFFFFFFFF) != expected_crc:
+            return False
+        if ctype == b"IHDR":
+            if seen_ihdr or length != 13:
+                return False
+            width, height = struct.unpack(">II", cdata[:8])
+            if width <= 0 or height <= 0 or width > _MAX_PNG_DIM or height > _MAX_PNG_DIM:
+                return False
+            if width * height > _MAX_PNG_PIXELS:
+                return False
+            seen_ihdr = True
+        elif ctype == b"IDAT":
+            if not seen_ihdr:
+                return False
+            idat_parts.append(cdata)
+        elif ctype == b"IEND":
+            if not seen_ihdr or length != 0 or pos != len(raw):
+                return False
+            seen_iend = True
+            break
+    if not (seen_ihdr and seen_iend and idat_parts):
+        return False
+    try:
+        max_raw_len = _MAX_PNG_PIXELS * 8 + _MAX_PNG_DIM * 4
+        dobj = zlib.decompressobj()
+        decompressed = dobj.decompress(b"".join(idat_parts), max_raw_len + 1)
+        if not decompressed or len(decompressed) > max_raw_len or dobj.unconsumed_tail:
+            return False
+    except zlib.error:
+        return False
+
+    try:
+        from PIL import Image
+    except ImportError:
+        return True
+
+    try:
+        with Image.open(path) as img:
+            if img.format != "PNG":
+                return False
+            w, h = img.size
+            if w <= 0 or h <= 0 or w > _MAX_PNG_DIM or h > _MAX_PNG_DIM or w * h > _MAX_PNG_PIXELS:
+                return False
+            img.verify()
+        with Image.open(path) as img2:
+            img2.load()
+    except (
+        OSError,
+        SyntaxError,
+        ValueError,
+        TypeError,
+        LookupError,
+        RuntimeError,
+        EOFError,
+        zlib.error,
+        struct.error,
+        Image.DecompressionBombError,
+    ):
+        return False
+    return True
 
 
 def validate_rulepack(raw: dict) -> dict:
@@ -83,11 +195,110 @@ def validate_rulepack(raw: dict) -> dict:
     return {**normalized, "rulepack_sha256": canonical_digest(normalized)}
 
 
+def _extract_report_prose(report: dict) -> tuple[str, str]:
+    """Normalize `body_markdown` (primary export contract) plus `body`/`markdown` and summary fields."""
+    primary_candidates = [
+        str(report[k])
+        for k in ("body_markdown", "body", "markdown")
+        if isinstance(report.get(k), str) and report[k]
+    ]
+    # Deduplicate identical aliases while preserving order.
+    dedup_primary: list[str] = []
+    for part in primary_candidates:
+        if part not in dedup_primary:
+            dedup_primary.append(part)
+    primary_body = "\n".join(dedup_primary)
+
+    aux: list[str] = []
+    for key in ("headline", "summary", "verdict", "champion_summary"):
+        val = report.get(key)
+        if isinstance(val, str) and val:
+            aux.append(val)
+    for list_key in ("what_worked", "what_didnt", "learnings", "next_directions", "caveats"):
+        items = report.get(list_key)
+        if isinstance(items, list):
+            aux.extend(str(x) for x in items if isinstance(x, str) and x)
+
+    combined = "\n".join(part for part in [primary_body, *aux] if part)
+    return primary_body, combined
+
+
+def _known_run_evidence(
+    run_dir: Path | None,
+    events: list,
+    state,
+    available_evidence: set[str] | None = None,
+) -> set[str]:
+    known = set(available_evidence or ())
+    if state is not None:
+        for node in state.evaluated_nodes():
+            ev_id = node_evidence(node.id, node.attempt)
+            if ev_id not in state.invalidated_evidence:
+                known.add(ev_id)
+    for ev in events:
+        if getattr(ev, "type", None) == "report_generated" and type(getattr(ev, "seq", None)) is int:
+            known.add(f"report:{ev.seq}")
+    if run_dir is not None:
+        rd = Path(run_dir)
+        imp_dir = rd / "imported-attempts"
+        if imp_dir.is_dir() and not imp_dir.is_symlink():
+            for p in imp_dir.glob("*.json"):
+                try:
+                    if p.is_file() and not p.is_symlink():
+                        data = json.loads(p.read_text(encoding="utf-8"))
+                        if isinstance(data, dict) and isinstance(data.get("attempt_id"), str):
+                            known.add(f"import:{data['attempt_id']}")
+                except (OSError, ValueError):
+                    continue
+        att_dir = rd / "attempts"
+        if att_dir.is_dir() and not att_dir.is_symlink():
+            for p in att_dir.glob("*.json"):
+                try:
+                    if p.is_file() and not p.is_symlink():
+                        data = json.loads(p.read_text(encoding="utf-8"))
+                        if isinstance(data, dict) and data.get("trust") == "external_observed":
+                            known.add(f"wrap:{data.get('name', rd.name)}:{p.stem}")
+                except (OSError, ValueError):
+                    continue
+    return known
+
+
+def _parse_gfm_cohort_tables(markdown_text: str) -> list[dict]:
+    """Extract GFM pipe tables that declare a cohort_id or protocol_digest column."""
+    tables: list[dict] = []
+    lines = markdown_text.splitlines()
+    idx = 0
+    t_num = 0
+    while idx + 1 < len(lines):
+        hdr = lines[idx].strip()
+        sep = lines[idx + 1].strip()
+        if "|" in hdr and "|" in sep and re.fullmatch(r"\|?[\s:\-\|]+\|?", sep) and "-" in sep:
+            headers = [c.strip().lower() for c in hdr.strip("|").split("|")]
+            if any(h in ("cohort_id", "protocol_digest") for h in headers):
+                rows: list[dict] = []
+                idx += 2
+                while idx < len(lines) and "|" in lines[idx].strip():
+                    cells = [c.strip() for c in lines[idx].strip().strip("|").split("|")]
+                    row_dict = {
+                        headers[col]: (cells[col] if col < len(cells) else "")
+                        for col in range(len(headers))
+                    }
+                    rows.append(row_dict)
+                    idx += 1
+                if rows:
+                    tables.append({"table_id": f"gfm_table_{t_num}", "rows": rows})
+                    t_num += 1
+                continue
+        idx += 1
+    return tables
+
+
 def _inspect_report_defects(
     report: dict,
     *,
     rulepack: dict,
     workspace: Path | None,
+    run_dir: Path | None = None,
     events: list,
     state,
     extra_dependencies: dict[str, list[str]] | None = None,
@@ -95,22 +306,22 @@ def _inspect_report_defects(
 ) -> list[dict]:
     rules = rulepack["report_rules"]
     defects: list[dict] = []
-    body = str(report.get("body") or report.get("markdown") or "")
-    if len(body.encode("utf-8")) > rules["max_body_bytes"]:
+    _primary_body, full_prose = _extract_report_prose(report)
+    if len(full_prose.encode("utf-8")) > rules["max_body_bytes"]:
         defects.append({
             "code": "size_budget_exceeded",
-            "detail": f"report body exceeds {rules['max_body_bytes']} bytes",
+            "detail": f"report prose exceeds {rules['max_body_bytes']} bytes",
         })
 
     for pattern in rules["forbidden_patterns"]:
-        if re.search(pattern, body):
+        if re.search(pattern, full_prose):
             defects.append({"code": "forbidden_pattern_matched", "pattern": pattern})
 
     if rules["require_resolvable_links"]:
         root = Path(workspace).resolve() if workspace is not None else None
-        for target in _MD_LINK_RE.findall(body):
+        for target in _MD_LINK_RE.findall(full_prose):
             clean = target.strip().split("#", 1)[0].strip()
-            if not clean or clean.startswith(("http://", "https://", "mailto:", "conversation://")):
+            if not clean or clean.startswith(("http://", "https://", "mailto:", "conversation://", "/api/")):
                 continue
             if clean.startswith("file://"):
                 candidate = Path(clean.removeprefix("file://"))
@@ -125,29 +336,41 @@ def _inspect_report_defects(
                     raise ValueError("escapes workspace")
                 if not resolved.is_file() or resolved.stat().st_size == 0:
                     raise ValueError("missing or empty target")
-                if resolved.suffix.lower() == ".png" and not resolved.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"):
+                if resolved.suffix.lower() == ".png" and not _verify_png_file(resolved):
                     defects.append({"code": "corrupt_media_attachment", "target": clean})
             except (OSError, ValueError):
                 defects.append({"code": "broken_link", "target": clean})
 
     if rules["require_uniform_cohort_per_table"]:
-        tables = report.get("comparison_tables") or []
+        tables = report.get("comparison_tables")
+        if tables is None:
+            tables = _parse_gfm_cohort_tables(full_prose)
         if not isinstance(tables, list):
             defects.append({"code": "invalid_comparison_tables", "detail": "comparison_tables must be a list"})
         else:
             for idx, table in enumerate(tables):
                 if not isinstance(table, dict):
+                    defects.append({"code": "invalid_comparison_tables", "detail": f"table {idx} must be an object"})
                     continue
-                rows = table.get("rows") or []
-                cohorts = {
-                    str(row.get("cohort_id") or row.get("protocol_digest"))
-                    for row in rows
-                    if isinstance(row, dict) and (row.get("cohort_id") or row.get("protocol_digest"))
-                }
+                table_id = table.get("table_id", f"table_{idx}")
+                rows = table.get("rows")
+                if not isinstance(rows, list) or not rows:
+                    defects.append({"code": "invalid_comparison_tables", "table_id": table_id})
+                    continue
+                cohorts: set[str] = set()
+                for r_idx, row in enumerate(rows):
+                    if not isinstance(row, dict):
+                        defects.append({"code": "missing_row_cohort", "table_id": table_id, "row_index": r_idx})
+                        continue
+                    cid = str(row.get("cohort_id") or row.get("protocol_digest") or "").strip()
+                    if not cid:
+                        defects.append({"code": "missing_row_cohort", "table_id": table_id, "row_index": r_idx})
+                    else:
+                        cohorts.add(cid)
                 if len(cohorts) > 1:
                     defects.append({
                         "code": "cohort_mixing",
-                        "table_id": table.get("table_id", f"table_{idx}"),
+                        "table_id": table_id,
                         "cohorts": sorted(cohorts),
                     })
 
@@ -155,12 +378,7 @@ def _inspect_report_defects(
         deps: dict[str, list[str]] = {
             k: list(v) for k, v in (extra_dependencies or {}).items()
         }
-        known_evidence = set(available_evidence or ())
-        if state is not None:
-            for node in state.evaluated_nodes():
-                ev_id = node_evidence(node.id, node.attempt)
-                if ev_id not in state.invalidated_evidence:
-                    known_evidence.add(ev_id)
+        known_evidence = _known_run_evidence(run_dir, events, state, available_evidence)
 
         report_subject = str(report.get("report_id") or "export:report")
         report_deps: list[str] = list(report.get("claim_refs") or [])
@@ -233,17 +451,18 @@ def run_rulepack_negative_selftests(rulepack_raw: dict) -> dict:
 
         if rules["require_resolvable_links"]:
             d_link = _inspect_report_defects(
-                {"body": "See [missing chart](figures/nonexistent.png)."},
+                {"body_markdown": "See [missing chart](figures/nonexistent.png)."},
                 rulepack=rulepack, workspace=ws, events=[], state=None,
             )
             if not any(d["code"] == "broken_link" for d in d_link):
                 raise RulepackValidationError("selftest_failed", "rulepack failed broken_link negative self-test")
             checks_run.append("broken_link")
 
+            # Truncated PNG carrying valid 8-byte PNG signature must still be rejected!
             bad_png = ws / "corrupt.png"
-            bad_png.write_bytes(b"NOT-A-VALID-PNG")
+            bad_png.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR-truncated-corrupt")
             d_media = _inspect_report_defects(
-                {"body": "Chart: [corrupt](corrupt.png)"},
+                {"body_markdown": "Chart: [corrupt](corrupt.png)"},
                 rulepack=rulepack, workspace=ws, events=[], state=None,
             )
             if not any(d["code"] == "corrupt_media_attachment" for d in d_media):
@@ -252,7 +471,7 @@ def run_rulepack_negative_selftests(rulepack_raw: dict) -> dict:
 
         if rules["require_uniform_cohort_per_table"]:
             d_cohort = _inspect_report_defects(
-                {"body": "ok", "comparison_tables": [{
+                {"body_markdown": "ok", "comparison_tables": [{
                     "table_id": "main",
                     "rows": [
                         {"arm": "A", "cohort_id": "cohort-strict-v1", "score": 0.25},
@@ -263,11 +482,23 @@ def run_rulepack_negative_selftests(rulepack_raw: dict) -> dict:
             )
             if not any(d["code"] == "cohort_mixing" for d in d_cohort):
                 raise RulepackValidationError("selftest_failed", "rulepack failed cohort_mixing negative self-test")
+            d_missing_cohort = _inspect_report_defects(
+                {"body_markdown": "ok", "comparison_tables": [{
+                    "table_id": "partial",
+                    "rows": [
+                        {"arm": "A", "cohort_id": "cohort-strict-v1", "score": 0.25},
+                        {"arm": "B", "score": 0.41},
+                    ],
+                }]},
+                rulepack=rulepack, workspace=ws, events=[], state=None,
+            )
+            if not any(d["code"] == "missing_row_cohort" for d in d_missing_cohort):
+                raise RulepackValidationError("selftest_failed", "rulepack failed missing_row_cohort negative self-test")
             checks_run.append("cohort_mixing")
 
         if rules["require_synced_evidence"]:
             d_revoked = _inspect_report_defects(
-                {"report_id": "export:self", "body": "ok",
+                {"report_id": "export:self", "body_markdown": "ok",
                  "key_metrics": {"nodes": [{"node_id": 0, "node_generation": 0, "reported_metric": 0.50}]}},
                 rulepack=rulepack, workspace=ws, events=events, state=state,
             )
@@ -307,6 +538,7 @@ def validate_report_against_rulepack(
         report,
         rulepack=validated_pack,
         workspace=effective_ws,
+        run_dir=run_dir,
         events=events,
         state=state,
         extra_dependencies=extra_dependencies,
@@ -328,6 +560,193 @@ def validate_report_against_rulepack(
     }
 
 
+def _load_policy_source(spec: object, base_dir: Path) -> tuple[dict | None, dict[str, list[str]] | None]:
+    if not isinstance(spec, dict):
+        raise RulepackValidationError("rulepack_unavailable", "rulepack policy must be a JSON object")
+    # Direct v1 Rulepack object
+    if spec.get("version") == 1 and "rulepack_id" in spec and "report_rules" in spec:
+        validated = validate_rulepack(spec)
+        return validated, None
+
+    required = bool(spec.get("required", True))
+    extra_deps = spec.get("extra_dependencies")
+    if extra_deps is not None and not isinstance(extra_deps, dict):
+        raise RulepackValidationError("rulepack_unavailable", "extra_dependencies must be a mapping")
+    expected_sha = spec.get("expected_sha256")
+    if expected_sha is not None and (not isinstance(expected_sha, str) or not _HEX64.fullmatch(expected_sha)):
+        raise RulepackValidationError("rulepack_unavailable", "expected_sha256 must be a 64-hex SHA-256")
+
+    raw_pack = spec.get("rulepack")
+    pack_path = spec.get("rulepack_path")
+    if raw_pack is None and pack_path is not None:
+        p = Path(str(pack_path))
+        cand = p if p.is_absolute() else (base_dir / p)
+        raw_bytes = read_bounded_regular_file(cand, 1024 * 1024 + 1)
+        if raw_bytes is None or len(raw_bytes) > 1024 * 1024:
+            if required or expected_sha is not None:
+                raise RulepackValidationError(
+                    "rulepack_unavailable", f"required rulepack file {pack_path!r} is missing or unreadable"
+                )
+            return None, extra_deps
+        try:
+            raw_pack = json.loads(raw_bytes)
+        except ValueError as exc:
+            raise RulepackValidationError(
+                "rulepack_unavailable", f"rulepack file {pack_path!r} is invalid JSON"
+            ) from exc
+
+    if raw_pack is None:
+        if required:
+            raise RulepackValidationError("rulepack_unavailable", "mandatory rulepack is missing from policy")
+        return None, extra_deps
+
+    validated = validate_rulepack(raw_pack)
+    if expected_sha is not None and validated["rulepack_sha256"] != expected_sha:
+        raise RulepackValidationError(
+            "rulepack_digest_mismatch",
+            f"rulepack SHA-256 {validated['rulepack_sha256']} does not match pinned {expected_sha}",
+        )
+    return validated, extra_deps
+
+
+def resolve_rulepack_for_run(root: Path, rd: Path) -> dict:
+    """Resolve owner-configured Rulepack policy for `rd` (run policy first, then project policy)."""
+    root = Path(root)
+    rd = Path(rd)
+    for fname in ("rulepack_policy.json", "rulepack.json"):
+        run_policy_path = rd / fname
+        if run_policy_path.exists() or run_policy_path.is_symlink():
+            raw = read_bounded_regular_file(run_policy_path, 1024 * 1024 + 1)
+            if raw is None or len(raw) > 1024 * 1024:
+                raise RulepackValidationError(
+                    "rulepack_unavailable", f"run rulepack policy {fname} is unreadable or symlinked"
+                )
+            try:
+                spec = json.loads(raw)
+            except ValueError as exc:
+                raise RulepackValidationError("rulepack_unavailable", f"corrupt {fname}") from exc
+            pack, deps = _load_policy_source(spec, rd)
+            if pack is None:
+                return {"state": "unconfigured", "source": "run_policy", "extra_dependencies": deps}
+            return {
+                "state": "enforced",
+                "source": "run_policy",
+                "rulepack": pack,
+                "extra_dependencies": deps,
+            }
+
+    proj_path = root / "projects.json"
+    if proj_path.exists():
+        raw_proj = read_bounded_regular_file(proj_path, 1024 * 1024 + 1)
+        if raw_proj is not None and len(raw_proj) <= 1024 * 1024:
+            try:
+                pdata = json.loads(raw_proj)
+            except ValueError:
+                pdata = None
+            if isinstance(pdata, dict):
+                try:
+                    addr = run_address(root, rd)
+                except ValueError:
+                    addr = rd.name
+                pid = (pdata.get("assignments") or {}).get(addr) if isinstance(pdata.get("assignments"), dict) else None
+                if isinstance(pid, str):
+                    proj = next(
+                        (p for p in (pdata.get("projects") or []) if isinstance(p, dict) and p.get("id") == pid),
+                        None,
+                    )
+                    if isinstance(proj, dict):
+                        pspec = proj.get("rulepack_policy") if "rulepack_policy" in proj else proj.get("rulepack")
+                        if pspec is not None:
+                            pack, deps = _load_policy_source(pspec, root)
+                            if pack is None:
+                                return {
+                                    "state": "unconfigured",
+                                    "source": "project_policy",
+                                    "project_id": pid,
+                                    "extra_dependencies": deps,
+                                }
+                            return {
+                                "state": "enforced",
+                                "source": "project_policy",
+                                "project_id": pid,
+                                "rulepack": pack,
+                                "extra_dependencies": deps,
+                            }
+
+    return {"state": "unconfigured", "source": None, "rulepack": None, "extra_dependencies": None}
+
+
+def _validate_panel_identities(
+    rd: Path,
+    auditor_findings: list[dict],
+    arbiter_verdict: dict,
+) -> tuple[list[str], str]:
+    auditor_ids: list[str] = []
+    for idx, finding in enumerate(auditor_findings):
+        if not isinstance(finding, dict):
+            raise RulepackValidationError("panel_invalid", f"auditor_findings[{idx}] must be an object")
+        aid = finding.get("auditor_id")
+        role = finding.get("role", "cpu_auditor")
+        text = str(finding.get("finding") or "").strip()
+        if not isinstance(aid, str) or not _ID_RE.fullmatch(aid) or role != "cpu_auditor" or not text:
+            raise RulepackValidationError(
+                "panel_identity_invalid",
+                "each auditor_findings item requires distinct valid auditor_id, role='cpu_auditor', and finding",
+            )
+        if aid in auditor_ids:
+            raise RulepackValidationError(
+                "panel_identity_invalid", f"duplicate auditor_id {aid!r} in auditor_findings"
+            )
+        auditor_ids.append(aid)
+
+    arbiter_id = arbiter_verdict.get("arbiter_id")
+    if not isinstance(arbiter_id, str) or not _ID_RE.fullmatch(arbiter_id):
+        raise RulepackValidationError(
+            "panel_identity_invalid", "arbiter_verdict requires a valid arbiter_id"
+        )
+    if arbiter_id in auditor_ids:
+        raise RulepackValidationError(
+            "panel_identity_invalid",
+            f"arbiter_id {arbiter_id!r} must be independent of auditor_ids",
+        )
+
+    policy_path = rd / "panel_policy.json"
+    if policy_path.is_file():
+        policy = json.loads(policy_path.read_text(encoding="utf-8"))
+        min_auditors = int(policy.get("min_auditors", 1))
+        if len(auditor_ids) < min_auditors:
+            raise RulepackValidationError(
+                "panel_identity_invalid", f"panel policy requires at least {min_auditors} distinct auditors"
+            )
+        keys = policy.get("principal_keys")
+        if isinstance(keys, dict):
+            for finding in auditor_findings:
+                aid = finding["auditor_id"]
+                secret = keys.get(aid)
+                sig = str(finding.get("signature") or "")
+                body_digest = canonical_digest({k: v for k, v in finding.items() if k != "signature"})
+                expected = (
+                    hmac.new(str(secret).encode("utf-8"), body_digest.encode("utf-8"), hashlib.sha256).hexdigest()
+                    if secret else ""
+                )
+                if not expected or not hmac.compare_digest(expected, sig):
+                    raise RulepackValidationError(
+                        "panel_signature_invalid", f"invalid signature for auditor {aid!r}"
+                    )
+            arb_secret = keys.get(arbiter_id)
+            arb_sig = str(arbiter_verdict.get("signature") or "")
+            arb_digest = canonical_digest({k: v for k, v in arbiter_verdict.items() if k != "signature"})
+            arb_expected = (
+                hmac.new(str(arb_secret).encode("utf-8"), arb_digest.encode("utf-8"), hashlib.sha256).hexdigest()
+                if arb_secret else ""
+            )
+            if not arb_expected or not hmac.compare_digest(arb_expected, arb_sig):
+                raise RulepackValidationError(
+                    "panel_signature_invalid", f"invalid signature for arbiter {arbiter_id!r}"
+                )
+    return auditor_ids, arbiter_id
+
+
 def record_cpu_panel_receipt(
     run_dir: Path,
     *,
@@ -339,6 +758,8 @@ def record_cpu_panel_receipt(
     nominated_next_step: dict | None = None,
     evidence_refs: list[str] | None = None,
     skill_patch_proposals: list[dict] | None = None,
+    extra_dependencies: dict[str, list[str]] | None = None,
+    available_evidence: set[str] | None = None,
 ) -> dict:
     """Persist an external CPU Red-Team panel receipt without granting GPU or mutating skills."""
     rd = Path(run_dir).resolve(strict=True)
@@ -349,6 +770,7 @@ def record_cpu_panel_receipt(
         raise RulepackValidationError("panel_invalid", "auditor_findings must be a non-empty list")
     if not isinstance(arbiter_verdict, dict) or not str(arbiter_verdict.get("summary") or "").strip():
         raise RulepackValidationError("panel_invalid", "arbiter_verdict requires a non-empty summary")
+    _validate_panel_identities(rd, auditor_findings, arbiter_verdict)
 
     events = EventStore(rd / "events.jsonl").read_all()
     current_gen = run_generation_token(events)
@@ -358,11 +780,31 @@ def record_cpu_panel_receipt(
     state = fold(events)
     ev_rev = evidence_revision(state)
     refs = sorted({str(r).strip() for r in (evidence_refs or []) if str(r).strip()})
-    withdrawals = invalidated(events)
+    if not refs:
+        raise RulepackValidationError(
+            "panel_invalid", "CPU panel receipt requires non-empty evidence_refs bound to known evidence"
+        )
+
+    withdrawals = invalidated(events, extra_dependencies)
     for ref in refs:
         if ref in withdrawals:
             raise RulepackValidationError("cited_evidence_invalidated",
                                           f"CPU panel receipt cites already-invalidated evidence {ref!r}")
+
+    known_evidence = _known_run_evidence(rd, events, state, available_evidence)
+    merged_deps = {k: list(v) for k, v in (extra_dependencies or {}).items()}
+    merged_deps[f"panel:{panel_id}"] = refs
+    try:
+        validate_publication(
+            f"panel:{panel_id}",
+            dependencies=merged_deps,
+            evidence=known_evidence,
+            events=events,
+        )
+    except ValueError as exc:
+        msg = str(exc)
+        code = "cited_evidence_invalidated" if ("INVALIDATED" in msg or "STALE" in msg) else "unsynchronized_evidence"
+        raise RulepackValidationError(code, f"CPU panel evidence verification failed: {msg}") from exc
 
     nomination = None
     if nominated_next_step is not None:
@@ -377,7 +819,22 @@ def record_cpu_panel_receipt(
             "skills_mutated": False,
         }
 
+    sanitized_findings = bounded_redacted_tree(auditor_findings, [16384], [256])
+    sanitized_verdict = bounded_redacted_tree(arbiter_verdict, [8192], [128])
     proposals = bounded_redacted_tree(skill_patch_proposals or [], [8192], [128])
+    request_digest = canonical_digest({
+        "panel_id": panel_id,
+        "rulepack_sha256": validated_pack["rulepack_sha256"],
+        "run_uid": state.run_uid,
+        "generation": current_gen,
+        "evidence_revision": ev_rev,
+        "evidence_refs": refs,
+        "auditor_findings": sanitized_findings,
+        "arbiter_verdict": sanitized_verdict,
+        "nominated_next_step": nomination,
+        "skill_patch_proposals": proposals,
+    })
+
     ledger_path = rd / PANEL_LEDGER
     with interprocess_lock(Path(str(ledger_path) + ".lock"), required=True):
         existing_lines = (
@@ -386,19 +843,26 @@ def record_cpu_panel_receipt(
         )
         for row in existing_lines:
             if row.get("panel_id") == panel_id:
+                if row.get("request_digest") != request_digest:
+                    raise RulepackValidationError(
+                        "panel_id_conflict",
+                        f"panel_id {panel_id!r} already exists with a different payload",
+                    )
                 return {**row, "replayed": True}
         record = {
             "version": 1,
             "panel_id": panel_id,
+            "request_digest": request_digest,
             "rulepack_id": validated_pack["rulepack_id"],
             "rulepack_version": validated_pack["rulepack_version"],
             "rulepack_sha256": validated_pack["rulepack_sha256"],
             "run_uid": state.run_uid,
             "generation": current_gen,
             "evidence_revision": ev_rev,
+            "at_evaluated_count": len(state.evaluated_nodes()),
             "evidence_refs": refs,
-            "auditor_findings": bounded_redacted_tree(auditor_findings, [16384], [256]),
-            "arbiter_verdict": bounded_redacted_tree(arbiter_verdict, [8192], [128]),
+            "auditor_findings": sanitized_findings,
+            "arbiter_verdict": sanitized_verdict,
             "nominated_next_step": nomination,
             "skill_patch_proposals": proposals,
             "gpu_launch_granted": False,
@@ -428,6 +892,7 @@ def project_cpu_panel_receipts(
     current_gen = run_generation_token(events)
     state = fold(events)
     current_rev = evidence_revision(state)
+    known_evidence = _known_run_evidence(rd, events, state)
 
     rows = [
         json.loads(line)
@@ -443,7 +908,9 @@ def project_cpu_panel_receipts(
     projected = []
     for row in rows:
         pid = f"panel:{row['panel_id']}"
-        lineage_stale = pid in withdrawals or any(ref in withdrawals for ref in row.get("evidence_refs") or [])
+        refs = list(row.get("evidence_refs") or [])
+        missing_ref = any(ref not in known_evidence and ref not in dep_map for ref in refs)
+        lineage_stale = pid in withdrawals or any(ref in withdrawals for ref in refs) or missing_ref
         gen_changed = (row.get("generation") != current_gen or row.get("evidence_revision") != current_rev)
         is_stale = lineage_stale or gen_changed
         status = withdrawals.get(pid, "STALE") if lineage_stale else ("STALE" if gen_changed else "CURRENT")
@@ -456,11 +923,62 @@ def project_cpu_panel_receipts(
     return projected
 
 
+def evaluate_cpu_panel_trigger(
+    run_dir: Path,
+    *,
+    cadence_nodes: int = 4,
+    cadence_seconds: float = 8 * 3600.0,
+    now: float | None = None,
+) -> dict:
+    """Evaluate event- and schedule-driven CPU Red-Team panel readiness without touching GPUs."""
+    rd = Path(run_dir).resolve(strict=True)
+    events = EventStore(rd / "events.jsonl").read_all()
+    current_gen = run_generation_token(events)
+    state = fold(events)
+    current_rev = evidence_revision(state)
+    evaluated_count = len(state.evaluated_nodes())
+    now_ts = time.time() if now is None else float(now)
+
+    projected = project_cpu_panel_receipts(rd)
+    current_rows = [r for r in projected if r["status"] == "CURRENT"]
+    last_row = projected[-1] if projected else None
+
+    reasons: list[str] = []
+    if evaluated_count > 0:
+        if last_row is None:
+            if evaluated_count >= max(1, cadence_nodes):
+                reasons.append("initial_node_cadence_reached")
+        else:
+            if not current_rows and any(r["stale"] for r in projected):
+                reasons.append("prior_panel_receipt_stale")
+            prev_count = int(last_row.get("at_evaluated_count") or 0)
+            if cadence_nodes > 0 and (evaluated_count - prev_count) >= cadence_nodes:
+                reasons.append("node_cadence_due")
+            if cadence_seconds > 0 and (now_ts - float(last_row.get("recorded_at") or 0.0)) >= cadence_seconds:
+                reasons.append("schedule_window_due")
+        if any(ev.type == "report_generated" for ev in events) and not current_rows:
+            reasons.append("unpublished_or_uncovered_report")
+
+    return {
+        "due": bool(reasons),
+        "reasons": reasons,
+        "run_uid": state.run_uid,
+        "current_generation": current_gen,
+        "evidence_revision": current_rev,
+        "evaluated_nodes": evaluated_count,
+        "current_panel_id": current_rows[-1]["panel_id"] if current_rows else None,
+        "gpu_launch_granted": False,
+    }
+
+
 __all__ = [
     "PANEL_LEDGER",
     "RulepackValidationError",
+    "_make_tiny_valid_png_bytes",
+    "evaluate_cpu_panel_trigger",
     "project_cpu_panel_receipts",
     "record_cpu_panel_receipt",
+    "resolve_rulepack_for_run",
     "run_rulepack_negative_selftests",
     "validate_report_against_rulepack",
     "validate_rulepack",
