@@ -133,3 +133,6 @@ CI runs the suite in four shards, the UI tests, a packaging check and a Windows 
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+Use `looplab ingest` to validate and register completed external attempts offline and
+`looplab status` or `looplab compare` to inspect native and external receipts in compact JSON.

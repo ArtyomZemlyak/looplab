@@ -10,6 +10,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import queue
+import threading
+import time
 from pathlib import Path
 from typing import Literal, Optional
 from urllib.parse import quote, unquote, urlencode, urlsplit
@@ -24,6 +27,8 @@ from looplab.harness.phases import phase_catalog, phase_detail
 
 
 MAX_RESPONSE_BYTES = 256 * 1024
+MAX_CATALOG_BYTES = 8 * 1024 * 1024
+MAX_RESPONSE_WALL_SECONDS = 30.0
 MAX_REQUEST_BYTES = 1024 * 1024
 WRITE_RECOVERY_MESSAGE = (
     "API write acknowledgement unavailable; the server may already have accepted or applied it. "
@@ -94,6 +99,7 @@ ANONYMOUS_401_MESSAGE = (
 
 class HarnessAPI:
     def __init__(self, url: str, token: str = "", *, transport=None, request_dir=None):
+        self._stream_slots = threading.BoundedSemaphore(8)
         try:
             parsed = urlsplit(url)
         except ValueError:
@@ -137,7 +143,7 @@ class HarnessAPI:
         LOOPLAB_HARNESS_URL was given), start a private one over the agent's run root, preferring the
         default port, and rebind this client to it (doc 82 П3). Reads nothing of any run."""
         try:
-            self.client.get("api/runs", timeout=2.5)
+            self._bounded_request("GET", "api/runs", timeout=2.5)
             return {"ok": True}
         except httpx.TransportError:
             pass
@@ -201,12 +207,60 @@ class HarnessAPI:
             return self._read_refusal("generation_mismatch", mismatch=True)
         return result
 
+    def _bounded_request(self, method, path, *, timeout=None, limit=None, **options):
+        """Read at most the response cap, with a wall deadline even for a slow-drip peer."""
+        timeout = MAX_RESPONSE_WALL_SECONDS if timeout is None else timeout
+        limit = MAX_RESPONSE_BYTES if limit is None else limit
+        deadline = time.monotonic() + timeout
+        mailbox = queue.Queue(maxsize=1)
+        slots = self._stream_slots
+        if not slots.acquire(blocking=False):
+            raise httpx.ReadTimeout("response reader capacity unavailable")
+
+        def read():
+            try:
+                headers = {**(options.pop("headers", None) or {}), "Accept-Encoding": "identity"}
+                with self.client.stream(method, path, headers=headers, timeout=timeout,
+                                        **options) as response:
+                    response_headers = response.headers.copy()
+                    encoding = response_headers.pop("Content-Encoding", "identity")
+                    body = bytearray()
+                    if encoding.lower() != "identity":
+                        raise httpx.ReadError("server did not honor identity encoding")
+                    chunks = (response.content,) if response.is_stream_consumed else response.iter_raw()
+                    for chunk in chunks:
+                        if time.monotonic() >= deadline:
+                            raise httpx.ReadTimeout("response wall deadline")
+                        size = len(body) + len(chunk)
+                        if size > limit:
+                            body = None
+                            break
+                        body.extend(chunk)
+                    result = httpx.Response(response.status_code, headers=response_headers,
+                                            content=bytes(body) if body is not None else b"",
+                                            extensions={"oversized_bytes": size} if body is None else {})
+                mailbox.put(result)
+            except Exception as exc:  # noqa: BLE001 — propagate the worker outcome to the caller
+                mailbox.put(exc)
+            finally:
+                slots.release()
+
+        threading.Thread(target=read, daemon=True).start()
+        try:
+            result = mailbox.get(timeout=max(0.0, deadline - time.monotonic()))
+        except queue.Empty:
+            raise httpx.ReadTimeout("response wall deadline") from None
+        if isinstance(result, Exception):
+            raise result
+        return result
+
     def _result(self, response: httpx.Response, *, method: str = "GET",
                 read_only: bool = False) -> dict:
         # Historical incident details omitted.
         write = method != "GET" and not read_only
-        if len(response.content) > MAX_RESPONSE_BYTES:
-            result = {"status": response.status_code, "truncated": True, "bytes": len(response.content)}
+        size = response.extensions.get("oversized_bytes", len(response.content))
+        if size > MAX_RESPONSE_BYTES:
+            result = {"status": response.status_code, "truncated": True, "bytes": size}
             if write and (200 <= response.status_code < 300 or response.status_code >= 500):
                 return self._unknown_write(result, "response_too_large")
             return {**result, "code": "response_incomplete", "outcome": "unavailable",
@@ -231,7 +285,7 @@ class HarnessAPI:
         # the individual API-reply cap here: the real catalog spans many routes.
         # Refused/incomplete discovery must not masquerade as zero capabilities.
         try:
-            response = self.client.get("openapi.json")
+            response = self._bounded_request("GET", "openapi.json", limit=MAX_CATALOG_BYTES)
         except httpx.TransportError:
             return None, {"status": None, "code": "api_unreachable", "outcome": "unavailable", "at": "openapi",
                           "message": "Live OpenAPI response unavailable. Check the UI/server and explicitly repeat discovery; no retry or work was started."}
@@ -349,7 +403,7 @@ class HarnessAPI:
                 return {"status": None, "code": "client_request_unavailable", "outcome": "not_sent",
                         "message": "Original request could not be durably saved. Inspect the client request store and original key/action_id/body before sending; no HTTP request was made."}
         try:
-            response = self.client.request(verb, route, json=body, headers=headers)
+            response = self._bounded_request(verb, route, json=body, headers=headers)
         except httpx.TransportError:
             # Never echo transport exception text: it may contain sensitive URLs.
             # Even a timeout after sending a write can hide an accepted command.
@@ -379,7 +433,7 @@ class HarnessAPI:
         if kinds:
             query["kinds"] = kinds
         try:
-            response = self.client.request("GET", f"api/agent-events?{urlencode(query)}",
+            response = self._bounded_request("GET", f"api/agent-events?{urlencode(query)}",
                                            timeout=float(timeout_s) + 30.0)
         except httpx.TransportError:
             return {"status": None, "code": "api_unreachable", "outcome": "unavailable",
@@ -463,7 +517,7 @@ class HarnessAPI:
 
     def _send_spoolable(self, path: str, payload: bytes, spool: Optional[tuple]) -> dict:
         try:
-            response = self.client.request("POST", self._path(path), content=payload,
+            response = self._bounded_request("POST", self._path(path), content=payload,
                                            headers={"Content-Type": "application/json"})
         except httpx.TransportError:
             return self._unknown_write({"status": None}, "transport_error")

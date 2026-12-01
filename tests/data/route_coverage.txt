@@ -88,6 +88,7 @@ GET /api/runs/{run_id}/artifact/meta	tests/test_artifact_preview.py
 GET /api/runs/{run_id}/artifact/raw	tests/test_artifact_preview.py
 GET /api/runs/{run_id}/artifacts	tests/test_artifact_preview.py tests/test_refusal_vocabulary.py tests/test_server.py
 GET /api/runs/{run_id}/attempt-logs	tests/test_failure_forensics.py
+GET /api/runs/{run_id}/attempt-status	tests/test_status_projection.py
 GET /api/runs/{run_id}/cards/{card_id}/trace	tests/test_card_trace_projection.py
 POST /api/runs/{run_id}/chat	tests/test_collaboration.py tests/test_provider_error_redaction.py tests/test_report.py tests/test_serve_prompt_review.py tests/test_server.py
 GET /api/runs/{run_id}/chat-log	tests/test_provider_error_redaction.py tests/test_server.py

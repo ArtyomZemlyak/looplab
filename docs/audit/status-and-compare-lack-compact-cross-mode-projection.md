@@ -18,3 +18,5 @@
 ## Recording closure
 
 Append one dated line per verified acceptance run (`RESULT <date>: commit=<sha> tests=<passed>/<total> scope=<summary>`).
+
+RESULT 2026-12-01: tests=29/29 scope=bounded compact attempt status and streamed MCP responses.

@@ -10,7 +10,7 @@ vocabulary a client may append is `serve/protocol.py::CONTROL_EVENTS`.
 
 <!-- generated: api routes -->
 
-229 routes on 197 paths; 10 deprecated; 27 with a declared response model.
+230 routes on 198 paths; 10 deprecated; 27 with a declared response model.
 
 ### `/api`
 
@@ -210,6 +210,7 @@ vocabulary a client may append is `serve/protocol.py::CONTROL_EVENTS`.
 | `GET` | `/api/runs/{run_id}/artifact/raw` | Serve ONE raster image (PNG/JPEG/GIF/WebP) or PDF for inline preview. The suffix AND the | — |  |
 | `GET` | `/api/runs/{run_id}/artifacts` | List files currently visible to the run, grouped by root. | — |  |
 | `GET` | `/api/runs/{run_id}/attempt-logs` | Logs of earlier lifecycles, kept when a node's workdir was rebuilt (reset/retry). | — |  |
+| `GET` | `/api/runs/{run_id}/attempt-status` | Read a compact native, wrapped or imported attempt status. | — |  |
 | `GET` | `/api/runs/{run_id}/cards/{card_id}/trace` | One CARD's whole story: the research that proposed it, then every node it produced. | — |  |
 | `POST` | `/api/runs/{run_id}/chat` | Advisory chat grounded on a run (and optionally one experiment node). Read-only — it | — | yes |
 | `GET` | `/api/runs/{run_id}/chat-log` | The saved chat turns for this run, in order ({role:'user'\|'assistant'\|'action', …}). | — |  |

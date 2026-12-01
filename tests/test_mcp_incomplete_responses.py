@@ -68,3 +68,34 @@ def test_generic_text_reads_and_empty_no_content_writes_remain_supported():
         lambda request: httpx.Response(204) if request.method == "DELETE" else httpx.Response(200, text="source code")))
     assert api.request("GET", "/api/runs/demo/artifact") == {"status": 200, "body": "source code"}
     assert api.request("DELETE", "/api/runs/demo/resource") == {"status": 204, "body": ""}
+
+
+def test_stream_byte_and_wall_deadline_abort_before_buffering_oversized_body(monkeypatch):
+    import time
+
+    monkeypatch.setattr("looplab.harness.mcp_server.MAX_RESPONSE_BYTES", 8)
+    monkeypatch.setattr("looplab.harness.mcp_server.MAX_RESPONSE_WALL_SECONDS", 0.1)
+    closed = []
+
+    class Stream(httpx.SyncByteStream):
+        def __init__(self, stalled):
+            self.stalled = stalled
+
+        def __iter__(self):
+            yield b"12345678"
+            if self.stalled:
+                time.sleep(0.5)
+            yield b"9"
+            raise AssertionError("oversized stream kept reading")
+
+        def close(self):
+            closed.append(self.stalled)
+
+    api = HarnessAPI("http://testserver", transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, stream=Stream(request.url.path.endswith("stalled")))))
+    row = api.request("GET", "/api/oversized")
+    assert row["reason"] == "response_too_large" and row["bytes"] == 9
+    assert closed == [False]
+    start = time.monotonic()
+    assert api.request("GET", "/api/stalled")["outcome"] == "unavailable"
+    assert time.monotonic() - start < 0.4

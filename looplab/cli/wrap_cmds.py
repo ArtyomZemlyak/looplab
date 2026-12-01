@@ -46,3 +46,23 @@ def ingest(
 
     row = ingest_attempt(Path(manifest), Path(run_dir), apply=apply)
     typer.echo(json.dumps(row, ensure_ascii=False, sort_keys=True))
+
+
+@app.command()
+def status(source: str = typer.Argument(..., help="Native run directory or attempt receipt.")):
+    """Read a compact attempt status."""
+    from pathlib import Path
+
+    from looplab.harness.status_projection import compare_attempts, encode_status
+
+    typer.echo(encode_status(compare_attempts([Path(source)])).decode())
+
+
+@app.command()
+def compare(sources: list[str] = typer.Argument(..., help="Run directories or attempt receipts.")):
+    """Compare compact status for native, wrapped or imported attempts."""
+    from pathlib import Path
+
+    from looplab.harness.status_projection import compare_attempts, encode_status
+
+    typer.echo(encode_status(compare_attempts([Path(source) for source in sources])).decode())

@@ -27,6 +27,8 @@ HELP_PANELS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         ("ui", "Serve the web UI with Assistant (needs the [ui] extra)."),
         ("wrap", "Run an existing command without Task YAML, LLM or UI."),
         ("ingest", "Validate or register a completed external attempt."),
+        ("status", "Read a compact attempt status."),
+        ("compare", "Compare compact attempt statuses."),
         ("tui", "Terminal control plane: start, watch and steer runs by chat."),
         ("inspect", "Show a run's best result, why it stopped, trust and comparability."),
         ("resume", "Continue a stopped or crashed run from its event log."),

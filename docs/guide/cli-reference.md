@@ -3497,3 +3497,10 @@ The receipt distinguishes external claims from verified artifact bytes. An evalu
 authenticate the normalized receipt digest with HMAC-SHA256 using the operator-provisioned
 `LOOPLAB_INGEST_EVALUATOR_KEY`. Imports are stored in `imported-attempts/` and do not
 promote native nodes.
+
+### Read compact attempt status
+
+Use `looplab status SOURCE` for one run directory or receipt and `looplab compare SOURCE ...`
+for several. The commands return at most 4 KiB of compact JSON, with omitted rows counted.
+Process exit, lease release, artifact durability and gate verdict are independent fields.
+A missing fact is null. A stalled read may return a recently cached status marked stale.

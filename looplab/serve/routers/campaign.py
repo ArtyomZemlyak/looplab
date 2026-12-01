@@ -101,6 +101,23 @@ def build_router(srv) -> APIRouter:
     router = APIRouter()
     _run_dir = srv.run_dir
 
+    @router.get("/api/runs/{run_id}/attempt-status")
+    def get_attempt_status(run_id: str, receipt: Optional[str] = Query(
+            None, pattern=r"^[a-f0-9]{32}([a-f0-9]{32})?$")):
+        """Read a compact native, wrapped or imported attempt status."""
+        from fastapi.responses import Response
+
+        from looplab.harness.status_projection import compare_attempts, encode_status
+
+        rd = _run_dir(run_id)
+        source = rd
+        if receipt is not None:
+            folder = "attempts" if len(receipt) == 32 else "imported-attempts"
+            source = rd / folder / f"{receipt}.json"
+            if source.is_symlink() or source.parent.is_symlink():
+                raise HTTPException(404, "no such attempt receipt")
+        return Response(encode_status(compare_attempts([source])), media_type="application/json")
+
     @router.get("/api/runs/{run_id}/protocol")
     def get_protocol(run_id: str):
         """The run's pre-registered experiments, its amendment audit trail and the agent policy."""
