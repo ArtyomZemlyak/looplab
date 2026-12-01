@@ -34,6 +34,22 @@ class ExternalAttemptRefusal(ConfigRefusal):
         super().__init__(message)
 
 
+def _public_argv(argv: list[str]) -> list[str]:
+    public = []
+    secret_next = False
+    for arg in argv:
+        flag, separator, _ = arg.partition("=")
+        secret_flag = flag.startswith("-") and is_secret_env(flag.lstrip("-").replace("-", "_"))
+        if secret_next:
+            public.append("***")
+        elif secret_flag and separator:
+            public.append(f"{flag}=***")
+        else:
+            public.append(redact_output_tail(arg, entropy=True, env=os.environ))
+        secret_next = secret_flag and not separator and not secret_next
+    return public
+
+
 def _digest(value) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
                                      ensure_ascii=False).encode("utf-8")).hexdigest()
@@ -191,7 +207,7 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
         allocator_factory = PerDeviceGpuAllocator
     if not isinstance(name, str) or not _NAME_RE.fullmatch(name) or ".." in name:
         raise ExternalAttemptRefusal("name_invalid", "--name must be a safe 1-64 character slug")
-    if not argv or any(not isinstance(arg, str) or not arg or "\x00" in arg for arg in argv):
+    if not argv or not argv[0] or any(not isinstance(arg, str) or "\x00" in arg for arg in argv):
         raise ExternalAttemptRefusal("argv_invalid", "wrap needs a non-empty argv after --")
     working = Path(cwd) if cwd is not None else Path.cwd()
     try:
@@ -208,6 +224,10 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
     request = {"name": name, "argv": list(argv), "cwd": str(working),
                "gpus": str(gpus or "auto:0"), "profile": prof}
     digest = _digest(request)
+    public_request = {**request, "argv": _public_argv(argv),
+                      "cwd": redact_output_tail(str(working), entropy=True, env=os.environ),
+                      "profile": {**prof, "name": redact_output_tail(
+                          prof["name"], entropy=True, env=os.environ)}}
     path = _receipt_path(Path(run_root).resolve(), name, key)
     path.parent.mkdir(parents=True, exist_ok=True)
     with interprocess_lock(Path(str(path) + ".lock"), required=True):
@@ -217,7 +237,7 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
         else:
             replay = False
             row = {"version": 1, "trust": "external_observed", "status": "claimed",
-                   "idempotency_key": key, "request_digest": digest, **request,
+                   "request_digest": digest, **public_request,
                    "claimed_at": time.time()}
             _write(path, row)
     if replay:
@@ -267,10 +287,12 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
         return {**row, "replayed": False, "spawned": True}
     except BaseException as exc:
         if path.exists():
-            _mark_unknown(path, _read(path), f"{type(exc).__name__}: {exc}")
+            _mark_unknown(path, _read(path), redact_output_tail(
+                f"{type(exc).__name__}: {exc}", entropy=True, env=os.environ))
         if isinstance(exc, ExternalAttemptRefusal):
             raise
-        raise ExternalAttemptRefusal("spawn_failed", f"external attempt failed before terminal: {exc}") from exc
+        raise ExternalAttemptRefusal("spawn_failed", redact_output_tail(
+            f"external attempt failed before terminal: {exc}", entropy=True, env=os.environ)) from exc
     finally:
         if lease is not None:
             lease.release()

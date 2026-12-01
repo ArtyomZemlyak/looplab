@@ -120,3 +120,17 @@ def test_gpu_profile_and_budget_refusal_fail_before_spawn(tmp_path, monkeypatch)
                      run_root=tmp_path / "runs", gpus="auto:1", profile=str(profile),
                      allocator_factory=lambda path: PerDeviceGpuAllocator(path, inventory=inventory))
     assert calls == []
+
+
+def test_wrap_redacts_flag_values_and_key_but_preserves_execution(tmp_path):
+    script = _script(tmp_path, """import sys
+assert sys.argv[1:] == ['--password', 'short-secret', '--api-key=other-secret', '']
+""")
+    row = wrap_command(name="example", argv=[sys.executable, str(script), "--password",
+                       "short-secret", "--api-key=other-secret", ""],
+                       run_root=tmp_path, idempotency_key="private-retry-key")
+    assert row["exit_code"] == 0
+    assert row["argv"][-4:] == ["--password", "***", "--api-key=***", ""]
+    persisted = json.dumps(_one_receipt(tmp_path))
+    assert all(value not in persisted for value in ("short-secret", "other-secret",
+                                                    "private-retry-key"))
