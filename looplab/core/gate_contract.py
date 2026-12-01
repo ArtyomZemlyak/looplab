@@ -75,6 +75,8 @@ def _receipt_status(contract: dict, evidence: dict, validator_keys) -> tuple[str
     if not isinstance(receipt, dict):
         return "unknown", {"reason": "validator receipt is not an object"}
     mode = receipt.get("mode", "BLOCKING")
+    if mode not in ("BLOCKING", "INFO"):
+        return "unknown", {"reason": "invalid validator mode"}
     payload = receipt.get("signed_payload")
     signature = str(receipt.get("signature") or "")
     validator_id = str(receipt.get("validator_id") or "")
@@ -85,9 +87,9 @@ def _receipt_status(contract: dict, evidence: dict, validator_keys) -> tuple[str
             or not key or not signature):
         return "unknown", {"reason": "validator receipt payload, digest or key is unavailable",
                            "mode": mode}
-    if payload.get("gt_digest") not in (None, contract.get("gt_digest")):
+    if payload.get("gt_digest") != contract.get("gt_digest"):
         return "unknown", {"reason": "validator receipt names another GT", "mode": mode}
-    if payload.get("evidence_digest") not in (None, canonical_digest(evidence)):
+    if payload.get("evidence_digest") != canonical_digest(evidence):
         return "unknown", {"reason": "validator receipt names another evidence generation", "mode": mode}
     if isinstance(key, str):
         key = key.encode("utf-8")
@@ -97,10 +99,11 @@ def _receipt_status(contract: dict, evidence: dict, validator_keys) -> tuple[str
     supplied = signature.removeprefix("sha256=")
     if not hmac.compare_digest(expected, supplied):
         return "unknown", {"reason": "validator receipt signature is invalid", "mode": mode}
-    status = str(receipt.get("status") or "").upper()
-    if status not in ("PASS", "FAIL", "UNKNOWN"):
+    status = payload.get("status")
+    if status not in ("PASS", "FAIL", "UNKNOWN") or receipt.get("status") != status:
         return "unknown", {"reason": "validator receipt has no valid verdict", "mode": mode}
-    return status, {"validator_id": validator_id, "signed_payload_sha256": actual_sha, "mode": mode}
+    return status, {"validator_id": validator_id, "signed_payload_sha256": actual_sha,
+                    "mode": mode, "status": status}
 
 
 def evaluate_gate_contract(contract: dict, evidence: dict, *, contrast, holm,
@@ -165,8 +168,11 @@ def evaluate_gate_contract(contract: dict, evidence: dict, *, contrast, holm,
                 if factorial.get("kind", "mean") != "mean" or not isinstance(cells, dict):
                     raise ValueError("factorial evidence requires mean cells")
                 differences = {}
+                cohort_size = len(cohorts[cohort]["clusters"])
                 for name in ("00", "01", "10", "11"):
                     cell = cells[name]
+                    if len(cell["treatment"]) != cohort_size or len(cell["control"]) != cohort_size:
+                        raise ValueError("factorial cell lengths must match cohort")
                     differences[name] = [float(a) - float(b) for a, b in
                                          zip(cell["treatment"], cell["control"])]
                 interaction = [d11 - d10 - d01 + d00 for d11, d10, d01, d00 in
@@ -187,6 +193,10 @@ def evaluate_gate_contract(contract: dict, evidence: dict, *, contrast, holm,
         if not _finite_number(alpha) or not 0 < alpha < 1:
             return _unknown("Holm alpha is invalid", contract=contract, evidence=evidence)
         by_id = {row.get("id"): row for row in rows}
+        if not rows or any(not isinstance(key, str) or not key for key in by_id):
+            return _unknown("condition ids are missing", contract=contract, evidence=evidence)
+        if any(row.get("mode", "BLOCKING") not in ("BLOCKING", "INFO") for row in rows):
+            return _unknown("condition mode is invalid", contract=contract, evidence=evidence)
         if len(by_id) != len(rows):
             return _unknown("condition ids are not unique", contract=contract, evidence=evidence)
         assigned = set()
@@ -198,11 +208,14 @@ def evaluate_gate_contract(contract: dict, evidence: dict, *, contrast, holm,
                 if condition_id not in by_id or condition_id in assigned:
                     return _unknown(f"Holm family {family!r} references an invalid condition",
                                     contract=contract, evidence=evidence)
+                if by_id[condition_id].get("family") != family:
+                    return _unknown("Holm family assignment disagrees with condition",
+                                    contract=contract, evidence=evidence)
                 assigned.add(condition_id)
-                if by_id[condition_id].get("status") != "computed":
-                    by_id[condition_id]["holm_status"] = "unknown_family"
             computed = [by_id[cid] for cid in ids if by_id[cid].get("status") == "computed"]
             if len(computed) != len(ids):
+                for cid in ids:
+                    by_id[cid]["holm_status"] = "unknown_family"
                 continue
             adjusted = holm([row.get("p_two_sided") for row in computed])
             for row, p in zip(computed, adjusted):
@@ -224,7 +237,7 @@ def evaluate_gate_contract(contract: dict, evidence: dict, *, contrast, holm,
                                for row in rows)
         blocking_fail = any(row.get("status") == "fail" and row.get("mode", "BLOCKING") == "BLOCKING"
                             for row in rows)
-        if receipt_status == "unknown":
+        if receipt_status in ("unknown", "UNKNOWN") and receipt.get("mode", "BLOCKING") == "BLOCKING":
             blocking_unknown = True
         elif receipt_status == "FAIL" and receipt.get("mode", "BLOCKING") == "BLOCKING":
             blocking_fail = True

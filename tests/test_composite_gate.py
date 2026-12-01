@@ -135,7 +135,8 @@ def test_factorial_2x2_evaluates_interaction_contrast_and_cli_mcp_ui_agree_on_ve
 
 def test_signed_project_validator_receipt_is_bound_and_tampering_is_unknown(monkeypatch):
     contract, evidence = _contract_and_evidence([_condition("primary")])
-    payload = {"gt_digest": contract["gt_digest"], "evidence_digest": canonical_digest(evidence)}
+    payload = {"gt_digest": contract["gt_digest"], "evidence_digest": canonical_digest(evidence),
+               "status": "PASS"}
     key = b"project-validator-secret"
     signature = hmac.new(key, json.dumps(payload, sort_keys=True, separators=(",", ":"))
                          .encode("utf-8"), hashlib.sha256).hexdigest()
@@ -148,3 +149,32 @@ def test_signed_project_validator_receipt_is_bound_and_tampering_is_unknown(monk
     contract["validator_receipt"]["signature"] = "0" * 64
     verdict = evaluate_composite_gate(contract, evidence)
     assert verdict["gate_verdict"] == "UNKNOWN" and verdict["promotion_allowed"] is False
+
+
+def test_validator_cannot_replace_the_signed_verdict(monkeypatch):
+    contract, evidence = _contract_and_evidence([_condition("primary")])
+    payload = {"gt_digest": contract["gt_digest"], "evidence_digest": canonical_digest(evidence),
+               "status": "FAIL"}
+    key = b"test-signing-key"
+    monkeypatch.setenv("LOOPLAB_GATE_VALIDATOR_KEY_PROJECT_V1", key.decode())
+    signature = hmac.new(key, json.dumps(payload, sort_keys=True, separators=(",", ":"))
+                         .encode(), hashlib.sha256).hexdigest()
+    contract["validator_receipt"] = {
+        "validator_id": "project-v1", "status": "FAIL", "signed_payload": payload,
+        "signed_payload_sha256": canonical_digest(payload), "signature": signature}
+    assert evaluate_composite_gate(contract, evidence)["gate_verdict"] == "FAIL"
+    contract["validator_receipt"]["status"] = "PASS"
+    assert evaluate_composite_gate(contract, evidence)["gate_verdict"] == "UNKNOWN"
+
+
+def test_missing_info_evidence_cannot_turn_a_partial_holm_family_into_pass():
+    contract, evidence = _contract_and_evidence([_condition("primary"),
+                                                  _condition("note", mode="INFO")])
+    del evidence["cohorts"]["dev"]["conditions"]["note"]
+    assert evaluate_composite_gate(contract, evidence)["gate_verdict"] == "UNKNOWN"
+
+
+def test_mismatched_factorial_cell_length_is_unknown():
+    contract, evidence = _factorial_contract()
+    evidence["cohorts"]["dev"]["conditions"]["axb"]["cells"]["00"]["control"].append(1.0)
+    assert evaluate_composite_gate(contract, evidence)["gate_verdict"] == "UNKNOWN"
