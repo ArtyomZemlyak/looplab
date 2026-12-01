@@ -53,14 +53,20 @@ def validate_publication(subject: str, *, dependencies: dict, evidence: set, eve
 def bind_report_nodes(state, key_metrics: dict) -> None:
     """Require each published node reference to identify current, eligible evidence."""
     evaluated = {node.id: node for node in state.evaluated_nodes()}
-    references = list(key_metrics.get("nodes", []))
+    raw_refs = key_metrics.get("nodes", [])
+    if not isinstance(raw_refs, list) or any(not isinstance(ref, dict) for ref in raw_refs):
+        raise ValueError("report key_metrics.nodes must be a list of objects")
+    references = [dict(ref) for ref in raw_refs]
     baseline = key_metrics.get("baseline_node_id")
-    if baseline is not None and not any(ref["node_id"] == baseline for ref in references):
+    if baseline is not None and not any(ref.get("node_id") == baseline for ref in references):
         references.append({"node_id": baseline, "label": "baseline"})
     for ref in references:
-        node = evaluated.get(ref["node_id"])
+        nid = ref.get("node_id")
+        if type(nid) is not int:
+            raise ValueError("report node reference requires an integer node_id")
+        node = evaluated.get(nid)
         if node is None or ref.get("node_generation", node.attempt) != node.attempt:
-            raise ValueError(f"node {ref['node_id']}: unsynchronized evidence")
+            raise ValueError(f"node {nid}: unsynchronized evidence")
         if node_evidence(node.id, node.attempt) in state.invalidated_evidence:
             raise ValueError(f"node {node.id}: INVALIDATED")
         ref["node_generation"] = node.attempt

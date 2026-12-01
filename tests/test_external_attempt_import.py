@@ -40,3 +40,26 @@ def test_missing_or_mismatched_sha_and_unknown_gpu_hours_preserve_honest_trust_t
     artifact["sha256"] = hashlib.sha256(b"score").hexdigest()
     manifest.write_text(json.dumps(payload))
     assert ingest_attempt(manifest, tmp_path)["trust"] == "artifact_verified"
+
+
+def test_ingest_rejects_non_mapping_metrics_and_symlinked_import_dir(tmp_path, monkeypatch):
+    bad = tmp_path / "bad.json"
+    bad.write_text(json.dumps({"version": 1, "attempt_id": "arm-b", "exit_code": 0,
+                               "metrics": ["not-a-dict"]}))
+    run = tmp_path / "run"
+    run.mkdir()
+    with pytest.raises(ExternalAttemptRefusal, match="invalid"):
+        ingest_attempt(bad, run)
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (run / "imported-attempts").symlink_to(outside)
+    good = tmp_path / "good.json"
+    monkeypatch.setenv("INGEST_SECRET_TOKEN", "my-secret-val-999")
+    good.write_text(json.dumps({"version": 1, "attempt_id": "arm-c", "exit_code": 0,
+                                "metrics": {"note": "my-secret-val-999"}}))
+    with pytest.raises(ExternalAttemptRefusal, match="symlink"):
+        ingest_attempt(good, run, apply=True)
+    (run / "imported-attempts").unlink()
+    stored = ingest_attempt(good, run, apply=True)
+    assert "my-secret-val-999" not in json.dumps(stored)

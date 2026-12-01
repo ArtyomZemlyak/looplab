@@ -9,6 +9,7 @@ import os
 import re
 from pathlib import Path
 
+from looplab.core.pathsafe import is_reparse
 from looplab.core.redact import bounded_redacted_tree
 from looplab.events.eventstore import EventStore
 from looplab.events.invalidation import invalidated
@@ -24,11 +25,15 @@ def _validate(manifest: dict, base: Path) -> dict:
     exit_code = manifest.get("exit_code")
     hours = manifest.get("gpu_hours")
     artifacts = manifest.get("artifacts", [])
+    metrics = manifest.get("metrics", {})
+    config = manifest.get("config")
     if (not isinstance(attempt, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", attempt)
             or type(exit_code) is not int
             or (hours is not None and (type(hours) not in (int, float)
                                        or not math.isfinite(hours) or hours < 0))
-            or not isinstance(artifacts, list)):
+            or not isinstance(artifacts, list)
+            or not isinstance(metrics, dict)
+            or (config is not None and not isinstance(config, dict))):
         raise ExternalAttemptRefusal("manifest_invalid", "invalid attempt identity, exit or cost")
     verified = {}
     for artifact in artifacts:
@@ -51,9 +56,11 @@ def _validate(manifest: dict, base: Path) -> dict:
             raise ExternalAttemptRefusal("artifact_mismatch", "artifact SHA256 does not match")
         verified[name] = digest
     result = {"version": 1, "attempt_id": attempt, "exit_code": exit_code, "gpu_hours": hours,
-              "artifacts": verified, "metrics": manifest.get("metrics", {}),
+              "artifacts": verified, "metrics": metrics,
               "status": "succeeded" if exit_code == 0 else "failed", "mode": "imported",
               "trust": "artifact_verified" if verified else "external_claimed"}
+    if config is not None:
+        result["config"] = config
     signature = manifest.get("evaluator_signature")
     if signature is not None:
         key = os.environ.get("LOOPLAB_INGEST_EVALUATOR_KEY")
@@ -66,12 +73,21 @@ def _validate(manifest: dict, base: Path) -> dict:
     return result
 
 
+def _path_is_reparse(path: Path) -> bool:
+    try:
+        return is_reparse(path.lstat())
+    except FileNotFoundError:
+        return False
+
+
 def ingest_attempt(manifest_path: Path, run_dir: Path, *, apply: bool = False) -> dict:
     """Verify a manifest and optionally register it under the run's offline engine lock."""
     try:
         manifest_path = manifest_path.resolve(strict=True)
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"),
                               parse_constant=lambda value: _reject_number(value))
+        if _path_is_reparse(run_dir):
+            raise ValueError("destination run directory cannot be a symlink")
         run_dir = run_dir.resolve(strict=True)
         if not run_dir.is_dir():
             raise ValueError("destination is not a directory")
@@ -83,10 +99,14 @@ def ingest_attempt(manifest_path: Path, run_dir: Path, *, apply: bool = False) -
         result = _validate(manifest, manifest_path.parent)
         digest = _digest(result)
         path = run_dir / "imported-attempts" / f"{_digest(result['attempt_id'])}.json"
+        if _path_is_reparse(path.parent) or _path_is_reparse(path):
+            raise ExternalAttemptRefusal("manifest_unavailable",
+                                         "imported-attempts cannot traverse a symlink")
         existing = _read(path)
         if existing and existing["request_digest"] != digest:
             raise ExternalAttemptRefusal("idempotency_conflict", "attempt already has another manifest")
-        row = existing or {**bounded_redacted_tree(result, [65536], [4096]), "request_digest": digest}
+        row = existing or {**bounded_redacted_tree(result, [65536], [4096], env=os.environ),
+                           "request_digest": digest}
         ledger = invalidated(EventStore(run_dir / "events.jsonl").read_all())
         if apply and not existing:
             path.parent.mkdir(parents=True, exist_ok=True)

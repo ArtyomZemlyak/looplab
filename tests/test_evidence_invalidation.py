@@ -61,3 +61,19 @@ def test_external_report_publication_rejects_an_unsynchronized_reference(tmp_pat
     with pytest.raises(HTTPException, match="unsynchronized evidence") as refusal:
         _normalize_report_generated(ctx)
     assert refusal.value.status_code == 409
+
+
+def test_bind_report_nodes_does_not_mutate_caller_dicts(tmp_path):
+    from looplab.events.invalidation import bind_report_nodes
+
+    store = EventStore(tmp_path / "events.jsonl")
+    store.append("run_started", {"direction": "max", "run_id": "test"})
+    store.append("node_created", {"node_id": 0, "idea": {"operator": "draft"},
+                                  "code": "", "files": {}, "operator": "draft", "parent_ids": []})
+    store.append("node_evaluated", {"node_id": 0, "metric": 1.0})
+    state = fold(store.read_all())
+    original_ref = {"node_id": 0}
+    km = {"nodes": [original_ref]}
+    bind_report_nodes(state, km)
+    assert "node_generation" not in original_ref
+    assert km["nodes"][0]["node_generation"] == 0

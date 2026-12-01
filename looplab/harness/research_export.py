@@ -34,7 +34,11 @@ def export(rd: Path, generation: str, selected: list[int], question_card_id: str
         content = report_version(events, seq)
         if content is None:
             raise HTTPException(404, f'report version {seq} unavailable')
-        refs = (content.get("key_metrics") or {}).get("nodes") or []
+        km = content.get("key_metrics") or {}
+        refs = list(km.get("nodes") or [])
+        baseline_id = km.get("baseline_node_id")
+        if baseline_id is not None and not any(ref.get("node_id") == baseline_id for ref in refs):
+            refs.append({"node_id": baseline_id})
         # Historical reports remain inspectable as historical prose. Their explicit references
         # can never be exported as current evidence after a withdrawal.
         if f"report:{seq}" in withdrawals or any(

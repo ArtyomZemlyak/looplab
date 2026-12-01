@@ -56,3 +56,42 @@ def test_http_native_status_uses_same_projection(tmp_path):
     response = TestClient(make_app(tmp_path)).get("/api/runs/offline/attempt-status")
     assert response.status_code == 200
     assert response.json() == status.compare_attempts([run])
+
+
+def test_concurrent_uncached_status_reads_both_receive_fresh_projection_and_surface_revocation(
+        tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    run = tmp_path / "concurrent-run"
+    run.mkdir()
+    entered = threading.Event()
+    proceed = threading.Event()
+
+    def slow_healthy(path):
+        entered.set()
+        proceed.wait(1.0)
+        return {"mode": "native", "status": "node_evaluated", "trust": "evaluator_verified"}
+
+    monkeypatch.setattr(status, "_read_source", slow_healthy)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(status.attempt_status, run, timeout=1.0)
+        assert entered.wait(1.0)
+        f2 = pool.submit(status.attempt_status, run, timeout=1.0)
+        proceed.set()
+        r1, r2 = f1.result(), f2.result()
+    assert r1["source_health"] == r2["source_health"] == "fresh"
+
+    revoked_run = tmp_path / "revoked-run"
+    revoked_run.mkdir()
+    monkeypatch.undo()
+    (revoked_run / "events.jsonl").write_text(
+        json.dumps({"type": "node_evaluated", "data": {
+            "node_id": 2, "generation": 0, "attempt": 1, "gate_verdict": "PASS"}}) + "\n"
+        + "{corrupt-partial-line\n"
+        + json.dumps({"type": "evidence_invalidated", "data": {
+            "subject": "node:2:1", "reason": "bad split"}}) + "\n",
+        encoding="utf-8",
+    )
+    proj = status.attempt_status(revoked_run)
+    assert proj["status"] == "INVALIDATED"
+    assert proj["trust"] is None and proj["gate_verdict"] is None
