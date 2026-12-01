@@ -2241,7 +2241,7 @@ EVENT_PAYLOAD_KEYS: dict[str, PayloadContract] = {
         ),
         optional=(
             "activation", "attempt", "executor_receipt", "extra_metrics_direction", "extra_metrics_omitted",
-            "extra_metrics_provenance", "metric_provenance", "resource_curve", "self_metric",
+            "extra_metrics_provenance", "metric_provenance", "resource_curve", "runtime_builds", "self_metric",
             "stderr_tail", "task_metric"
         ),
     ),
@@ -2255,7 +2255,7 @@ EVENT_PAYLOAD_KEYS: dict[str, PayloadContract] = {
             "generation", "never_evaluated", "node_id", "reason", "reason_evidence",
             "reason_evidence_resolved", "reason_evidence_root", "reason_findings",
             "reason_hypotheses",
-            "reason_override_refused", "reason_source", "reason_summary", "repair_stop", "scope",
+            "reason_override_refused", "reason_source", "reason_summary", "repair_stop", "runtime_builds", "scope",
             "step", "triage_action", "triage_rationale", "withheld_metric"
         ),
     ),

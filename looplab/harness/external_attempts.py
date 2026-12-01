@@ -20,6 +20,7 @@ from looplab.core.atomicio import atomic_write_text
 from looplab.core.envsafe import is_secret_env
 from looplab.core.errors import ConfigRefusal
 from looplab.core.redact import redact_output_tail
+from looplab.core.runtime_build import attempt_runtime_builds
 from looplab.events.eventstore import interprocess_lock
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
@@ -238,7 +239,7 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
             replay = False
             row = {"version": 1, "trust": "external_observed", "status": "claimed",
                    "request_digest": digest, **public_request,
-                   "claimed_at": time.time()}
+                   "claimed_at": time.time(), "runtime_builds": attempt_runtime_builds()}
             _write(path, row)
     if replay:
         return _replay(path, digest, sleep=sleep, clock=clock)

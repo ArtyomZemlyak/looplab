@@ -75,6 +75,7 @@ include = ["looplab*"]
 
 [tool.setuptools.package-data]
 looplab = [
+    "build-stamp.json",
     "serve/*.json",
     "harness/*.md",
     "serve/ui_dist/*",

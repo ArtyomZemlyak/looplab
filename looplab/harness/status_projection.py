@@ -34,9 +34,9 @@ def _native(path: Path) -> dict:
         kind, payload = event.get("type"), event.get("payload", {})
         if kind == "trace_export_health":
             result["trace_export_health"] = "degraded"
-        if kind == "eval_started" or kind in _TERMINALS:
+        if kind == "node_eval_started" or kind in _TERMINALS:
             current = tuple(payload.get(key) for key in ("node_id", "generation", "attempt"))
-            if current != subject or kind == "eval_started":
+            if current != subject or kind == "node_eval_started":
                 for field in (*_FIELDS, "gate_verdict"):
                     result.pop(field, None)
             subject = current

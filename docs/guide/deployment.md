@@ -424,3 +424,18 @@ The generic `OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4318` is supported too
 needed: LoopLab auto-wires its HTTP OTLP exporter only when OTLP (or an OTLP endpoint) is explicitly
 selected. Other exporter selections such as `console`, `zipkin`, or `none` are left to the deployment's
 OpenTelemetry configuration, and `OTEL_SDK_DISABLED=true` keeps the optional bridge off.
+
+### Side-by-side rollout in an idle window
+
+Prepare the next package in a distinct immutable directory or environment. Compare the
+`package_sha256` returned by each package's `runtime_build_info()`. A release builder can
+include `looplab/build-stamp.json` with that digest and the source `git_head`; the process
+accepts the commit annotation only when the package digest matches. The worker takes its own
+stamp and preserves the launching API's stamp in the attempt terminal.
+
+Stop admissions and drain active attempts, queues and quarantined leases across the deployment.
+The rollout controller can hold `looplab.maintenance.idle_rollout.idle_rollout` over the complete
+set of run directories during the switch. It verifies the old package digest and holds each
+engine lock. Before reopening admissions, verify that a process in the new environment
+reports the expected digest. Keep the prior environment available for rollback. Use the same
+idle procedure for rollback.

@@ -285,7 +285,9 @@ def _spawn_engine(cli_args: list[str], env: Optional[dict] = None,
     from looplab.runtime.sandbox import is_secret_env
     clean_parent = {key: value for key, value in os.environ.items()
                     if not is_secret_env(key, value)}
-    kw["env"] = {**clean_parent, **(env or {})}
+    from looplab.core.runtime_build import worker_build_environment
+
+    kw["env"] = {**clean_parent, **(env or {}), **worker_build_environment()}
     # Nor the reap-on-exit marker: it names the ONE server the JupyterHub launcher started
     # (`_reap_on_exit`), and a child carrying it would hand that authority to whatever it starts.
     kw["env"].pop(REAP_ON_EXIT_ENV, None)

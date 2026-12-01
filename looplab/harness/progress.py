@@ -9,8 +9,9 @@ of several files; clients refresh when ``event_seq`` moves.
 from __future__ import annotations
 
 from collections import Counter
-import functools
 from pathlib import Path
+
+from looplab.core.runtime_build import runtime_build_info
 from hashlib import sha256
 from urllib.parse import quote, urlencode
 
@@ -165,52 +166,6 @@ def canary_preflight(rd: Path) -> dict:
                         "run. Declare eval.canary {mode: smoke|slice, timeout, env} (redirect "
                         "absolute output paths through env), or ask the operator for "
                         "harness_policy implicit_canary=sandboxed.")}
-
-
-@functools.lru_cache(maxsize=1)
-def runtime_build_info() -> dict:
-    """Running LoopLab package version and source checkout commit SHA when readable (no subprocess)."""
-    import sys
-    _pkg = sys.modules.get("looplab")
-    version = str(getattr(_pkg, "__version__", "unknown"))
-    head_sha = None
-    try:
-        repo_root = Path(__file__).resolve().parents[2]
-        dot_git = repo_root / ".git"
-        git_dir = dot_git
-        common_dir = dot_git
-        if dot_git.is_file():
-            first = dot_git.read_text(encoding="utf-8", errors="replace").strip()
-            if first.startswith("gitdir:"):
-                git_dir = (repo_root / first.split(":", 1)[1].strip()).resolve()
-                common_file = git_dir / "commondir"
-                common_dir = ((git_dir / common_file.read_text(encoding="utf-8").strip()).resolve()
-                              if common_file.is_file() else git_dir)
-        head_file = git_dir / "HEAD"
-        if head_file.is_file():
-            ref_line = head_file.read_text(encoding="utf-8", errors="replace").strip()
-            if ref_line.startswith("ref:"):
-                ref = ref_line.split(":", 1)[1].strip()
-                for base in (git_dir, common_dir):
-                    loose = base / ref
-                    if loose.is_file():
-                        cand = loose.read_text(encoding="utf-8", errors="replace").strip()
-                        if len(cand) == 40 and all(c in "0123456789abcdefABCDEF" for c in cand):
-                            head_sha = cand.lower()
-                            break
-                if head_sha is None and (common_dir / "packed-refs").is_file():
-                    for line in (common_dir / "packed-refs").read_text(encoding="utf-8", errors="replace").splitlines():
-                        if not line or line.startswith(("#", "^")):
-                            continue
-                        parts = line.split()
-                        if len(parts) == 2 and parts[1] == ref and len(parts[0]) == 40:
-                            head_sha = parts[0].lower()
-                            break
-            elif len(ref_line) == 40 and all(c in "0123456789abcdefABCDEF" for c in ref_line):
-                head_sha = ref_line.lower()
-    except OSError:
-        head_sha = None
-    return {"package_version": version, "git_head": head_sha}
 
 
 def _page(rows: list[dict], offset: int, limit: int) -> dict:

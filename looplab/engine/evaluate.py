@@ -47,6 +47,7 @@ Invariant #2 lives in this file: exactly ONE terminal event per node, emitted at
 attempt loop. Trust scans (reward-hack / code-leakage / critic) stay lazy, method-local imports."""
 from __future__ import annotations
 
+from looplab.core.runtime_build import attempt_runtime_builds
 from looplab.core.cluster import ExecutorOutcomeUnknown
 from looplab.core.errors import ConfigRefusal as ClusterConfigRefusal
 
@@ -6993,6 +6994,7 @@ Historical incident details omitted."""
                 _eval_payload = {
                     "node_id": a.node_id, "generation": a.generation, "attempt": a.attempt,
                     "metric": a.res.metric,
+                    "runtime_builds": attempt_runtime_builds(),
                     # `_SCORED_EVIDENCE_CHARS`, not 500: the eval's metric line is where an eval
                     # that says WHY says it, and 500 cut a measured 745-character one off at the
                     # front — see the constant for the measurement and for why this widens in
@@ -7290,6 +7292,7 @@ Historical incident details omitted."""
                 _withheld = withheld_metric(a.res)
                 if _withheld:
                     data["withheld_metric"] = _withheld
+                data["runtime_builds"] = attempt_runtime_builds()
                 self.store.append(EV_NODE_FAILED, data)
             self._maybe_crash()
         if getattr(self, "memory_dir", None):

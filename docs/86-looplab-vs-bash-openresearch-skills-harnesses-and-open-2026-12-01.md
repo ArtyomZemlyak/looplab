@@ -148,7 +148,7 @@ LoopLab разделяется на **тонкое обязательное яд
 
 - *Закрыто 2026-12-01 (`OPEN-86-02`):* канонические per-UUID leases с FIFO all-or-nothing захватом, alias collision, crash-scoped release и legacy interlock. Доказательства: [протокол и RESULT](audit/independent-runs-share-pool-wide-local-gpu-lock.md).
 - *Закрыто 2026-12-01.* См. [протокол и результат](audit/status-and-compare-lack-compact-cross-mode-projection.md).
-- **OPEN[runtime-build-stamp-and-idle-rollout-unattested]** (`P1`, `OPEN-86-09`, источник: `looplab/harness/progress.py:170-213`). Идентичность рантайма читается из `.git/HEAD` с кэшем на процесс, теряется в распакованной сборке без `.git`, не разделяет фактические ревизии API и worker на уровне попытки и не имеет проверенного контракта side-by-side переключения в `idle window`. proof:`absent:RESULT 20@docs/audit/runtime-build-stamp-and-idle-rollout-unattested.md` **Приёмка:** см. [протокол](audit/runtime-build-stamp-and-idle-rollout-unattested.md).
+- *Закрыто 2026-12-01.* См. [протокол и результат](audit/runtime-build-stamp-and-idle-rollout-unattested.md).
 - **OPEN[resolved-config-and-artifact-contract-heuristic]** (`P1`, `OPEN-86-10`, источник: `looplab/core/effective_config.py:46-48`, `looplab/runtime/metric_subject.py`). Эвристическое извлечение 12 ключей из `env` и логов не заменяет криптографический дайджест разрешённой конфигурации попытки и универсальный адаптер манифеста распределённых DDP-артефактов (`consolidated` vs `sharded`) и безопасной ротации `fullstate`. proof:`absent:RESULT 20@docs/audit/resolved-config-and-artifact-contract-heuristic.md` **Приёмка:** см. [протокол](audit/resolved-config-and-artifact-contract-heuristic.md).
 
 ---
