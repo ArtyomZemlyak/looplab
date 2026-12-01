@@ -3,13 +3,12 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 import shutil
 import tempfile
 from pathlib import Path
 
-from looplab.core.atomicio import atomic_write_text
+from looplab.core.atomicio import strict_atomic_write_text, strict_fsync, strict_fsync_parent
 from looplab.core.gate_contract import canonical_digest
 
 
@@ -47,8 +46,8 @@ def validate_ddp_manifest(root: Path, manifest: dict, *, fullstate: bool = False
     ranks = set(range(world))
     weights = _ranks(manifest.get("weights"), {0} if layout == "consolidated" else ranks,
                      "weights")
-    for row in weights:
-        verify_file(root, row)
+    if len({verify_file(root, row) for row in weights}) != len(weights):
+        raise ValueError("weights ranks must have distinct files")
     aggregate = (weights[0]["sha256"] if layout == "consolidated" else canonical_digest(
         [row["sha256"] for row in sorted(weights, key=lambda row: row["rank"])]))
     if manifest.get("weights_sha256") != aggregate:
@@ -59,8 +58,9 @@ def validate_ddp_manifest(root: Path, manifest: dict, *, fullstate: bool = False
             raise ValueError("fullstate is missing")
         verify_file(root, state["optimizer"])
         verify_file(root, state["scheduler"])
-        for row in _ranks(state.get("rng"), ranks, "RNG"):
-            verify_file(root, row)
+        rng = _ranks(state.get("rng"), ranks, "RNG")
+        if len({verify_file(root, row) for row in rng}) != len(rng):
+            raise ValueError("RNG ranks must have distinct files")
     return manifest
 
 
@@ -83,15 +83,17 @@ def publish_fullstate(source: Path, store: Path, manifest: dict) -> dict:
                 output.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(verify_file(source, row), output)
                 with output.open("rb") as stream:
-                    os.fsync(stream.fileno())
+                    strict_fsync(stream.fileno())
+                strict_fsync_parent(output)
             validate_ddp_manifest(stage, manifest, fullstate=True)
-            atomic_write_text(stage / "manifest.json", json.dumps(manifest, sort_keys=True))
+            strict_atomic_write_text(stage / "manifest.json", json.dumps(manifest, sort_keys=True))
             try:
                 stage.rename(generation)
             except OSError:
                 if not generation.is_dir():
                     raise
+    strict_fsync_parent(generation)
     validate_ddp_manifest(generation, manifest, fullstate=True)
     pointer = {"version": 1, "manifest_sha256": digest, "generation": digest}
-    atomic_write_text(store / "current.json", json.dumps(pointer, sort_keys=True))
+    strict_atomic_write_text(store / "current.json", json.dumps(pointer, sort_keys=True))
     return pointer

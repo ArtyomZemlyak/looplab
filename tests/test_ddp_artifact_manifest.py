@@ -42,3 +42,11 @@ def test_failed_or_partial_fullstate_publish_preserves_previous_verified_checkpo
         publish_fullstate(tmp_path, store, partial)
     assert (store / "current.json").read_bytes() == old
     assert validate_ddp_manifest(store / pointer["generation"], manifest, fullstate=True)
+
+
+def test_rank_rng_cannot_alias_another_ranks_file(tmp_path):
+    manifest = _manifest(tmp_path)
+    rng = manifest["fullstate"]["rng"]
+    rng[3] = {**rng[0], "rank": 3}
+    with pytest.raises(ValueError, match="distinct files"):
+        validate_ddp_manifest(tmp_path, manifest, fullstate=True)
