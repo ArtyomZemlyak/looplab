@@ -175,7 +175,15 @@ def tracked_text_files(root: Path) -> list[Path]:
     stack = [root]
     while stack:
         d = stack.pop()
-        for child in d.iterdir():
+        try:
+            children = list(d.iterdir())
+        except PermissionError:
+            # Another agent's ACL-protected scratch directory is not source evidence; an unreadable
+            # root must still fail rather than turn the whole index into a vacuous pass.
+            if d == root:
+                raise
+            continue
+        for child in children:
             if child.is_symlink():
                 continue
             if child.is_dir():
