@@ -4,18 +4,27 @@ from pathlib import Path
 from looplab.core.artifact_manifest import verify_file
 from looplab.core.envsafe import is_secret_env
 from looplab.core.gate_contract import canonical_digest
-from looplab.core.redact import bounded_redacted_tree, redact_output_tail
+from looplab.core.redact import bounded_redacted_tree, is_secret_key_name, redact_output_tail
+
+
+def _is_secret_arg_assignment(name: str, value: str) -> bool:
+    normalized = name.replace("-", "_").replace(".", "_")
+    if is_secret_key_name(normalized) or is_secret_env("", value):
+        return True
+    alpha = [ch for ch in normalized if ch.isalpha()]
+    return bool(alpha) and all(ch.isupper() for ch in alpha) and is_secret_env(normalized, value)
 
 
 def redact_argv(argv: list[str], env) -> list[str]:
     public = []
     secret_next = False
     for arg in argv:
-        flag, separator, _ = arg.partition("=")
-        secret_flag = flag.startswith("-") and is_secret_env(flag.lstrip("-").replace("-", "_"))
+        flag, separator, rhs = arg.partition("=")
+        secret_flag = flag.startswith("-") and is_secret_env(
+            flag.lstrip("-").replace("-", "_"), rhs if separator else "")
         if secret_next:
             public.append("***")
-        elif secret_flag and separator:
+        elif separator and (secret_flag or _is_secret_arg_assignment(flag, rhs)):
             public.append(f"{flag}=***")
         else:
             public.append(redact_output_tail(arg, entropy=True, env=env))

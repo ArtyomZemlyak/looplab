@@ -16,6 +16,7 @@ import sys
 import time
 from pathlib import Path
 
+from looplab.core.artifact_manifest import verify_file
 from looplab.core.attempt_identity import redact_argv, resolved_launch
 from looplab.core.atomicio import atomic_write_text
 from looplab.core.envsafe import is_secret_env
@@ -150,22 +151,29 @@ def _replay(path: Path, digest: str, *, sleep=time.sleep, clock=time.monotonic) 
         sleep(0.05)
 
 
-def _gpu_request(spec: str, allocator):
-    text = str(spec or "auto:0").strip()
+def _gpu_request(spec: str, allocator=None) -> dict | None:
+    text = str(spec if spec is not None else "auto:0").strip()
+    if not text or text.lower() == "auto:0":
+        return None
     if text.lower().startswith("auto:"):
         try:
             count = int(text.split(":", 1)[1])
         except ValueError as exc:
             raise ExternalAttemptRefusal("gpu_spec_invalid", f"invalid --gpus {spec!r}") from exc
-        return {"count": count}
+        if count < 0:
+            raise ExternalAttemptRefusal("gpu_spec_invalid", f"invalid --gpus {spec!r}")
+        return None if count == 0 else {"count": count}
     if text.lower() == "all":
+        if allocator is None:
+            return {"all": True}
         count = len(allocator.inventory)
         if count <= 0:
             raise ExternalAttemptRefusal("gpu_unavailable", "no physical GPUs are visible")
         return {"count": count}
-    if text.isdecimal():
-        return {"count": int(text)}
-    return {"devices": [part.strip() for part in text.split(",") if part.strip()]}
+    parts = [part.strip() for part in text.split(",")]
+    if not parts or any(not part for part in parts):
+        raise ExternalAttemptRefusal("gpu_spec_invalid", f"invalid --gpus {spec!r}")
+    return {"devices": parts}
 
 
 def _environment(lease) -> dict:
@@ -192,7 +200,7 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
     """Execute argv exactly once under an external attempt receipt and return that receipt."""
     # Deferred by layering: harness composes the engine allocator and runtime sandbox only at call.
     from looplab.engine.resources import PerDeviceGpuAllocator, default_gpu_host_lease_path
-    from looplab.runtime.sandbox import process_ownership_alive
+    from looplab.runtime.sandbox import GpuPinUnenforceable, process_ownership_alive
 
     if allocator_factory is None:
         allocator_factory = PerDeviceGpuAllocator
@@ -208,14 +216,32 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
     if not working.is_dir():
         raise ExternalAttemptRefusal("cwd_unavailable", f"wrap cwd is not a directory: {working}")
     prof = _profile(profile)
+    config_files = config_files or []
+    data_slice = data_slice or {}
+    if not isinstance(config_files, list) or not isinstance(data_slice, dict):
+        raise ExternalAttemptRefusal("launch_inputs_invalid",
+                                     "config_files must be a list and data_slice an object")
+    for cfg_row in config_files:
+        if not isinstance(cfg_row, dict):
+            raise ExternalAttemptRefusal("launch_inputs_invalid", "config_files entries must be objects")
+        try:
+            verify_file(working, cfg_row)
+        except (OSError, ValueError) as exc:
+            raise ExternalAttemptRefusal(
+                "config_file_invalid",
+                redact_output_tail(f"invalid config file: {exc}", entropy=True, env=os.environ),
+            ) from exc
+    gpu_spec = str(gpus if gpus is not None else "auto:0")
+    want_gpu = _gpu_request(gpu_spec) is not None
+    if want_gpu and prof["max_gpu_seconds"] < prof["wall_timeout_s"]:
+        raise ExternalAttemptRefusal(
+            "budget_refused", "GPU wall timeout exceeds the profile's max_gpu_seconds")
     key = idempotency_key or _digest({"name": name, "argv": argv, "cwd": str(working),
                                       "gpus": gpus, "profile": prof})
     if len(key) > 200 or "\x00" in key:
         raise ExternalAttemptRefusal("key_invalid", "idempotency key is empty or too long")
     request = {"name": name, "argv": list(argv), "cwd": str(working),
-               "gpus": str(gpus or "auto:0"), "profile": prof}
-    config_files = config_files or []
-    data_slice = data_slice or {}
+               "gpus": gpu_spec, "profile": prof}
     digest = _digest({**request, "config_files": config_files, "data_slice": data_slice}
                      if config_files or data_slice else request)
     public_request = {**request, "argv": redact_argv(argv, os.environ),
@@ -241,16 +267,19 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
     lease = None
     lease_allocator = None
     ownership = {}
+    spawn_started = False
     try:
-        if str(gpus or "auto:0") not in ("0", "auto:0"):
+        if want_gpu:
             lease_allocator = allocator_factory(default_gpu_host_lease_path())
-            request_gpu = _gpu_request(gpus, lease_allocator)
-            if prof["max_gpu_seconds"] < prof["wall_timeout_s"]:
-                raise ExternalAttemptRefusal(
-                    "budget_refused", "GPU wall timeout exceeds the profile's max_gpu_seconds")
+            request_gpu = _gpu_request(gpu_spec, lease_allocator)
             deadline = clock() + prof["wall_timeout_s"]
             while lease is None:
-                lease = lease_allocator.acquire(**request_gpu)
+                try:
+                    lease = lease_allocator.acquire(**request_gpu)
+                except GpuPinUnenforceable as exc:
+                    raise ExternalAttemptRefusal(
+                        "gpu_unavailable" if "visible" in str(exc) else "gpu_spec_invalid",
+                        str(exc)) from exc
                 if lease is None:
                     if clock() >= deadline:
                         raise ExternalAttemptRefusal(
@@ -272,6 +301,7 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
             row = _read(path)
             row["resolved_launch"] = launch
             _write(path, row)
+        spawn_started = True
         rc, out, err, timed_out = run_argv(argv, str(working), prof["wall_timeout_s"], env,
                                            max_output_bytes=65536, on_spawn=spawned,
                                            process_ownership=ownership if lease is not None else None)
@@ -291,8 +321,14 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
             _write(path, row)
     except BaseException as exc:
         if path.exists():
-            _mark_unknown(path, _read(path), redact_output_tail(
-                f"{type(exc).__name__}: {exc}", entropy=True, env=os.environ))
+            if not spawn_started and isinstance(exc, ExternalAttemptRefusal):
+                with interprocess_lock(Path(str(path) + ".lock"), required=True):
+                    current = _read(path)
+                    if current.get("status") == "claimed":
+                        path.unlink(missing_ok=True)
+            else:
+                _mark_unknown(path, _read(path), redact_output_tail(
+                    f"{type(exc).__name__}: {exc}", entropy=True, env=os.environ))
         if isinstance(exc, ExternalAttemptRefusal):
             raise
         raise ExternalAttemptRefusal("spawn_failed", redact_output_tail(
@@ -304,9 +340,11 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
             while process_ownership_alive(ownership):
                 sleep(0.1)
             lease.release()
-    if lease is not None:
-        with interprocess_lock(Path(str(path) + ".lock"), required=True):
-            row = _read(path)
-            row["lease_released"] = True
-            _write(path, row)
+            if path.exists():
+                with interprocess_lock(Path(str(path) + ".lock"), required=True):
+                    row = _read(path)
+                    if row:
+                        row["lease_released"] = True
+                        row.setdefault("devices", lease.physical_ids)
+                        _write(path, row)
     return {**row, "replayed": False, "spawned": True}

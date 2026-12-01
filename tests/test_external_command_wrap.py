@@ -177,3 +177,68 @@ def test_wrap_holds_fake_device_until_owned_descendants_exit(tmp_path, monkeypat
                           allocator_factory=lambda _: Allocator(), sleep=lambda _: None)
     assert calls == ["probe", "probe", "release"]
     assert result["process_exited"] is True and result["lease_released"] is True
+
+
+def test_ordinal_gpu_selectors_bind_exact_cards_and_bad_config_fails_before_lease(
+        tmp_path, monkeypatch):
+    from looplab.harness import external_attempts
+
+    inventory = [{"index": idx, "uuid": f"GPU-fake-{idx}"} for idx in range(4)]
+    lease_path = tmp_path / "pool.lock"
+    observed = {}
+
+    def execute(argv, cwd, timeout, env, **kwargs):
+        observed[argv[-1]] = env["CUDA_VISIBLE_DEVICES"]
+        return 0, "", "", False
+
+    monkeypatch.setattr(external_attempts, "run_argv", execute)
+    r0 = wrap_command(name="ord-zero", argv=["cmd", "zero"], run_root=tmp_path / "runs",
+                      gpus="0", cwd=tmp_path,
+                      allocator_factory=lambda _: PerDeviceGpuAllocator(lease_path, inventory=inventory))
+    r2 = wrap_command(name="ord-two", argv=["cmd", "two"], run_root=tmp_path / "runs",
+                      gpus="2", cwd=tmp_path,
+                      allocator_factory=lambda _: PerDeviceGpuAllocator(lease_path, inventory=inventory))
+    assert r0["devices"] == ["GPU-fake-0"] and observed["zero"] == "GPU-fake-0"
+    assert r2["devices"] == ["GPU-fake-2"] and observed["two"] == "GPU-fake-2"
+
+    lease_calls = []
+    with pytest.raises(ExternalAttemptRefusal, match="invalid config file"):
+        wrap_command(name="bad-cfg", argv=["cmd"], run_root=tmp_path / "runs",
+                     gpus="0", cwd=tmp_path,
+                     config_files=[{"path": "missing.yaml", "sha256": "0" * 64}],
+                     allocator_factory=lambda _: lease_calls.append(1))
+    assert lease_calls == []
+    assert not list((tmp_path / "runs" / "bad-cfg").rglob("*.json"))
+
+
+def test_crash_during_spawn_still_records_lease_released_after_quarantine(tmp_path, monkeypatch):
+    from looplab.harness import external_attempts
+
+    events = []
+
+    class Lease:
+        cuda_visible_devices = "GPU-fake-0"
+        physical_ids = ["GPU-fake-0"]
+
+        def release(self):
+            events.append("release")
+
+    class Allocator:
+        def acquire(self, **kwargs):
+            return Lease()
+
+        def cancel_pending(self):
+            pass
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("transport failed mid-execution")
+
+    monkeypatch.setattr(external_attempts, "run_argv", boom)
+    monkeypatch.setattr("looplab.runtime.sandbox.process_ownership_alive", lambda _: False)
+    with pytest.raises(ExternalAttemptRefusal, match="before terminal"):
+        wrap_command(name="crashed", argv=["example"], run_root=tmp_path, gpus="auto:1",
+                     idempotency_key="crash-key", allocator_factory=lambda _: Allocator())
+    assert events == ["release"]
+    receipt = _one_receipt(tmp_path)
+    assert receipt["status"] == "outcome_unknown"
+    assert receipt["lease_released"] is True and receipt["devices"] == ["GPU-fake-0"]

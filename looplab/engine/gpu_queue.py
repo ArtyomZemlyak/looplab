@@ -42,7 +42,6 @@ import logging
 import os
 import stat
 import threading
-import stat
 import time
 from pathlib import Path
 from typing import NamedTuple, Optional

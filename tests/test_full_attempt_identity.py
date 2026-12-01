@@ -19,3 +19,16 @@ def test_resolved_launch_digest_excludes_secrets_and_separates_log_self_report(t
     assert row == resolve("secret-two", 10)
     assert row["launch_sha256"] != resolve("secret-one", 11)["launch_sha256"]
     assert row["config_files"] == files and "log_self_report" not in row
+
+
+def test_redact_argv_masks_inline_secret_assignments_without_clobbering_benign_keys(tmp_path):
+    row = resolved_launch(
+        argv=["python", "train.py", "MY_WEBHOOK=https://hooks.internal/abc",
+              "db.password=plainpass", "ENDPOINT=https://user:pw@example.com/v1",
+              "sort_key=item_id"],
+        cwd=tmp_path, env={}, config_files=[], data_slice={},
+    )
+    assert row["argv"] == [
+        "python", "train.py", "MY_WEBHOOK=***", "db.password=***",
+        "ENDPOINT=***", "sort_key=item_id",
+    ]
