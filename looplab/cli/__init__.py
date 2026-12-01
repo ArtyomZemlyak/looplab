@@ -1280,7 +1280,8 @@ def _exit_nonzero_if_the_run_produced_nothing(state, run_dir, *, wrap_up_only: b
 # need is already defined by this point.
 from looplab.cli import (audit_cmds, code_cmds, concept_cmds, corpus_cmds,  # noqa: E402,F401
                          export_cmds, governance_cmds, maintenance_cmds, memory_cmds,
-                         harness_cmds, inspect_cmds, mirror_cmds, run_cmds, ui_cmds, wrap_cmds)
+                         harness_cmds, inspect_cmds, mirror_cmds, run_cmds, ui_cmds, wrap_cmds,
+                         gate_cmds)
 
 # The `--help` LIST is ordered and grouped by `help_panels.HELP_PANELS`, not by the import order
 # above (doc 74 EB-08): that order is chosen for import safety and put `run` 63rd of 74.
@@ -1296,3 +1297,4 @@ from looplab.cli.export_cmds import (bench, export_mlflow, export_notebook,  # n
 from looplab.cli.inspect_cmds import inspect, policy_replay, replay, tensorboard, timings  # noqa: E402,F401
 from looplab.cli.ui_cmds import build_ui, tui, ui  # noqa: E402,F401
 from looplab.cli.wrap_cmds import wrap  # noqa: E402,F401
+from looplab.cli.gate_cmds import composite_gate  # noqa: E402,F401

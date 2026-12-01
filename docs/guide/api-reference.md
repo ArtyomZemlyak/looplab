@@ -10,7 +10,7 @@ vocabulary a client may append is `serve/protocol.py::CONTROL_EVENTS`.
 
 <!-- generated: api routes -->
 
-228 routes on 196 paths; 10 deprecated; 27 with a declared response model.
+229 routes on 197 paths; 10 deprecated; 27 with a declared response model.
 
 ### `/api`
 
@@ -79,6 +79,12 @@ vocabulary a client may append is `serve/protocol.py::CONTROL_EVENTS`.
 | method | path | summary | response model | deprecated |
 |---|---|---|---|---|
 | `GET` | `/api/campaign-runs` | The runs inside the root's CAMPAIGN folders (`<root>/<folder>/<run>`, doc 70 70.1), grouped | — |  |
+
+### `/api/composite-gate`
+
+| method | path | summary | response model | deprecated |
+|---|---|---|---|---|
+| `POST` | `/api/composite-gate` | Evaluate a versioned multi-cohort gate; the scalar champion is not changed. | — |  |
 
 ### `/api/cross-run`
 

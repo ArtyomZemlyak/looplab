@@ -160,6 +160,15 @@ def build_router(srv) -> APIRouter:
         rd = _run_dir(run_id)
         return compare_experiment(rd.parent, rd.name, experiment_id, bootstrap=bootstrap, seed=seed)
 
+    @router.post("/api/composite-gate")
+    def composite_gate(body: dict):
+        """Evaluate a versioned multi-cohort gate; the scalar champion is not changed."""
+        from looplab.harness.per_query import evaluate_composite_gate
+
+        if not isinstance(body.get("contract"), dict) or not isinstance(body.get("evidence"), dict):
+            return evaluate_composite_gate({}, {})
+        return evaluate_composite_gate(body["contract"], body["evidence"])
+
     @router.get("/api/shared-tests/{test_id}")
     def get_shared_test(test_id: str, metric: Optional[str] = None,
                         reference: Optional[str] = None,

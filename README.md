@@ -72,6 +72,7 @@ and [`AGENTS.md`](AGENTS.md).
 ```bash
 looplab init                       # scaffold a documented looplab.yaml
 looplab wrap --name JOB -- CMD…    # run an existing command, no Task YAML/LLM/UI
+looplab composite-gate C.json E.json  # evaluate a multi-cohort promotion contract
 looplab run CONFIG|TASK [-s k=v]   # start a run; -s sets any non-secret setting
 looplab ui                         # web UI with Assistant (needs the [ui] extra)
 looplab inspect RUN_DIR            # best result first; --config adds the raw launch snapshot

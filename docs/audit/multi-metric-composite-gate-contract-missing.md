@@ -3,7 +3,7 @@
 - **Slug:** `multi-metric-composite-gate-contract-missing`
 - **Priority:** `P0`
 - **Origin:** 10-agent audit `LL-01..LL-10` (2026-11-29), mapped to `LL06-04, LL09-05, LL09-11, LL10-F10` (see [doc 85](../85-external-agent-audit-skills-synergy-and-open-reconciliation-2026-11-29.md)).
-- **Status:** protocol open; no live runtime change or deployment is claimed here.
+- **Status:** implemented and verified on CPU; no live GPU deployment is claimed here.
 
 ## Problem
 
@@ -18,3 +18,5 @@
 ## Recording closure
 
 Append one dated line per verified acceptance run (`RESULT <date>: commit=<sha> tests=<passed>/<total> scope=<summary>`).
+
+RESULT 2026-12-01: commit=<pending> tests=31/31 scope=12-condition BLOCKING/INFO verdicts, paired CIs and complete Holm families, GT/cohort/weight refusal, 2x2 interaction, signed project validator and identical CLI/MCP/HTTP verdict digests; scalar champion remains separate.

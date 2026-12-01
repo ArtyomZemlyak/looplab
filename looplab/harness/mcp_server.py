@@ -1398,6 +1398,14 @@ def _campaign_tools(mcp, api, ToolAnnotations) -> None:
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
                                         idempotentHint=True, openWorldHint=False))
+    def composite_gate(contract: dict, evidence: dict) -> dict:
+        """Evaluate a versioned multi-cohort Composite Gate Contract with paired CIs and Holm.
+        Returns PASS/FAIL/UNKNOWN and a deterministic verdict digest; never changes the champion."""
+        return api.request("POST", "/api/composite-gate", {"contract": contract,
+                                                            "evidence": evidence})
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
+                                        idempotentHint=True, openWorldHint=False))
     def shared_test_leaderboard(test_id: str, metric: str | None = None,
                                 reference: str | None = None,
                                 direction: str | None = None) -> dict:

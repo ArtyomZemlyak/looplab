@@ -20,9 +20,7 @@ from looplab.core.atomicio import atomic_write_text
 from looplab.core.envsafe import is_secret_env
 from looplab.core.errors import ConfigRefusal
 from looplab.core.redact import redact_output_tail
-from looplab.engine.resources import (PerDeviceGpuAllocator, default_gpu_host_lease_path)
 from looplab.events.eventstore import interprocess_lock
-from looplab.runtime.sandbox import process_start_time, run_argv
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _TERMINAL = {"succeeded", "failed", "outcome_unknown"}
@@ -171,11 +169,26 @@ def _environment(lease) -> dict:
     return {"CUDA_VISIBLE_DEVICES": lease.cuda_visible_devices}
 
 
+def run_argv(*args, **kwargs):
+    """Late-bound runtime seam (kept patchable for admission-refusal tests)."""
+    from looplab.runtime.sandbox import run_argv as implementation
+    return implementation(*args, **kwargs)
+
+
+def process_start_time(pid: int):
+    from looplab.runtime.sandbox import process_start_time as implementation
+    return implementation(pid)
+
+
 def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "auto:0",
                  profile: str = "default", idempotency_key: str = "", cwd=None,
-                 allocator_factory=PerDeviceGpuAllocator, sleep=time.sleep,
-                 clock=time.monotonic) -> dict:
+                 allocator_factory=None, sleep=time.sleep, clock=time.monotonic) -> dict:
     """Execute argv exactly once under an external attempt receipt and return that receipt."""
+    # Deferred by layering: harness composes the engine allocator and runtime sandbox only at call.
+    from looplab.engine.resources import PerDeviceGpuAllocator, default_gpu_host_lease_path
+
+    if allocator_factory is None:
+        allocator_factory = PerDeviceGpuAllocator
     if not isinstance(name, str) or not _NAME_RE.fullmatch(name) or ".." in name:
         raise ExternalAttemptRefusal("name_invalid", "--name must be a safe 1-64 character slug")
     if not argv or any(not isinstance(arg, str) or not arg or "\x00" in arg for arg in argv):

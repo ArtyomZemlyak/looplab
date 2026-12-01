@@ -76,6 +76,7 @@ HELP_PANELS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         ("workspace-bytes", "Disk weight of the node workspaces versus what the log claims."),
         ("landlock-check", "Print and test the kernel read allow-list a run would get."),
         ("speculation-gate", "Run the scorer-fidelity and search-quality gates for speculation."),
+        ("composite-gate", "Evaluate a multi-cohort Composite Gate Contract."),
     )),
     ("Maintenance", (
         ("build-ui", "Build the React UI bundle that `looplab ui` serves."),

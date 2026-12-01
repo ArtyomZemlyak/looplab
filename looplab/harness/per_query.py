@@ -18,6 +18,8 @@ of which LoopLab could see. This module moves that computation INTO LoopLab:
   p-values and Holm's adjustment over each declared contrast family. Every number carries its
   provenance — which upload (sha256, author, node lifecycle, measured-metric consistency), which
   method version — and whether the experiment was registered before the result existed;
+* a COMPOSITE GATE reuses that exact reducer for versioned multi-cohort BLOCKING/INFO contracts,
+  complete Holm families and 2×2 interactions, returning PASS/FAIL/UNKNOWN independently of champion;
 * a LEADERBOARD lists every node of every run under the run root that uploaded for one test id.
 
 The arrays come from the agent (or from the node's own workdir); the arithmetic never does.
@@ -30,6 +32,7 @@ import gzip
 import hashlib
 import json
 import math
+import os
 import re
 import time
 from pathlib import Path
@@ -652,6 +655,37 @@ def _resolve_arm(cache: _Root, home_run: str, exp: dict, label: str, test: dict)
     return {"rd": rd, "run_id": run_id, "node_id": node_id, "upload": upload,
             "terminal_seq": getattr(node, "terminal_event_seq", None), "terminal_ts": terminal_ts,
             "protocol_version": getattr(node, "protocol_version", None)}
+
+
+def _composite_contrast(kind: str, vectors: dict, clusters) -> dict:
+    """The ONE paired reducer used by both experiment comparisons and composite gates."""
+    if kind == "mean":
+        return paired.paired_mean_delta(vectors["treatment"], vectors["control"], clusters)
+    if kind == "ratio":
+        return paired.paired_ratio_delta(vectors["num_t"], vectors["den_t"],
+                                        vectors["num_c"], vectors["den_c"], clusters)
+    raise paired.PairedInputError(f"unknown composite metric kind {kind!r}")
+
+
+def composite_validator_keys(contract: dict, environ=None) -> dict:
+    """Resolve the validator's HMAC key from its namespaced environment variable, never the body."""
+    receipt = contract.get("validator_receipt") or {}
+    validator_id = str(receipt.get("validator_id") or "")
+    suffix = re.sub(r"[^A-Za-z0-9_]", "_", validator_id).upper()
+    if not suffix:
+        return {}
+    value = (os.environ if environ is None else environ).get(
+        f"LOOPLAB_GATE_VALIDATOR_KEY_{suffix}")
+    return {validator_id: value} if value else {}
+
+
+def evaluate_composite_gate(contract: dict, evidence: dict, *, validator_keys=None) -> dict:
+    """Evaluate the versioned contract over `trust/paired.py`, never over the scalar champion."""
+    from looplab.core.gate_contract import evaluate_gate_contract
+
+    return evaluate_gate_contract(
+        contract, evidence, contrast=_composite_contrast, holm=paired.holm,
+        validator_keys=composite_validator_keys(contract) if validator_keys is None else validator_keys)
 
 
 def compare_experiment(root: Path, run_id: str, experiment_id: str, *,

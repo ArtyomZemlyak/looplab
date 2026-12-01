@@ -11,6 +11,7 @@ maintainers' research instruments.
 ```text
 looplab init            Scaffold a documented looplab.yaml config template
 looplab wrap            Run an existing command as an idempotent external attempt (no Task/LLM/UI)
+looplab composite-gate  Evaluate a multi-cohort Composite Gate Contract (paired CIs + Holm)
 looplab run             Start (or continue) a run from a config/task file or --goal/--kind
 looplab resume          Resume/continue a run (crash, stopped, or finished) by replay
 looplab stop            Stop a run: freeze it, NO wrap-up (resumable)
@@ -181,6 +182,27 @@ boundary. The CLI exits with the child's code. A retry with the same `--idempote
 returns the original receipt without a second spawn. A changed body conflicts. If the claimant or
 its reply is lost, a retry reconciles to the original outcome or `outcome_unknown`, never to a
 second launch.
+
+---
+
+## `composite-gate`
+
+Evaluate a versioned multi-metric, multi-cohort promotion contract:
+
+```bash
+looplab composite-gate contract.json evidence.json
+# optional project validator key, never written into the request or receipt:
+export LOOPLAB_GATE_VALIDATOR_KEY_PROJECT_V1=...
+```
+
+Conditions are `BLOCKING` or `INFO`, with paired/clustered intervals and thresholds. Pre-registered
+Holm families must be complete before `require_significant` can pass. `factorials` evaluates the
+`2×2` interaction `(Y11-Y10)-(Y01-Y00)`. GT/cohort/weight mismatches, missing evidence, an
+incomplete family, or an invalid validator signature return `UNKNOWN` and refuse promotion.
+`INFO` failures remain in the report without blocking. The scalar champion is selected separately.
+
+The command prints the deterministic verdict digest and exits `0` for `PASS`, `1` for `FAIL`, `2`
+for `UNKNOWN`. `POST /api/composite-gate` and MCP `composite_gate` return the same verdict/digest.
 
 ---
 
