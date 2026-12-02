@@ -1,7 +1,11 @@
 import hashlib
 import json
+import sys
+
+import pytest
 
 from looplab.core.attempt_identity import resolved_launch
+from looplab.harness.external_attempts import ExternalAttemptRefusal, wrap_command
 
 
 def test_bind_local_script_source_config_and_allowlisted_env(tmp_path, monkeypatch):
@@ -61,3 +65,95 @@ def test_command_config_path_and_env_allowlist(tmp_path):
     assert first["env"] == {"VARIANT": "x"}
     cfg.write_text('{"lr": 2}')
     assert first["launch_sha256"] != resolved_launch(**kwargs)["launch_sha256"]
+
+
+def test_wrap_replay_refuses_changed_script_before_allocator(tmp_path):
+    script = tmp_path / "runner.py"
+    script.write_text("print('first')")
+    kwargs = dict(name="content-bound", argv=[sys.executable, script.name], cwd=tmp_path,
+                  run_root=tmp_path / "runs", idempotency_key="same-launch")
+    first = wrap_command(**kwargs)
+    assert first["status"] == "succeeded"
+    script.write_text("print('second')")
+    with pytest.raises(ExternalAttemptRefusal) as exc:
+        wrap_command(**kwargs)
+    assert exc.value.code == "idempotency_conflict"
+
+
+def test_wrap_binds_declared_source_and_rejects_replay_after_edit(tmp_path):
+    source = tmp_path / "src"
+    source.mkdir()
+    module = source / "trainer.py"
+    module.write_text("VALUE = 1")
+    kwargs = dict(name="source-bound", argv=[sys.executable, "-c", "pass"], cwd=tmp_path,
+                  run_root=tmp_path / "runs", idempotency_key="same-source",
+                  source_roots=["src"])
+    assert wrap_command(**kwargs)["status"] == "succeeded"
+    module.write_text("VALUE = 2")
+    with pytest.raises(ExternalAttemptRefusal) as exc:
+        wrap_command(**kwargs)
+    assert exc.value.code == "idempotency_conflict"
+
+
+def test_wrap_rechecks_content_after_lease_wait(tmp_path):
+    script = tmp_path / "runner.py"
+    script.write_text("import pathlib; pathlib.Path('ran').touch()")
+
+    class Lease:
+        physical_ids = ["GPU-fake"]
+        cuda_visible_devices = "GPU-fake"
+        group_env = {}
+        released = False
+
+        def release(self):
+            self.released = True
+
+    class Allocator:
+        def __init__(self):
+            self.lease = Lease()
+
+        def acquire(self, **_kwargs):
+            script.write_text("import pathlib; pathlib.Path('changed').touch()")
+            return self.lease
+
+        def cancel_pending(self):
+            pass
+
+    allocator = Allocator()
+    with pytest.raises(ExternalAttemptRefusal) as exc:
+        wrap_command(name="raced-content", argv=[sys.executable, script.name], cwd=tmp_path,
+                     run_root=tmp_path / "runs", gpus="auto:1", profile="gpu-smoke",
+                     allocator_factory=lambda _path: allocator, gpu_sampler=False)
+    assert exc.value.code == "launch_content_changed"
+    assert allocator.lease.released
+    assert not (tmp_path / "ran").exists()
+    assert not (tmp_path / "changed").exists()
+
+
+def test_cli_launch_inputs_replay_and_refuse_source_edit(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    from looplab.cli import app
+
+    monkeypatch.chdir(tmp_path)
+    source = tmp_path / "src"
+    source.mkdir()
+    module = source / "trainer.py"
+    module.write_text("VALUE = 1")
+    inputs = tmp_path / "launch.json"
+    inputs.write_text(json.dumps({"source_roots": ["src"]}))
+    args = ["wrap", "--name", "cli-content", "--run-root", str(tmp_path / "runs"),
+            "--idempotency-key", "cli-key", "--launch-inputs", str(inputs),
+            "--", sys.executable, "-c", "pass"]
+    runner = CliRunner()
+    first = runner.invoke(app, args)
+    assert first.exit_code == 0, first.output
+    assert json.loads(first.output)["replayed"] is False
+    replay = runner.invoke(app, args)
+    assert replay.exit_code == 0, replay.output
+    assert json.loads(replay.output)["replayed"] is True
+    module.write_text("VALUE = 2")
+    changed = runner.invoke(app, args)
+    assert changed.exit_code == 2
+    assert "different invocation" in changed.output
+    assert len(list((tmp_path / "runs").glob("*/attempts/*.json"))) == 1

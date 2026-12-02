@@ -87,7 +87,7 @@ with PerDeviceGpuAllocator(root / 'gpu', inventory=[{'index': 0, 'uuid': 'GPU-fa
 
 def test_unreadable_identity_quarantines_even_without_flock(tmp_path, monkeypatch):
     allocator = PerDeviceGpuAllocator(tmp_path / "gpu", inventory=INVENTORY)
-    with allocator.acquire(count=1, fair=False) as lease:
+    with allocator.acquire(count=1, fair=False, attempt_id="manual", incarnation=1) as lease:
         path = lease._resource_paths[0].with_suffix(".supervisor")
         record = lease._record_path
         path.write_text(record.name)

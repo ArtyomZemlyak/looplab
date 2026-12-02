@@ -1,3 +1,4 @@
+import json
 import os
 import signal
 import sys
@@ -8,6 +9,7 @@ import pytest
 
 from looplab.core.lockbox import LockboxAccessDenied, LockboxDisclosureGuard, sign_dev_gate_receipt
 from looplab.engine.holdout import run_external_score
+from looplab.harness.external_attempts import wrap_command
 from looplab.runtime import landlock, sandbox
 
 
@@ -132,3 +134,70 @@ def test_reusable_score_is_explicitly_exploratory(tmp_path):
     )
     assert result == {"split_mode": "exploratory_reusable", "untouched_holdout": False,
                       "metrics": {"value": 2}}
+
+
+@pytest.mark.skipif(landlock.abi_version() is None, reason="Linux Landlock unavailable")
+def test_wrap_executes_declared_final_score(tmp_path, monkeypatch):
+    args = _setup(tmp_path)
+    monkeypatch.setenv("TEST_SEAL", "test-seal")
+    monkeypatch.setenv("TEST_SIGN", "test-sign")
+    monkeypatch.setenv("TEST_EVAL", "test-eval")
+    disclosure = args["disclosure"]
+    args["argv"][-1] = ("import json,sys; "
+                        "print(json.dumps({'size': len(sys.stdin.buffer.read())}))")
+    row = wrap_command(
+        name="sealed-score", argv=args["argv"], cwd=args["cwd"],
+        run_root=tmp_path / "runs", stage="score",
+        external_score={
+            "split_mode": "final_one_shot", "metric": {"kind": "stdout_json", "key": "size"},
+            "allow": [[str(path), mode] for path, mode in args["allow"]],
+            "lockbox": {
+                "vault_dir": str(args["guard"].vault_dir), "holdout_id": "final",
+                "claim_key": disclosure["claim_key"], "producer": disclosure["producer"],
+                "signed_gate_receipt": disclosure["signed_gate_receipt"],
+                "credentials_env": {"seal_key": "TEST_SEAL", "gate_signing_key": "TEST_SIGN",
+                                    "evaluator_token": "TEST_EVAL"},
+            },
+        },
+    )
+    assert row["status"] == "succeeded"
+    assert row["metrics"] == {"metric": 7.0}
+    assert row["split_mode"] == "final_one_shot"
+    assert row["untouched_holdout"] is True
+    for value in ("test-seal", "test-sign", "test-eval"):
+        assert value not in json.dumps(row)
+
+
+@pytest.mark.skipif(landlock.abi_version() is None, reason="Linux Landlock unavailable")
+def test_stage_dag_executes_declared_final_score(tmp_path, monkeypatch):
+    from looplab.harness.stage_dag import run_stage_dag
+
+    args = _setup(tmp_path)
+    for name, value in (("TEST_SEAL", "test-seal"), ("TEST_SIGN", "test-sign"),
+                        ("TEST_EVAL", "test-eval")):
+        monkeypatch.setenv(name, value)
+    disclosure = args["disclosure"]
+    args["argv"][-1] = (
+        "import json,pathlib,sys; n=len(sys.stdin.buffer.read()); "
+        "pathlib.Path('score.json').write_text(json.dumps({'size': n})); "
+        "print(json.dumps({'size': n}))"
+    )
+    policy = {
+        "split_mode": "final_one_shot", "metric": {"kind": "stdout_json", "key": "size"},
+        "allow": [[str(path), mode] for path, mode in args["allow"]]
+                 + [[str(args["cwd"]), "readwrite"]],
+        "lockbox": {
+            "vault_dir": str(args["guard"].vault_dir), "holdout_id": "final",
+            "claim_key": disclosure["claim_key"], "producer": disclosure["producer"],
+            "signed_gate_receipt": disclosure["signed_gate_receipt"],
+            "credentials_env": {"seal_key": "TEST_SEAL", "gate_signing_key": "TEST_SIGN",
+                                "evaluator_token": "TEST_EVAL"},
+        },
+    }
+    manifest = {"version": 1, "inputs": {"dataset_schema": "s", "dataset_cutoff": "c",
+                                       "checkpoint": None},
+                "stages": [{"id": "score", "role": "score", "argv": args["argv"],
+                            "outputs": ["score.json"], "external_score": policy}]}
+    result = run_stage_dag(manifest, args["cwd"], tmp_path / "journal")
+    assert result["score"]["status"] == "succeeded"
+    assert json.loads((args["cwd"] / "score.json").read_text()) == {"size": 7}

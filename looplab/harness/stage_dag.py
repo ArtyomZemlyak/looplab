@@ -208,6 +208,11 @@ def run_stage_dag(manifest: dict, workspace: Path, journal: Path, *, parallel: i
             }
             if h_spec is not None:
                 runner_kwargs["hypothesis"] = h_spec
+            for field in ("source_roots", "evaluator_files", "resolved_config", "env_allowlist",
+                          "gpu_groups", "rendezvous_ports", "rendezvous_host", "legacy_mask",
+                          "external_score"):
+                if field in stage:
+                    runner_kwargs[field] = stage[field]
             if effective_registry is not None:
                 runner_kwargs["admission_registry"] = effective_registry
                 runner_kwargs["admission_audit_log"] = audit_path

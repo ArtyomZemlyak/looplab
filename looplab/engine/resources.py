@@ -750,7 +750,7 @@ class PerDeviceGpuAllocator:
                     prefix + "RANKS": str(ranks),
                 })
                 offset += count
-            if linux:
+            if linux and keyed:
                 lease._record_path = record
                 lease._resource_paths = paths
                 lease._identity = {**identity, "devices": acquired, "group_env": lease.group_env}

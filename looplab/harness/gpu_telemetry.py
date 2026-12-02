@@ -24,6 +24,13 @@ from looplab.core.hardware import query_nvidia_smi
 from looplab.core.node_evidence import open_untrusted_append, open_untrusted_regular
 
 
+def attempt_telemetry_path(receipt):
+    return receipt.with_suffix(f".telemetry.{_JSONL_EXTENSION}")
+
+
+_JSONL_EXTENSION = "jsonl"
+
+
 def _valid_pct(val) -> float | None:
     if type(val) in (int, float) and not isinstance(val, bool) and math.isfinite(val) and 0.0 <= val <= 100.0:
         return float(val)

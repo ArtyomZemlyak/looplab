@@ -67,3 +67,17 @@ def test_scientific_refusal_precedes_allocator(tmp_path, gate_registry, fault):
                      admission_registry=registry, allocator_factory=allocator)
     assert exc.value.code == "scientific_gate_refused"
     allocator.assert_not_called()
+
+
+def test_data_gate_rejects_a_zero_response_before_allocator(tmp_path, gate_registry):
+    registry, key = gate_registry
+    spec = registry["scientific_gates"]["fit"][1]
+    spec["receipt"]["checks"][0]["gradient"] = 0
+    spec["receipt"]["signature"] = sign_receipt(spec["receipt"], key)
+    allocator = Mock(side_effect=AssertionError("allocated before gate"))
+    with pytest.raises(AdmissionRefusal) as exc:
+        wrap_command(name="scientific-gate", argv=["echo", "ok"], cwd=tmp_path,
+                     run_root=tmp_path / "runs", gpus="auto:1", stage="fit",
+                     admission_registry=registry, allocator_factory=allocator)
+    assert exc.value.code == "scientific_gate_refused"
+    allocator.assert_not_called()

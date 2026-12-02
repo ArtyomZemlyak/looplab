@@ -71,7 +71,7 @@ def _source_files(cwd, argv, source_roots, evaluator_files):
 def resolved_launch(*, argv: list[str], cwd: Path, env: dict, config_files: list[dict],
                     data_slice: dict, source_roots=(), evaluator_files=(),
                     resolved_config: dict | None = None,
-                    env_allowlist=_SCIENTIFIC_ENV) -> dict:
+                    env_allowlist=_SCIENTIFIC_ENV, withhold_argv: bool = False) -> dict:
     """Bind checked file bytes, exact public argument positions and explicitly resolved inputs."""
     cwd = cwd.resolve(strict=True)
     configs = {}
@@ -93,7 +93,8 @@ def resolved_launch(*, argv: list[str], cwd: Path, env: dict, config_files: list
         files.append({"path": redact_output_tail(str(path.relative_to(cwd)), entropy=True,
                                                  env=redaction_env),
                       "sha256": file_sha256(path)})
-    public = {"version": 1, "argv": redact_argv(argv, redaction_env),
+    public = {"version": 1,
+              "argv": ["<withheld>"] if withhold_argv else redact_argv(argv, redaction_env),
               "cwd": redact_output_tail(str(cwd), entropy=True, env=redaction_env),
               "env": {key: redact_output_tail(value, entropy=True, env=redaction_env)
                       for key, value in sorted(safe_env.items())
@@ -101,6 +102,8 @@ def resolved_launch(*, argv: list[str], cwd: Path, env: dict, config_files: list
               "config_files": [{"path": redact_output_tail(name, entropy=True, env=redaction_env),
                                 "sha256": digest} for name, digest in sorted(configs.items())],
               "data_slice": bounded_redacted_tree(data_slice, [65536], [4096], env=redaction_env)}
+    if withhold_argv:
+        public["argv_sha256"] = canonical_digest(argv)
     if files:
         public["source_files"] = files
     if resolved_config is not None:

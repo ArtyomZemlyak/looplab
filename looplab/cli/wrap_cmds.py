@@ -18,7 +18,8 @@ def wrap(
     idempotency_key: str = typer.Option("", "--idempotency-key",
                                         help="Retry this exact invocation without spawning twice."),
     run_root: str = typer.Option("runs", "--run-root", help="Directory for external receipts."),
-    launch_inputs: str = typer.Option("", "--launch-inputs", help="JSON file of config_files and data_slice."),
+    launch_inputs: str = typer.Option(
+        "", "--launch-inputs", help="JSON file of launch content, resources and score policy."),
     admission_registry: str = typer.Option("", "--admission-registry",
                                            help="JSON Bug Registry and Kill-List checked before lease."),
     stage: str = typer.Option("fit", "--stage", help="Target stage role for pre-lease bug checks."),
@@ -82,10 +83,12 @@ def wrap(
 
     argv_list = list(argv or [])
     inputs = json.loads(Path(launch_inputs).read_text(encoding="utf-8")) if launch_inputs else {}
-    if not isinstance(inputs, dict) or set(inputs) - {"config_files", "data_slice", "hypothesis"}:
+    launch_fields = {"config_files", "data_slice", "hypothesis", "source_roots", "evaluator_files",
+                     "resolved_config", "env_allowlist", "gpu_groups", "rendezvous_ports",
+                     "rendezvous_host", "legacy_mask", "external_score"}
+    if not isinstance(inputs, dict) or set(inputs) - launch_fields:
         from looplab.cli import CliRefusal
-        raise CliRefusal(
-            "launch inputs must contain only config_files, data_slice and hypothesis")
+        raise CliRefusal(f"launch inputs must contain only {sorted(launch_fields)}")
     cred_map = json.loads(credential_refs) if credential_refs else None
     telemetry_inputs = {}
     if harness_meta:

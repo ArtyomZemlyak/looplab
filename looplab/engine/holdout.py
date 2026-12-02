@@ -62,7 +62,8 @@ def _candidate_output(workdir, name: str, default: str) -> Optional[Path]:
 
 
 def run_external_score(*, stage, split_mode, argv, cwd, timeout, read_scores,
-                       env=None, allow=(), guard=None, disclosure=None):
+                       env=None, allow=(), guard=None, disclosure=None, launch_options=None,
+                       engine_env=None):
     """Run a trusted external score command with explicit split provenance.
 
     A final scorer receives the disclosed bytes on stdin. The vault, credentials, and
@@ -79,12 +80,18 @@ def run_external_score(*, stage, split_mode, argv, cwd, timeout, read_scores,
     from looplab.runtime.sandbox import require_hermetic_fence, run_argv
 
     evidence = external_split_evidence(split_mode)
+    trusted_engine_env = {
+        key: str(value) for key, value in dict(engine_env or {}).items()
+        if isinstance(key, str) and (key == "CUDA_VISIBLE_DEVICES" or key.startswith("LOOPLAB_GROUP_"))
+    }
     if stage != "score":
         raise LockboxAccessDenied("stage_forbidden", "external split access requires a score stage")
     if split_mode == "exploratory_reusable":
         if guard is not None or disclosure is not None:
             raise LockboxAccessDenied("sealed_split_requires_final", "sealed split requires final mode")
-        rc, out, _err, timed_out = run_argv(argv, cwd, timeout, env, inherit_env=False)
+        child_env = {**dict(env or {}), **trusted_engine_env}
+        rc, out, _err, timed_out = run_argv(
+            argv, cwd, timeout, child_env, inherit_env=False, **dict(launch_options or {}))
         return {**evidence, "metrics": read_scores(out) if rc == 0 and not timed_out else None}
     if guard is None or disclosure is None:
         raise LockboxAccessDenied("guard_required", "external final score requires a disclosure guard")
@@ -95,7 +102,8 @@ def run_external_score(*, stage, split_mode, argv, cwd, timeout, read_scores,
     if refusal or any(key.startswith(("LD_", "DYLD_", "PYTHON"))
                       or key in {"GCONV_PATH", "GLIBC_TUNABLES"} for key in declared):
         raise LockboxAccessDenied("environment_forbidden", "unsafe external scorer environment")
-    child_env = {"PATH": os.defpath, "CUDA_VISIBLE_DEVICES": "", **declared}
+    child_env = {"PATH": os.defpath, "CUDA_VISIBLE_DEVICES": "", **declared,
+                 **trusted_engine_env}
     try:
         child_env[landlock.LANDLOCK_ENV] = read_fence.external_score_allowlist(
             guard.vault_dir, cwd, allow)
@@ -114,10 +122,11 @@ def run_external_score(*, stage, split_mode, argv, cwd, timeout, read_scores,
         with tempfile.TemporaryFile() as sealed_input:
             sealed_input.write(plaintext)
             sealed_input.seek(0)
-            receipt = {}
+            options = dict(launch_options or {})
+            receipt = options.setdefault("launch_receipt", {})
             rc, out, _err, timed_out = run_argv(
-                argv, cwd, timeout, child_env, stdin=sealed_input, launch_receipt=receipt,
-                hermetic=True, inherit_env=False,
+                argv, cwd, timeout, child_env, stdin=sealed_input,
+                hermetic=True, inherit_env=False, **options,
             )
         require_hermetic_fence(receipt.get("isolation_tier"))
         if rc != 0 or timed_out:

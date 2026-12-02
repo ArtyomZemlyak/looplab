@@ -79,15 +79,12 @@ class DataGateReceipt:
             self._verify_channel(check)
 
     def _verify_channel(self, check: dict) -> None:
-        pass
-
-
-class ActivityGateReceipt(DataGateReceipt):
-    kind = "activity"
-
-    def _verify_channel(self, check: dict) -> None:
         for field in ("gradient", "ablation_delta"):
             value = check.get(field)
             if (type(value) not in (int, float) or not value or abs(value) > sys.float_info.max
                     or not math.isfinite(value)):
-                raise ValueError(f"activity channel needs finite non-zero {field}")
+                raise ValueError(f"{self.kind} channel needs finite non-zero {field}")
+
+
+class ActivityGateReceipt(DataGateReceipt):
+    kind = "activity"

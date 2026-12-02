@@ -675,7 +675,96 @@ def _gpu_request(spec: str, allocator=None) -> dict | None:
 def _environment(lease) -> dict:
     if lease is None:
         return {"CUDA_VISIBLE_DEVICES": ""}
-    return {"CUDA_VISIBLE_DEVICES": lease.cuda_visible_devices}
+    return {"CUDA_VISIBLE_DEVICES": lease.cuda_visible_devices,
+            **getattr(lease, "group_env", {})}
+
+
+def _external_score_spec(spec, working: Path) -> dict | None:
+    """Validate the JSON policy early; credentials are resolved only for a fresh execution."""
+    if spec is None:
+        return None
+    try:
+        if not isinstance(spec, dict) or set(spec) - {"split_mode", "metric", "allow", "env", "lockbox"}:
+            raise ValueError("invalid external score fields")
+        normalized = json.loads(json.dumps(spec, allow_nan=False))
+        split_mode = normalized.get("split_mode")
+        if split_mode not in ("exploratory_reusable", "final_one_shot"):
+            raise ValueError("invalid external score split mode")
+        if not isinstance(normalized.get("metric", {}), dict):
+            raise ValueError("external score metric reader must be an object")
+        if not isinstance(normalized.get("env", {}), dict):
+            raise ValueError("external score env must be an object")
+        allow = []
+        for entry in normalized.get("allow", []):
+            if (not isinstance(entry, list) or len(entry) != 2
+                    or not isinstance(entry[0], str) or not entry[0]
+                    or entry[1] not in ("read", "readwrite")):
+                raise ValueError("invalid external score allow entry")
+            path = Path(entry[0])
+            allow.append([str(path if path.is_absolute() else working / path), entry[1]])
+        normalized["allow"] = allow
+        lockbox = normalized.get("lockbox")
+        if split_mode == "exploratory_reusable":
+            if lockbox is not None:
+                raise ValueError("exploratory score cannot declare a sealed lockbox")
+            return normalized
+        if not isinstance(lockbox, dict) or set(lockbox) - {
+                "vault_dir", "holdout_id", "claim_key", "producer", "signed_gate_receipt",
+                "invalidated_subjects", "computed_gate_verdict", "require_invalidation_ledger",
+                "credentials_env"}:
+            raise ValueError("final score requires a valid lockbox policy")
+        for field in ("vault_dir", "holdout_id", "claim_key"):
+            if not isinstance(lockbox.get(field), str) or not lockbox[field]:
+                raise ValueError(f"lockbox {field} is required")
+        for field in ("producer", "signed_gate_receipt"):
+            if not isinstance(lockbox.get(field), dict):
+                raise ValueError(f"lockbox {field} must be an object")
+        vault = Path(lockbox["vault_dir"])
+        lockbox["vault_dir"] = str(vault if vault.is_absolute() else working / vault)
+        credentials = lockbox.get("credentials_env", {})
+        if (not isinstance(credentials, dict) or any(
+                not isinstance(name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", name)
+                for name in credentials.values())):
+            raise ValueError("lockbox credentials must name environment variables")
+        return normalized
+    except (TypeError, ValueError) as exc:
+        raise ExternalAttemptRefusal("external_score_invalid", str(exc)) from exc
+
+
+def _external_score_runtime(spec: dict, working: Path) -> dict:
+    from looplab.core.lockbox import LockboxDisclosureGuard
+    from looplab.runtime.command_eval import read_metric
+
+    def read_scores(output):
+        value = read_metric(output, str(working), spec.get("metric") or {"kind": "stdout_json"})
+        if value is None:
+            raise RuntimeError("external scorer produced no valid metric")
+        return {"metric": float(value)}
+
+    result = {"split_mode": spec["split_mode"], "read_scores": read_scores,
+              "env": spec.get("env") or {},
+              "allow": [(Path(path), mode) for path, mode in spec.get("allow", [])]}
+    if spec["split_mode"] == "exploratory_reusable":
+        return result
+    lockbox = spec["lockbox"]
+    names = lockbox.get("credentials_env") or {}
+    env_names = {"seal_key": "LOOPLAB_LOCKBOX_SEAL_KEY",
+                 "gate_signing_key": "LOOPLAB_LOCKBOX_GATE_KEY",
+                 "evaluator_token": "LOOPLAB_LOCKBOX_EVALUATOR_TOKEN", **names}
+    values = {field: os.environ.get(name, "") for field, name in env_names.items()}
+    if any(not values[field] for field in ("seal_key", "gate_signing_key", "evaluator_token")):
+        raise ExternalAttemptRefusal(
+            "external_score_credentials", "external final score credentials are unavailable")
+    guard = LockboxDisclosureGuard(
+        Path(lockbox["vault_dir"]), seal_key=values["seal_key"],
+        gate_signing_key=values["gate_signing_key"], evaluator_token=values["evaluator_token"])
+    disclosure = {field: lockbox[field] for field in
+                  ("claim_key", "producer", "holdout_id", "signed_gate_receipt")}
+    disclosure.update(principal="lockbox_evaluator", evaluator_token=values["evaluator_token"])
+    for field in ("invalidated_subjects", "computed_gate_verdict", "require_invalidation_ledger"):
+        if field in lockbox:
+            disclosure[field] = lockbox[field]
+    return {**result, "guard": guard, "disclosure": disclosure}
 
 
 def run_argv(*args, **kwargs):
@@ -834,7 +923,11 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
                  harness_meta: str | Path | Mapping | None = None,
                  usage_jsonl: str | Path | None = None,
                  slice_key: str = "family", descendant_settle_timeout: float = 10.0,
-                 arm_id: str | None = None, continuation: dict | None = None) -> dict:
+                 arm_id: str | None = None, continuation: dict | None = None,
+                 source_roots=(), evaluator_files=(), resolved_config: dict | None = None,
+                 env_allowlist=("SEED", "ARM", "LCAP"), gpu_groups=None,
+                 rendezvous_ports=None, rendezvous_host="127.0.0.1", legacy_mask=None,
+                 external_score: dict | None = None) -> dict:
     """Execute argv exactly once under an external attempt receipt and return that receipt."""
     if not isinstance(name, str) or not _NAME_RE.fullmatch(name) or ".." in name:
         raise ExternalAttemptRefusal("name_invalid", "--name must be a safe 1-64 character slug")
@@ -880,6 +973,25 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
     if want_gpu and prof["max_gpu_seconds"] < prof["wall_timeout_s"]:
         raise ExternalAttemptRefusal(
             "budget_refused", "GPU wall timeout exceeds the profile's max_gpu_seconds")
+    external_score = _external_score_spec(external_score, working)
+    if external_score is not None and (stage != "score" or cli_capture):
+        raise ExternalAttemptRefusal(
+            "external_score_invalid", "protected external scoring needs a score stage without CLI capture")
+    try:
+        launch_config = dict(resolved_config) if resolved_config is not None else {}
+        if external_score is not None:
+            launch_config["external_score"] = external_score
+        launch = resolved_launch(
+            argv=argv, cwd=working, env=dict(os.environ), config_files=config_files,
+            data_slice=data_slice, source_roots=source_roots, evaluator_files=evaluator_files,
+            resolved_config=launch_config or None, env_allowlist=env_allowlist,
+            withhold_argv=cli_capture,
+        )
+    except (OSError, TypeError, ValueError) as exc:
+        raise ExternalAttemptRefusal(
+            "launch_inputs_invalid",
+            redact_output_tail(f"invalid launch content: {exc}", entropy=True, env=os.environ),
+        ) from exc
     admission_receipt = None
     if admission_registry is not None:
         h_spec = hypothesis if isinstance(hypothesis, dict) else {}
@@ -894,6 +1006,14 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
         )
     request = {"name": name, "argv": list(argv), "cwd": str(working),
                "gpus": gpu_spec, "profile": prof}
+    if gpu_groups is not None:
+        request["gpu_groups"] = gpu_groups
+    if rendezvous_ports is not None:
+        request["rendezvous_ports"] = rendezvous_ports
+    if rendezvous_host != "127.0.0.1":
+        request["rendezvous_host"] = rendezvous_host
+    if legacy_mask is not None:
+        request["legacy_mask"] = legacy_mask
     if arm_id is not None:
         request["arm_id"] = arm_id
     if descendant_settle_timeout != 10.0:
@@ -905,8 +1025,7 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
         request["resume_step"] = continuation["resume_step"]
         request["fullstate_sha256"] = continuation["fullstate"]["sha256"]
         request["prior_gpu_hours"] = continuation.get("prior_gpu_hours")
-    identity = ({**request, "config_files": config_files, "data_slice": data_slice}
-                if config_files or data_slice else request)
+    identity = {**request, "resolved_launch": launch}
     if cli_capture:
         identity = {**identity, **telemetry_inputs}
     key = idempotency_key or _digest(identity)
@@ -916,7 +1035,8 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
     public_request = {**request, "argv": ["<withheld>"] if cli_capture else redact_argv(argv, os.environ),
                       "cwd": redact_output_tail(str(working), entropy=True, env=os.environ),
                       "profile": {**prof, "name": redact_output_tail(
-                          prof["name"], entropy=True, env=os.environ)}}
+                          prof["name"], entropy=True, env=os.environ)},
+                      "resolved_launch": launch}
     attempts_dir, attempts_fd, attempts_kind = _open_contained_attempts_dir(Path(run_root), name)
     path = attempts_dir / f"{_digest(key)[:32]}.json"
     try:
@@ -953,6 +1073,8 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
         collector = None
         effective_wall_timeout_s = float(prof["wall_timeout_s"])
         try:
+            score_runtime = (_external_score_runtime(external_score, working)
+                             if external_score is not None else None)
             if want_gpu:
                 from looplab.engine.resources import (
                     PerDeviceGpuAllocator,
@@ -969,9 +1091,18 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
                         float(max_gpu_seconds_cap) / float(max(1, req_n)),
                     )
                 deadline = clock() + effective_wall_timeout_s
+                acquire_options = {**request_gpu, "attempt_id": row["attempt_id"],
+                                   "incarnation": row["incarnation"]}
+                for option, value in (("gpu_groups", gpu_groups),
+                                      ("rendezvous_ports", rendezvous_ports),
+                                      ("legacy_mask", legacy_mask)):
+                    if value is not None:
+                        acquire_options[option] = value
+                if rendezvous_host != "127.0.0.1":
+                    acquire_options["rendezvous_host"] = rendezvous_host
                 while lease is None:
                     try:
-                        lease = lease_allocator.acquire(**request_gpu)
+                        lease = lease_allocator.acquire(**acquire_options)
                     except GpuPinUnenforceable as exc:
                         raise ExternalAttemptRefusal(
                             "gpu_unavailable" if "visible" in str(exc) else "gpu_spec_invalid",
@@ -1029,8 +1160,10 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
 
             resource_tracker = _ProcessResourceTracker()
             launch_receipt = {}
+            from looplab.harness.gpu_telemetry import attempt_telemetry_path
+
             log_path = path.with_suffix(".combined.log")
-            telemetry_path = path.with_suffix(".telemetry.jsonl")
+            telemetry_path = attempt_telemetry_path(path)
             for sidecar in (log_path, telemetry_path):
                 fd = os.open(sidecar.name if attempts_fd is not None else sidecar,
                              os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=attempts_fd)
@@ -1050,13 +1183,23 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
                     _write(path, row, dir_fd=attempts_fd, dir_kind=attempts_kind)
 
             env = _environment(lease)
-            launch = resolved_launch(argv=public_request["argv"] if cli_capture else argv,
-                                     cwd=working, env={} if cli_capture else {**os.environ, **env},
-                                     config_files=config_files, data_slice=data_slice)
+            try:
+                current_launch = resolved_launch(
+                    argv=argv, cwd=working, env=dict(os.environ), config_files=config_files,
+                    data_slice=data_slice, source_roots=source_roots, evaluator_files=evaluator_files,
+                    resolved_config=launch_config or None, env_allowlist=env_allowlist,
+                    withhold_argv=cli_capture,
+                )
+            except (OSError, TypeError, ValueError) as exc:
+                raise ExternalAttemptRefusal(
+                    "launch_content_changed",
+                    redact_output_tail(str(exc), entropy=True, env=os.environ)) from exc
+            if current_launch != launch:
+                raise ExternalAttemptRefusal(
+                    "launch_content_changed", "launch content changed while waiting for execution")
             _verify_attempts_dir_unchanged(path, attempts_fd, attempts_kind)
             with interprocess_lock(Path(str(path) + ".lock"), required=True):
                 row = _read(path, dir_fd=attempts_fd, dir_kind=attempts_kind)
-                row["resolved_launch"] = launch
                 row.update(status="running", log_path=log_path.name,
                            telemetry_path=telemetry_path.name,
                            devices=list(lease.physical_ids) if lease is not None else [],
@@ -1125,14 +1268,29 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
                     return True
 
             cancellation = Cancellation()
+            score_outcome = None
             try:
-                rc, out, err, timed_out = run_argv(
-                    argv, str(working), effective_wall_timeout_s, env,
-                    max_output_bytes=65536, on_spawn=spawned,
-                    process_ownership=ownership, cancel=cancellation,
-                    launch_receipt=launch_receipt,
-                    **capture_options,
-                )
+                if score_runtime is not None:
+                    from looplab.engine.holdout import run_external_score
+
+                    score_outcome = run_external_score(
+                        stage=stage, argv=argv, cwd=working,
+                        timeout=effective_wall_timeout_s, engine_env=env, **score_runtime,
+                        launch_options={"on_spawn": spawned, "process_ownership": ownership,
+                                        "cancel": cancellation, "launch_receipt": launch_receipt,
+                                        **capture_options},
+                    )
+                    metrics = score_outcome.get("metrics")
+                    rc = 0 if isinstance(metrics, dict) else None
+                    out, err, timed_out = json.dumps(metrics or {}), "", False
+                else:
+                    rc, out, err, timed_out = run_argv(
+                        argv, str(working), effective_wall_timeout_s, env,
+                        max_output_bytes=65536, on_spawn=spawned,
+                        process_ownership=ownership, cancel=cancellation,
+                        launch_receipt=launch_receipt,
+                        **capture_options,
+                    )
             finally:
                 resource_usage = resource_tracker.collect_and_close(
                     launch_receipt.pop("resource_usage", None))
@@ -1151,16 +1309,32 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
                     cli_telemetry.read(Path(usage_path))
                 captured_outputs["harness_telemetry"] = cli_telemetry.finish(
                     telemetry_inputs["harness_meta"], source_id=f"{name}:{path.stem}")
+            if score_outcome is not None:
+                if isinstance(score_outcome.get("metrics"), dict):
+                    captured_outputs["metrics"] = score_outcome["metrics"]
+                for field in ("split_mode", "untouched_holdout"):
+                    captured_outputs[field] = score_outcome[field]
             _verify_attempts_dir_unchanged(path, attempts_fd, attempts_kind)
             with interprocess_lock(Path(str(path) + ".lock"), required=True):
                 row = _read(path, dir_fd=attempts_fd, dir_kind=attempts_kind)
-                secret_names = sorted(key for key, value in os.environ.items() if is_secret_env(key, value))
+                declared_credentials = set()
+                if external_score is not None and external_score.get("lockbox") is not None:
+                    declared_credentials = {
+                        "LOOPLAB_LOCKBOX_SEAL_KEY", "LOOPLAB_LOCKBOX_GATE_KEY",
+                        "LOOPLAB_LOCKBOX_EVALUATOR_TOKEN",
+                        *((external_score["lockbox"].get("credentials_env") or {}).values()),
+                    }
+                secret_names = sorted({key for key, value in os.environ.items()
+                                       if is_secret_env(key, value) or key in declared_credentials})
                 public_env = {} if cli_capture else {
                     key: redact_output_tail(value, entropy=True, env=os.environ)
-                    for key, value in os.environ.items() if not is_secret_env(key, value)
+                    for key, value in os.environ.items()
+                    if key not in declared_credentials and not is_secret_env(key, value)
                 }
-                status = ("outcome_unknown" if not settled else "aborted" if cancellation.applied
-                          else "failed" if rc or timed_out else "succeeded")
+                score_unknown = bool(score_outcome and score_outcome.get("outcome_unknown"))
+                status = ("outcome_unknown" if not settled or score_unknown
+                          else "aborted" if cancellation.applied
+                          else "failed" if rc is None or rc or timed_out else "succeeded")
                 row.update({"status": status, "descendants_settled": settled,
                             "gate_verdict": "unverified",
                             "exit_code": rc, "timed_out": bool(timed_out and not cancellation.applied),

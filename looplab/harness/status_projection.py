@@ -295,13 +295,13 @@ def _projection(path: Path, row: dict, health: str) -> dict:
         else "verify_evidence"
     )
     if row.get("mode") == "wrapped":
-        from looplab.harness.gpu_telemetry import tail_bytes
+        from looplab.harness.gpu_telemetry import attempt_telemetry_path, tail_bytes
 
         log_path = path.with_suffix(".combined.log")
         if row.get("log_path") == log_path.name and not log_path.is_symlink():
             tail = tail_bytes(log_path, 8192).decode("utf-8", "replace")
             out["log_tail"] = redact_persisted_text(tail[-600:], max_chars=600)
-        telemetry_path = path.with_suffix(".telemetry.jsonl")
+        telemetry_path = attempt_telemetry_path(path)
         if row.get("telemetry_path") == telemetry_path.name and not telemetry_path.is_symlink():
             tail = tail_bytes(telemetry_path, 8192)
             for line in reversed(tail.split(b"\n")[:-1]):
