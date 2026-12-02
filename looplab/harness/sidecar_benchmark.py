@@ -1079,7 +1079,9 @@ def run_wave_topology_benchmark(
         raise ValueError("wave topology requires Linux and CUDA_VISIBLE_DEVICES=''")
     if type(healthy_pairs) is not int or healthy_pairs < 1:
         raise ValueError("healthy_pairs must be a positive integer")
-    if any(fault not in _WAVE_FAULTS for fault in faults) or len(set(faults)) != len(faults):
+    if (not isinstance(faults, (tuple, list))
+            or any(fault not in _WAVE_FAULTS for fault in faults)
+            or len(set(faults)) != len(faults)):
         raise ValueError("faults must be unique names from the wave fault matrix")
     if any(type(value) not in (int, float) or not math.isfinite(value) or value <= 0
            for value in (fit_step_s, score_s)):

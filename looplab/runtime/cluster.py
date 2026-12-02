@@ -15,7 +15,7 @@ from typing import Literal, Protocol
 
 from looplab.core.cluster import (NATIVE_BINDING, MAX_REQUEST, ExecutorOutcomeUnknown,
     canonical, digest, finite_number, normalize_executor, text_assets, validate_binding, validate_receipt)
-from looplab.core.envsafe import validate_env_map
+from looplab.core.envsafe import is_secret_env, validate_env_map
 from looplab.core.errors import ConfigRefusal
 from looplab.runtime.sandbox import (RunResult, _parse_metric, json_line_extras, json_line_trials,
                                      stdout_extra_metric_channels)
@@ -212,7 +212,7 @@ class SchedulerObservation:
 
 
 class SchedulerTransport(Protocol):
-    """Trusted adapter for a single scheduler scope; I/O failures use OSError (including timeouts).
+    """Trusted adapter for a single scheduler scope; transport failures use OSError or SubprocessError.
 
     observe reads the exact Slurm allocation (not a sacct job step) or Kubernetes object.
     With an unknown remote ID it must find exactly one object bound to the invocation
@@ -229,6 +229,86 @@ class SchedulerTransport(Protocol):
     def observe(self, invocation_key: str, remote_id: str | None) -> SchedulerObservation | None: ...
     def cancel(self, invocation_key: str, remote_id: str) -> None: ...
     def gang_available(self) -> bool: ...
+
+
+_HOST_GPU_MASK_VARS = (
+    "CUDA_VISIBLE_DEVICES",
+    "NVIDIA_VISIBLE_DEVICES",
+    "ROCR_VISIBLE_DEVICES",
+    "HIP_VISIBLE_DEVICES",
+)
+_FORBIDDEN_GPU_LEASE_KEYS = ("gpu_lease", "local_gpu_lease", "host_gpu_uuids")
+
+
+def _validate_env_dict_no_gpu_lease(where: str, mapping: dict) -> None:
+    clean = {}
+    for raw_key, raw_val in mapping.items():
+        if not isinstance(raw_key, str):
+            raise ValueError(f"{where} keys must be strings")
+        key = raw_key.strip()
+        if key in _HOST_GPU_MASK_VARS:
+            if raw_val not in ("", "-1"):
+                raise ValueError("cluster scheduler payload cannot forward a host-local GPU lease")
+            continue
+        clean[raw_key] = raw_val
+    _, environment_error = validate_env_map(where, clean)
+    if environment_error:
+        raise ValueError(environment_error)
+
+
+def _validate_scheduler_payload(payload: dict) -> bytes:
+    if "env" in payload:
+        top_env = payload["env"]
+        if not isinstance(top_env, dict):
+            raise ValueError("cluster scheduler payload environment must be an object")
+        _validate_env_dict_no_gpu_lease("cluster scheduler payload environment", top_env)
+
+    stack: list[tuple[object, int]] = [(payload, 1)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > 64:
+            raise ValueError("cluster scheduler payload exceeds maximum nesting depth")
+        if isinstance(node, dict):
+            for key, val in node.items():
+                if not isinstance(key, str):
+                    raise ValueError("cluster scheduler payload keys must be strings")
+                if key in _FORBIDDEN_GPU_LEASE_KEYS:
+                    raise ValueError("cluster scheduler payload cannot forward a host-local GPU lease")
+                if key in ("env", "environment") and not (depth == 1 and key == "env"):
+                    if isinstance(val, dict):
+                        _validate_env_dict_no_gpu_lease("cluster scheduler payload environment", val)
+                    elif isinstance(val, list):
+                        for item in val:
+                            if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+                                raise ValueError("cluster container env entries require a string name")
+                            nm = item["name"].strip()
+                            ev_val = item.get("value", "")
+                            if nm in _HOST_GPU_MASK_VARS:
+                                if "valueFrom" in item or ev_val not in ("", "-1"):
+                                    raise ValueError(
+                                        "cluster scheduler payload cannot forward a host-local GPU lease"
+                                    )
+                            elif nm.startswith("LOOPLAB_"):
+                                raise ValueError(
+                                    "cluster scheduler payload cannot forward LoopLab engine environment"
+                                )
+                            elif is_secret_env(nm, str(ev_val or "")):
+                                raise ValueError(
+                                    f"cluster scheduler payload environment may not declare secret {nm!r}"
+                                )
+                    else:
+                        raise ValueError("cluster scheduler payload environment must be an object")
+                if isinstance(val, (dict, list)):
+                    stack.append((val, depth + 1))
+        elif isinstance(node, list):
+            for item in node:
+                if isinstance(item, (dict, list)):
+                    stack.append((item, depth + 1))
+
+    try:
+        return canonical(payload)
+    except (TypeError, ValueError, OverflowError, RecursionError, UnicodeError) as exc:
+        raise ValueError(f"cluster scheduler payload must be canonical JSON: {exc}") from exc
 
 
 class _SchedulerBackend:
@@ -268,16 +348,7 @@ class _SchedulerBackend:
                 or not isinstance(payload, dict) or type(expected_ranks) is not int
                 or not 1 <= expected_ranks <= 2**31 - 1):
             raise ValueError("submit requires an invocation key, object payload and positive rank count")
-        environment = payload.get("env", {})
-        if not isinstance(environment, dict):
-            raise ValueError("cluster scheduler payload environment must be an object")
-        clean_environment = dict(environment)
-        if clean_environment.pop("CUDA_VISIBLE_DEVICES", "") not in ("", "-1"):
-            raise ValueError("cluster scheduler payload cannot forward a host-local GPU lease")
-        _, environment_error = validate_env_map("cluster scheduler payload environment", clean_environment)
-        if environment_error:
-            raise ValueError(environment_error)
-        request = canonical(payload)
+        request = _validate_scheduler_payload(payload)
         request_sha = hashlib.sha256(request).hexdigest()
         with closing(sqlite3.connect(self._journal)) as db, db:
             claimed = db.execute(
@@ -308,11 +379,13 @@ class _SchedulerBackend:
                 invocation_key, json.loads(request), expected_ranks=expected_ranks,
                 require_gang=require_gang,
             )
-        except OSError:
+        except (OSError, subprocess.SubprocessError):
             return ClusterStatus("UNKNOWN")
         return self._accept(invocation_key, None, expected_ranks, observation)
 
     def reconcile(self, invocation_key: str) -> ClusterStatus:
+        if not isinstance(invocation_key, str) or not invocation_key.strip():
+            raise ValueError("reconcile requires a non-empty invocation key")
         with closing(sqlite3.connect(self._journal)) as db:
             row = db.execute(
                 "SELECT expected_ranks, remote_id, refused FROM cluster_invocations "
@@ -325,7 +398,7 @@ class _SchedulerBackend:
             return ClusterStatus("REFUSED")
         try:
             observation = self._transport.observe(invocation_key, remote_id)
-        except OSError:
+        except (OSError, subprocess.SubprocessError):
             return ClusterStatus("UNKNOWN", remote_id)
         return self._accept(invocation_key, remote_id, expected_ranks, observation)
 
@@ -335,7 +408,7 @@ class _SchedulerBackend:
             return status
         try:
             self._transport.cancel(invocation_key, status.remote_id)
-        except OSError:
+        except (OSError, subprocess.SubprocessError):
             return ClusterStatus("UNKNOWN", status.remote_id)
         return self.reconcile(invocation_key)
 

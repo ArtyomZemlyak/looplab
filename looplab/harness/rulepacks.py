@@ -799,11 +799,14 @@ def validate_wave_manifest(manifest: dict, *, expected_snapshot_sha256: str,
             refuse("participant requires an empty CUDA mask, zero GPU requests, "
                    "an unchanged live workspace and a complete meter stream")
         role = participant.get("role")
+        has_family = "model_family" in participant
+        family = participant.get("model_family")
+        if has_family and not identifier(family):
+            refuse("model_family must be a valid identifier when present")
         if role == "arbiter":
             arbiters.add(principal)
         elif role == "auditor":
             auditors.add(principal)
-            family = participant.get("model_family")
             if "min_model_families" in manifest and not identifier(family):
                 refuse("declared diversity requires a model_family for every auditor")
             if identifier(family):
@@ -850,16 +853,20 @@ def validate_wave_manifest(manifest: dict, *, expected_snapshot_sha256: str,
     manifest_sha256 = canonical_json_digest(payload)
     if not manifest_sha256:
         refuse("wave manifest must have a canonical JSON representation")
+    has_signatures = "signatures" in manifest
+    signatures = manifest.get("signatures")
+    if has_signatures or trusted_keys is not None:
+        if (not isinstance(signatures, dict) or signatures.keys() != principals
+                or any(not isinstance(sig, str) or not _HEX64.fullmatch(sig)
+                       for sig in signatures.values())):
+            refuse("signatures must map every wave principal to a 64-hex digest")
     if trusted_keys is not None:
-        signatures = manifest.get("signatures")
         if not isinstance(trusted_keys, dict):
             refuse("trusted_keys must map principals to signing keys")
-        if not isinstance(signatures, dict) or signatures.keys() != principals:
-            refuse("signatures must cover every wave principal")
         for principal in principals:
             secret, signature = trusted_keys.get(principal), signatures[principal]
-            if (not isinstance(secret, bytes) or not secret or not isinstance(signature, str)
-                    or not _HEX64.fullmatch(signature) or not hmac.compare_digest(
+            if (not isinstance(secret, bytes) or not secret
+                    or not hmac.compare_digest(
                         signature, hmac.new(secret, manifest_sha256.encode("ascii"),
                                             hashlib.sha256).hexdigest())):
                 refuse("wave signature is untrusted")
@@ -879,6 +886,9 @@ def record_cpu_panel_receipt(
     skill_patch_proposals: list[dict] | None = None,
     extra_dependencies: dict[str, list[str]] | None = None,
     available_evidence: set[str] | None = None,
+    wave_manifest: dict | None = None,
+    expected_snapshot_sha256: str | None = None,
+    trusted_wave_keys: dict[str, bytes] | None = None,
 ) -> dict:
     """Persist an external CPU Red-Team panel receipt without granting GPU or mutating skills."""
     rd = Path(run_dir).resolve(strict=True)
@@ -889,7 +899,33 @@ def record_cpu_panel_receipt(
         raise RulepackValidationError("panel_invalid", "auditor_findings must be a non-empty list")
     if not isinstance(arbiter_verdict, dict) or not str(arbiter_verdict.get("summary") or "").strip():
         raise RulepackValidationError("panel_invalid", "arbiter_verdict requires a non-empty summary")
-    _validate_panel_identities(rd, auditor_findings, arbiter_verdict)
+    auditor_ids, arbiter_id = _validate_panel_identities(rd, auditor_findings, arbiter_verdict)
+
+    wave_info = None
+    wave_resolution_refs: set[str] = set()
+    if wave_manifest is not None:
+        if not isinstance(expected_snapshot_sha256, str):
+            raise RulepackValidationError(
+                "wave_manifest_invalid", "wave_manifest requires expected_snapshot_sha256"
+            )
+        wave_info = validate_wave_manifest(
+            wave_manifest,
+            expected_snapshot_sha256=expected_snapshot_sha256,
+            trusted_keys=trusted_wave_keys,
+        )
+        wave_auditors = {
+            p["principal_id"] for p in wave_manifest["participants"] if p["role"] == "auditor"
+        }
+        wave_arbiter = next(
+            p["principal_id"] for p in wave_manifest["participants"] if p["role"] == "arbiter"
+        )
+        if wave_arbiter != arbiter_id or set(auditor_ids) != wave_auditors:
+            raise RulepackValidationError(
+                "wave_manifest_invalid",
+                "panel auditor_findings and arbiter_verdict must match wave_manifest participants",
+            )
+        for res in wave_manifest["resolutions"]:
+            wave_resolution_refs.update(ref.strip() for ref in res["evidence_refs"] if ref.strip())
 
     events = EventStore(rd / "events.jsonl").read_all()
     current_gen = run_generation_token(events)
@@ -898,7 +934,9 @@ def record_cpu_panel_receipt(
                                       "CPU panel receipt expected_generation does not match current run")
     state = fold(events)
     ev_rev = evidence_revision(state)
-    refs = sorted({str(r).strip() for r in (evidence_refs or []) if str(r).strip()})
+    refs = sorted(
+        {str(r).strip() for r in (evidence_refs or []) if str(r).strip()} | wave_resolution_refs
+    )
     if not refs:
         raise RulepackValidationError(
             "panel_invalid", "CPU panel receipt requires non-empty evidence_refs bound to known evidence"
@@ -941,6 +979,14 @@ def record_cpu_panel_receipt(
     sanitized_findings = bounded_redacted_tree(auditor_findings, [16384], [256])
     sanitized_verdict = bounded_redacted_tree(arbiter_verdict, [8192], [128])
     proposals = bounded_redacted_tree(skill_patch_proposals or [], [8192], [128])
+    wave_fields = (
+        {
+            "wave_manifest_sha256": wave_info["manifest_sha256"],
+            "wave_signatures_verified": wave_info["signatures_verified"],
+        }
+        if wave_info is not None
+        else {}
+    )
     request_digest = canonical_digest({
         "panel_id": panel_id,
         "rulepack_sha256": validated_pack["rulepack_sha256"],
@@ -952,6 +998,7 @@ def record_cpu_panel_receipt(
         "arbiter_verdict": sanitized_verdict,
         "nominated_next_step": nomination,
         "skill_patch_proposals": proposals,
+        **wave_fields,
     })
 
     ledger_path = rd / PANEL_LEDGER
@@ -984,6 +1031,7 @@ def record_cpu_panel_receipt(
             "arbiter_verdict": sanitized_verdict,
             "nominated_next_step": nomination,
             "skill_patch_proposals": proposals,
+            **wave_fields,
             "gpu_launch_granted": False,
             "budget_mutated": False,
             "skills_mutated": False,
@@ -1101,6 +1149,8 @@ __all__ = [
     "run_rulepack_negative_selftests",
     "validate_report_against_rulepack",
     "validate_rulepack",
+    "validate_wave_manifest",
+    "verify_reporting_v32_receipt",
 ]
 
 

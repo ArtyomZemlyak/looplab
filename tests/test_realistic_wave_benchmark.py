@@ -125,3 +125,15 @@ def test_fault_matrix_proves_no_duplicate_fits_and_release_before_cpu_stages(wav
                 assert {e["stage"] for e in active_cpu} >= {"archive", "publish"}
             else:
                 assert active_cpu == []
+
+
+@pytest.mark.parametrize(("kwargs", "pattern"), [
+    ({"faults": "dead_cli_owner"}, "faults"),
+    ({"faults": None}, "faults"),
+    ({"faults": ("dead_cli_owner", "dead_cli_owner")}, "faults"),
+    ({"healthy_pairs": True}, "healthy_pairs"),
+    ({"fit_step_s": True}, "durations"),
+])
+def test_wave_benchmark_validates_arguments_before_spawning(tmp_path, kwargs, pattern):
+    with pytest.raises(ValueError, match=pattern):
+        run_wave_topology_benchmark(tmp_path, **kwargs)

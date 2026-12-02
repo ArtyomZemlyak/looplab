@@ -4,12 +4,21 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import hashlib
 import hmac
+import subprocess
 from threading import Event
 
 import pytest
 
 from looplab.core.jsonutil import canonical_json_digest
-from looplab.harness.rulepacks import RulepackValidationError, validate_wave_manifest
+from looplab.events.eventstore import EventStore
+from looplab.events.invalidation import node_evidence, revoke_evidence
+from looplab.events.run_generation import run_generation_token
+from looplab.harness.rulepacks import (
+    RulepackValidationError,
+    project_cpu_panel_receipts,
+    record_cpu_panel_receipt,
+    validate_wave_manifest,
+)
 from looplab.runtime.cluster import (
     ClusterBackend,
     ClusterStatus,
@@ -236,14 +245,159 @@ def test_kubernetes_requires_exact_gang_and_rejects_replaced_uid(tmp_path):
     assert len(transport.allocations) == 1
 
 
-@pytest.mark.parametrize("env", [
-    {"CUDA_VISIBLE_DEVICES": "GPU-local-lease"},
-    {"LOOPLAB_GROUP_A_GPU_UUIDS": "GPU-local-lease"},
+@pytest.mark.parametrize("payload", [
+    {"env": {"CUDA_VISIBLE_DEVICES": "GPU-local-lease"}},
+    {"env": {"NVIDIA_VISIBLE_DEVICES": "GPU-local-lease"}},
+    {"env": {"ROCR_VISIBLE_DEVICES": "0"}},
+    {"env": {"LOOPLAB_GROUP_A_GPU_UUIDS": "GPU-local-lease"}},
+    {"spec": {"containers": [{"env": [{"name": "CUDA_VISIBLE_DEVICES", "value": "0"}]}]}},
+    {"spec": {"containers": [{"env": [{"name": "NVIDIA_VISIBLE_DEVICES", "valueFrom": {"fieldRef": {}}}]}]}},
+    {"job": {"environment": {"LOOPLAB_GROUP_A_GPU_UUIDS": "GPU-0"}}},
+    {"gpu_lease": "GPU-local-lease"},
+    {"bad": float("nan")},
 ])
-def test_scheduler_submit_refuses_local_gpu_lease_before_transport(tmp_path, env):
+def test_scheduler_submit_refuses_local_gpu_lease_before_transport(tmp_path, payload):
     transport = SchedulerSimulator()
     backend = SlurmBackend(transport, tmp_path / "intents.sqlite", scheduler_scope="fixture")
-    with pytest.raises(ValueError, match="GPU|environment"):
-        backend.submit(KEY, {"env": env})
+    with pytest.raises(ValueError, match="GPU|environment|canonical"):
+        backend.submit(KEY, payload)
     assert transport.allocations == []
     assert backend.reconcile(KEY) == ClusterStatus("UNKNOWN")
+
+
+def test_wave_fail_closed_on_malformed_unsigned_signatures_and_model_family():
+    for bad_sigs in ("corrupt", {"arbiter": "a" * 64},
+                     {"audit-a": "z" * 64, "audit-b": "a" * 64, "arbiter": "a" * 64}):
+        manifest = wave()
+        manifest["signatures"] = bad_sigs
+        with pytest.raises(RulepackValidationError, match="signature"):
+            validate_wave_manifest(manifest, expected_snapshot_sha256=SNAPSHOT)
+
+    no_min = wave()
+    del no_min["min_model_families"]
+    no_min["participants"][0]["model_family"] = ""
+    with pytest.raises(RulepackValidationError, match="model_family"):
+        validate_wave_manifest(no_min, expected_snapshot_sha256=SNAPSHOT)
+
+    arb_bad = wave()
+    arb_bad["participants"][2]["model_family"] = 123
+    with pytest.raises(RulepackValidationError, match="model_family"):
+        validate_wave_manifest(arb_bad, expected_snapshot_sha256=SNAPSHOT)
+
+    nan_manifest = wave()
+    nan_manifest["extra"] = float("nan")
+    with pytest.raises(RulepackValidationError, match="canonical"):
+        validate_wave_manifest(nan_manifest, expected_snapshot_sha256=SNAPSHOT)
+
+
+def test_record_cpu_panel_receipt_binds_verified_wave_manifest(tmp_path):
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    store = EventStore(run_dir / "events.jsonl")
+    store.append("run_started", {"direction": "max", "run_id": "wave-panel", "run_uid": "uid-wave-1"})
+    store.append("node_created", {"node_id": 0, "idea": {"operator": "draft"},
+                                  "code": "", "files": {}, "operator": "draft", "parent_ids": []})
+    store.append("node_evaluated", {"node_id": 0, "metric": 0.42})
+    gen = run_generation_token(store.read_all())
+    ev = node_evidence(0, 0)
+    rulepack = {
+        "version": 1,
+        "rulepack_id": "wave-pack",
+        "rulepack_version": "1.0.0",
+        "report_rules": {"max_body_bytes": 16384},
+    }
+    manifest = wave()
+    manifest["resolutions"][0]["evidence_refs"] = [ev]
+    digest = canonical_json_digest(manifest)
+    keys = {p["principal_id"]: p["principal_id"].encode() for p in manifest["participants"]}
+    manifest["signatures"] = {
+        principal: hmac.new(secret, digest.encode(), hashlib.sha256).hexdigest()
+        for principal, secret in keys.items()
+    }
+    findings = [
+        {"auditor_id": "audit-a", "role": "cpu_auditor", "finding": "Check slice calibration"},
+        {"auditor_id": "audit-b", "role": "cpu_auditor", "finding": "Verify rank determinism"},
+    ]
+    verdict = {"arbiter_id": "arbiter", "summary": "Retain reproduced finding"}
+
+    with pytest.raises(RulepackValidationError, match="wave_manifest"):
+        record_cpu_panel_receipt(
+            run_dir,
+            panel_id="wave-mismatch",
+            rulepack=rulepack,
+            expected_generation=gen,
+            auditor_findings=[findings[0]],
+            arbiter_verdict=verdict,
+            evidence_refs=[ev],
+            wave_manifest=manifest,
+            expected_snapshot_sha256=SNAPSHOT,
+            trusted_wave_keys=keys,
+        )
+
+    receipt = record_cpu_panel_receipt(
+        run_dir,
+        panel_id="wave-bound",
+        rulepack=rulepack,
+        expected_generation=gen,
+        auditor_findings=findings,
+        arbiter_verdict=verdict,
+        evidence_refs=[ev],
+        wave_manifest=manifest,
+        expected_snapshot_sha256=SNAPSHOT,
+        trusted_wave_keys=keys,
+    )
+    assert receipt["wave_manifest_sha256"] == digest
+    assert receipt["wave_signatures_verified"] is True
+    assert project_cpu_panel_receipts(run_dir)[0]["status"] == "CURRENT"
+
+    revoke_evidence(store, ev, "withdrawn control")
+    assert project_cpu_panel_receipts(run_dir)[0]["status"] == "STALE"
+
+
+def test_scheduler_subprocess_errors_and_invalid_keys_fail_safe(tmp_path):
+    class SubprocessFailingTransport(SchedulerSimulator):
+        def __init__(self):
+            super().__init__(remote_id="777")
+            self.fail_submit = True
+            self.fail_observe = False
+            self.fail_cancel = True
+
+        def submit(self, invocation_key, payload, *, expected_ranks, require_gang):
+            self.allocations.append((invocation_key, payload, expected_ranks, require_gang))
+            self.observation = SchedulerObservation(
+                invocation_key, self.remote_id, "RUNNING", gang_controller=True,
+                admitted_ranks=frozenset(range(expected_ranks)),
+            )
+            if self.fail_submit:
+                raise subprocess.TimeoutExpired(cmd=["sbatch"], timeout=5.0)
+            return self.observation
+
+        def observe(self, invocation_key, remote_id):
+            if self.fail_observe:
+                raise subprocess.CalledProcessError(1, ["sacct"])
+            return self.observation
+
+        def cancel(self, invocation_key, remote_id):
+            self.cancellations.append((invocation_key, remote_id))
+            if self.fail_cancel:
+                raise subprocess.TimeoutExpired(cmd=["scancel"], timeout=5.0)
+            self.observation = replace(self.observation, state="CANCELLED")
+
+    transport = SubprocessFailingTransport()
+    backend = SlurmBackend(transport, tmp_path / "intents.sqlite", scheduler_scope="fixture")
+    for bad_key in ("", "   ", None):
+        with pytest.raises(ValueError, match="invocation key"):
+            backend.reconcile(bad_key)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="invocation key"):
+            backend.cancel(bad_key)  # type: ignore[arg-type]
+
+    assert backend.submit(KEY, PAYLOAD) == ClusterStatus("UNKNOWN")
+    transport.fail_observe = True
+    assert backend.reconcile(KEY) == ClusterStatus("UNKNOWN")
+    assert backend.submit(KEY, PAYLOAD) == ClusterStatus("UNKNOWN")
+    transport.fail_observe = False
+    assert backend.reconcile(KEY) == ClusterStatus("RUNNING", "777")
+    assert backend.cancel(KEY) == ClusterStatus("UNKNOWN", "777")
+    transport.fail_cancel = False
+    assert backend.cancel(KEY) == ClusterStatus("CANCELLED", "777")
+    assert len(transport.allocations) == 1
