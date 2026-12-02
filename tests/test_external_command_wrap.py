@@ -13,7 +13,7 @@ from typer.testing import CliRunner
 
 from looplab.cli import app
 from looplab.engine.resources import PerDeviceGpuAllocator
-from looplab.harness.external_attempts import (ExternalAttemptRefusal, _receipt_path,
+from looplab.harness.external_attempts import (ExternalAttemptRefusal, _pid_alive, _receipt_path,
                                                wrap_command)
 
 
@@ -70,6 +70,24 @@ def test_wrap_requires_no_task_yaml_no_llm_and_no_running_ui(tmp_path, monkeypat
     assert _one_receipt(root)["status"] == "succeeded"
     assert not list(root.rglob("*task*"))
     assert not list(root.rglob("config.snapshot.json"))
+
+
+def test_windows_dead_pid_is_recoverable_even_without_a_start_time(monkeypatch):
+    monkeypatch.setattr(os, "name", "nt")
+    monkeypatch.setattr("looplab.harness.external_attempts._windows_process_snapshot",
+                        lambda _pid: (False, None))
+    assert _pid_alive({"pid": 99999999, "pid_starttime": None}) is False
+
+
+def test_windows_pid_reuse_and_unreadable_identity_fail_closed(monkeypatch):
+    monkeypatch.setattr(os, "name", "nt")
+    snapshots = iter(((True, 200), (None, None), (True, 100)))
+    monkeypatch.setattr("looplab.harness.external_attempts._windows_process_snapshot",
+                        lambda _pid: next(snapshots))
+    row = {"pid": 123, "pid_starttime": 100}
+    assert _pid_alive(row) is False
+    assert _pid_alive(row) is None
+    assert _pid_alive(row) is True
 
 
 def test_default_idempotency_key_includes_data_slice(tmp_path):

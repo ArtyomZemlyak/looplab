@@ -324,12 +324,54 @@ def _mark_unknown(
         return current
 
 
+def _windows_process_snapshot(pid: int) -> tuple[bool | None, int | None]:
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    open_process = kernel32.OpenProcess
+    open_process.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    open_process.restype = wintypes.HANDLE
+    get_times = kernel32.GetProcessTimes
+    get_times.argtypes = [wintypes.HANDLE, *(ctypes.POINTER(wintypes.FILETIME) for _ in range(4))]
+    get_times.restype = wintypes.BOOL
+    get_exit = kernel32.GetExitCodeProcess
+    get_exit.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    get_exit.restype = wintypes.BOOL
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = [wintypes.HANDLE]
+    close_handle.restype = wintypes.BOOL
+
+    ctypes.set_last_error(0)
+    handle = open_process(0x1000, False, pid)
+    if not handle:
+        return (False, None) if ctypes.get_last_error() == 87 else (None, None)
+    try:
+        creation, exit_, kernel, user = (wintypes.FILETIME() for _ in range(4))
+        if not get_times(handle, *(ctypes.byref(value) for value in (creation, exit_, kernel, user))):
+            return None, None
+        exit_code = wintypes.DWORD()
+        if not get_exit(handle, ctypes.byref(exit_code)):
+            return None, None
+        started = (creation.dwHighDateTime << 32) | creation.dwLowDateTime
+        return exit_code.value == 259, started
+    finally:
+        close_handle(handle)
+
+
 def _pid_alive(row: dict) -> bool | None:
     """False only when this exact PID/starttime is gone; None means unsupported/unreadable."""
-    if not sys.platform.startswith("linux"):
-        return None
     pid, start = row.get("pid"), row.get("pid_starttime")
-    if type(pid) is not int or type(start) is not int:
+    if type(pid) is not int:
+        return None
+    if os.name == "nt":
+        active, actual_start = _windows_process_snapshot(pid)
+        if active is False:
+            return False
+        if active is None or type(start) is not int:
+            return None
+        return bool(active and actual_start == start)
+    if not sys.platform.startswith("linux") or type(start) is not int:
         return None
     try:
         with open(f"/proc/{pid}/stat", "rb") as fh:
@@ -420,6 +462,9 @@ def run_argv(*args, **kwargs):
 
 
 def process_start_time(pid: int):
+    if os.name == "nt":
+        _active, started = _windows_process_snapshot(pid)
+        return started
     from looplab.runtime.sandbox import process_start_time as implementation
     return implementation(pid)
 
