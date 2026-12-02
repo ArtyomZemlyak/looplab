@@ -40,7 +40,7 @@ export default function HarnessNextStep({ step, runId, fresh }) {
         {ref(value)}</li>)}</ul>
       {step.phase_id && <p>{((ru ? 'Прочитайте MCP phase_info' : uiText('Read MCP phase_info')))}: {step.phase_id}</p>}
       {step.action && <p style={{ overflowWrap: 'anywhere' }}>{((ru ? 'Отправьте явный ответ через' : uiText('Submit an explicit response via')))} {ref(step.action)}.</p>}
-      <p className="muted">{((ru ? 'Используйте текущую generation запуска. Обновляйте данные после события или ответа.' : uiText('Use the current run generation. Refresh after an event or response.')))}</p>
+      <p className="muted">{uiText('Use the current run generation. Refresh after an event or response.')}</p>
     </details>
   </section>
 }

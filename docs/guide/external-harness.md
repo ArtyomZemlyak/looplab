@@ -923,6 +923,24 @@ report. `content.figures` takes `{figure_id, caption}` from `POST .../report-fig
 (an image artifact). An identical re-send is a `noop`. These commands are valid in
 normal runs too.
 
+For an external report, the run state and saved report version expose
+`report_summary`. It includes up to four recorded metrics, the referenced
+attempt and comparison basis, the author's headline, limitations and next
+steps, attached figures, and freshness. A declared baseline supplies a numeric
+difference. Comparable improvement requires separate evidence. Historical
+cards use the attempts recorded at publication and flag newer evidence or
+changed attempts. The research export renders the same summary in Markdown.
+Run reports with `campaign_overview` also expose a cumulative card, even when
+the latest local report has moved on.
+
+The super-task campaign report includes a `report_summary` and
+`summary_markdown`. It shows current paired contrasts and their confidence
+intervals beside the versioned interpretation. `publish_campaign_narrative`
+accepts optional `limitations` and `next_steps` lists, each with up to four
+items. Publishing, reading and exporting these summaries requires no internal
+model call. Display-only spacing corrections carry `display_normalized` and
+`raw_text`.
+
 The agent can call `POST /api/runs/{run_id}/novelty-preview` with
 `expected_generation` and an `idea` before submitting a candidate. It returns
 LoopLab's deterministic graded novelty result and nearby node, without admitting

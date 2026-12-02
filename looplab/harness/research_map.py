@@ -11,6 +11,7 @@ from urllib.parse import quote
 
 from fastapi import HTTPException
 
+from looplab.core.display_prose import project_prose_fields
 from looplab.core.redact import redact_persisted_text
 from looplab.core.jsonutil import canonical_json_digest
 from looplab.events.replay import fold
@@ -193,6 +194,7 @@ def snapshot(rd: Path, expected_generation: str, offset: int = 0, limit: int = 2
                       'upload_ids': node_uploads.get(node.id, [])[:16],
                       'metric_present': node.metric is not None,
                       'extra_metric_keys': list((node.extra_metrics or {}).keys())[:64]})
+        nodes[-1] = project_prose_fields(nodes[-1], ('hypothesis', 'rationale', 'questions'))
     cards = [{'card_id': _text(card.id, 160), 'kind': _text(card.card_kind, 64),
               'statement': _text(card.statement), 'status': _text(card.status, 64),
               'verdict': _text(card.verdict, 64), 'parent_card_id': _text(card.parent_card_id, 160) or None,
@@ -232,6 +234,7 @@ def snapshot(rd: Path, expected_generation: str, offset: int = 0, limit: int = 2
                                   'verdict': next((_text(v.get('verdict'), 64) for v in verdicts
                                                    if isinstance(v, dict) and v.get('statement') == c.get('statement')), '')}
                                  for c in claims[:32] if isinstance(c, dict)]})
+        memos[-1] = project_prose_fields(memos[-1], ('summary', 'reasoning', 'questions'))
     decisions, decision_health = read_source(rd / 'harness_decisions.jsonl')
     decisions = [{'phase': _text(d.get('phase_id'), 64), 'decision': _text(d.get('decision'), 64),
                   'at_node': d.get('at_node'), 'reason': _text(d.get('reason')), 'action_id': _text(d.get('action_id'), 128),
@@ -262,7 +265,9 @@ def snapshot(rd: Path, expected_generation: str, offset: int = 0, limit: int = 2
                         'metrics': [_text(k, 160) for k in list(metric_rows)[:32] if isinstance(k, str)],
                         'scalar_applicability': scalar_app,
                         'consistency': {k: _text(consistency.get(k), 160) for k in ('status', 'metric', 'node_metric')}})
-    overview = None
+    versions = report_versions(events, current_seq=(state.report or {}).get('published_seq'), max_versions=None)
+    overview = overview_summary = None
+    from looplab.serve.report_summary import report_display, run_summary
     for event in reversed(events):
         data = event.data if isinstance(event.data, dict) else {}
         raw = data.get('content') if isinstance(data.get('content'), dict) else data
@@ -271,9 +276,15 @@ def snapshot(rd: Path, expected_generation: str, offset: int = 0, limit: int = 2
             if content and content.get('campaign_overview'):
                 overview = {'published_seq': event.seq, 'at_node': content.get('at_node'),
                             'content': content['campaign_overview']}
+                display = report_display(content)['campaign_overview']
+                if display.get('display_normalized'):
+                    overview['display_content'] = display
+                overview_summary = run_summary(events, state, content, canonical_id, overview=True)
                 break
     if overview:
         overview['freshness'] = overview_freshness(events, overview['published_seq'], overview['at_node'], len(nodes))
+        overview = _bounded(overview, 4096)
+        overview['report_summary'] = overview_summary
     from looplab.harness.progress import _operator_directions
     from looplab.harness.research_quality import project as research_quality
     from looplab.serve.research_notices import disposition_history
@@ -290,7 +301,7 @@ def snapshot(rd: Path, expected_generation: str, offset: int = 0, limit: int = 2
             'source_health': {'protocol': health, 'decisions': decision_health, 'reviews': review_health,
                               'uploads': upload_health, 'notice_dispositions': notice_health,
                               'atomic_across_sources': False},
-            'campaign_overview': _bounded(overview, 4096) if overview else None,
+            'campaign_overview': overview,
             'notes': ['The protocol and event journal are independent reads; refresh before action.',
                       'Links are declarations, not proof of a measured result or execution permission.',
                       'Research questions in registrations are distinct from filed board cards.',

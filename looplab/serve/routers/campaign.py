@@ -86,6 +86,8 @@ class NarrativeBody(BaseModel):
     title: Optional[str] = Field(default=None, max_length=300)
     body_markdown: str = Field(min_length=1)
     key_findings: list[str] = Field(default_factory=list, max_length=20)
+    limitations: list[str] = Field(default_factory=list, max_length=4)
+    next_steps: list[str] = Field(default_factory=list, max_length=4)
 
 
 class PolicyBody(BaseModel):

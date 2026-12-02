@@ -98,6 +98,7 @@ _LAYOUT = {
     "evidence": "core",  # the ONE untrusted-evidence envelope: label + guard sentence + fence
     "evaluator_identity": "core",
     "binary_cas": "core",
+    "display_prose": "core",
     "retry_inputs": "core",
     "claim_premises": "core",
     "execution_scope": "core",
@@ -137,6 +138,7 @@ _LAYOUT = {
     "external_attention": "serve",
     "assistant_language": "serve",
     "result_notices": "serve",
+    "report_summary": "serve",
     "run_result_summary": "serve",
     "principal": "serve",      # who is asking, and the one portfolio-visibility decision
     "node_activity": "serve",  # generation-scoped public building/queue/evaluation projection

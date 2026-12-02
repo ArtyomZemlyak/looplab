@@ -22,6 +22,7 @@ from __future__ import annotations
 from typing import Iterable, Optional
 
 from looplab.core.advisory_payloads import sanitize_report_payload
+from looplab.core.display_prose import normalize_prose
 from looplab.core.jsonutil import canonical_json_digest
 from looplab.events.types import EV_REPORT_GENERATED
 
@@ -77,6 +78,9 @@ def report_versions(events: Iterable, *, current_seq: Optional[int] = None,
         }
         if "claim_refs" in content:
             row["claim_refs"] = content["claim_refs"]
+        headline = normalize_prose(row["headline"])
+        if headline != row["headline"]:
+            row.update(raw_text=row["headline"], headline=headline, display_normalized=True)
         if digest in first_by_digest:
             row["duplicate_of"] = first_by_digest[digest]
         elif digest is not None and seq is not None:

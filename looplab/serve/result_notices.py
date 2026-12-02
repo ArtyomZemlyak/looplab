@@ -15,6 +15,7 @@ from fastapi import HTTPException
 
 from looplab.core.atomicio import append_jsonl_bytes_locked
 from looplab.core.config import read_config_snapshot
+from looplab.core.display_prose import normalize_prose
 from looplab.core.fitness import is_usable_metric
 from looplab.core.node_evidence import read_bounded_regular_file
 from looplab.engine.champion_caveats import champion_metric_caveats
@@ -211,8 +212,11 @@ def _snapshot(srv, rd: Path, expected_generation: str, *, limit: int = 50, curso
     by_receipt = {(c["generation"], c["receipt_id"], c["evidence_token"]): c for c in comments}
     for row in page:
         comment = by_receipt.get((generation, row["id"], row["evidence_token"]))
-        row["commentary"] = comment["summary"] if comment else None
+        raw = comment["summary"] if comment else None
+        row["commentary"] = normalize_prose(raw) if raw else raw
         row["commentary_source"] = comment.get("source", "external") if comment else None
+        if row["commentary"] != raw:
+            row.update(raw_text=raw, display_normalized=True)
     from looplab.serve.result_commentary import commentary_statuses
     statuses = commentary_statuses(rd, generation)
     for row in page:

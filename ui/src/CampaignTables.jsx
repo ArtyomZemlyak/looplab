@@ -18,7 +18,7 @@ export function ContrastTable({ rows, caption, csvName }) {
   useUILanguage()
   const columns = [
     { key: 'id', label: uiText('Contrast'), firstColumnHeader: true,
-      render: (_v, row) => <span title={row.reason || ''}>{row.treatment} − {row.control}</span> },
+      render: (_v, row) => <span title={uiText(row.reason || '')}>{row.treatment} − {row.control}</span> },
     { key: 'metric', label: uiText('Metric @ test'), value: row => `${row.metric} @ ${row.test}` },
     { key: 'family', label: uiText('Family'),
       value: row => (row.familySize ? `${row.family} (${row.familySize})` : row.family) },
@@ -47,7 +47,7 @@ export function LeaderboardTable({ board }) {
     { key: 'check', label: uiText('Measured check'),
       value: row => (row.stale ? uiText('stale') : uiText(row.consistency || 'unchecked')) },
     { key: 'science', label: uiText('Scientific comparability'),
-      render: (_v, row) => <span title={row.scienceReason}>{uiText(row.science || 'unknown')}</span> },
+      render: (_v, row) => <span title={uiText(row.scienceReason)}>{uiText(row.science || 'unknown')}</span> },
     { key: 'rank', label: uiText('Rank within group'),
       value: row => row.scienceRank == null ? '—' : `#${row.scienceRank} · ${row.scienceGroup.slice(0, 8)}` },
     { key: 'author', label: uiText('Uploaded by'), value: row => uiText(row.author) },

@@ -20,6 +20,7 @@ def export(rd: Path, generation: str, selected: list[int], question_card_id: str
            extra_dependencies: dict[str, list[str]] | None = None) -> dict:
     root = root if root is not None else rd.parent
     from looplab.serve.report_history import report_version, report_digest
+    from looplab.serve.report_summary import report_display, run_summary, summary_markdown
     if len(selected) > 10 or len(set(selected)) != len(selected) or any(type(s) is not int or s < 0 for s in selected):
         raise HTTPException(400, 'select at most ten distinct report sequences')
     research = snapshot(rd, generation, limit=100, root=root)
@@ -168,8 +169,11 @@ def export(rd: Path, generation: str, selected: list[int], question_card_id: str
             lines += ['', 'Requested slices: ' + ', '.join(value['slices'])]
     overview = research.get('campaign_overview')
     if overview:
-        content = overview.get('content') or {}
+        content = overview.get('display_content') or overview.get('content') or {}
         lines += ['', f"## Campaign overview (report {overview['published_seq']})", '', content.get('summary') or '']
+        version = report_version(events, overview['published_seq'])
+        if version and version.get('campaign_overview'):
+            lines += summary_markdown(run_summary(events, state, version, research['run_id'], overview=True))
         for key in ('recommendation', 'recommendation_limits'):
             if content.get(key):
                 lines += ['', f'### {key}', content[key]]
@@ -194,16 +198,26 @@ def export(rd: Path, generation: str, selected: list[int], question_card_id: str
         lines += ['', 'Additional registrations are available through the paginated research map.']
     manifest = []
     api_root = f'/api/runs/{quote(research["run_id"], safe="")}'
+    if not reports:
+        card = run_summary(events, state, state.report, research['run_id'])
+        if card:
+            lines += ['', '## Latest local report'] + summary_markdown(card)
     for content in reports:
         seq = content['published_seq']
-        lines += ['', f'## Report version {seq}', f'Content SHA-256: {report_digest(content)}', '', content.get('headline') or '', '',
+        digest = report_digest(content)
+        card = run_summary(events, state, content, research['run_id'])
+        content = report_display(content) if card else content
+        lines += ['', f'## Report version {seq}', f'Content SHA-256: {digest}']
+        if card:
+            lines += summary_markdown(card)
+        lines += ['', content.get('headline') or '', '',
                   content.get('summary') or '', '', content.get('verdict') or '', '',
                   content.get('body_markdown') or '']
         if content.get('champion_summary'):
             lines += ['', '### Selected result', content['champion_summary']]
         refs = content.get('key_metrics') or {}
         if refs.get('metrics') or refs.get('nodes'):
-            lines += ['', '### Metric references (values not embedded)']
+            lines += ['', '### Metric references' if card else '### Metric references (values not embedded)']
             lines += [f"- {m.get('label') or m.get('key')} ({m.get('key')})" for m in refs.get('metrics', [])]
             lines += [f"- node #{n.get('node_id')}" + (f" attempt {n['node_generation']}" if n.get('node_generation') is not None else '')
                       for n in refs.get('nodes', [])]
@@ -224,10 +238,9 @@ def export(rd: Path, generation: str, selected: list[int], question_card_id: str
             lines += ['', f'[Report evidence bindings]({bindings_api})']
         manifest.append({'report_seq': seq, 'figures': figures, 'figure_refs': figure_refs,
                          'report_api': report_api, 'metric_bindings_api': bindings_api,
-                         'claim_refs': content.get('claim_refs', []), 'content_sha256': report_digest(content)})
-    from looplab.events.replay import fold
+                         'claim_refs': content.get('claim_refs', []), 'content_sha256': digest})
     from looplab.harness.telemetry import project as project_telemetry
-    telemetry = project_telemetry(events, fold(events), generation, include_items=True, limit=20)
+    telemetry = project_telemetry(events, state, generation, include_items=True, limit=20)
     lines += ['', '## External harness identity and spend at export', telemetry['meaning'],
               'Receipt state: ' + telemetry['state'],
               'LLM subtotals with coverage: ' + json.dumps(telemetry['llm'], ensure_ascii=False),

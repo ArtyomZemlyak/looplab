@@ -238,7 +238,13 @@ def test_upload_compare_campaign_and_finish(tmp_path, monkeypatch):
     assert again["supertask_id"] == grouped["supertask_id"]
     assert again["steps"][-1]["status"] == "already assigned"
     report = api.request("GET", f"/api/supertasks/{grouped['supertask_id']}/campaign")
-    assert report["body"]["runs"][0]["experiments"][0]["contrasts"][0]["status"] == "computed"
+    contrast = report["body"]["runs"][0]["experiments"][0]["contrasts"][0]
+    assert contrast["status"] == "computed"
+    summary_metric = report["body"]["report_summary"]["metrics"][0]
+    assert summary_metric["basis"] == "paired_control"
+    assert summary_metric["delta"] == contrast["delta"]
+    assert summary_metric["ci95_low"] == contrast["ci95_low"]
+    assert summary_metric["ci95_high"] == contrast["ci95_high"]
     dry = composite.finish_run(api, "camp", generation, key="fin", dry_run=True)
     assert dry["ok"] and dry["steps"][-1]["plan"] == ["finalize"]
     out = composite.finish_run(api, "camp", generation, key="fin",
@@ -248,6 +254,8 @@ def test_upload_compare_campaign_and_finish(tmp_path, monkeypatch):
     assert out["steps"][1]["ok"]
     assert "report_generated" in _types(store)
     assert any(s["step"] == "finalize" for s in out["steps"])
+    card = api.request("GET", "/api/runs/camp/state")["body"]["state"]["report_summary"]
+    assert card["headline"] == "new beats base"
 
 
 def test_retry_node_repeated_after_the_reset_landed_replays_instead_of_resetting_again(

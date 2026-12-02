@@ -7,6 +7,7 @@ import { hashWithRunRouteState } from './runRouteState.js'
 import { resultCaveatText, resultNoticeBrief, resultNoticeQuestion, resultNoticeText, validResultNotices } from './resultNoticeModel.js'
 import './assistant-run-result.css'
 import { resultConversation } from './assistantResultTimeline.js'
+import Markdown from './markdown.jsx'
 
 // Reset the navigation trail synchronously when the run incarnation changes.
 export default function AssistantResults(props) {
@@ -45,7 +46,7 @@ function ResultPages({ runId, generation, onOpen, onReady, onAsk, askDisabled, a
       <div className="fm-body">
       <div className="chat-who">{((ru ? 'Ассистент' : uiText('assistant')))} · {uiText(text.title)}</div>
       <div className="chat-bubble">
-      {row.commentary ? <p className="asst-result-commentary">{row.commentary}</p>
+      {row.commentary ? <div className="asst-result-commentary"><Markdown text={row.commentary} externalOnly /></div>
         : <p>{resultNoticeBrief(row, language)}</p>}
       {row.commentary && (row.trust_flagged || row.trust_advisory || row.parent_trust_advisory
         || row.salvaged || row.feasible === false || row.violations > 0) && <p className="asst-run-result-caution">
@@ -61,6 +62,10 @@ function ResultPages({ runId, generation, onOpen, onReady, onAsk, askDisabled, a
       {row.commentary && <p className="muted">{row.commentary_source === 'assistant'
         ? (ru ? 'Ассистент · интерпретация' : uiText('Assistant · interpretation'))
         : (ru ? 'Внешний агент · интерпретация' : uiText('External agent · interpretation'))}</p>}
+      {row.display_normalized === true && typeof row.raw_text === 'string' && <details>
+        <summary>{uiText('Display spacing corrected')}</summary>
+        <p className="asst-result-commentary">{row.raw_text}</p>
+      </details>}
       {!row.commentary && ['generating', 'ready'].includes(row.commentary_status) && <p className="muted">
         {ru ? 'Ассистент готовит пояснение…' : uiText('Assistant is preparing an explanation…')}</p>}
       {!row.commentary && ['failed', 'interrupted', 'unavailable'].includes(row.commentary_status) && <p className="muted">

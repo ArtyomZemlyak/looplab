@@ -3380,10 +3380,24 @@ Historical incident details omitted."""
         response.headers["Cache-Control"] = "no-store"
         if seq < 0:
             raise HTTPException(404, "no such report version")
-        content = report_version(srv.events(_run_dir(run_id)), seq)
+        rd = _run_dir(run_id)
+        events = srv.events(rd)
+        content = report_version(events, seq)
         if content is None:
             raise HTTPException(404, "no such report version")
-        return {"run_id": run_id, "seq": seq, "digest": report_digest(content), "content": content}
+        result = {"run_id": run_id, "seq": seq, "digest": report_digest(content), "content": content}
+        from looplab.serve.report_summary import has_run_summary, report_display, run_summary
+        if has_run_summary(content):
+            from looplab.events.replay import fold
+            state = fold(events)
+            complete = srv.log_integrity(rd)["complete"]
+            result.update(display_content=report_display(content),
+                          report_summary=run_summary(events, state, content, run_id, source_complete=complete),
+                          run_generation=run_generation_token(events))
+            if content.get("campaign_overview"):
+                result["campaign_overview_summary"] = run_summary(
+                    events, state, content, run_id, overview=True, source_complete=complete)
+        return result
 
     @router.get("/api/runs/{run_id}/trace")
     def trace(run_id: str,

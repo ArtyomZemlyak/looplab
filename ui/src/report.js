@@ -501,6 +501,7 @@ export function toMarkdown(state, _best, context = {}) {
     uiText(costPricing(state.llm_cost).text), uiText(costPricing(state.llm_cost).title)]))
   if (ctx.generation) L.push(uiMessage("- **Run generation:** {0}", [ctx.generation]))
   if (ctx.snapshotSeq != null) L.push(uiMessage("- **Snapshot event:** #{0}", [ctx.snapshotSeq]))
+  if (context.summaryMarkdown) L.push('', context.summaryMarkdown)
   if (rep) {
     // Provider prose must remain inside the advisory quote with every platform newline form.
     const quote = text => String(text || '').split(/\r\n?|\n/).forEach(line => L.push(`> ${line}`))

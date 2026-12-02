@@ -1511,12 +1511,15 @@ def _campaign_tools(mcp, api, ToolAnnotations) -> None:
     @mcp.tool()
     def publish_campaign_narrative(supertask_id: str, body_markdown: str, action_id: str,
                                    expected_revision: int, title: str | None = None,
-                                   key_findings: list[str] | None = None) -> dict:
+                                   key_findings: list[str] | None = None, limitations: list[str] | None = None,
+                                   next_steps: list[str] | None = None) -> dict:
         """Publish the campaign narrative (markdown; GFM tables allowed). Cite LoopLab's computed
         contrasts; the UI shows prose and computed tables apart. CAS on expected_revision."""
         return api.request("POST", f"/api/supertasks/{quote(supertask_id, safe='')}/campaign/narrative", {
             "action_id": action_id, "expected_revision": expected_revision, "title": title,
-            "body_markdown": body_markdown, "key_findings": key_findings or []})
+            "body_markdown": body_markdown, "key_findings": key_findings or [],
+            **({"limitations": limitations} if limitations else {}),
+            **({"next_steps": next_steps} if next_steps else {})})
 
     @mcp.tool()
     def submit_experiment(run_id: str, expected_generation: str, key: str, idea: dict,

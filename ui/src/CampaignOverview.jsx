@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react'
 import { get, runApiPath } from './api.js'
 import { uiMessage, uiText, useUILanguage } from './uiLanguage.js'
 import Markdown from './markdown.jsx'
+import ReportSummary from './ReportSummary.jsx'
 import { campaignOverviewView } from './campaignOverviewModel.js'
 
 const GENERATION = /^[0-9a-f]{64}$/
@@ -14,6 +15,7 @@ export function CampaignOverview({ overview, visibleNodeCount, mapEventSeq, snap
   onViewReport, headingLevel = 2 }) {
   useUILanguage()
   const view = campaignOverviewView(overview, { visibleNodeCount, mapEventSeq, snapshotSeq })
+  const content = overview?.display_content || overview?.content
   const Heading = headingLevel === 3 ? 'h3' : 'h2'
   const Subheading = headingLevel === 3 ? 'h4' : 'h3'
   if (view.status === 'inconsistent') return <section className={'campaign-overview ' + view.status} role="status">
@@ -40,13 +42,14 @@ export function CampaignOverview({ overview, visibleNodeCount, mapEventSeq, snap
               : uiText('Newer evidence was recorded after this overview. Review it before relying on the recommendation.')}
       </p>)}
       {view.status === 'unknown' && <p className="muted">{uiText('Coverage cannot be judged from a node count. Check the original report and later evidence.')}</p>}
-      <Markdown text={overview.content?.summary || ''} />
-      {overview.content?.recommendation && <section><Subheading>{uiText('Current recommendation')}</Subheading><Markdown text={overview.content.recommendation} /></section>}
-      {overview.content?.recommendation_limits && <section><Subheading>{uiText('Recommendation limits')}</Subheading><Markdown text={overview.content.recommendation_limits} /></section>}
-      {GROUPS.map(([key, label]) => overview.content?.[key]?.length ? <section key={key}>
-        <Subheading>{uiText(label)}</Subheading><ul>{overview.content[key].map((item, index) => <li key={index}><Markdown text={item} externalOnly /></li>)}</ul>
+      <ReportSummary card={overview.report_summary} headingLevel={headingLevel + 1} />
+      <Markdown text={content?.summary || ''} />
+      {content?.recommendation && <section><Subheading>{uiText('Current recommendation')}</Subheading><Markdown text={content.recommendation} /></section>}
+      {content?.recommendation_limits && <section><Subheading>{uiText('Recommendation limits')}</Subheading><Markdown text={content.recommendation_limits} /></section>}
+      {GROUPS.map(([key, label]) => content?.[key]?.length ? <section key={key}>
+        <Subheading>{uiText(label)}</Subheading><ul>{content[key].map((item, index) => <li key={index}><Markdown text={item} externalOnly /></li>)}</ul>
       </section> : null)}
-      {!!overview.content?.report_seqs?.length && <p>{uiText('Related report versions')}: {overview.content.report_seqs.map(seq => onViewReport
+      {!!content?.report_seqs?.length && <p>{uiText('Related report versions')}: {content.report_seqs.map(seq => onViewReport
         ? <button type="button" key={seq} onClick={() => onViewReport(seq)}>#{seq}</button> : `#${seq} `)}</p>}
     </>}
   </section>

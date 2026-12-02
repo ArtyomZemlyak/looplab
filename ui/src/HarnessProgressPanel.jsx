@@ -1,4 +1,4 @@
-import { uiText, useUILanguage } from './uiLanguage.js'
+import { uiMessage, uiText, useUILanguage } from './uiLanguage.js'
 import React, { useState } from 'react'
 import { get, runApiPath } from './util.js'
 import { useScopedResource } from './useScopedResource.js'
@@ -62,11 +62,11 @@ export function HarnessProgressPanel({ runId, expectedGeneration, seq, externalM
     </section>
   }
   const fresh = resource.status === 'ready' && !(seq > progress?.event_seq)
-  return <Panel title={((ru ? 'Обязательства внешнего агента' : uiText('External agent obligations')))} sub={progress ? `${ru ? 'событие' : 'event'} #${progress.event_seq}` : runId}
+  return <Panel title={uiText('External agent obligations')} sub={progress ? uiMessage('event #{0}', [progress.event_seq]) : runId}
     onClose={onClose} wide>
     {configStatus === 'ready' && externalMode !== true && <p role="status">{((ru ? 'В этом запуске работает встроенный цикл LoopLab. Журналы внешнего агента применяются к запускам с external_harness=true.' : uiText("This run uses LoopLab's built-in agent cycle. The external agent journals apply to runs launched with external_harness=true.")))}</p>}
     {configStatus !== 'ready' && <p role="status">{((ru ? 'Ожидаем настройки запуска…' : uiText('Waiting for run settings…')))}</p>}
-    {!validGeneration && <p className="muted" role="status">{((ru ? 'Ожидаем сохранённую generation запуска…' : uiText('Waiting for a durable run generation…')))}</p>}
+    {!validGeneration && <p className="muted" role="status">{uiText('Waiting for a durable run generation…')}</p>}
     {scope && <PanelResourceNotice resource={resource} label={((ru ? 'Обязательства агента' : uiText('Agent obligations')))} language={readLanguage}
       onRetry={() => resource.retry()} />}
     {scope && <p className="report-section-intro">{ru

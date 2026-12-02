@@ -26,6 +26,8 @@ import ResearchMap from './ResearchMap.jsx'
 import ReportMetricBindings from './ReportMetricBindings.jsx'
 import CampaignOverviewResource from './CampaignOverview.jsx'
 import ReportReview from './ReportReview.jsx'
+import ReportSummary from './ReportSummary.jsx'
+import { reportSummaryMarkdown } from './reportSummaryModel.js'
 
 const TRUST_CLASS = { unverified: 'neutral', caveats: 'warn', suspect: 'alarm' }
 const TRUST_LABEL = { unverified: 'not fully verified', caveats: 'with caveats', suspect: 'flags found' }
@@ -140,7 +142,7 @@ function KeyMetricTable({ keyMetrics, nodes, championId }) {
 }
 
 function AgentNarrative({ rep, coverage, generation, snapshotSeq, nodes, championId,
-  runId = null, figures = null, liveReads = true }) {
+  runId = null, figures = null, liveReads = true, summary = null, displayNormalized = false }) {
   useUILanguage()
 
   if (!rep) return null
@@ -176,12 +178,17 @@ function AgentNarrative({ rep, coverage, generation, snapshotSeq, nodes, champio
     </div>
     </details>
     {warning && <div className="report-coverage-warning" role="status"><OpIcon name="alert" size={13} /> {uiText(warning)}</div>}
-    {rep.headline && <h3 className="agent-report-headline">{rep.headline}</h3>}
+    {rep.headline && !summary?.headline && <h3 className="agent-report-headline">{rep.headline}</h3>}
     {(rep.verdict || rep.summary) && <div className="agent-report-text"><Markdown text={rep.verdict || rep.summary} /></div>}
-    <KeyMetricTable keyMetrics={rep.key_metrics} nodes={nodes} championId={championId} />
+    {!summary && <KeyMetricTable keyMetrics={rep.key_metrics} nodes={nodes} championId={championId} />}
+    {summary && !summary.stale && rep.key_metrics?.metrics.length > 0 && <details>
+      <summary>{uiText('All referenced metrics')}</summary>
+      <KeyMetricTable keyMetrics={rep.key_metrics} nodes={nodes} championId={championId} />
+    </details>}
     {liveReads && (rep.key_metrics || rep.claim_refs?.length > 0) &&
       <ReportMetricBindings runId={runId} generation={generation} seq={rep.published_seq} />}
     {rep.body_markdown && <div className="agent-report-text agent-report-body"><Markdown text={rep.body_markdown} /></div>}
+    {displayNormalized && !summary?.display_normalized && <p className="muted">{uiText('Display spacing corrected')}</p>}
     {/* Attached figures (review 2026-10-14 section 6): owner reads only; a review link or a
         historical snapshot says how many it does not show. */}
     <ReportFigures runId={runId} figures={figures} available={liveReads} />
@@ -591,6 +598,9 @@ export default function ReportView({ state, runId, onOpenPanel, canOpenPanel, on
       : <p className="muted">{uiText('Deep Research is unavailable in this view.')}</p>}
   </>
   const modelCard = () => JSON.stringify(buildModelCard({ ...state, report: rep }, best, exportContext), null, 2)
+  const reportMarkdown = () => toMarkdown({ ...state, report: rep }, best, {
+    ...exportContext, summaryMarkdown: reportSummaryMarkdown(state.report_summary),
+  })
   const reportSections = [
     ['report-section-summary', 'Summary'],
     ['report-section-outcomes', 'Outcomes'],
@@ -616,12 +626,13 @@ export default function ReportView({ state, runId, onOpenPanel, canOpenPanel, on
         {' · '}{uiPlural(nodeCount, '{0} experiment ({1} evaluated, {2} failed)', '{0} experiments ({1} evaluated, {2} failed)', [nodeCount, a.nEval, failed.length])}{(state.llm_cost && uiPlural(state.llm_cost.total_tokens, ' · {0} tokens · {1}', ' · {0} tokens · {1}', [fmtInt(state.llm_cost.total_tokens), fmtCost(state.llm_cost)]))}</div>
 
       <VerdictBanner v={v} onOpenPanel={onOpenPanel} canOpenPanel={canOpenPanel} />
+      <ReportSummary card={state.report_summary} />
 
       {externalHarness && <p className="report-section-intro" role="note">{uiText('The external agent can publish the report directly. No model connection in LoopLab is required to read or export it. Generating a separate report with the model in Settings is optional and may incur provider charges.')}</p>}
       <div className="toolbar report-toolbar" role="group" aria-label={uiText("Report actions")}>
         {readOnly && <span className="history-inline">{((readOnlyReason === 'review' ? uiText('Read-only review · report refresh disabled') : (readOnlyReason === 'start-over' ? uiText('Start over unresolved · report refresh disabled') : uiMessage("{0} · report refresh disabled", [readOnlyLabel(readOnlyReason, historySeq)]))))}</span>}
         <button className="btn sm" onClick={() => window.print()}><OpIcon name="printer" size={12} />{uiText(" Print / PDF")}</button>
-        <button className="btn sm" onClick={() => dl(`${state.run_id}_report.md`, toMarkdown({ ...state, report: rep }, best, exportContext), 'text/markdown')}><OpIcon name="download" size={12} />{uiText(" Markdown")}</button>
+        <button className="btn sm" onClick={() => dl(`${state.run_id}_report.md`, reportMarkdown(), 'text/markdown')}><OpIcon name="download" size={12} />{uiText(" Markdown")}</button>
         {best && evidenceAvailable && <button className="btn sm" disabled={!bestCode?.code} onClick={() => dl(`solution_node${best.id}.py`, bestCode.code, 'text/x-python')}><OpIcon name="download" size={12} />{uiText(" Solution")}</button>}
         <button className="btn sm" onClick={() => dl(`${state.run_id}_model_card.json`, modelCard(), 'application/json')}><OpIcon name="download" size={12} />{uiText(" Model card")}</button>
         {!readOnly && !optionalGeneration && paidButton}
@@ -675,12 +686,15 @@ export default function ReportView({ state, runId, onOpenPanel, canOpenPanel, on
 
       <AgentNarrative rep={rep} coverage={coverage} generation={expectedGeneration} snapshotSeq={observedSeq}
         nodes={state.nodes} championId={best?.id ?? null} runId={runId}
+        summary={state.report_summary} displayNormalized={state.report?.display_normalized === true}
         figures={state.report?.figures} liveReads={!readOnly || readOnlyReason === 'history'} />
       {/* Every published version, and a field-by-field comparison of any two (section 6.3). */}
       {rep && <ReportReview key={`${runId}:${expectedGeneration}:${readOnly}`} runId={runId}
         generation={expectedGeneration} readOnly={readOnly} modelUnavailable={needsModel} />}
       {rep && <ReportVersions runId={runId} generation={expectedGeneration} requestedReport={requestedReport} available={readOnlyReason !== 'review'} />}
-      {!rep && <p className="report-section-intro">{uiText('No detailed Assistant report has been published. Recorded outcomes remain available; discuss them in chat or refresh the report.')}</p>}
+      {!rep && <p className="report-section-intro">{externalHarness
+        ? uiText('The external agent has yet to publish an interpretation. Recorded outcomes are available above.')
+        : uiText('No detailed Assistant report has been published. Recorded outcomes remain available; discuss them in chat or refresh the report.')}</p>}
 
       {best && <><h2 id="report-section-champion" tabIndex={-1} className="section-h">{uiText("Selected experiment")}</h2>
         <ChampionCard best={best} state={state} /><BaseRevision node={best} state={state} /></>}

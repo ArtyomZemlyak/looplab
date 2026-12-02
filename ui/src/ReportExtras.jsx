@@ -10,6 +10,7 @@ import React, { useEffect, useRef, useState } from 'react'
 
 import { get, getBlob, runApiPath } from './api.js'
 import Markdown from './markdown.jsx'
+import ReportSummary from './ReportSummary.jsx'
 import { downloadBlob } from './accessibility.jsx'
 import { normalizeReportFigures, normalizeReportVersions, reportDiff } from './reportHistoryModel.js'
 import ReportMetricBindings from './ReportMetricBindings.jsx'
@@ -124,10 +125,20 @@ export function ReportVersions({ runId, generation, requestedReport, available =
     const controller = new AbortController()
     setViewState('loading'); setView(null)
     get(runApiPath(runId, `/report/versions/${viewSeq}`), { signal: controller.signal, cache: 'no-store' })
-      .then(value => { if (alive) { setView(value?.content || {}); setViewState('ready') } })
+      .then(value => {
+        if (alive) {
+          if (value?.run_generation && generation && value.run_generation !== generation) {
+            setViewState('error')
+            return
+          }
+          setView({ content: value?.display_content || value?.content || {},
+            summary: value?.report_summary, overview: value?.campaign_overview_summary })
+          setViewState('ready')
+        }
+      })
       .catch(() => { if (alive) setViewState('error') })
     return () => { alive = false; controller.abort() }
-  }, [viewSeq, runId, available])
+  }, [viewSeq, runId, generation, available])
   if (!available) return null
   const exportSelected = async () => {
     setExportState('loading')
@@ -168,20 +179,23 @@ export function ReportVersions({ runId, generation, requestedReport, available =
         {viewState === 'loading' && <p>{uiText('Loading…')}</p>}
         {viewState === 'error' && <p role="status">{uiText('The report version could not be read.')}</p>}
         {view && <>
+          <ReportSummary card={view.summary} headingLevel={4} />
+          {view.overview && <section><h4>{uiText('Campaign overview')}</h4>
+            <ReportSummary card={view.overview} headingLevel={4} /></section>}
           {['headline', 'summary', 'verdict', 'champion_summary', 'body_markdown'].map(field =>
-            view[field] ? <section key={field}><h4>{uiText(FIELD_LABELS[field])}</h4><Markdown text={view[field]} /></section> : null)}
+            view.content[field] ? <section key={field}><h4>{uiText(FIELD_LABELS[field])}</h4><Markdown text={view.content[field]} /></section> : null)}
           {['what_worked', 'what_didnt', 'learnings', 'next_directions', 'caveats'].map(field =>
-            Array.isArray(view[field]) && view[field].length ? <section key={field}>
-              <h4>{uiText(FIELD_LABELS[field])}</h4><ul>{view[field].map((item, i) => <li key={i}>{item}</li>)}</ul>
+            Array.isArray(view.content[field]) && view.content[field].length ? <section key={field}>
+              <h4>{uiText(FIELD_LABELS[field])}</h4><ul>{view.content[field].map((item, i) => <li key={i}>{item}</li>)}</ul>
             </section> : null)}
-          {view.key_metrics && <section><h4>{uiText('Key metrics')}</h4>
+          {!view.summary && view.content.key_metrics && <section><h4>{uiText('Key metrics')}</h4>
             <p>{uiText('Historical metric references are shown without current values; inspect the recorded attempt for evidence.')}</p>
-            <ul>{(view.key_metrics.metrics || []).map(metric => <li key={metric.key}>{metric.label || metric.key}</li>)}</ul>
-            <p>{(view.key_metrics.nodes || []).map(node => `#${node.node_id}${node.label ? ` · ${node.label}` : ''}`).join(', ')}</p>
+            <ul>{(view.content.key_metrics.metrics || []).map(metric => <li key={metric.key}>{metric.label || metric.key}</li>)}</ul>
+            <p>{(view.content.key_metrics.nodes || []).map(node => `#${node.node_id}${node.label ? ` · ${node.label}` : ''}`).join(', ')}</p>
           </section>}
-          {(view.key_metrics || view.claim_refs?.length > 0) &&
+          {(view.content.key_metrics || view.content.claim_refs?.length > 0) &&
             <ReportMetricBindings key={viewSeq} runId={runId} generation={generation} seq={viewSeq} />}
-          <ReportFigures runId={runId} figures={view.figures} />
+          <ReportFigures runId={runId} figures={view.content.figures} />
         </>}
       </section>}
       {pick.length > 0 && /^[a-f0-9]{64}$/.test(generation || '') && <button type="button" disabled={exportState === 'loading'} onClick={exportSelected}>{uiText('Export selected reports')}</button>}

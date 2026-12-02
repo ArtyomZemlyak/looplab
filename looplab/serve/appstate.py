@@ -708,6 +708,12 @@ Historical incident details omitted.
         from looplab.core.metric_behavior import metric_behavior_view
         d['metric_behavior_scans'] = metric_behavior_view(st)
         d["run_id"] = run_address(self.root, rd)
+        if st.report and not omit_fields:
+            from looplab.serve.report_summary import has_run_summary, report_display, run_summary
+            if has_run_summary(st.report):
+                d["report"] = report_display(st.report)
+                d["report_summary"] = run_summary(
+                    evs, st, st.report, d["run_id"], source_complete=self.log_integrity(rd)["complete"])
         if isinstance(st.plan, dict) and st.plan.get("node_count_basis") == "card_budget":
             from looplab.engine.plan import plan_node_count
             # Observed projection only: never persist a changing count into the immutable plan row.

@@ -27,9 +27,12 @@ import orjson
 from fastapi import HTTPException
 
 from looplab.core.atomicio import append_jsonl_bytes_locked
+from looplab.core.display_prose import project_prose_fields
+from looplab.core.fitness import finite_metric
+from looplab.core.redact import redact_persisted_text
 from looplab.events.eventstore import EventStoreLockError, interprocess_lock
 from looplab.harness.campaign import author_of, experiments_of, read_journal
-from looplab.harness.journals import history_incomplete, read_source, shape_checked
+from looplab.harness.journals import history_incomplete, read_event_source, read_source, shape_checked
 from looplab.harness.per_query import (compare_experiment, read_manifest,
                                        shared_test_leaderboard)
 
@@ -45,7 +48,10 @@ def report_path(root: Path, supertask_id: str) -> Path:
 
 
 def _narrative_row(row: dict) -> bool:
-    return isinstance(row.get("revision"), int) and isinstance(row.get("body_markdown"), str)
+    return (isinstance(row.get("revision"), int) and isinstance(row.get("body_markdown"), str)
+            and all(isinstance(row.get(key, []), list)
+                    and all(isinstance(value, str) for value in row.get(key, []))
+                    for key in ("limitations", "next_steps")))
 
 
 def narrative_versions(root: Path, supertask_id: str) -> list[dict]:
@@ -73,6 +79,12 @@ def publish_narrative(root: Path, supertask_id: str, body, *, agent_token: bool,
             request = {"title": body.title, "body_markdown": text,
                        "key_findings": list(body.key_findings),
                        "expected_revision": body.expected_revision}
+            for key in ("limitations", "next_steps"):
+                values = getattr(body, key, [])
+                if any(len(value) > 1200 for value in values):
+                    raise HTTPException(400, f"{key} items must be at most 1200 characters")
+                if values:
+                    request[key] = list(values)
             digest = hashlib.sha256(orjson.dumps(request, option=orjson.OPT_SORT_KEYS)).hexdigest()
             for old in versions:
                 if old.get("action_id") == body.action_id:
@@ -87,6 +99,9 @@ def publish_narrative(root: Path, supertask_id: str, body, *, agent_token: bool,
             row = {"v": 1, "supertask_id": supertask_id, "revision": current + 1,
                    "action_id": body.action_id, "request_sha256": digest, **request,
                    "author": author_of(agent_token), "recorded_at": time.time()}
+            for key in ("limitations", "next_steps"):
+                if key in row:
+                    row[key] = [redact_persisted_text(value, max_chars=1200) for value in row[key]]
             append_jsonl_bytes_locked(path, orjson.dumps(row, option=orjson.OPT_SORT_KEYS))
             return {"ok": True, "replayed": False, "narrative": row}
     except HTTPException:
@@ -98,13 +113,36 @@ def publish_narrative(root: Path, supertask_id: str, body, *, agent_token: bool,
 def campaign_report(root: Path, supertask: dict, run_ids: list[str], *,
                     bootstrap: Optional[int] = None) -> dict:
     """Everything the super-task report view shows, computed now from the runs' own records."""
+    from looplab.serve.report_summary import campaign_summary, summary_markdown
+
+    versions = narrative_versions(root, supertask["id"])
+    narrative = (project_prose_fields(versions[-1], (
+        "title", "body_markdown", "key_findings", "limitations", "next_steps")) if versions else None)
+    published_at = finite_metric((narrative or {}).get("recorded_at"))
+    evidence_changed = False
+    sources_complete = published_at is not None
     runs, test_ids = [], {}
     for rid in sorted(run_ids):
         rd = Path(root) / rid
         if not (rd / "events.jsonl").is_file():
+            sources_complete = False
             continue
-        proto, _health = read_journal(rd)
-        uploads, _uh = read_manifest(rd)
+        proto, health = read_journal(rd)
+        uploads, upload_health = read_manifest(rd)
+        sources_complete &= health["read_complete"] and upload_health["read_complete"]
+        if published_at is not None:
+            try:
+                events = read_event_source(rd)
+            except HTTPException:
+                sources_complete = False
+                events = []
+            evidence_changed |= any(
+                event.ts > published_at and event.type in {
+                    "run_started", "node_evaluated", "node_failed", "node_reset", "node_abort",
+                    "node_tombstoned", "evidence_invalidated",
+                } for event in events)
+            evidence_changed |= any((finite_metric(row.get("recorded_at")) or 0) > published_at
+                                    for row in [*proto, *uploads])
         for up in uploads:
             test_ids.setdefault(up["test_id"], up.get("test_label"))
         experiments = []
@@ -133,9 +171,11 @@ def campaign_report(root: Path, supertask: dict, run_ids: list[str], *,
         except HTTPException:
             continue
         leaderboards.append({**board, "test_label": label})
-    versions = narrative_versions(root, supertask["id"])
+    card = campaign_summary(narrative, runs, evidence_changed=evidence_changed,
+                            sources_complete=sources_complete)
     return {"version": 1, "supertask": supertask, "runs": runs, "leaderboards": leaderboards,
-            "narrative": versions[-1] if versions else None,
+            "narrative": narrative, "report_summary": card,
+            "summary_markdown": "# Campaign report\n" + "\n".join(summary_markdown(card)) + "\n",
             "narrative_revisions": len(versions),
             "computed_by": {"engine": "looplab", "computed_at": time.time(),
                             "note": "tables are LoopLab's computation over uploaded per-query "
