@@ -14,6 +14,7 @@ Implements the preregistered paired counterfactual and harness-revision benchmar
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import math
 import os
@@ -554,7 +555,570 @@ def run_paired_sidecar_benchmark(
     }
 
 
+# The fixture subprocess is deliberately stdlib-only, including under the detached supervisor.
+_WAVE_WORKER = """
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+assert os.environ.get("CUDA_VISIBLE_DEVICES") == ""
+mode, *args = sys.argv[1:]
+if mode == "rank":
+    own, decision, loss = args
+    tmp = Path(own + ".tmp")
+    tmp.write_text(loss)
+    tmp.replace(own)
+    deadline = time.monotonic() + 15
+    while not Path(decision).exists():
+        if time.monotonic() >= deadline:
+            sys.exit(2)
+        time.sleep(0.01)
+    Path(own + "-done").touch()
+    sys.exit(0 if Path(decision).read_text() == "continue" else 3)
+if mode == "fit":
+    directory, loss = args
+    ranks = [subprocess.Popen([sys.executable, "-I", "-S", __file__, "rank",
+                               f"{directory}/rank{rank}", f"{directory}/decision", loss],
+                              start_new_session=True) for rank in range(2)]
+    sys.exit(max(rank.wait() for rank in ranks))
+if mode == "score":
+    fit, output, cut, fail = args
+    if fail == "1":
+        sys.exit(4)
+    model = json.loads(Path(fit).read_text())
+    values = [(i + int(cut)) / 16 + model["offset"] * (1 + i % 3) for i in range(8)]
+    Path(output).write_text(json.dumps(values))
+"""
+
+_WAVE_FAULTS = (
+    "dead_cli_owner", "failed_5th_scorer", "midrun_5750_abort", "fuse_stall",
+    "partial_confluence_put", "missed_agent_wakeup",
+)
+_WAVE_STOP_STEP = 5750
+_WAVE_FIT_STEPS = 6000
+_WAVE_MAX_RANK_LOSS = 2
+_WAVE_INVENTORY = [{"index": i, "uuid": f"GPU-wave-{i}"} for i in range(4)]
+_WAVE_OWNER = """
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+from looplab.engine.resources import PerDeviceGpuAllocator
+from looplab.runtime import lease_supervisor
+
+root, script, directory = sys.argv[1:]
+allocator = PerDeviceGpuAllocator(Path(root) / "devices", inventory=INVENTORY)
+with allocator.acquire(devices=[0, 1], fair=False, attempt_id="fit-a", incarnation=1) as lease:
+    proc = lease_supervisor.launch(
+        lease, [sys.executable, "-I", "-S", script, "fit", directory, "1"],
+        {"cwd": root, "start_new_session": True}, os.environ, subprocess.Popen,
+    )
+    sys.exit(proc.wait())
+""".replace("inventory=INVENTORY", f"inventory={_WAVE_INVENTORY!r}")
+
+
+def _wave_wait(read):
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        value = read()
+        if value:
+            return value
+        time.sleep(0.01)
+    raise TimeoutError("wave fixture did not reach its synchronization point")
+
+
+def _wave_manifest(script: Path) -> dict:
+    stages = []
+
+    def add(name, role, needs=(), args=()):
+        stages.append({"id": name, "role": role, "needs": list(needs),
+                       "outputs": [f"{name}.json"],
+                       "argv": [sys.executable, "-I", "-S", str(script), role, *args],
+                       "resources": {"cpu_cores": 1}})
+
+    add("preflight", "prepare")
+    scores = []
+    for arm in "ab":
+        fit = f"fit-{arm}"
+        add(fit, "fit", ["preflight"])
+        for cut in range(5):
+            name = f"score-{arm}-{cut}"
+            add(name, "score", [fit], [f"{fit}.json", f"{name}.json", str(cut)])
+            scores.append(name)
+    bootstraps = [f"bootstrap-{i:02}" for i in range(60)]
+    for name in bootstraps:
+        add(name, "bootstrap", scores)
+    add("gate", "gate", bootstraps)
+    add("archive", "archive", ["gate"])
+    add("publish", "publish", ["archive"])
+    return {"version": 1, "stages": stages, "resources": {"cpu_cores": 2},
+            "inputs": {"dataset_schema": "fixture-v1", "dataset_cutoff": "fixed",
+                       "checkpoint": None}}
+
+
+def _wave_preflight(inputs, script):
+    from looplab.core.admission_registry import ActivityGateReceipt, DataGateReceipt, sign_receipt
+    from looplab.core.artifact_manifest import file_sha256
+
+    digest = file_sha256(script)
+    expected = {"validator_sha256": digest, "source_sha256": digest,
+                "config_sha256": canonical_digest({"barrier_step": _WAVE_STOP_STEP,
+                                                   "max_loss": _WAVE_MAX_RANK_LOSS}),
+                "batch_sha256": canonical_digest(inputs), "expected_channels": ["fixture"]}
+    key = os.urandom(32)
+    for check in (ActivityGateReceipt, DataGateReceipt):
+        receipt = {**expected, "kind": check.kind, "version": 1, "passed": True,
+                   "cuda_visible_devices": os.environ["CUDA_VISIBLE_DEVICES"],
+                   "negative_self_tests": {"changed_batch": True},
+                   "checks": [{"channel": "fixture", "passed": True,
+                               "gradient": 1, "ablation_delta": 1}]}
+        receipt["signature"] = sign_receipt(receipt, key)
+        check(receipt).verify(expected=expected, key=key)
+        try:
+            check(receipt).verify(expected={**expected, "batch_sha256": "0" * 64}, key=key)
+        except ValueError:
+            continue
+        raise ValueError(f"{check.kind} accepted an unrelated dataset")
+    return expected
+
+
+def _wave_fit(root, script, allocator, name, attempt, fault, integrated, record, rendezvous):
+    import signal
+    from contextlib import nullcontext
+
+    from looplab.core.atomicio import atomic_write_text
+    from looplab.harness.midrun_switch import decide_midrun
+
+    arm = name[-1]
+    devices = [0, 1] if arm == "a" else [2, 3]
+    barrier = root / f"{name}-attempt-{attempt}"
+    barrier.mkdir()
+    key = {"devices": devices, "fair": False, "attempt_id": name, "incarnation": 1}
+    loses_owner = fault == "dead_cli_owner" and arm == "a" and attempt == 1
+    broken = fault == "midrun_5750_abort" and arm == "a"
+    decision = barrier / "decision"
+    command = [sys.executable, "-I", "-S", str(script), "fit", str(barrier),
+               "3" if broken else "1"]
+    owner_lease = (nullcontext() if loses_owner and integrated else
+                   _wave_wait(lambda: allocator.acquire(devices=devices, fair=False)))
+    env = {**os.environ, "CUDA_VISIBLE_DEVICES": ""}
+    with owner_lease:
+        if loses_owner and integrated:
+            command = [sys.executable, "-c", _WAVE_OWNER, str(root), str(script), str(barrier)]
+        with subprocess.Popen(command, cwd=root, env=env) as owner:
+            try:
+                ranks = [barrier / f"rank{i}" for i in range(2)]
+                _wave_wait(lambda: all(path.is_file() for path in ranks))
+                record("fit_barrier", name, ranks=2, step=_WAVE_STOP_STEP, devices=devices)
+                rendezvous.wait(timeout=10)
+                if loses_owner:
+                    owner.kill()
+                    if owner.wait(timeout=5) != -signal.SIGKILL:
+                        raise ValueError("fixture owner was not killed")
+                    if integrated:
+                        probe = allocator.acquire(devices=devices, fair=False)
+                        if probe is not None:
+                            probe.release()
+                            raise ValueError("orphaned ranks did not retain the lease")
+                        adopted = allocator.acquire(**key)
+                        if not adopted.adopted or adopted.observation["status"] != "running":
+                            raise ValueError("expected adoption of live ranks")
+                        record("owner_killed", name, lease_quarantined=True,
+                               adopted_status=adopted.observation["status"])
+                    else:
+                        record("owner_killed", name)
+                metrics = {str(i): {"loss": int(path.read_text())} for i, path in enumerate(ranks)}
+
+                def failure_rule(rows):
+                    return any(rank["loss"] > 2 for rank in rows.values())
+
+                verdict = "emergency_abort" if failure_rule(metrics) else "continue"
+                if integrated:
+                    subject = {"attempt_id": name, "incarnation": str(attempt),
+                               "arm_id": arm, "step": _WAVE_STOP_STEP}
+                    checkpoint = {"version": 1, **subject, "rank_metrics": metrics}
+                    saved = decide_midrun(root / "barriers", checkpoint, {**subject, "verdict": verdict},
+                                          workspace=root, emergency_rule=failure_rule, expected_ranks=2)
+                    verdict = saved["verdict"]
+                atomic_write_text(decision, verdict)
+                if loses_owner:
+                    if not integrated:
+                        # The direct script lost its parent receipt and replays this fit.
+                        _wave_wait(lambda: all((barrier / f"rank{i}-done").exists() for i in range(2)))
+                    else:
+                        settled = _wave_wait(lambda: (
+                            obs if (obs := allocator.acquire(**key).observation)["status"] == "exited"
+                            else None))
+                    if not all((barrier / f"rank{i}-done").exists() for i in range(2)):
+                        raise ValueError("adopted worker failed")
+                    if integrated:
+                        record("owner_adopted_exit", name, status=settled["status"])
+                else:
+                    code = owner.wait(timeout=10)
+                    if code != (3 if broken else 0):
+                        raise ValueError(f"unexpected fit exit: {code}")
+            finally:
+                # The detached ranks have a deadline as a final backstop if the owner dies.
+                if not decision.exists():
+                    atomic_write_text(decision, "emergency_abort")
+                if owner.poll() is None:
+                    owner.kill()
+    record("fit_release", name, devices=devices)
+    if loses_owner and not integrated:
+        return 5
+    record("fit_verdict", name, verdict=verdict)
+    if verdict == "continue":
+        (root / f"{name}.json").write_text(json.dumps({"offset": int(arm == "b") / 8}))
+    return 3 if broken else 0
+
+
+def _wave_doctor(root):
+    """Run the actual doctor and outbox against an isolated loopback run."""
+    import socket
+    from threading import Thread
+
+    import uvicorn
+
+    from looplab.core.config import Settings
+    from looplab.events.eventstore import EventStore
+    from looplab.harness.client_doctor import run_client_doctor
+    from looplab.serve.agent_events import read_outbox
+    from looplab.serve.server import make_app
+
+    runs = root / "doctor-runs"
+    run = runs / "fixture"
+    run.mkdir(parents=True)
+    settings = Settings(backend="toy", external_harness=True, max_nodes=3,
+                        deep_research_every=-1, concept_pivot=False, concept_run_base=False,
+                        cross_run_concepts=False, track_hypotheses=False, report_every=0,
+                        novelty_mode="llm",
+                        memory_dir=str(root / "memory"))
+    (run / "config.snapshot.json").write_text(settings.model_dump_json())
+    (run / "task.snapshot.json").write_text(json.dumps({
+        "id": "fixture", "goal": "minimize fixture loss", "direction": "min",
+        "bounds": {"x": [-1, 1], "y": [-1, 1]}, "seed": 7, "step": 0.5,
+    }))
+    EventStore(run / "events.jsonl").append("run_started", {
+        "run_id": run.name, "run_uid": "wave-fixture", "task_id": "fixture",
+        "goal": "minimize fixture loss", "direction": "min",
+    })
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        app = make_app(runs, bind_host="127.0.0.1")
+        server = uvicorn.Server(uvicorn.Config(app, lifespan="off", log_level="error"))
+        thread = Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+        thread.start()
+        try:
+            _wave_wait(lambda: server.started)
+            args = {"client": "codex", "run_id": run.name, "run_root": runs,
+                    "server_url": f"http://127.0.0.1:{port}", "call_timeout_s": 5}
+            first = run_client_doctor(**args)
+            if first.get("unfinished_action_key") is None:
+                raise RuntimeError(f"fixture doctor did not establish handoff: {first.get('code')}")
+            # No notify hook runs. Lose the local observation after the durable handoff.
+            cursor, = (runs / ".agent-events").glob("doctor-*.json")
+            before = json.loads(cursor.read_bytes())
+            cursor.write_text(json.dumps({**before, "cursor": -1, "signal_phase": None}))
+            after = run_client_doctor(**args)
+            restored = json.loads(cursor.read_bytes())
+            dispatches = read_outbox(runs, run_id=run.name, kinds=["agent_handoff"])["events"]
+        finally:
+            server.should_exit = True
+            thread.join(timeout=5)
+    key = before["unfinished_action_key"]
+    if not (key and key == first["unfinished_action_key"] == after["unfinished_action_key"]
+            and before["cursor"] == restored["cursor"] == first["event_id"] == after["event_id"]
+            and [event["action_id"] for event in dispatches] == [key]):
+        raise ValueError("doctor replay did not recover exactly one addressed action")
+    return {"unfinished_action_key": key, "event_id": restored["cursor"],
+            "dispatches": len(dispatches), "duplicate_dispatches": len(dispatches) - 1}
+
+
+def _wave_publish(root, fact_digest, fault, integrated, lease_free):
+    from looplab.harness.report_delivery import Page, PublicationOutbox, Readback
+
+    pages = [Page(str(i), str(i), 1, f"page {i}: {fact_digest}".encode()) for i in range(1, 4)]
+    remote = {page.destination_id: Readback(1, b"old") for page in pages}
+    puts, reads = [], []
+
+    class Adapter:
+        def read_page(self, destination_id):
+            lease_free("page-read", destination_id)
+            reads.append(destination_id)
+            return remote[destination_id]
+
+        def put_page(self, destination_id, base_version, body):
+            lease_free("page-put", destination_id)
+            if remote[destination_id].version != base_version:
+                raise ValueError("fixture optimistic version conflict")
+            puts.append(destination_id)
+            remote[destination_id] = Readback(base_version + 1, body)
+            if fault == "partial_confluence_put" and puts == ["1"]:
+                raise TimeoutError("page committed, reply lost")
+
+    adapter = Adapter()
+    if integrated:
+        intent = {"fact_manifest_sha256": fact_digest, "gate_ready_at": 1, "adapter": adapter}
+
+        def deliver():
+            return PublicationOutbox(root / "outbox", clock=lambda: 1).deliver(pages, **intent)
+
+        first = result = deliver()
+        if first["status"] == "PARTIAL_RECOVERY_REQUIRED":
+            result = deliver()
+        status = result["status"]
+    else:
+        def deliver_direct():
+            for page in pages:
+                before = adapter.read_page(page.destination_id)
+                adapter.put_page(page.destination_id, before.version, page.body)
+                if adapter.read_page(page.destination_id).body != page.body:
+                    raise ValueError("fixture page readback mismatch")
+
+        try:
+            deliver_direct()
+            first = {"status": "VERIFIED"}
+        except TimeoutError:
+            first = {"status": "PARTIAL_RECOVERY_REQUIRED"}
+            deliver_direct()
+        status = "VERIFIED"
+    return {"initial_status": first["status"], "status": status, "puts": puts, "reads": reads,
+            "versions": {key: value.version for key, value in remote.items()},
+            "body_sha256": {key: hashlib.sha256(value.body).hexdigest()
+                            for key, value in remote.items()}}
+
+
+def _run_wave_arm(root, script, fault, integrated, fit_step_s, score_s):
+    from collections import Counter
+    from threading import Barrier, Lock
+
+    from looplab.core.artifact_manifest import DirectoryManifest, file_sha256
+    from looplab.core.gate_contract import cohort_digest, evaluate_gate_contract
+    from looplab.engine.artifact_fence import allows_artifact_cleanup
+    from looplab.engine.artifact_sync import verify_directory_durability
+    from looplab.engine.resources import PerDeviceGpuAllocator
+    from looplab.harness.stage_dag import run_stage_dag
+    from looplab.trust.paired import cluster_bootstrap, holm, paired_mean_delta
+
+    root.mkdir()
+    manifest = _wave_manifest(script)
+    stages = manifest["stages"]
+    allocator = PerDeviceGpuAllocator(root / "devices", inventory=_WAVE_INVENTORY)
+    counts, events, details = Counter(), [], {}
+    event_lock, probe_lock = Lock(), Lock()
+    rendezvous = Barrier(2)
+    clusters = list(range(8))
+
+    def record(event, stage, **payload):
+        with event_lock:
+            events.append({"seq": len(events) + 1, "event": event, "stage": stage, **payload})
+
+    def lease_free(event, stage):
+        with probe_lock:
+            probe = allocator.acquire(devices=[0, 1, 2, 3], fair=False)
+            if probe is None:
+                raise ValueError(f"{stage} started before every fixture lease was released")
+            with probe:
+                record("all_devices_free", stage, devices=probe.physical_ids)
+            record(event, stage)
+
+    def read(name):
+        return json.loads((root / f"{name}.json").read_bytes())
+
+    def stage_runner(*, name, argv, stage, **kwargs):
+        with event_lock:
+            counts[name] += 1
+            attempt = counts[name]
+        code, result = 0, None
+        if stage in {"bootstrap", "gate", "archive", "publish"}:
+            lease_free("cpu_start", name)
+
+        if stage == "prepare":
+            result = _wave_preflight(manifest["inputs"], script)
+            if fault == "missed_agent_wakeup":
+                details["client"] = _wave_doctor(root) if integrated else {"observed_wakeup": False}
+        elif stage == "fit":
+            record("fit_start", name, attempt=attempt)
+            code = _wave_fit(root, script, allocator, name, attempt, fault, integrated, record,
+                             rendezvous)
+        elif stage == "score":
+            _, arm, cut = name.split("-")
+            device = int(cut) % 2 + (2 if arm == "b" else 0)
+            code_fail = fault == "failed_5th_scorer" and name == "score-a-4" and attempt == 1
+            command = [*argv, str(int(code_fail))]
+            with _wave_wait(lambda: allocator.acquire(devices=[device], fair=False)):
+                record("score_start", name, device=device, attempt=attempt)
+                if integrated:
+                    code = wrap_command(name=name, argv=command, cwd=root,
+                                        run_root=kwargs["run_root"], gpus="auto:0",
+                                        idempotency_key=kwargs["idempotency_key"])["exit_code"]
+                else:
+                    code = subprocess.run(command, cwd=root, timeout=10).returncode
+            record("score_release", name, device=device)
+        elif stage == "bootstrap":
+            index = int(name.split("-")[1])
+            vectors = {key: read(f"score-{arm}-{index % 5}")
+                       for key, arm in (("t", "b"), ("c", "a"))}
+            result = {**paired_mean_delta(vectors["t"], vectors["c"], clusters),
+                      **cluster_bootstrap("mean", vectors, clusters, replicates=100, seed=index)}
+        elif stage == "gate":
+            cohort = {"query_ids": [str(i) for i in clusters], "clusters": clusters}
+            cohort["digest"] = cohort_digest(cohort)
+            gt = canonical_digest({"cohorts": {"paired": cohort["digest"]}, "weights_digest": None})
+            conditions = [{"id": item, "cohort": "paired", "min_delta": 0.1, "require_ci": True}
+                          for item in next(row for row in stages if row["id"] == name)["needs"]]
+            stats = {row["id"]: read(row["id"]) for row in conditions}
+            contract = {"version": 1, "contract_id": "wave-fixture", "gt_digest": gt,
+                        "cohorts": {"paired": cohort}, "conditions": conditions}
+            evidence = {"gt_digest": gt, "cohorts": {"paired": {
+                "digest": cohort["digest"], "conditions": stats}}}
+            result = evaluate_gate_contract(contract, evidence, contrast=lambda *_: {},
+                                            holm=holm, condition_contrast=lambda _, row, *args: row)
+            if result["gate_verdict"] != "PASS":
+                raise ValueError("paired fixture composite gate did not pass")
+        elif stage == "archive":
+            import shutil
+
+            local, mount = root / "retained-local", root / "mounted-copy"
+            local.mkdir()
+            shutil.copyfile(root / "gate.json", local / "gate.json")
+            shutil.copytree(local, mount)
+            class MountFixture(DirectoryManifest):
+                @classmethod
+                def _scan(cls, directory, cancelled):
+                    if fault == "fuse_stall" and directory == mount:
+                        cancelled.wait(2)
+                        raise TimeoutError("fixture mount read stalled")
+                    return super()._scan(directory, cancelled)
+
+            seal = MountFixture.capture(local)
+            remote_receipts = {} if fault == "fuse_stall" else {seal.root_sha256: True}
+            durability = verify_directory_durability(
+                local, seal, mount=mount, timeout=0.25,
+                verify_remote=lambda digest, *, timeout: remote_receipts.get(digest))
+            eligible = allows_artifact_cleanup(durability)
+            if eligible:
+                shutil.rmtree(local)
+            result = {**durability, "cleanup_allowed": eligible, "local_retained": local.exists()}
+        elif stage == "publish":
+            result = _wave_publish(root, file_sha256(root / "gate.json"), fault, integrated, lease_free)
+        if result is not None:
+            (root / f"{name}.json").write_text(json.dumps(result, sort_keys=True))
+        return {"status": "succeeded" if code == 0 else "failed", "exit_code": code}
+
+    def run_direct():
+        completed = {}
+        pending = list(stages)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            while ready := [row for row in pending if all(
+                    completed.get(dep, {}).get("status") == "succeeded" for dep in row["needs"])]:
+                jobs = [pool.submit(stage_runner, name=row["id"], argv=row["argv"], stage=row["role"])
+                        for row in ready]
+                for row, job in zip(ready, jobs):
+                    pending.remove(row)
+                    completed[row["id"]] = job.result()
+        return {**completed, **{row["id"]: {"status": "blocked"} for row in pending}}
+
+    def run_integrated():
+        return run_stage_dag(manifest, root, root / "journal", parallel=2, runner=stage_runner)
+
+    start = time.perf_counter()
+    run = run_integrated if integrated else run_direct
+    first = final = run()
+    retry = fault == "failed_5th_scorer" or (fault == "dead_cli_owner" and not integrated)
+    before_retry = counts.copy()
+    if retry:
+        expected_failure = "score-a-4" if fault == "failed_5th_scorer" else "fit-a"
+        if first[expected_failure]["status"] != "failed":
+            raise ValueError("fault did not fail its designated producer")
+        final = run()
+    lease_free("wave_settled", "wave")
+    wall = time.perf_counter() - start
+    abort = fault == "midrun_5750_abort"
+    for row in stages:
+        name = row["id"]
+        expected = ("failed" if name == "fit-a" else "blocked") if abort and (
+            name == "fit-a" or name.startswith(("score-a-", "bootstrap-"))
+            or name in {"gate", "archive", "publish"}) else "succeeded"
+        if final[name]["status"] != expected:
+            raise ValueError(f"unexpected wave status for {name}: {final[name]}")
+    for name in ("gate", "archive", "publish"):
+        if final[name]["status"] == "succeeded":
+            details[name] = read(name)
+    fit_count = sum(counts[name] for name in ("fit-a", "fit-b"))
+    synthetic_seconds = (2 * fit_step_s * (_WAVE_FIT_STEPS * fit_count
+        - (_WAVE_FIT_STEPS - _WAVE_STOP_STEP) * (
+        int(abort) + int(fault == "dead_cli_owner" and not integrated)))
+        + score_s * sum(count for name, count in counts.items() if name.startswith("score-")))
+    return {"wall_s": wall, "stage_statuses": {name: row["status"] for name, row in final.items()},
+            "initial_stage_statuses": {name: row["status"] for name, row in first.items()},
+            "stage_executions": dict(counts), "retry_executions": dict(counts - before_retry),
+            "reused_artifacts": {name: row["artifacts"] for name, row in final.items()
+                                 if row.get("reused")},
+            "duplicate_fits": fit_count - 2, "simulated_gpu_hours": synthetic_seconds / 3600,
+            "events": events, **details}
+
+
+def run_wave_topology_benchmark(
+    work_dir: Path, *, healthy_pairs: int = 2, faults: tuple[str, ...] = _WAVE_FAULTS,
+    fit_step_s: float = 1.0, score_s: float = 60.0,
+) -> dict:
+    """Compare direct script replay to the R1 stack on isolated CPU fixtures (Linux).
+
+    Direct retries replay the graph from its start. The R1 arm uses verified producer reuse.
+    Fit steps and score durations are explicit cost-model inputs. No physical devices, mount
+    or publication service are used. The doctor uses a temporary loopback server and real MCP.
+    """
+    import tempfile
+
+    if os.environ.get("CUDA_VISIBLE_DEVICES") != "" or sys.platform != "linux":
+        raise ValueError("wave topology requires Linux and CUDA_VISIBLE_DEVICES=''")
+    if type(healthy_pairs) is not int or healthy_pairs < 1:
+        raise ValueError("healthy_pairs must be a positive integer")
+    if any(fault not in _WAVE_FAULTS for fault in faults) or len(set(faults)) != len(faults):
+        raise ValueError("faults must be unique names from the wave fault matrix")
+    if any(type(value) not in (int, float) or not math.isfinite(value) or value <= 0
+           for value in (fit_step_s, score_s)):
+        raise ValueError("simulated step and score durations must be finite and positive")
+
+    base = Path(work_dir).resolve()
+    base.mkdir(parents=True, exist_ok=True)
+    invocation = Path(tempfile.mkdtemp(prefix="wave-", dir=base))
+    script = invocation / "worker.py"
+    script.write_text(_WAVE_WORKER)
+    healthy, failures = [], {}
+    for index, fault in enumerate([None] * healthy_pairs + list(faults)):
+        order = ["direct", "looplab"][::1 if index % 2 == 0 else -1]
+        pair = {arm: _run_wave_arm(invocation / f"{index}-{arm}", script, fault,
+                                  arm == "looplab", fit_step_s, score_s) for arm in order}
+        direct, candidate = pair["direct"], pair["looplab"]
+        if direct.get("gate") != candidate.get("gate") or candidate["duplicate_fits"]:
+            raise ValueError("fixture evidence diverged or LoopLab duplicated a fit")
+        row = {"execution_order": order, **pair}
+        if fault is None:
+            healthy.append({**row, "orchestration_overhead_s":
+                            candidate["wall_s"] - direct["wall_s"]})
+        else:
+            failures[fault] = {
+                **row, "prevented_duplicate_fits": direct["duplicate_fits"] - candidate["duplicate_fits"],
+                "simulated_gpu_hours_saved": direct["simulated_gpu_hours"] - candidate["simulated_gpu_hours"],
+            }
+    return {"version": 1, "invocation_dir": str(invocation), "physical_gpu_hours": 0,
+            "cost_model": {"fit_steps": _WAVE_FIT_STEPS, "barrier_step": _WAVE_STOP_STEP,
+                           "fit_step_s": fit_step_s,
+                           "score_s": score_s, "fit_devices": 2, "score_devices": 1},
+            "healthy": {"pairs": healthy, "orchestration_overhead_s":
+                        _mean_sem([row["orchestration_overhead_s"] for row in healthy])},
+            "faults": failures}
+
+
 __all__ = [
     "evaluate_acceleration_claim",
     "run_paired_sidecar_benchmark",
+    "run_wave_topology_benchmark",
 ]
