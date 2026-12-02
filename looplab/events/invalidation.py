@@ -16,6 +16,12 @@ def invalidated(events, dependencies=None) -> dict[str, str]:
     """Project direct revocations and mark every dependent item stale."""
     rows = {event.data["subject"]: "INVALIDATED" for event in events
             if event.type == EV_EVIDENCE_INVALIDATED and isinstance(event.data.get("subject"), str)}
+    return propagate_withdrawals(rows, dependencies)
+
+
+def propagate_withdrawals(withdrawn, dependencies=None) -> dict[str, str]:
+    """Project direct withdrawals without requiring synthetic engine events."""
+    rows = dict.fromkeys(withdrawn, "INVALIDATED")
     consumers = defaultdict(set)
     for consumer, producers in (dependencies or {}).items():
         for producer in producers:

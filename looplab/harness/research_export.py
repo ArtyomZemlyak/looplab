@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import quote
 
 from fastapi import HTTPException
@@ -14,10 +15,15 @@ from looplab.core.run_ref import run_address
 from looplab.harness.journals import read_event_source
 from looplab.harness.research_map import snapshot
 
+if TYPE_CHECKING:
+    from looplab.harness.evidence_edges import EvidenceEdges
+    from looplab.harness.report_facts import FactManifest
+
 
 def export(rd: Path, generation: str, selected: list[int], question_card_id: str | None = None, *,
            root: Path | None = None, rulepack: dict | None = None,
-           extra_dependencies: dict[str, list[str]] | None = None) -> dict:
+           extra_dependencies: dict[str, list[str]] | None = None,
+           fact_manifest: FactManifest | None = None, evidence: EvidenceEdges | None = None) -> dict:
     root = root if root is not None else rd.parent
     from looplab.serve.report_history import report_version, report_digest
     from looplab.serve.report_summary import report_display, run_summary, summary_markdown
@@ -283,6 +289,24 @@ def export(rd: Path, generation: str, selected: list[int], question_card_id: str
             'observation': {'map_event_seq': research['event_seq'], 'same_event_prefix': research['event_seq'] == events[-1].seq, 'atomic_across_sources': False},
             'markdown_sha256': hashlib.sha256(markdown.encode()).hexdigest(), 'reports': manifest, 'metric_profile': profile, 'rulepack': rulepack_meta, 'direction': direction, 'publication_adapter': adapter,
             'limits': 'Figures are references, not copied bytes; sources are independently read, not an atomic snapshot.'}
+    if fact_manifest is not None:
+        from looplab.harness.evidence_edges import EvidenceRevisionConflict
+
+        if evidence is None:
+            raise HTTPException(400, "fact manifest requires its evidence ledger")
+        try:
+            graph = evidence.snapshot(expected_revision=fact_manifest.evidence_revision)
+        except EvidenceRevisionConflict as exc:
+            raise HTTPException(409, "fact manifest evidence revision changed") from exc
+        withdrawals = invalidated(events)
+        for cell in fact_manifest.cells:
+            if cell.status in {"MEASURED", "EXTERNAL_REFERENCE"} and (
+                    graph["kinds"].get(cell.cell_id) != "report_cell"
+                    or cell.cell_id in graph["status"] or cell.attempt_id in graph["status"]
+                    or cell.attempt_id in withdrawals):
+                raise HTTPException(409, "fact manifest contains stale or unregistered evidence")
+        result["fact_manifest"] = fact_manifest.model_dump(mode="json")
+        result["fact_manifest_sha256"] = fact_manifest.sha256
     if len(json.dumps(result, ensure_ascii=False).encode('utf-8')) > 240 * 1024:
         raise HTTPException(413, 'Export exceeds the response limit; select fewer reports.')
     return result

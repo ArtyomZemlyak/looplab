@@ -23,11 +23,13 @@ import struct
 import tempfile
 import time
 import zlib
+from io import BytesIO
 from pathlib import Path
 
 from looplab.core.atomicio import append_jsonl_bytes_locked
 from looplab.core.errors import ConfigRefusal
 from looplab.core.gate_contract import canonical_digest
+from looplab.core.jsonutil import canonical_json_digest
 from looplab.core.node_evidence import read_bounded_regular_file
 from looplab.core.redact import bounded_redacted_tree
 from looplab.core.run_ref import run_address
@@ -69,14 +71,12 @@ def _make_tiny_valid_png_bytes() -> bytes:
 
 def _verify_png_file(path: Path) -> bool:
     """Verify that `path` is a genuinely decodable, bounded PNG image (never signature-only)."""
-    try:
-        st = path.stat()
-        if st.st_size < 45 or st.st_size > _MAX_PNG_BYTES:
-            return False
-        raw = path.read_bytes()
-    except OSError:
-        return False
-    if not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+    raw = read_bounded_regular_file(path, _MAX_PNG_BYTES + 1)
+    return raw is not None and _verify_png_bytes(raw)
+
+
+def _verify_png_bytes(raw: bytes, *, required_dpi: int | None = None) -> bool:
+    if len(raw) > _MAX_PNG_BYTES or not raw.startswith(b"\x89PNG\r\n\x1a\n"):
         return False
 
     # Structural chunk + CRC + IDAT decompression check first (works even without Pillow).
@@ -122,7 +122,8 @@ def _verify_png_file(path: Path) -> bool:
         max_raw_len = _MAX_PNG_PIXELS * 8 + _MAX_PNG_DIM * 4
         dobj = zlib.decompressobj()
         decompressed = dobj.decompress(b"".join(idat_parts), max_raw_len + 1)
-        if not decompressed or len(decompressed) > max_raw_len or dobj.unconsumed_tail:
+        if (not decompressed or len(decompressed) > max_raw_len or not dobj.eof
+                or dobj.unconsumed_tail or dobj.unused_data):
             return False
     except zlib.error:
         return False
@@ -130,17 +131,21 @@ def _verify_png_file(path: Path) -> bool:
     try:
         from PIL import Image
     except ImportError:
-        return True
+        return required_dpi is None
 
     try:
-        with Image.open(path) as img:
+        with Image.open(BytesIO(raw), formats=["PNG"]) as img:
             if img.format != "PNG":
                 return False
             w, h = img.size
             if w <= 0 or h <= 0 or w > _MAX_PNG_DIM or h > _MAX_PNG_DIM or w * h > _MAX_PNG_PIXELS:
                 return False
+            dpi = img.info.get("dpi")
+            if required_dpi is not None and (not dpi or any(
+                    abs(value - required_dpi) > 0.1 for value in dpi)):
+                return False
             img.verify()
-        with Image.open(path) as img2:
+        with Image.open(BytesIO(raw), formats=["PNG"]) as img2:
             img2.load()
     except (
         OSError,
@@ -983,3 +988,57 @@ __all__ = [
     "validate_report_against_rulepack",
     "validate_rulepack",
 ]
+
+
+def verify_reporting_v32_receipt(receipt: dict, *, manifest, rendered_body: bytes,
+                                 trusted_keys: dict[str, bytes],
+                                 diagram_bytes: dict[str, bytes],
+                                 changes_architecture: bool) -> dict:
+    """Verify an adapter's signed inspection of the exact rendered report bytes.
+
+    The adapter enumerates every rendered fact, asserts complete numeric
+    coverage, and reports structural checks. Rendering stays at the adapter.
+    """
+    def refuse(message):
+        raise RulepackValidationError("reporting_v32_receipt_invalid", message)
+
+    signer = receipt.get("signer")
+    secret = trusted_keys.get(signer) if isinstance(signer, str) else None
+    signature = receipt.get("signature")
+    signed = {key: value for key, value in receipt.items() if key != "signature"}
+    try:
+        digest = canonical_json_digest(signed)
+    except (TypeError, ValueError):
+        refuse("invalid adapter payload")
+    if (not secret or not isinstance(signature, str) or not _HEX64.fullmatch(signature)
+            or not hmac.compare_digest(signature, hmac.new(
+                secret, digest.encode("ascii"), hashlib.sha256).hexdigest())):
+        refuse("adapter signature is untrusted")
+    if (receipt.get("profile") != "3.2" or receipt.get("fact_manifest_sha256") != manifest.sha256
+            or type(receipt.get("evidence_revision")) is not int
+            or receipt["evidence_revision"] != manifest.evidence_revision
+            or receipt.get("body_sha256") != hashlib.sha256(rendered_body).hexdigest()
+            or receipt.get("changes_architecture") is not changes_architecture):
+        refuse("adapter receipt is bound to different inputs")
+    checks = receipt.get("checks")
+    required = ("separate_problem_hypotheses_what_changed", "embedded_confirmations",
+                "proven_problems", "complete_numeric_coverage", "no_bare_hashes_in_main_layer")
+    if not isinstance(checks, dict) or any(checks.get(name) is not True for name in required):
+        refuse("required report checks failed or are absent")
+    try:
+        exact_readings = canonical_json_digest(receipt.get("readings")) == canonical_json_digest(manifest.readings())
+    except (TypeError, ValueError):
+        exact_readings = False
+    if not exact_readings:
+        refuse("rendered facts differ in number, unit or applicability")
+    diagrams = receipt.get("diagrams")
+    if (not isinstance(diagrams, dict) or diagrams.keys() != diagram_bytes.keys()
+            or (changes_architecture and not diagrams)):
+        refuse("diagram inventory is missing or differs")
+    for name, raw in diagram_bytes.items():
+        if len(raw) > _MAX_PNG_BYTES or hashlib.sha256(raw).hexdigest() != diagrams[name]:
+            refuse("diagram bytes differ from receipt")
+        if not _verify_png_bytes(raw, required_dpi=300):
+            refuse("diagram must be a decodable PNG with 300 DPI metadata")
+    return {"signer": signer, "receipt_sha256": digest, "fact_manifest_sha256": manifest.sha256,
+            "body_sha256": receipt["body_sha256"], "evidence_revision": manifest.evidence_revision}

@@ -327,3 +327,96 @@ def vector_verdict(result: dict, upload: dict, metric: str) -> dict:
         status, reason = "attested", "review and operator attestation cover this saved vector"
     return {"status": status, "reason": reason, "binding": binding,
             "contract_digest": result.get("contract_digest"), "facets": result.get("facets", {})}
+
+
+def bind_external_contract(*, attempt_id: Text, origin: Literal["wrap", "ingest"],
+                           attempt_sha256: str, contract: EvaluationContract) -> dict:
+    """Bind the declaration to the exact external receipt or imported attempt bytes."""
+    from pydantic import TypeAdapter
+
+    packet = {
+        "attempt_id": TypeAdapter(Text).validate_python(attempt_id, strict=True),
+        "origin": TypeAdapter(Literal["wrap", "ingest"]).validate_python(origin),
+        "attempt_sha256": TypeAdapter(Digest).validate_python(attempt_sha256, strict=True),
+        "contract": contract.model_dump(),
+    }
+    return {**packet, "contract_digest": canonical_json_digest(packet)}
+
+
+def external_verdict(binding: dict, *, attempt_id: str, attempt_sha256: str,
+                     observed_digests: dict, job_role: str | None = None,
+                     expected_direction: str | None = None,
+                     review: dict | None = None, attestation: dict | None = None) -> dict:
+    """Resolve external evidence without requiring a native node or journal.
+
+    Optional review and attestation rows must come from the caller's trusted
+    operator store. A valid attempt binding supplies machine evidence only.
+    """
+    refusal = {"status": "rejected", "attempt_id": attempt_id, "contract_digest": None}
+    try:
+        contract = EvaluationContract.model_validate(binding["contract"])
+        expected = bind_external_contract(
+            attempt_id=binding["attempt_id"], origin=binding["origin"],
+            attempt_sha256=binding["attempt_sha256"], contract=contract,
+        )
+    except (KeyError, TypeError, ValidationError):
+        return {**refusal, "reason": "external contract binding is malformed"}
+    digest = expected["contract_digest"]
+    identity_matches = (binding == expected and attempt_id == binding["attempt_id"]
+                        and attempt_sha256 == binding["attempt_sha256"])
+    matches = [observed_digests.get(name) == getattr(contract, name)
+               for name in _DIGESTS if observed_digests.get(name) is not None
+               and getattr(contract, name) is not None]
+    integrity = (False if not identity_matches or False in matches else
+                 True if len(matches) == len(_DIGESTS) else None)
+    if review is not None or attestation is not None:
+        try:
+            reviewed = _Review.model_validate((review or {})["payload"])
+            review_id = review["amendment_id"]
+            if (not isinstance(review_id, str) or not review_id
+                    or reviewed.contract_digest != digest
+                    or reviewed.reviewer.casefold() == contract.proposer.casefold()):
+                raise ValueError("review does not match the external contract")
+            if attestation is not None and _Attestation.model_validate(
+                    attestation["payload"]).contract_digest != digest:
+                raise ValueError("attestation does not match the external contract")
+        except (KeyError, TypeError, ValueError):
+            return {**refusal, "reason": "external review or attestation binding differs"}
+    verdict = verify(contract, job_role=job_role, expected_direction=expected_direction,
+                     execution_integrity_verified=integrity, review=review, attestation=attestation)
+    return {**verdict, "attempt_id": attempt_id, "contract_digest": digest,
+            "facets": {name: getattr(contract, name) for name in (*_MEANING, *_DIGESTS)}}
+
+
+def external_receipt_verdict(path: Path, binding: dict, *, observed_digests: dict,
+                             expected_direction: str | None = None,
+                             review: dict | None = None, attestation: dict | None = None) -> dict:
+    """Check a saved wrap or ingest receipt without creating a native Node."""
+    import hashlib
+
+    from looplab.core.jsonutil import strict_json_loads
+    from looplab.core.node_evidence import read_bounded_regular_file
+
+    limit = 2 * 1024 * 1024
+    raw = read_bounded_regular_file(path, limit + 1)
+    if raw is None or len(raw) > limit:
+        return {"status": "unknown", "reason": "external attempt receipt unavailable"}
+    try:
+        row = strict_json_loads(raw)
+    except ValueError:
+        return {"status": "unknown", "reason": "external attempt receipt unreadable"}
+    if not isinstance(row, dict):
+        return {"status": "unknown", "reason": "invalid external attempt receipt"}
+    if path.parent.name == "attempts" and row.get("trust") == "external_observed":
+        origin, attempt_id = "wrap", f"wrap:{row.get('name', path.parent.parent.name)}:{path.stem}"
+    elif path.parent.name == "imported-attempts" and row.get("mode") == "imported":
+        origin, attempt_id = "ingest", f"import:{row.get('attempt_id')}"
+    else:
+        return {"status": "unknown", "reason": "external attempt receipt origin unavailable"}
+    if binding.get("origin") != origin:
+        return {"status": "rejected", "reason": "external attempt origin differs"}
+    if row.get("status") != "succeeded" or type(row.get("exit_code")) is not int or row["exit_code"] != 0:
+        return {"status": "unknown", "reason": "external attempt did not produce successful evidence"}
+    return external_verdict(binding, attempt_id=attempt_id, attempt_sha256=hashlib.sha256(raw).hexdigest(),
+                            observed_digests=observed_digests, job_role=row.get("job_role"),
+                            expected_direction=expected_direction, review=review, attestation=attestation)

@@ -186,3 +186,12 @@ def snapshot(rd: Path, generation: str, seq: int, *, root: Path | None = None) -
             'truncated': len(bindings) > 128, 'upload_history_complete': history_complete,
             'claims': claims, 'evidence_status': evidence_status,
             'caveat': 'Test identity covers query and cluster IDs. Numeric consistency cannot establish identical ground truth, cohort or evaluation policy. Cohort and policy labels are report declarations.'}
+
+
+def bind_report_facts(cells, *, evidence, evidence_revision: int, read_artifact,
+                      destination: Path | None = None):
+    """Use one provenance check for native and externally imported report cells."""
+    from looplab.harness.report_facts import build_fact_manifest
+
+    return build_fact_manifest(cells, evidence=evidence, expected_revision=evidence_revision,
+                               read_artifact=read_artifact, destination=destination)
