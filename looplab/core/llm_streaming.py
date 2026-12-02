@@ -1,8 +1,8 @@
 """SSE/stream machinery for the LLM clients (split out of `core.llm`).
 
 The idle-guard watchdog that interrupts a stalled stream (`_stream_with_idle_guard`), the
-raw-socket plumbing it needs (`_stream_raw_socket` / `_shutdown_pool_sockets` — only
-socket.shutdown() unblocks a recv() wedged in the kernel), and `defer_inband_error`, which makes a
+raw-socket plumbing it needs (`_stream_raw_socket` / `_shutdown_pool_sockets`), and
+`defer_inband_error`, which makes a
 stream that reports a failure IN BAND still readable to its end so the usage frame behind that
 report can be billed. `core.llm` re-imports every name under
 its original name, so `looplab.core.llm._stream_with_idle_guard` (and the flat `looplab.llm.…`)
@@ -22,6 +22,8 @@ only that alias and never reaches the live call.
 """
 from __future__ import annotations
 
+import os
+import socket
 import time
 
 # httpx/openai are declared runtime deps, but the import is GUARDED for the same reason as in
@@ -36,15 +38,27 @@ except ModuleNotFoundError:  # pragma: no cover - deps are declared; guard is fo
     openai = None  # type: ignore[assignment]
 
 
+def _unblock_on_winsock(sock) -> None:
+    """Cancel a stalled receive and close the socket through its Python owner.
+
+    Winsock shutdown can leave a pending receive blocked or report WSAENOTCONN. Closing the
+    object also invalidates its handle for later httpcore cleanup.
+    """
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    sock.close()
+
+
 def _shutdown_pool_sockets(http_client) -> int:
-    """socket.shutdown(SHUT_RDWR) every live connection socket in an httpx sync client's pool, and
+    """Abort every live connection socket in an httpx sync client's pool, and
     return how many were shut. This forces a recv() WEDGED in the kernel — a trickling/half-dead
     endpoint that httpx's read timeout can't catch (a byte keeps resetting the timer) — to return an
     error, so a worker thread blocked inside `chat.completions.create` UNBLOCKS and EXITS instead of
     lingering forever (over a long run those daemons accumulate). `client.close()` alone can't do this:
     it never touches an in-flight connection's socket. Best-effort over httpcore internals (pool →
-    HTTPConnection._connection._network_stream → socket), mirroring the stream path's socket.shutdown()."""
-    import socket as _socket
+    HTTPConnection._connection._network_stream → socket), mirroring the stream watchdog."""
     try:
         pool = http_client._transport._pool
         conns = list(getattr(pool, "connections", []) or [])
@@ -57,7 +71,10 @@ def _shutdown_pool_sockets(http_client) -> int:
             ns = getattr(inner, "_network_stream", None) or getattr(conn, "_network_stream", None)
             sock = ns.get_extra_info("socket") if ns is not None else None
             if sock is not None:
-                sock.shutdown(_socket.SHUT_RDWR)   # unblocks a recv() stuck in the kernel
+                if os.name == "nt":
+                    _unblock_on_winsock(sock)
+                else:
+                    sock.shutdown(socket.SHUT_RDWR)
                 n += 1
         except Exception:  # noqa: BLE001 — an already-closed/foreign socket just skips
             pass
@@ -67,7 +84,7 @@ def _shutdown_pool_sockets(http_client) -> int:
 def _stream_raw_socket(resp):
     """The raw socket behind an httpx STREAMING response, via the `network_stream` transport
     extension. Needed because `response.close()` does NOT interrupt a read already blocked in the
-    kernel — only `socket.shutdown()` does (the same lesson the old urllib watchdog learned)."""
+    kernel. The watchdog needs the socket itself to abort the receive."""
     try:
         ns = resp.extensions.get("network_stream")
         return ns.get_extra_info("socket") if ns is not None else None
@@ -105,8 +122,8 @@ def _stream_with_idle_guard(stream, idle_limit: float, first_byte_limit: float =
     then `idle_limit` between events. httpx's per-read timeout can't catch either: an SSE KEEPALIVE-
     COMMENT trickle (`: keepalive`) resets it on every byte while the SDK's decoder skips those
     comment lines, so its iterator blocks on the next `data:` event FOREVER. The watchdog keys on
-    real EVENTS (keepalives are already filtered) and calls socket.shutdown() — `resp.close()` alone
-    can't unblock a kernel recv (verified live) — so the stall surfaces as openai.APITimeoutError →
+    real EVENTS (keepalives are already filtered) and aborts the raw socket, so the stall surfaces
+    as openai.APITimeoutError →
     `_post` degrades+retries. idle_limit<=0 or a non-httpx stream (test iterators) disables it.
 
     This seam is ALSO the single owner of transport normalization: the openai SDK maps transport
@@ -120,7 +137,6 @@ def _stream_with_idle_guard(stream, idle_limit: float, first_byte_limit: float =
         if not idle_limit:
             yield from stream
             return
-        import socket as _socket
         import threading
         resp = getattr(stream, "response", None)
         sock = _stream_raw_socket(resp) if resp is not None else None
@@ -165,17 +181,11 @@ def _stream_with_idle_guard(stream, idle_limit: float, first_byte_limit: float =
                            else (now - last[0] - gap > idle_limit))
                 if stalled:
                     killed[0] = True
-                    # OPEN[stream-idle-kill-unproven-on-windows] Winsock does NOT wake a recv()
-                    # already blocked in another thread on shutdown(SD_BOTH): on the Windows CI leg
-                    # (review 2026-09-22 round 2, run 35804658308) the real-socket drain of
-                    # tests/test_llm_streaming_surface.py was still blocked 10 s after this kill, so
-                    # there the kill rests on `resp.close()` below, which nothing drives against a
-                    # real httpx stream on Windows. Closing the raw socket there would abort the
-                    # receive, but it races httpcore's own close and is unverifiable from this POSIX
-                    # CI, so it is recorded rather than guessed at.
-                    # proof:absent:_unblock_on_winsock@looplab/core/llm_streaming.py
                     try:
-                        sock.shutdown(_socket.SHUT_RDWR)   # unblocks a recv() stuck in the kernel
+                        if os.name == "nt":
+                            _unblock_on_winsock(sock)
+                        else:
+                            sock.shutdown(socket.SHUT_RDWR)
                     except Exception:  # noqa: BLE001
                         pass
                     try:

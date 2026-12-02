@@ -41,8 +41,9 @@ module installs a `sys.addaudithook` that inspects the `open` audit event — ra
 root. Because `PYTHONPATH` is inherited, every python the eval spawns (dataloader workers, a
 torchrun rank, a shell script's `python`) is fenced too, at no extra cost.
 
-It also refuses to WRITE the run's own RECORD — see THE RUN RECORD below — and it watches two more
-classes of event, each there because the `open` hook alone measurably did not hold:
+It also refuses to write the run's record and checks additional audit events:
+* `os.listdir` and `os.scandir` apply the read policy to the directory being listed. A declared
+  carve-out permits listing that directory and its descendants.
 * `os.chdir` — so the relative-path fast bail below stays true. It is NOT a refusal of the chdir
   itself in the general case (a node may legitimately walk into a directory); the event re-derives
   `_CWD_REACHES_ROOT` from the target, and when that is true a relative open pays an `abspath`
@@ -158,9 +159,10 @@ their prices are in `docs/38-fence-coverage-audit-2026-08-13.md`):
 * `os.open(name, dir_fd=...)`. CPython's `open` audit event carries `(path, mode, flags)` and NO
   dir_fd, so the hook cannot resolve the relative name even in principle. The mutation events do
   carry theirs, which is why the same shape IS closed there;
-* metadata: `os.stat`, `os.lstat`, `os.access`, `os.readlink` and `os.listdir`/`os.scandir` raise no
-  event this hook watches. Enumeration leaks NAMES, never bytes — and refusing it would be partial
-  by construction anyway, since `os.stat` raises no audit event at all.
+* metadata from `os.stat`, `os.lstat`, `os.access`, and `os.readlink`;
+* arbitrary in-process introspection. The hook captures its policy and helpers at startup so
+  rebinding `sitecustomize` globals cannot change them. The OS boundary remains responsible for
+  confining untrusted code.
 
 MEASURED COST (2026-08-13, this box, 5 reps, best-of)
 -----------------------------------------------------
@@ -210,6 +212,7 @@ numbers, measured on the build container and not yet on the box, are in
 from __future__ import annotations
 
 import os
+import textwrap
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -578,7 +581,7 @@ def confine_grants(candidates: Iterable, roots: Iterable) -> tuple:
 # tested in-process (an audit hook can never be removed once added).
 _PROBE_NAME = "__looplab_fence_probe__"
 
-_TEMPLATE = '''\
+_GENERATED_DOC = '''\
 """LoopLab source-tree READ FENCE — GENERATED, do not edit.
 
 Regenerated per run by `looplab/runtime/read_fence.py`; see that module for why this exists.
@@ -587,8 +590,12 @@ PYTHONPATH. It refuses reads of the operator's editable SOURCE tree from inside 
 the node runs in its own copy, so the source tree provably cannot hold anything the node produced.
 It also refuses every MUTATION of that tree — `open` is not the only way to touch a file.
 """
+'''
+
+_TEMPLATE = '''\
 import os
 import sys
+from types import MappingProxyType
 
 _ROOTS = %(roots)r
 _ALLOW = %(allow)r
@@ -608,7 +615,7 @@ _POLICY = %(policy)r
 _LOG = %(log)r
 _MESSAGE = %(message)r
 _MUTATION_MESSAGE = %(mutation_message)r
-_MUTATE = %(mutations)r
+_MUTATE = MappingProxyType(%(mutations)r)
 _RUN = %(run)r          # provenance: the run this fence was generated for
 # THE RUN RECORD: the run directory (events.jsonl, the snapshots, the traces), readable and never
 # writable, except under a WRITABLE prefix — the fence's own directory (baked) and this launch's
@@ -618,6 +625,7 @@ _RECORD_MESSAGE = %(record_message)r
 _WRITABLE = %(writable)r
 _WRITE_FLAGS = %(write_flags)r
 _WORKDIR_ENV = %(workdir_env)r
+_POLICY_CELL = (_ROOTS, _ALLOW, _CONFINE)
 
 _SEP = os.sep
 _DOTDOT = ".."
@@ -629,6 +637,11 @@ _abspath = os.path.abspath
 _normpath = os.path.normpath
 _realpath = os.path.realpath
 _split = os.path.split
+_normcase = os.path.normcase
+_fspath = os.fspath
+_fsdecode = os.fsdecode
+_getcwd = os.getcwd
+_readlink = os.readlink
 _realcache = {}
 _seen = set()
 
@@ -711,7 +724,7 @@ if _RECORD:
 # hot path, by construction" and a measurement falsified the "none"; the construction argument was
 # always about the WRITE gate, which stands.
 try:
-    _SELF = (_realpath(os.path.dirname(os.path.abspath(__file__))) + _SEP,)
+    _SELF = (_realpath(os.path.dirname(os.path.abspath(module_file))) + _SEP,)
 except Exception:
     _SELF = ()
 
@@ -757,12 +770,12 @@ def _resolve(p):
         if cls is int:
             return None            # an already-open fd (os.fdopen): the path was checked at open
         try:
-            p = os.fspath(p)
+            p = _fspath(p)
         except TypeError:
             return None
         if p.__class__ is not str:
             try:
-                p = os.fsdecode(p)
+                p = _fsdecode(p)
             except Exception:
                 return None
     if _NT:
@@ -791,26 +804,36 @@ def _cwd_reaches_root():
     keeps `_resolve`'s relative branch syscall-free. An allow-listed cwd answers False too: reading
     through a sanctioned mount is legal, and a `..` escape out of it is still normalized above."""
     try:
-        d = os.getcwd()
+        d = _getcwd()
     except OSError:
         return True                # cannot prove it is safe -> resolve, and let `_fenced` decide
     d = d if d.endswith(_SEP) else d + _SEP
     if _CONFINE:
-        return not (_ALLOW and d.startswith(_ALLOW))
+        return not _within(d, _ALLOW)
     # A cwd under the RECORD but outside every writable prefix (a launcher standing in the run
     # dir itself) makes a bare relative write reach the record without a `..`: resolve.
-    if _RECORD and d.startswith(_RECORD) and not (_WRITABLE and d.startswith(_WRITABLE)):
+    if _within(d, _RECORD) and not _within(d, _WRITABLE):
         return True
     # …and the same argument for the fence's OWN directory, which is neither a root nor the record.
     # `install()` passes it as a WRITABLE prefix so `_record` can append its log, so the clause
     # above answers False for it: a launcher whose cwd IS the fence directory could
     # `open("sitecustomize.py", "w")` under a bare relative name, take the syscall-free bail, and
     # never reach the `_SELF` rung at all.
-    if _SELF and d.startswith(_SELF):
+    if _within(d, _SELF):
         return True
-    if not d.startswith(_ROOTS):
+    if not _within(d, _ROOTS):
         return False
-    return not (_ALLOW and d.startswith(_ALLOW))
+    return not _within(d, _ALLOW)
+
+
+def _within(path, prefixes):
+    if not prefixes:
+        return False
+    if _NT:
+        if prefixes.__class__ is str:
+            return _normcase(path).startswith(_normcase(prefixes))
+        return _normcase(path).startswith(tuple(map(_normcase, prefixes)))
+    return path.startswith(prefixes)
 
 
 def _fenced_resolved(p):
@@ -827,17 +850,18 @@ def _fenced_resolved(p):
     """
     if p is None:
         return None
-    if _CONFINE:
-        return None if (_ALLOW and p.startswith(_ALLOW)) else p
-    if not p.startswith(_ROOTS):
+    roots, allow, confine = _POLICY_CELL
+    if confine:
+        return None if _within(p, allow) else p
+    if not _within(p, roots):
         return None
-    if _ALLOW and p.startswith(_ALLOW):
+    if _within(p, allow):
         return None
     return p
 
 
 def _fenced(p):
-    """The path this fence refuses, or None. The whole policy, in three string operations."""
+    """The path this fence refuses, or None."""
     return _fenced_resolved(_resolve(p))
 
 
@@ -849,9 +873,9 @@ def _record_write(p):
     if not _RECORD:
         return None
     d = p if p.endswith(_SEP) else p + _SEP
-    if not d.startswith(_RECORD):
+    if not _within(d, _RECORD):
         return None
-    if _WRITABLE and d.startswith(_WRITABLE):
+    if _within(d, _WRITABLE):
         return None
     return p
 
@@ -865,13 +889,7 @@ def _prefixed(r):
     NOT pay for this, because opening a directory raises IsADirectoryError before it can read
     anything."""
     d = r if r.endswith(_SEP) else r + _SEP
-    if _CONFINE:
-        return None if (_ALLOW and d.startswith(_ALLOW)) else r
-    if not d.startswith(_ROOTS):
-        return None
-    if _ALLOW and d.startswith(_ALLOW):
-        return None
-    return r
+    return r if _fenced_resolved(d) is not None else None
 
 
 def _fd_path(fd):
@@ -883,7 +901,7 @@ def _fd_path(fd):
     474,268 ns for a pre-open `realpath` of the same 13-component path). A node deletes a handful of
     times and opens millions, so the rare events can buy what the hot one cannot."""
     try:
-        return os.readlink("/proc/self/fd/%%d" %% fd)
+        return _readlink("/proc/self/fd/%%d" %% fd)
     except Exception:
         return None
 
@@ -921,13 +939,13 @@ def _as_str(p):
     if cls is str:
         return p
     try:
-        p = os.fspath(p)
+        p = _fspath(p)
     except TypeError:
         return None
     if p.__class__ is str:
         return p
     try:
-        return os.fsdecode(p)
+        return _fsdecode(p)
     except Exception:
         return None
 
@@ -952,28 +970,30 @@ def _join(base, name):
 
 
 def _fenced_dir(p):
-    """`_fenced` for an argument naming a DIRECTORY the process is about to work from — `os.chdir`.
+    """Apply the read policy to the directory itself, including an exact allow-prefix match.
 
-    It RESOLVES SYMLINKS, and `open` deliberately does not. Without that, `_CWD_REACHES_ROOT` is
-    re-derived from a name that does not look like a root even though it leads to one:
-    `os.chdir(<workdir symlink pointing at the source>)` compared as `abspath` reads as harmless,
-    the flag stays False, and every bare relative name after it takes the fast bail and reads the
-    source — measured THROUGH. The whole argument is resolved (not just its parent) because the
-    argument IS the directory in question, and `chdir` happens a handful of times per process. The
-    allow-list is applied to the RESOLVED path, so entering a `data:` mount that was materialized as
-    a symlink into the tree still works. `os.fchdir` hands a bare fd, which `_as_str` resolves
-    through `/proc/self/fd`; when even that fails the caller falls back to assuming the worst."""
-    r = _resolved_dir(p)
-    return _prefixed(r) if r is not None else None
+    Directory events can resolve links before applying the allow-list. A directory descriptor
+    uses `_as_str`'s procfs lookup where available. Omitting the argument lists the working
+    directory.
+    """
+    path = _getcwd() if p is None else _as_str(p)
+    # A directory can be renamed or a link retargeted between listings. Resolve it fresh.
+    if path is None:
+        return None
+    try:
+        r = _realpath(path)
+    except OSError:
+        r = _abspath(path)
+    return _prefixed(r)
 
 
 def _resolved_dir(p):
-    """The RESOLVED directory an `os.chdir`/`os.fchdir` argument names, or None.
+    """The resolved directory an `os.chdir` or `os.fchdir` argument names, or None.
 
     Split out of `_fenced_dir` because the chdir hook has to ask TWO policy questions of one
     directory — is it a fenced root, and is it the RECORD — and asking them of two separately
     resolved spellings is how the two answers drift. See `_hook`'s chdir branch."""
-    r = _as_str(p)
+    r = _getcwd() if p is None else _as_str(p)
     return _real(r) if r is not None else None
 
 
@@ -1012,7 +1032,7 @@ def _mutation_fenced(r):
     # one file a fenced process may freely delete, rename or chmod, and doing any of those
     # disarms the fence for every process the run starts afterwards. It sits HERE rather than in
     # `_mutation_path` because that helper is the policy-free resolution the record check reads too.
-    if _SELF and _join(r, "").startswith(_SELF):
+    if _within(_join(r, ""), _SELF):
         return r
     return _prefixed(r)
 
@@ -1038,7 +1058,7 @@ def _mutation_path(path, dir_fd):
         return _resolve_links(_normpath(_abspath(r)))
     if r[:1] != _SEP:
         if dir_fd is None:
-            base = _real(os.getcwd())      # rare-path only; `open`'s bail never pays for this
+            base = _real(_getcwd())        # rare-path only; `open`'s bail never pays for this
         else:
             base = _fd_path(dir_fd)
             if base is None:
@@ -1106,14 +1126,7 @@ def _record(path, rung, event):
     if _LOG_FD < 0:
         return
     try:
-        # THE DESCRIPTOR MUST STILL BE THE LOG. `_LOG_FD` is a module global in a module the fenced
-        # interpreter imports, so a candidate can `os.close` it and let its own next `open` take the
-        # number back — after which every line this writes lands in the candidate's file instead of
-        # the audit trail. One `fstat` per RECORDED violation (bounded by the 256-entry `_seen` cap,
-        # not per open) buys back the identity the descriptor cannot assert for itself. It does not
-        # make the fd unreachable — nothing at this layer can, see
-        # `_hook`'s open item `read-fence-inputs-are-writable-by-the-fenced-process` — it stops the fence
-        # from becoming a writer into a file of the candidate's choosing.
+        # A descriptor number can be recycled. Check its identity before writing a diagnostic.
         _now = os.fstat(_LOG_FD)
         if _LOG_ID is not None and (_now.st_dev, _now.st_ino) != _LOG_ID:
             return
@@ -1150,25 +1163,6 @@ def _report(path, event, message):
         except Exception:
             pass
 
-
-# WHAT THIS HOOK CANNOT DEFEND, stated because the rungs beside it exist for exactly this and
-# the docstring above did not say it. The hook is installed by a module the FENCED interpreter
-# imports, and it reads `_ROOTS` / `_ALLOW` / `_RECORD` / `_SELF` / `_WRITABLE` as MODULE
-# GLOBALS at call time — so the fenced process disarms any rung with one assignment:
-#
-#     import sitecustomize; sitecustomize._ROOTS = ()      # the source fence
-#     import sitecustomize; sitecustomize._RECORD = ""     # the record fence
-#
-# Driven 2026-09-08: both reads went through immediately afterwards. `sys.addaudithook` cannot
-# be REMOVED, which is what makes the hook worth having against ordinary generated code; it
-# cannot make its own inputs immutable, which is why `runtime/landlock.py` and
-# `runtime/seccomp.py` are kernel rungs BESIDE this one rather than belt-and-braces. Closing it
-# here means the hook must read a closure rather than these names — and a closure cell is itself
-# writable from Python, so the honest ceiling is 'costs more than one line', not 'closed'.
-#
-# OPEN[read-fence-inputs-are-writable-by-the-fenced-process] the hook reads its policy from
-# module globals the fenced interpreter can assign, so any rung is one assignment from off.
-# proof:absent:_POLICY_CELL@looplab/runtime/read_fence.py
 
 def _hook(event, args):
     # Hot path: one interned-string compare for every audited event that is not an open.
@@ -1235,12 +1229,17 @@ def _hook(event, args):
                                          # unresolved compare it would otherwise have had
             if w is None:
                 return
-            if _SELF and _join(w, "").startswith(_SELF):
+            if _within(_join(w, ""), _SELF):
                 _report(w, event, _MUTATION_MESSAGE)
                 return                   # one incident per open: under `warn` this returns, under
                                          # `deny` `_report` has already raised
             if _RECORD and _record_write(w) is not None:
                 _report(w, event, _RECORD_MESSAGE)
+        return
+    if event == "os.listdir" or event == "os.scandir":
+        bad = _fenced_dir(args[0])
+        if bad is not None:
+            _report(bad, event, _MESSAGE)
         return
     if event != "os.chdir":
         # MUTATION. One dict lookup, and only for events that are not opens — a training process
@@ -1281,7 +1280,7 @@ def _hook(event, args):
     # asserted, so a chdir has to be able to TURN IT ON: under `warn` the chdir proceeds, and a
     # process that has just moved into a fenced root must start paying the `abspath` on relative
     # opens. It must never turn it OFF — see the MONOTONIC note below, which is the whole argument.
-    global _CWD_REACHES_ROOT
+    nonlocal _CWD_REACHES_ROOT
     try:
         _target = _resolved_dir(args[0])
         bad = _prefixed(_target) if _target is not None else None
@@ -1316,7 +1315,7 @@ def _hook(event, args):
     _CWD_REACHES_ROOT = (
         _CWD_REACHES_ROOT or bad is not None or args[0].__class__ is int
         or (_target is not None and (_record_write(_target) is not None
-                                     or (_SELF and _join(_target, "").startswith(_SELF)))))
+                                     or _within(_join(_target, ""), _SELF))))
 
 
 def _chain():
@@ -1337,7 +1336,7 @@ def _chain():
         from importlib.machinery import PathFinder
         from importlib.util import module_from_spec
 
-        me = os.path.abspath(__file__)
+        me = os.path.abspath(module_file)
         here = os.path.dirname(me)
         # `PathFinder.find_spec`, not `importlib.util.find_spec`: the latter consults `sys.modules`
         # FIRST, where `sitecustomize` is bound to THIS module mid-import — so it hands back our own
@@ -1354,13 +1353,31 @@ def _chain():
         pass
 
 
-if __name__ != "%(probe)s":
-    if _POLICY != "off" and (_ROOTS or _RECORD or _CONFINE):
-        # Resolve the launcher-set cwd ONCE, before the hook is armed, so the very first relative
-        # open is already judged correctly (and so this `getcwd` is not itself audited).
-        _CWD_REACHES_ROOT = _cwd_reaches_root()
-        sys.addaudithook(_hook)
-    _chain()
+if probe is not None:
+    # The test seam can drive individual events without installing a process-wide audit hook.
+    # Allow fixture overrides there only, including synthetic Windows paths on a POSIX host.
+    def _probe_hook(event, args):
+        nonlocal _SELF, _RECORD, _WRITABLE, _record
+        _SELF = probe["_SELF"]
+        _RECORD = probe["_RECORD"]
+        _WRITABLE = probe["_WRITABLE"]
+        _record = probe["_record"]
+        _hook(event, args)
+
+    probe.update(locals())
+    probe["_hook"] = _probe_hook
+    return
+
+if _POLICY != "off" and (_ROOTS or _RECORD or _CONFINE or _SELF):
+    # Resolve the launcher-set cwd before the first audited open.
+    _CWD_REACHES_ROOT = _cwd_reaches_root()
+    sys.addaudithook(_hook)
+_chain()
+'''
+
+_INSTALL = '''
+_install_fence(globals().get("__file__"), globals() if __name__ == %(probe)r else None)
+del _install_fence
 '''
 
 
@@ -1388,10 +1405,10 @@ def render(roots, allow, *, policy: str, log: str = "", run: str = "",
     of any one caller, and `tests/test_read_fence.py` drives it directly."""
     record = _norm_root(record_root) if record_root else ""
     writable_prefixes = tuple(w for w in (_norm_root(x) for x in writable) if w)
-    return _TEMPLATE % {
+    body = _TEMPLATE % {
         "roots": tuple(roots), "allow": tuple(allow), "policy": settle_policy(policy),
         "confine": bool(confine),
-        "log": str(log), "message": REFUSAL_MESSAGE, "run": str(run), "probe": _PROBE_NAME,
+        "log": str(log), "message": REFUSAL_MESSAGE, "run": str(run),
         "mutation_message": MUTATION_REFUSAL_MESSAGE, "mutations": MUTATION_EVENTS,
         "record": record or "", "record_message": RECORD_REFUSAL_MESSAGE,
         "writable": writable_prefixes, "workdir_env": WORKDIR_ENV,
@@ -1404,6 +1421,8 @@ def render(roots, allow, *, policy: str, log: str = "", run: str = "",
         # the POSIX hot path at one already-false boolean instead of an `os.path.isabs` call.
         "nt": os.name == "nt",
     }
+    return (_GENERATED_DOC + "\ndef _install_fence(module_file, probe):\n"
+            + textwrap.indent(body, "    ") + _INSTALL % {"probe": _PROBE_NAME})
 
 
 def _harden(target: Path) -> None:

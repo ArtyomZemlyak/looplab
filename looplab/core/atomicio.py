@@ -13,6 +13,7 @@ from __future__ import annotations
 import errno
 import math
 import os
+import stat
 import tempfile
 import threading
 import time
@@ -220,21 +221,46 @@ def strict_fsync(fileno: int) -> None:
 
 
 def strict_fsync_parent(path: str | os.PathLike) -> None:
-    """Durably publish a newly-created file/directory entry on POSIX.
+    """Confirm publication of a file or directory entry by flushing its parent.
 
-    ``fsync(file)`` confirms file contents but not necessarily the parent directory entry that makes
-    a first-created paid-work claim discoverable after power loss. Windows publication is performed
-    by the write-through move itself (see :func:`_windows_move_write_through`), so there is no second
-    portable directory-handle operation to perform there.
+    Flushing file contents does not confirm the name that makes those contents discoverable.
+    Windows needs a Win32 directory handle, since the CRT's normal open rejects directories.
     """
+    parent = Path(path).parent
     if os.name == "nt":
-        return
-    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-    descriptor = os.open(Path(path).parent, flags)
+        descriptor = _open_windows_directory_for_flush(parent)
+    else:
+        descriptor = os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     try:
         strict_fsync(descriptor)
     finally:
         os.close(descriptor)
+
+
+def _open_windows_directory_for_flush(parent: Path) -> int:
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    open_directory = kernel.CreateFileW
+    open_directory.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                               wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    open_directory.restype = wintypes.HANDLE
+    close_handle = kernel.CloseHandle
+    close_handle.argtypes = [wintypes.HANDLE]
+    close_handle.restype = wintypes.BOOL
+    # GENERIC_WRITE for FlushFileBuffers, share read/write/delete, OPEN_EXISTING,
+    # FILE_FLAG_BACKUP_SEMANTICS for directories. The CRT's _commit calls FlushFileBuffers.
+    handle = open_directory(str(parent.absolute()), 0x40000000, 7, None, 3, 0x02000000, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise OSError(0, "cannot open directory for durable Windows flush", str(parent),
+                      ctypes.get_last_error())
+    try:
+        return msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_NOINHERIT)
+    except BaseException:  # noqa: BLE001 - handle ownership only transfers on success
+        close_handle(handle)
+        raise
 
 
 def _windows_move_write_through(
@@ -257,7 +283,7 @@ def _windows_move_write_through(
     dst = os.path.abspath(os.fspath(destination))
     if not move_file_ex(src, dst, flags):
         code = ctypes.get_last_error()
-        raise OSError(code, "durable Windows rename failed", dst)
+        raise OSError(0, "durable Windows rename failed", dst, code)
 
 
 # The errnos that mean "this filesystem/kernel does not implement RENAME_NOREPLACE", as opposed to
@@ -473,6 +499,36 @@ def strict_replace(source: str | os.PathLike, destination: str | os.PathLike) ->
 _strict_replace = strict_replace
 
 
+_WINDOWS_STAGING_DIR_ABANDONED_S = 3600
+
+
+def _sweep_abandoned_staging_dirs(directory: Path) -> None:
+    """Reclaim empty staging directories left by an interrupted Windows publisher."""
+    prefix = f".{directory.name}.".casefold()
+    cutoff = time.time() - _WINDOWS_STAGING_DIR_ABANDONED_S
+    try:
+        with os.scandir(directory.parent) as siblings:
+            for entry in siblings:
+                name = entry.name.casefold()
+                if not name.startswith(prefix) or not name.endswith(".tmp"):
+                    continue
+                suffix = name[len(prefix):-4]
+                # tempfile.mkdtemp chooses eight lowercase letters, digits or underscores.
+                if len(suffix) != 8 or not all(c in "abcdefghijklmnopqrstuvwxyz0123456789_"
+                                              for c in suffix):
+                    continue
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                    if (stat.S_ISDIR(info.st_mode)
+                            and not (info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+                            and info.st_mtime < cutoff):
+                        os.rmdir(entry.path)  # kernel refuses a nonempty directory
+                except OSError:
+                    continue
+    except OSError:
+        pass  # cleanup is opportunistic, including when directory listing is denied
+
+
 def _strict_publish_directory(directory: Path) -> None:
     """Create one missing directory with a durably published name."""
     if os.name != "nt":
@@ -480,19 +536,25 @@ def _strict_publish_directory(directory: Path) -> None:
         strict_fsync_parent(directory)
         return
 
-    # Windows has no portable Python directory-fsync primitive. Create a unique sibling directory,
-    # then publish the requested name with MOVEFILE_WRITE_THROUGH. Do not accept an unexpected
-    # concurrent destination: its creator may have used a weaker durability policy.
+    # Move our own staged name write-through. If another creator wins, flush the shared parent
+    # before accepting its directory. A permission or flush error leaves publication unconfirmed.
+    _sweep_abandoned_staging_dirs(directory)
     temporary = Path(tempfile.mkdtemp(
         dir=str(directory.parent), prefix=f".{directory.name}.", suffix=".tmp"))
+    moved = False
     try:
         _windows_move_write_through(temporary, directory, replace=False)
-    except BaseException:
-        try:
-            os.rmdir(temporary)
-        except OSError:
-            pass
-        raise
+        moved = True
+    except FileExistsError:
+        if not directory.is_dir():
+            raise
+        strict_fsync_parent(directory)
+    finally:
+        if not moved:
+            try:
+                os.rmdir(temporary)
+            except OSError:
+                pass
 
 
 def best_effort_fsync(fileno: int) -> None:
@@ -617,9 +679,11 @@ def _ensure_strict_parent(parent: Path) -> None:
             break
         cursor = ancestor
 
-    # Publish top-down: a child is only created after the directory containing its name has received
-    # a strict durability receipt. On Windows an unexpected concurrent creator fails closed because
-    # its weaker publication policy cannot be inferred after the fact.
+    if os.name == "nt" and cursor.name:
+        # A retry may find the winner's directory already present, before the abandoned sibling
+        # ages out. Check again on subsequent writes even when there is no directory left to create.
+        _sweep_abandoned_staging_dirs(cursor)
+    # Publish top-down, confirming each new directory before creating entries in it.
     for directory in reversed(missing):
         _strict_publish_directory(directory)
 
@@ -647,38 +711,6 @@ def strict_atomic_write_bytes(path: str | os.PathLike, data: bytes) -> None:
     # trace-clear, assistant and control write paths (ten modules across `core/`, `search/` and
     # `serve/`). A durability helper describing itself as unused misleads exactly the reviewer the
     # note was written for, so that point is dropped rather than corrected in place.
-    #
-    # OPEN[atomicio-windows-parent-publication] not exercised by this POSIX audit. Windows CI
-    # exists, but the affected fix/acceptance has not shipped; the proof names its owning site.
-    # proof:present:_ensure_strict_parent@looplab/core/atomicio.py
-    # STILL OPEN: Windows parent-dir publication (_ensure_strict_parent -> _strict_publish_directory,
-    # replace=False) makes two racing writers of the SAME missing parent fail one of them with
-    # ERROR_ALREADY_EXISTS, where POSIX mkdir(exist_ok=True) tolerates the identical race; and a
-    # crash between mkdtemp and the move leaves a permanent '.{name}.{rand}.tmp' directory no sweeper
-    # removes. Both are Windows-only and cannot be verified by this POSIX audit. The repository's
-    # Windows workflow is not, by itself, evidence these specific cases passed (rechecked 2026-11-10).
-    #
-    # NARROWED 2026-09-08 — both halves are now WRITTEN and deliberately NOT shipped. Commit 6060f23e
-    # (reverted by the commit after it) has them, with four Windows-skipped cases at the end of
-    # `tests/test_atomicio.py`; running THOSE on a Windows box is what would verify either.
-    #
-    # The RACE half did not ship because the obvious fix is not the parity it looks like. Accepting a
-    # racing DIRECTORY winner on ERROR_ALREADY_EXISTS is not what the POSIX branch does: POSIX follows
-    # its tolerant `mkdir(exist_ok=True)` with `strict_fsync_parent`, which re-establishes the
-    # durability receipt for a directory ANY process created, however weak that creator's own policy
-    # was. Windows has no portable directory-handle sync, so tolerating there accepts an UNCONFIRMED
-    # publication inside the one helper in this module whose entire contract is fail-closed — a
-    # weakening dressed as an alignment, and exactly what the `replace=False` refusal was written to
-    # prevent. Closing it properly needs a Windows-only way to re-publish a directory entry somebody
-    # else created (a write-through rename of a throwaway sibling in the same parent is the candidate),
-    # and whether NTFS actually flushes the parent's metadata that way is not something this box can
-    # measure. The spurious refusal it costs meanwhile is real but bounded: two racing STRICT writers
-    # of one missing parent, one of them told INDETERMINATE about a claim that was fine.
-    #
-    # The LEFTOVER half is smaller — an age-guarded `os.rmdir` sweep of `.{name}.{rand}.tmp`
-    # directories, which rmdir's own refusal to remove a non-empty directory already makes fairly
-    # safe — and it did not ship on its own because a garbage collector that deletes directories on a
-    # durability path, which nobody has ever executed, is not worth a stranded empty directory.
     p = Path(path)
     _ensure_strict_parent(p.parent)
     fd, tmpname = tempfile.mkstemp(dir=str(p.parent), prefix=f".{p.name}.", suffix=".tmp")

@@ -637,11 +637,51 @@ except BaseException:
 '''
 
 
+_PUNCHED_IMPORTS = '''\
+def _install_punched_import_finders(grants, roots):
+    """Let FileFinder discover granted packages without listing their punched parent."""
+    from importlib import machinery
+
+    children = {}
+    for grant in grants:
+        path = grant.rstrip(os.sep)
+        parent, name = os.path.split(path)
+        prefix = os.path.join(parent, "")
+        if name and any(root != prefix and root.startswith(prefix) for root in roots):
+            children.setdefault(parent, set()).add(name)
+    if not children:
+        return
+
+    class PunchedFinder(machinery.FileFinder):
+        def _fill_cache(self):
+            # FileFinder still verifies the paths and the kernel still checks every file open.
+            self._path_cache = children[self.path]
+
+    finder = PunchedFinder.path_hook(
+        (machinery.ExtensionFileLoader, machinery.EXTENSION_SUFFIXES),
+        (machinery.SourceFileLoader, machinery.SOURCE_SUFFIXES),
+        (machinery.SourcelessFileLoader, machinery.BYTECODE_SUFFIXES),
+    )
+
+    def path_hook(path):
+        resolved = os.path.realpath(path)
+        if resolved not in children:
+            raise ImportError(path)
+        return finder(resolved)
+
+    for path in tuple(sys.path_importer_cache):
+        if os.path.realpath(path) in children:
+            sys.path_importer_cache.pop(path, None)
+    sys.path_hooks.insert(0, path_hook)
+'''
+
+
 # The READ rung, spliced ONLY when a caller asks for confinement. Kept out of `_LAUNCHER`
 # rather than left inert inside it so that a probe nobody confined renders the byte-identical
 # launcher it always did -- the same rule `_system_body` follows for `developer_probe=False`.
 _READ_RUNG = '''\
 %(landlock_read)s
+%(punched_imports)s
 # THE READ RUNG. Only when the caller asked for it (`confine_reads`), and then it FAILS CLOSED —
 # unlike the write rung above, which degrades with a stated limit. The asymmetry is the point: the
 # write rung is one of three, so losing it narrows a guarantee that still partly holds; this is the
@@ -772,6 +812,7 @@ if _LL_READ_EXTRA is not None:
         # i.e. 156 silent denials, and that is what this line exists to make loud.
         sys.stderr.write("LOOPLAB probe: read allow-list skipped %%d path(s), which the kernel now "
                          "DENIES: %%s\\n" %% (len(_ll_skipped), _ll_skipped))
+    _install_punched_import_finders(_LL_READ_EXTRA, _LL_READ_DENY or ())
 
 '''
 
@@ -836,6 +877,7 @@ def render_launcher(program_path: str, read_allow: Optional[tuple] = None,
                         # asked for it is byte-identical to what it has always been.
                         "read_rung": ("" if read_allow is None else _READ_RUNG % {
                             "landlock_read": landlock.read_confine_source(),
+                            "punched_imports": _PUNCHED_IMPORTS,
                             "landlock_read_fn": landlock.READ_CONFINE_FUNCTION,
                             "read_allow_extra": tuple(read_allow),
                             # The roots the child may not grant itself. See `_read_deny`.
@@ -1431,18 +1473,7 @@ class DevProbeTools:
         # module: not a fence, a broken interpreter — `_too_broad`'s failure arriving through the
         # grant list. Say so, and name the shape that works, rather than run a probe that dies on
         # its first import with nothing to say why.
-        # OPEN[punched-dir-is-not-listable]
-        # proof:`present:_grant_expansion@looplab/runtime/read_fence.py`
-        # A tier punched around a fenced grader grants each
-        # CHILD and not the directory itself, so the directory cannot be listed and no package in
-        # it imports by NAME -- the finder sees an empty directory. Measured 2026-09-09 with a
-        # grader under `~/.cache`: `sibling-open` by path OK, `ordinary-import` and `grader-import`
-        # both ModuleNotFoundError, `grader-open` by path refused by the hook with its own sentence.
-        # Consequence: in this rung the grader fence's NAMED refusal is reachable by path only, and
-        # a task whose grader lives in a venv's site-packages makes every package there
-        # unimportable by name for the probe. Landlock has a separate `READ_DIR` right, so the punch
-        # could grant listing on the punched directory while still withholding the grader's files.
-        # Not done here: it widens the kernel ruleset and wants its own measurement.
+        # The launcher discovers ordinary packages from the granted child names.
         stdlib = read_fence._norm_root(__import__("sysconfig").get_paths().get("stdlib") or "")
         if stdlib:
             inside = sorted(f"{package} ({d})" for package, dirs in self.protect_roots.items()
