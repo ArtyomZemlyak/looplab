@@ -116,3 +116,24 @@ def test_editor_conflict_after_page_readback_can_be_rebased(tmp_path):
     assert result["status"] == "VERIFIED"
     assert result["pages"][0]["published_version"] == 4
     assert len(adapter.uploads) == 1
+
+
+def test_foreign_edit_during_attachment_upload_fails_final_page_readback(tmp_path):
+    class RacingAdapter(Adapter):
+        def put_attachment(self, destination_id, name, body, *, idempotency_key):
+            super().put_attachment(destination_id, name, body,
+                                   idempotency_key=idempotency_key)
+            current = self.pages[destination_id]
+            self.pages[destination_id] = Readback(current.version + 1, b"foreign edit")
+
+    adapter = RacingAdapter()
+    adapter.unknown_size = False
+    outbox = PublicationOutbox(tmp_path, clock=lambda: 10)
+    page = Page("slot", "0", 1, b"desired", {"chart": b"data"})
+    args = dict(fact_manifest_sha256="a" * 64, gate_ready_at=10, adapter=adapter)
+    result = outbox.deliver([page], **args)
+    assert result["status"] == "PARTIAL_RECOVERY_REQUIRED"
+    assert result["pages"][0]["error"] == "page_readback_mismatch"
+    assert result["pages"][0]["status"] == "PARTIAL_RECOVERY_REQUIRED"
+    assert adapter.pages["0"].body == b"foreign edit"
+    assert adapter.puts == ["0"]

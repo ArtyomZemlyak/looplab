@@ -299,13 +299,22 @@ def evaluate_gate_contract(contract: dict, evidence: dict, *, contrast, holm,
                     row["status"] = "unknown"
 
         receipt_status, receipt = _receipt_status(contract, evidence, validator_keys, rows, verify_npz)
+        declared_receipt = contract.get("validator_receipt")
+        project = contract.get("project_validator")
+        receipt_mode = (declared_receipt.get("mode", "BLOCKING") if isinstance(declared_receipt, dict)
+                        else project.get("mode", "BLOCKING") if isinstance(project, dict) else "BLOCKING")
+        signed_payload = declared_receipt.get("signed_payload") if isinstance(declared_receipt, dict) else None
+        signed_mode = signed_payload.get("mode") if isinstance(signed_payload, dict) else None
+        if receipt_mode not in ("BLOCKING", "INFO") or (
+                signed_mode is not None and signed_mode != receipt_mode):
+            receipt_mode = "BLOCKING"
         blocking_unknown = any(row.get("status") == "unknown" and row.get("mode", "BLOCKING") == "BLOCKING"
                                for row in rows)
         blocking_fail = any(row.get("status") == "fail" and row.get("mode", "BLOCKING") == "BLOCKING"
                             for row in rows)
-        if receipt_status in ("unknown", "UNKNOWN") and receipt.get("mode", "BLOCKING") == "BLOCKING":
+        if receipt_status in ("unknown", "UNKNOWN") and receipt_mode == "BLOCKING":
             blocking_unknown = True
-        elif receipt_status == "FAIL" and receipt.get("mode", "BLOCKING") == "BLOCKING":
+        elif receipt_status == "FAIL" and receipt_mode == "BLOCKING":
             blocking_fail = True
         verdict = "FAIL" if blocking_fail else "UNKNOWN" if blocking_unknown else "PASS"
         result = {"version": 1, "contract_id": contract["contract_id"],

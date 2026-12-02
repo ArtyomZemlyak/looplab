@@ -152,9 +152,13 @@ class PublicationOutbox:
                         raise ValueError("attachment_readback_unverified")
                     row["attachments"][name] = expected
                     save()
+                current = adapter.read_page(page.destination_id)
+                if (type(current.version) is not int or current.version != row["published_version"]
+                        or _digest(current.body) != intent["body_sha256"]):
+                    raise ValueError("page_readback_mismatch")
                 row.update(status="VERIFIED", verified_at=self.clock())
                 row.pop("error", None)
-            except Exception as exc:
+            except (OSError, TimeoutError, RuntimeError, ValueError) as exc:
                 # Adapter exceptions may carry private request details.
                 known = {"page_version_unverified", "page_version_conflict", "page_readback_mismatch",
                          "attachment_readback_unverified"}

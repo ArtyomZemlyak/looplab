@@ -127,3 +127,22 @@ def test_ratio_bootstrap_and_absent_second_cohort(tmp_path):
                                        in contract["cohorts"].items()}, "weights_digest": None})
     contract["gt_digest"] = evidence["gt_digest"] = gt
     assert evaluate_composite_gate(contract, evidence, npz_root=tmp_path)["gate_verdict"] == "UNKNOWN"
+
+
+@pytest.mark.parametrize("receipt", [None, {
+    "validator_id": "project", "mode": "INFO", "status": "UNKNOWN",
+    "signed_payload": {}, "signed_payload_sha256": "bad", "signature": "bad",
+}])
+def test_invalid_info_validator_receipt_does_not_block_computed_conditions(tmp_path, receipt):
+    contract, evidence, *_ = _fixture(tmp_path)
+    contract["project_validator"] = {
+        "validator_id": "project", "validator_sha256": "a" * 64,
+        "arms": ["candidate", "baseline"], "mode": "INFO",
+    }
+    evidence["arm_weights_sha256"] = {"candidate": "b" * 64, "baseline": "c" * 64}
+    if receipt is not None:
+        contract["validator_receipt"] = receipt
+    result = evaluate_composite_gate(contract, evidence, npz_root=tmp_path)
+    assert result["gate_verdict"] == "PASS"
+    assert result["promotion_allowed"] is True
+    assert result["validator_receipt"]["reason"]
