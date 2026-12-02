@@ -179,7 +179,8 @@ function AgentNarrative({ rep, coverage, generation, snapshotSeq, nodes, champio
     {rep.headline && <h3 className="agent-report-headline">{rep.headline}</h3>}
     {(rep.verdict || rep.summary) && <div className="agent-report-text"><Markdown text={rep.verdict || rep.summary} /></div>}
     <KeyMetricTable keyMetrics={rep.key_metrics} nodes={nodes} championId={championId} />
-    {liveReads && rep.key_metrics && <ReportMetricBindings runId={runId} generation={generation} seq={rep.published_seq} />}
+    {liveReads && (rep.key_metrics || rep.claim_refs?.length > 0) &&
+      <ReportMetricBindings runId={runId} generation={generation} seq={rep.published_seq} />}
     {rep.body_markdown && <div className="agent-report-text agent-report-body"><Markdown text={rep.body_markdown} /></div>}
     {/* Attached figures (review 2026-10-14 section 6): owner reads only; a review link or a
         historical snapshot says how many it does not show. */}

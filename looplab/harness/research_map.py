@@ -34,8 +34,10 @@ def _bounded(row: dict, max_bytes: int = 1200) -> dict:
         return row
     def short(value, key=''):
         if isinstance(value, str):
-            if key in ('url', 'urls') and len(value) > 80:
+            if key in ('url', 'urls', 'comparison') and len(value) > 80:
                 return ''  # a truncated link must not look like the original source
+            if key.endswith(('_id', '_ids', '_refs', '_sha256')) or key == 'claim_id':
+                return value
             return value if len(value) <= 80 else value[:79] + '…'
         if isinstance(value, list):
             return [short(item, key) for item in value[:2]]
@@ -83,7 +85,7 @@ def snapshot(rd: Path, expected_generation: str, offset: int = 0, limit: int = 2
     activities = {nid: public_node_activity(state, nid, withheld=withheld) for nid in state.nodes}
     rows, health = read_journal(rd)
     experiments = experiments_of(rows, state.run_uid)
-    from looplab.harness.research_quality import review_experiment
+    from looplab.harness.research_quality import question_context, review_experiment
     items = []
     for eid, exp in experiments.items():
         arms = []
@@ -101,8 +103,12 @@ def snapshot(rd: Path, expected_generation: str, offset: int = 0, limit: int = 2
                          'attempt': getattr(node, 'attempt', None),
                          'description': _text(arm.get('description'), 500), 'work_kind': _text(arm.get('work_kind'), 64) or None})
         scope = {k: v for k, v in exp.items() if k not in ('registration', 'superseded')}
+        context = question_context(exp)
+        if context.get('reason'):
+            context['reason'] = _text(context['reason'], 500)
         items.append({'scope_sha256': canonical_json_digest(scope), 'experiment_id': _text(eid, 128), 'title': _text(exp.get('title'), 400),
                       'question': _text(exp.get('question')), 'hypothesis': _text(exp.get('hypothesis')),
+                      'question_context': context,
                       'quality_issues': review_experiment(exp),
                       'question_card_id': _text(exp.get('question_card_id'), 160) or None,
                       'question_card_statement': _text(state.cards[exp['question_card_id']].statement, 500)
@@ -194,6 +200,11 @@ def snapshot(rd: Path, expected_generation: str, offset: int = 0, limit: int = 2
               'linked_experiment_ids': card_exps.get(card.id, [])[:32],
               'linked_node_ids': card_nodes.get(card.id, [])[:32]}
              for card in state.cards.values()]
+    versions = report_versions(events, current_seq=(state.report or {}).get('published_seq'), max_versions=None)
+    claim_reports: dict[str, list[int]] = {}
+    for version in versions['versions']:
+        for claim_id in version.get('claim_refs', []):
+            claim_reports.setdefault(claim_id, []).append(version['seq'])
     memos = []
     for memo in state.research or []:
         if not isinstance(memo, dict):
@@ -209,7 +220,12 @@ def snapshot(rd: Path, expected_generation: str, offset: int = 0, limit: int = 2
                       'questions': [_text(q) for q in (memo.get('open_questions') or [])[:16]],
                       'sources': [{'title': _text(src.get('title'), 500), 'url': _text(src.get('url'), 2000)}
                                   for src in source_rows[:32] if isinstance(src, dict)],
-                      'claims': [{'statement': _text(c.get('statement')), 'node_ids': [n for n in (c.get('node_ids') or []) if type(n) is int][:32],
+                      'claims': [{'statement': _text(c.get('statement')), 'claim_id': c.get('claim_id'),
+                                  'evidence_tier': c.get('evidence_tier', 'unknown'),
+                                  'node_attempts': c.get('node_attempts', {}),
+                                  'report_seqs': claim_reports.get(c.get('claim_id'), [])[:16],
+                                  'report_total': len(claim_reports.get(c.get('claim_id'), [])),
+                                  'node_ids': [n for n in (c.get('node_ids') or []) if type(n) is int][:32],
                                   'urls': [_text(u, 2000) for u in (c.get('urls') or [])[:32]],
                                   'author_status': _text(c.get('author_status'), 64), 'limitation': _text(c.get('limitation')),
                                   'contrast_ref': _text(c.get('contrast_ref'), 200),
@@ -246,7 +262,6 @@ def snapshot(rd: Path, expected_generation: str, offset: int = 0, limit: int = 2
                         'metrics': [_text(k, 160) for k in list(metric_rows)[:32] if isinstance(k, str)],
                         'scalar_applicability': scalar_app,
                         'consistency': {k: _text(consistency.get(k), 160) for k in ('status', 'metric', 'node_metric')}})
-    versions = report_versions(events, current_seq=(state.report or {}).get('published_seq'), max_versions=None)
     overview = None
     for event in reversed(events):
         data = event.data if isinstance(event.data, dict) else {}
@@ -261,19 +276,20 @@ def snapshot(rd: Path, expected_generation: str, offset: int = 0, limit: int = 2
         overview['freshness'] = overview_freshness(events, overview['published_seq'], overview['at_node'], len(nodes))
     from looplab.harness.progress import _operator_directions
     from looplab.harness.research_quality import project as research_quality
-    notice_path = rd / 'research_notice_dispositions.jsonl'
-    notice_dispositions, notice_health = (([], {'read_complete': False}) if notice_path.is_symlink()
-                                         else read_source(notice_path))
-    notice_complete = (notice_health.get('read_complete') is True
-                       and all(isinstance(row, dict) for row in notice_dispositions))
-    notice_dispositions = [row for row in notice_dispositions
-                           if isinstance(row, dict) and row.get('generation') == generation]
+    from looplab.serve.research_notices import disposition_history
+    try:
+        notice_dispositions, notice_health = disposition_history(rd, generation)
+    except HTTPException as exc:
+        notice_dispositions = []
+        notice_health = {'read_complete': False, 'file_present': None, 'code': exc.status_code}
     metadata = {'version': 1, 'run_id': canonical_id, 'run_uid': state.run_uid, 'generation': generation,
             'event_seq': events[-1].seq, 'goal': _text(state.goal, 2000),
             'operator_directions': _operator_directions(state, events=events, run_id=canonical_id, generation=generation),
             'quality': research_quality(state, experiments, notice_dispositions=notice_dispositions,
-                                        notice_health=notice_complete),
-            'source_health': {'protocol': health, 'decisions': decision_health, 'reviews': review_health, 'uploads': upload_health, 'atomic_across_sources': False},
+                                        notice_health=notice_health, run_id=canonical_id),
+            'source_health': {'protocol': health, 'decisions': decision_health, 'reviews': review_health,
+                              'uploads': upload_health, 'notice_dispositions': notice_health,
+                              'atomic_across_sources': False},
             'campaign_overview': _bounded(overview, 4096) if overview else None,
             'notes': ['The protocol and event journal are independent reads; refresh before action.',
                       'Links are declarations, not proof of a measured result or execution permission.',

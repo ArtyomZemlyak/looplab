@@ -12,6 +12,7 @@ import { get, getBlob, runApiPath } from './api.js'
 import Markdown from './markdown.jsx'
 import { downloadBlob } from './accessibility.jsx'
 import { normalizeReportFigures, normalizeReportVersions, reportDiff } from './reportHistoryModel.js'
+import ReportMetricBindings from './ReportMetricBindings.jsx'
 import './report-extras.css'
 
 function Figure({ runId, figure }) {
@@ -178,6 +179,8 @@ export function ReportVersions({ runId, generation, requestedReport, available =
             <ul>{(view.key_metrics.metrics || []).map(metric => <li key={metric.key}>{metric.label || metric.key}</li>)}</ul>
             <p>{(view.key_metrics.nodes || []).map(node => `#${node.node_id}${node.label ? ` · ${node.label}` : ''}`).join(', ')}</p>
           </section>}
+          {(view.key_metrics || view.claim_refs?.length > 0) &&
+            <ReportMetricBindings key={viewSeq} runId={runId} generation={generation} seq={viewSeq} />}
           <ReportFigures runId={runId} figures={view.figures} />
         </>}
       </section>}

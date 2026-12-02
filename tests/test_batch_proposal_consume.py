@@ -194,7 +194,7 @@ def test_a_junk_row_does_not_stop_the_valid_ones_after_it():
 # consume", so it follows the code instead of naming a location that has already moved once.
 # Re-pointing is only legitimate after re-checking the property where the code WENT — scanning a
 # method the chunk has left is not a weaker guard, it is no guard at all.
-_CALL_SITES = ("_handle_create_actions", "_stage_card_creates")
+_CALL_SITES = ("_build_parallel_draft_waves", "_stage_card_creates")
 
 # RE-POINTED 2026-08-31, at the AWAITED WRAPPER, and the chain is pinned in TWO links rather than
 # one. `56764cbd` routed both call sites through `Engine._await_batch_proposal` — the offload that

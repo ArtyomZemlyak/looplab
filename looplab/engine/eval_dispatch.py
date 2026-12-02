@@ -140,7 +140,7 @@ CRASH_DIAGNOSTICS_ENV = {"PYTHONFAULTHANDLER": "1", "TORCH_SHOW_CPP_STACKTRACES"
 class _DeferredBudgetStop:
     """A task-group facade that DEFERS a background task's `BudgetExceeded` instead of letting it
     cancel that group's siblings -- used by `_dispatch_evals` for exactly one caller,
-    `_spawn_research`, and by the two parallel-build fan-outs (the chunked barrier in
+    `_spawn_research`, and by the two parallel-build fan-outs (the chunked path in
     `_handle_create_actions` and `_steady_state_build_lane`), whose pooled builds now let the
     ceiling propagate out of `_create_node_guarded` instead of recording it as one node's
     `build_crash` (review 2026-09-22, ENG1-01). Each owner re-raises the held stop on the MAIN task
@@ -1609,7 +1609,9 @@ class EvalDispatchMixin:
         return tail, fold(events)
 
     async def _dispatch_evals(self, evals: list, state: RunState,
-                              max_es: Optional[float], *, research: bool = True) -> None:
+                              max_es: Optional[float], *, research: bool = True,
+                              ready_builds=None, shared_stop=None,
+                              wall_deadline: Optional[float] = None) -> None:
         # Single experiment at a time is the base mode: run evals sequentially and
         # deterministically. Concurrent fan-out (the task-group below) is a backlog
         # seam — opt in with max_parallel > 1. Deep research overlaps + records immediately
@@ -1632,11 +1634,16 @@ class EvalDispatchMixin:
         # SETUP too (ENG2-08): the run's other ending that surfaces inside one evaluation, deferred
         # by the same lane on the same terms — see `core/errors.py::deferrable_run_stop`.
         from looplab.core.errors import deferrable_run_stop
-        budget_stop: list[BaseException] = []
+        budget_stop: list[BaseException] = [] if shared_stop is None else shared_stop
+
+        def admission_stopped():
+            return bool(budget_stop_recheck(budget_stop) or (ready_builds is not None and (
+                self._create_paused or (wall_deadline is not None and time.time() >= wall_deadline))))
+
         async with anyio.create_task_group() as bg_tg:
             # `research=False` is `looplab resume --drain-only`'s (doc 68 68.3a): evaluation only,
             # no paid think overlapping it.
-            if research:
+            if research and ready_builds is None:
                 self._spawn_research(_DeferredBudgetStop(bg_tg, budget_stop), state)
             try:
                 # G3 distributed/parallel eval: CONTINUOUS dispatch. A pool of `max_parallel` slots
@@ -1714,12 +1721,25 @@ class EvalDispatchMixin:
 
                 async with anyio.create_task_group() as tg:
                     pending = list(evals)
+                    incoming = ready_builds
                     # Bounded aging state for the scan below (see _HEAD_BYPASS_LIMIT).
                     head_id: Optional[int] = None
                     head_bypasses = 0
                     head_unsatisfiable = False
                     waiting_snapshot = None
-                    while pending:
+                    while pending or incoming is not None:
+                        if incoming is not None:
+                            try:
+                                if not pending:
+                                    pending.append(await incoming.receive())
+                                while True:
+                                    pending.append(incoming.receive_nowait())
+                            except anyio.WouldBlock:
+                                pass
+                            except anyio.EndOfStream:
+                                incoming = None
+                        if not pending or admission_stopped():
+                            break
                         # Fresh fold PER ADMISSION (like the serial branch, unlike the old fold-once):
                         # continuous dispatch means earlier evals in THIS batch complete mid-loop, so
                         # the abort-skip and the eval-budget guard both act on LIVE state — strictly
@@ -1748,9 +1768,16 @@ class EvalDispatchMixin:
                         # the stop actually lands: the refill wait is where this loop spends
                         # nearly all of its time, and the overlapped research crosses the ceiling
                         # while a sibling is mid-eval.
-                        if budget_stop:
+                        if admission_stopped() or (ready_builds is not None and cur.halted):
                             slots.release()
                             break
+                        if ready_builds is not None:
+                            # A completion can be a failed build or a reservation that never
+                            # materialized. Only a current pending node can enter admission.
+                            pending = [a for a in pending
+                                       if (node := cur.nodes.get(a["node_id"])) is not None
+                                       and node.attempt == a["generation"]
+                                       and node.status is NodeStatus.pending and not node.tombstoned]
                         # Scan for the first candidate whose complete footprint fits *now*.  A
                         # GPU-heavy head may wait while an explicit CPU node (gpus=0) behind it
                         # starts; reservation and release both use the condition-protected pool.
@@ -1796,7 +1823,7 @@ class EvalDispatchMixin:
                                 break
                             pin = self._card_resource_pin_for_node(cur, node)
                             if batch_width == 1 and hasattr(self, "_wait_reserve_node_resources"):
-                                if budget_stop_recheck(budget_stop):
+                                if admission_stopped():
                                     resource_stop = True
                                     break
                                 # Preserve the single-lane bounded resource/footprint wait. Only the
@@ -1804,7 +1831,7 @@ class EvalDispatchMixin:
                                 candidate = await self._wait_reserve_node_resources(
                                     node, resource_pin=pin, wait_once=True)
                                 waited_resources = True
-                                if budget_stop_recheck(budget_stop):
+                                if admission_stopped():
                                     if candidate is not None:
                                         self._release_gpus(candidate.get("gpu_ids"))
                                     resource_stop = True
@@ -1837,7 +1864,7 @@ class EvalDispatchMixin:
                             waiting_snapshot = waited_fold if callable(tail_reader) else None
                             slots.release()
                             if not pending:
-                                break
+                                continue
                             # A width-one scan already waited a bounded condition tick and must
                             # re-fold now. Wider scans wait once after scanning all footprints.
                             if not waited_resources:
@@ -1900,6 +1927,9 @@ class EvalDispatchMixin:
                                 self._release_gpus(chosen_reservation.get("gpu_ids"))
                             slots.release()
                             raise
+                        if research and ready_builds is not None:
+                            if self._spawn_research(_DeferredBudgetStop(bg_tg, budget_stop), cur):
+                                research = False
             finally:
                 # Evals have joined (or errored out) — stop the repeating research loop. One-shot
                 # research (repeat off) leaves `bg_tg` uncancelled so its single memo still records,
@@ -1913,5 +1943,5 @@ class EvalDispatchMixin:
         # sentence and the `run_finished {"reason": "budget_exhausted"}` derived from it are
         # byte-identical to before.  What changed is that the evaluations it overlapped are now IN
         # the log it stops over.
-        if budget_stop:
+        if budget_stop and shared_stop is None:
             raise budget_stop[0]

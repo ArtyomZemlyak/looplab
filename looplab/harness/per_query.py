@@ -192,14 +192,17 @@ def _manifest_row(row: dict) -> bool:
             and isinstance(row.get("node_id"), int))
 
 
-def current_uploads(rows: list[dict], state=None) -> list[dict]:
+def current_uploads(rows: list[dict], state=None, *, by_attempt: bool = False) -> list[dict]:
     """The latest upload per (node, test id, experiment, arm), each stamped `stale` when its node lifecycle was
     reset after the upload (the arrays describe an abandoned attempt)."""
     from looplab.events.invalidation import node_evidence
 
     latest: dict[tuple, dict] = {}
     for row in rows:
-        latest[(row["node_id"], row["test_id"], row.get("experiment_id"), row.get("arm"))] = row
+        key = (row["node_id"], row["test_id"], row.get("experiment_id"), row.get("arm"))
+        if by_attempt:
+            key += (row.get("node_generation"),)
+        latest[key] = row
     out = []
     for row in latest.values():
         node = state.nodes.get(row["node_id"]) if state is not None else None

@@ -103,6 +103,9 @@ export function normalizeRunReport(value) {
   result.body_markdown = boundedAdvisoryText(field(value, 'body_markdown'), REPORT_BODY_CHARS,
     { remaining: REPORT_BODY_CHARS })
   result.key_metrics = normalizeKeyMetrics(field(value, 'key_metrics'))
+  const claimRefs = field(value, 'claim_refs')
+  if (Array.isArray(claimRefs)) result.claim_refs = claimRefs.slice(0, 32)
+    .filter(ref => typeof ref === 'string' && /^claim:sha256:[a-f0-9]{64}$/.test(ref))
   result.publisher = normalizePublisher(field(value, 'publisher'))
   const publishedAt = field(value, 'published_at')
   result.published_at = typeof publishedAt === 'number' && Number.isFinite(publishedAt)

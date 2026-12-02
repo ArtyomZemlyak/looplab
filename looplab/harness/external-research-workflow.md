@@ -269,6 +269,13 @@ requires no extra scientific card for a technical retry.
 
 The report's research map offers a guided memo draft and an advisory review. The draft can publish through the ordinary `research_completed` command; technical recovery is allowed to omit scientific literature. The preview checks presence and explicit links only, never the truth of a claim. A command response may be pending or unknown; inspect its receipt and reuse the same exact intent rather than inventing another result.
 
+To link a material claim from a report, cite the saved memo's `claim_id` in the report's optional
+`claim_refs`. Memo claims can declare `evidence_tier` as `measured`, `literature`, or `authored`.
+The server records the current terminal attempts for cited nodes when it saves the memo. The report
+evidence view and research export point to the recorded attempts and available code, results and
+per-query receipts. A tier is the author's declaration. Verification remains a separate record.
+An engineering-only registration can record `question_not_applicable_reason`.
+
 The research map also shows memo claims, their recorded source and experiment links, and submitted novelty/foresight/strategy reasons. Recorded verifier labels and URL links are evidence pointers, not proof of a scientific claim. The decision journal has its own health receipt; incomplete history must not be treated as an empty history.
 
 A research memo may include `local_lessons` entries with `statement`, `limitation`, `node_ids` and an authored `status` (`open`, `limited`, `supported`, `refuted`, or `verified`). These remain in the run's event journal; writing them does not change shared knowledge. The status is the author's assertion, not an automatic verification or a causal conclusion. Use actual node evidence and limitations, and inspect source receipts before adopting the lesson.

@@ -953,7 +953,7 @@ def test_parallel_build_runs_seeds_concurrently_with_distinct_ids(tmp_path):
     ids = [n.id for n in state.nodes.values()]
     assert len(ids) == len(set(ids)) and len(ids) >= 3       # >= n_seeds nodes, all DISTINCT ids
     assert all(n.status in (NodeStatus.evaluated, NodeStatus.failed) for n in state.nodes.values())
-    assert eng._role_pool and len(eng._role_pool) == 1       # pool built one extra pair (primary + 1)
+    assert eng._role_pool and len(eng._role_pool) == 2       # primary stays free for eval and repair
 
 
 def test_parallel_build_replays_deterministically_and_records_fanout(tmp_path):
@@ -977,7 +977,7 @@ def test_parallel_build_replays_deterministically_and_records_fanout(tmp_path):
                for n in replayed.nodes.values())
 
     spans = [_j.loads(ln) for ln in (run_dir / "spans.jsonl").read_text().splitlines() if ln.strip()]
-    fanouts = [s for s in spans if s.get("name") == "parallel_build_batch"]
+    fanouts = [s for s in spans if s.get("name") == "parallel_build_wave"]
     assert fanouts, "parallel-build fan-out span was not recorded"
     for s in fanouts:                                                # cost guardrail: never exceed the fan
         attrs = s.get("attributes", {})
@@ -1479,6 +1479,7 @@ def test_gpu_pool_auto_max_parallel_and_distinct_pinning(tmp_path, monkeypatch):
     # "serial mode never pins" branch was a SECOND copy of the rule that really lives in admission —
     # so the assertion below could have held while the real path disagreed.
     monkeypatch.setattr("looplab.engine.orchestrator._detect_gpu_ids", lambda: [0, 1])
+    monkeypatch.setattr("looplab.engine.resources.physical_gpu_identities", lambda: [])
     # AUTO is "one experiment per detected GPU", so it is hardware-derived only for a task that can
     # USE one — a CPU-locked adapter now settles its AUTO width to serial instead of reading a GPU
     # count that cannot serve it (tests/test_settled_width_pins.py). This test is about the box, so

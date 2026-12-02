@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "language": "ru",
-  "count": 8507,
+  "count": 8510,
   "messages": {
     "# LoopLab run report — {0}": "# Отчёт запуска LoopLab — {0}",
     "## Agent narrative (advisory)": "## Пояснения агента (рекомендации)",
@@ -8323,6 +8323,9 @@
     "unit not recorded": "единица не указана",
     "Declared denominator": "Заявленный знаменатель",
     "Inspect per-query metric bindings": "Проверить привязку метрик к данным по запросам",
+    "Inspect report evidence": "Проверить доказательства в отчёте",
+    "Evidence tier": "Уровень доказательств",
+    "Terminal event": "Событие завершения",
     "Metric bindings are unavailable. Refresh before acting.": "Привязки метрик недоступны. Обновите страницу перед действием.",
     "Matching test and attempt does not establish matching GT, cohort or policy.": "Совпадение теста и попытки не доказывает совпадение разметки, когорты и политики.",
     "Upload history is incomplete; missing evidence is unknown.": "История загрузок неполная; отсутствие данных неизвестно.",

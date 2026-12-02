@@ -1831,6 +1831,11 @@ def _normalize_research_completed(ctx: _ControlIntake) -> dict:
     at_node = len(state.nodes)
     memo = sanitize_research_memo_payload({**raw, "at_node": at_node, "trigger": "external"})
     if memo.get("claims"):
+        terminal = {node.id: node for node in state.nodes.values()
+                    if node.status in ("evaluated", "failed") and not node.tombstoned}
+        for claim in memo["claims"]:
+            claim["node_attempts"] = {str(nid): terminal[nid].attempt for nid in claim["node_ids"]
+                                      if nid in terminal}
         verdict = verify_memo(memo, state, client=None)
         if verdict is not None:
             memo["verification"] = verdict
@@ -1872,7 +1877,7 @@ def _normalize_report_generated(ctx: _ControlIntake) -> dict:
     # `body_markdown` / `key_metrics` (review 2026-10-14 section 6) are optional; `author_claim` names the
     # agent product ("Codex CLI") inside the SERVER-set publisher, which says who published.
     allowed = (set(sanitize_report_payload({})) - {"at_node", "trigger"}) | {
-        "body_markdown", "key_metrics", "author_claim", "figures", "campaign_overview"}
+        "body_markdown", "key_metrics", "author_claim", "figures", "campaign_overview", "claim_refs"}
     unknown = set(raw) - allowed
     if unknown:
         raise HTTPException(400, _unknown_fields_message(scope="report_generated.content", unknown=unknown, allowed=allowed))
@@ -1904,6 +1909,19 @@ def _normalize_report_generated(ctx: _ControlIntake) -> dict:
             bind_report_nodes(state, content["key_metrics"])
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
+    if "claim_refs" in raw:
+        from looplab.harness.report_bindings import claim_dependencies, claim_index
+
+        refs = raw["claim_refs"]
+        if not isinstance(refs, list) or refs != content.get("claim_refs"):
+            raise HTTPException(400, "report claim_refs must contain up to 32 distinct research claim ids")
+        claims = claim_index(state)
+        for ref in refs:
+            if ref not in claims:
+                raise HTTPException(409, f"{ref}: research claim unavailable")
+            withdrawn = state.invalidated_evidence
+            if ref in withdrawn or withdrawn.intersection(claim_dependencies(claims[ref][1])):
+                raise HTTPException(409, f"{ref}: INVALIDATED evidence")
     return {"content": content, "at_node": at_node, "trigger": "external"}
 
 

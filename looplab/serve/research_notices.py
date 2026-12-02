@@ -18,14 +18,24 @@ JOURNAL = 'research_notice_dispositions.jsonl'
 COMMAND_ID = re.compile(r'^cmd_[0-9a-f]{32}$')
 
 
-def _dispositions(rd: Path, generation: str):
-    from looplab.harness.journals import read_source
+def disposition_history(rd: Path, generation: str):
+    """Read the same journal for the notice page and research coverage."""
+    from looplab.harness.journals import read_source, shape_checked
     if (rd / JOURNAL).is_symlink():
         raise HTTPException(409, 'notice journal must not be a symlink')
     rows, health = read_source(rd / JOURNAL)
+    rows = shape_checked(rows, health, lambda row: (
+        row.get('disposition') in ('reviewed', 'resolved', 'unreviewed')
+        and all(isinstance(row.get(key), str) and row[key]
+                for key in ('generation', 'notice_id', 'command_id', 'action_id', 'reason'))))
+    return [r for r in rows if r['generation'] == generation], health
+
+
+def _dispositions(rd: Path, generation: str):
+    rows, health = disposition_history(rd, generation)
     if not health.get('read_complete'):
         raise HTTPException(503, 'notice disposition history incomplete')
-    return [r for r in rows if r.get('generation') == generation]
+    return rows
 
 
 def _entries(srv, rd: Path, generation: str, command_id: str):
@@ -73,12 +83,15 @@ def snapshot(srv, rd: Path, generation: str, offset: int = 0, limit: int = 20):
         for entry in entries:
             receipt = by_notice.get(entry['notice_id'])
             entry['disposition'] = receipt.get('disposition') if receipt else 'unreviewed'
+            entry['disposition_recorded'] = receipt is not None
             entry['reason'] = receipt.get('reason', '') if receipt else ''
             items.append(entry)
     if srv.commands.generation_fence(rd)[1] != generation:
         raise HTTPException(409, 'run generation changed during notice read')
     return {'generation': generation, 'items': items, 'offset': offset, 'limit': limit,
             'total_receipts': len(paths), 'has_more': offset + limit < len(paths), 'unavailable_receipts': unavailable,
+            'next_offset': offset + limit if offset + limit < len(paths) else None,
+            'remediation': {'owner': 'external_agent_or_operator', 'action': 'Inspect the original command receipt, address the reported issue if applicable, then record an optional disposition.'},
             'meaning': 'Saved command intake notices only. Dispositions are self-attested, not proof of correction. Transient and pre-existing unreadable warnings remain unknown.'}
 
 

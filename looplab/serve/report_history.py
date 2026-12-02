@@ -75,6 +75,8 @@ def report_versions(events: Iterable, *, current_seq: Optional[int] = None,
             "figures": len(content.get("figures") or []),
             "digest": digest,
         }
+        if "claim_refs" in content:
+            row["claim_refs"] = content["claim_refs"]
         if digest in first_by_digest:
             row["duplicate_of"] = first_by_digest[digest]
         elif digest is not None and seq is not None:

@@ -17,10 +17,13 @@ test('opens recorded question and navigates to its declared node', async () => {
           question: 'Does it help?', hypothesis: 'Effect may be negative', primary_metric: 'recall@200',
           arms: [{ name: 'candidate', node_id: 3, node_status: 'evaluated' }], relationships: [{ subject_arm: 'candidate', kind: 'model_producer', node_id: 8, explanation: 'weights' }], comparison: '/api/runs/r/experiments/e/comparison' }] },
         nodes: { has_more: false }, reports: { items: [{ seq: 2, headline: 'Earlier result' }] },
+        research_memos: { items: [{ summary: 'A negative result', claims: [{ statement: 'The shift was adverse',
+          evidence_tier: 'measured', node_ids: [], urls: [], report_seqs: [2] }] }] },
       },
     })
-    let selected = null
-    const view = await h.mount(ResearchMap, { runId: 'r', generation: gen, onPickNode: id => { selected = id } })
+    let selected = null, report = null
+    const view = await h.mount(ResearchMap, { runId: 'r', generation: gen,
+      onPickNode: id => { selected = id }, onViewReport: seq => { report = seq } })
     try {
       const details = view.container.querySelector('details')
       await React.act(async () => { details.open = true; details.dispatchEvent(new window.Event('toggle')) })
@@ -37,6 +40,8 @@ test('opens recorded question and navigates to its declared node', async () => {
       assert.equal(selected, 3)
       await click([...view.container.querySelectorAll('button')].find(b => b.textContent === '#8'))
       assert.equal(selected, 8)
+      await click([...view.container.querySelectorAll('button')].find(b => b.textContent === 'Report #2'))
+      assert.equal(report, 2)
       assert.match(view.container.textContent, /Model producer/)
       assert.ok(globalThis.fetch.calls.every(call => call.method === 'GET'))
     } finally { await view.unmount() }

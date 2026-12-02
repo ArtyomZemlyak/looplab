@@ -341,13 +341,7 @@ Citation rate остаётся диагностикой использовани
 
 - *Закрыто 2026-12-01 (`OPEN-86-18`):* парный воспроизводимый CPU-стенд ревизий харнеса (`harness/sidecar_benchmark.py`, `tests/test_sidecar_value_benchmark.py`) с замороженным протоколом, штампами сборки и обязательным `keep_current` при `UNKNOWN` расходе или несопоставимом качестве. См. [протокол и результат](audit/harness-revision-benchmark.md).
 
-- **OPEN[research-evidence-acceptance-missing].** Существующие связи и journals не образуют обязательную
-  сквозную приёмку внешнего scientific workflow; production-факты в §5.
-  proof:`absent:RESULT 20@docs/audit/external-research-evidence.md`
-  **Исправление:** проекция evidence graph с конкретными remediation actions, единое чтение notice
-  dispositions и непротиворечивые статусы; не создавать обязательную литературу для технических jobs.
-  Приёмка: question/card/arm/metric/claim/report проходят по ссылкам в обе стороны; отсутствующие связи
-  видны как N/A или blocker с причиной; текст не утверждает отсутствие уже существующего journal. *(Уточнение 29.11, [doc 85](85-external-agent-audit-skills-synergy-and-open-reconciliation-2026-11-29.md): включает сквозной evidence-манифест от внешней/native попытки до строки отчёта и обратные ссылки инвалидации.)*
+- *Закрыто 2026-12-02 (`research-evidence-acceptance-missing`):* сквозная двусторонняя навигация `question -> card -> experiment/arm -> attempt/metric -> claim -> report` и обратные ссылки к коду, терминальному событию, тестовым квитанциям и отзывам (`Invalidation Ledger`) проверены по API, UI и экспорту на синтетической CPU-кампании (включая технический ретрай без ложных требований литературы) и на legacy read-only фикстуре. См. [протокол и результат](audit/external-research-evidence.md).
 
 - **OPEN[memory-injection-outcome-unmeasured].** Citation utility показывает использование prior в
   rationale, но не улучшение/ухудшение результата и не цену контекста.

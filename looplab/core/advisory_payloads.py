@@ -1105,6 +1105,13 @@ def sanitize_research_memo_payload(payload, *, add_receipts: bool = True, env=No
         # Explicit author assessments remain separate from an independent verifier verdict.
         if claim.get("author_status") in ("open", "limited", "refuted", "supported", "verified"):
             projected_claim["author_status"] = claim["author_status"]
+        if claim.get("evidence_tier") in ("measured", "literature", "authored"):
+            projected_claim["evidence_tier"] = claim["evidence_tier"]
+        attempts = claim.get("node_attempts")
+        if isinstance(attempts, dict):
+            projected_claim["node_attempts"] = {
+                str(n): attempts[str(n)] for n in node_ids
+                if type(attempts.get(str(n))) is int and attempts[str(n)] >= 0}
         for key in ("limitation", "contrast_ref"):
             if isinstance(claim.get(key), str) and claim[key].strip():
                 projected_claim[key] = _text(claim[key], 1200 if key == "limitation" else 200, budget, single_line=True, env=env)
@@ -1358,6 +1365,11 @@ def sanitize_report_payload(payload, *, env=None) -> dict:
                                      budget, env=env)
     if "key_metrics" in src:
         out["key_metrics"] = _report_key_metrics(src.get("key_metrics"), budget, env=env)
+    if "claim_refs" in src:
+        refs = list(dict.fromkeys(
+            ref for ref in _items(src.get("claim_refs"), 32) if valid_advisory_ref(ref, "claim")))
+        if refs or src["claim_refs"] == []:
+            out["claim_refs"] = refs
     if "figures" in src:
         out["figures"] = _report_figures(src.get("figures"), budget, env=env)
     if "publisher" in src:

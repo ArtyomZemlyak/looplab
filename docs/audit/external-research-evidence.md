@@ -1,8 +1,6 @@
-# External Research Evidence Acceptance — protocol, no result
+# External Research Evidence Acceptance
 
-**Status:** protocol for the related open item in doc 83; no acceptance has run. Existing APIs may satisfy a
-check; this is not a request to invent another research store or require literature for every technical
-operation.
+- **Status:** implemented and verified on CPU; no live GPU deployment is claimed here.
 
 ## Goal
 
@@ -46,3 +44,24 @@ success.
 The above graph is navigable in UI/API/export, old logs replay without fabricated fields, and the report
 contains no contradictory source-health statement. Record actual coverage and each unresolved warning with a
 reason. A quality score, auto-acknowledgement or new mandatory field alone does not pass this protocol.
+
+## Result
+
+RESULT 2026-12-02: commit=46772ed36 tests=3/3 scope=CPU campaign command API and replay, legacy read-only evidence and notice variants
+
+- The campaign uses two direction Cards, a fit stage that writes weights, a score-only arm that consumes
+  those weights, and a technical retry of the same node. The protected scorer recorded a paired
+  loss increase of 1 over eight synthetic cases. The report links the refuted claim to the exact code
+  diff, terminal event and test receipt. Withdrawing an attempt marks the claim and report stale.
+- The legacy fixture pages 57 memos and 206 reports, follows the original long-direction reference,
+  distinguishes a missing scalar from recorded auxiliary metrics, and checks the same notice journal
+  with and without a disposition for the current generation. The refused upload leaves the saved
+  outputs and preregistration byte-identical.
+- Historical job roles and unrecorded notice dispositions remain unknown because the sources lack
+  those records. Historical protocol comparability remains unknown because the matching numeric
+  values carry no common protocol receipt. Technical recovery needs no literature or separate
+  question. The tested worker package digest comes from the CPU terminal receipts. Source publication
+  and deployment require their own evidence.
+
+The report and research-map UI regression tests also exercise the forward report link and the reverse
+code, result and source links. See `tests/test_external_research_evidence_acceptance.py`.

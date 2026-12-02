@@ -136,6 +136,15 @@ def _receipts(srv, rd: Path, expected_generation: str, source: dict | None = Non
                       "parents": [trust_signals.get(p["node_id"], []) for p in parents]}})
         # Presentation metadata must not invalidate existing commentary/retry identities.
         row["completed_at"] = terminal_time.get((node.id, node.attempt))
+        if not aborted and node.status == "evaluated":
+            extra = [(key, value) for key, value in (node.extra_metrics or {}).items()
+                     if is_usable_metric(value)]
+            if extra:
+                row["secondary_metrics"] = [
+                    {"key": redact_secrets(key)[:160], "value": value,
+                     "channel": (node.extra_metrics_provenance or {}).get(key, "unknown")}
+                    for key, value in extra[:8]]
+                row["secondary_metrics_omitted"] = max(0, len(extra) - 8)
         _note_repeat_checks(row, node)
         rows.append(row)
     rows.sort(key=lambda row: (row["completed_seq"], row["node_id"], row["attempt"]))

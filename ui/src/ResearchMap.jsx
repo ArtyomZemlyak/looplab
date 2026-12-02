@@ -151,6 +151,7 @@ export default function ResearchMap({ runId, generation, onPickNode, onOpenConce
           {exp.question && <p>{exp.question}</p>}
           {exp.question_card_id && <p>{uiText('Linked question')}: {exp.question_card_statement || exp.question_card_id}
             {onOpenCards && <> · <button type="button" onClick={onOpenCards}>{uiText('Open question board')}</button></>}</p>}
+          {exp.question_context?.status === 'not_applicable' && <p>{exp.question_context.reason}</p>}
           {exp.hypothesis && <p>{exp.hypothesis}</p>}
           <p>{uiText('Primary metric')}: {exp.primary_metric || uiText('not recorded')}</p>
           {exp.research_context && Object.entries({ change: 'What changes', motivation: 'Why', data_weights: 'Data and weights',
@@ -190,6 +191,10 @@ export default function ResearchMap({ runId, generation, onPickNode, onOpenConce
               {claim.author_status && <p>{uiText('Author assessment')}: {uiText(claim.author_status)}</p>}
               {claim.limitation && <p>{uiText('Limitation')}: {claim.limitation}</p>}
               {claim.contrast_ref && <p>{uiText('Declared contrast')}: {claim.contrast_ref}</p>}
+              <p>{uiText('Evidence tier')}: {uiText(claim.evidence_tier || 'unknown')}</p>
+              {!!claim.report_seqs?.length && <ul>{claim.report_seqs.map(seq => <li key={seq}>
+                {onViewReport ? <button type="button" onClick={() => onViewReport(seq)}>{uiText('Report')} #{seq}</button> : `#${seq}`}
+              </li>)}</ul>}
               <ul>{claim.node_ids.map(n => <li key={`node-${n}`}>{onPickNode
                 ? <button type="button" onClick={() => onPickNode(n)}>#{n}</button> : `#${n}`}</li>)}
                 {claim.urls.map((url, k) => <li key={`source-${k}`}>{/^https?:\/\//i.test(url)
@@ -247,7 +252,9 @@ export default function ResearchMap({ runId, generation, onPickNode, onOpenConce
           </article>)}
         </section>
         <h3>{uiText('Report history')}</h3>
-        <ul>{page.reports.items.map(report => <li key={report.seq}>#{report.seq} · {fmtDate(report.ts)} · {report.headline}</li>)}</ul>
+        <ul>{page.reports.items.map(report => <li key={report.seq}>
+          {onViewReport ? <button type="button" onClick={() => onViewReport(report.seq)}>#{report.seq}</button> : `#${report.seq}`}
+          {' · '}{fmtDate(report.ts)} · {report.headline}</li>)}</ul>
         <button type="button" disabled={!paging.history.length} onClick={() => setPaging(previousMapPage)}>{uiText('Previous')}</button>{' '}
         <button type="button" disabled={!mapHasMore(page)} onClick={() => {
           try { setPaging(nextMapPage(paging, page)) } catch { setError(true); setPage(null) }

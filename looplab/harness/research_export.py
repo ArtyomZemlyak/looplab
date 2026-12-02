@@ -28,9 +28,10 @@ def export(rd: Path, generation: str, selected: list[int], question_card_id: str
         raise HTTPException(409, 'run generation changed')
     from looplab.events.invalidation import invalidated, node_evidence
     from looplab.events.replay import fold
+    from looplab.harness.report_bindings import claim_dependencies, claim_index
 
     state = fold(events)
-    withdrawals = invalidated(events)
+    dependencies = {ref: claim_dependencies(claim) for ref, (_, claim) in claim_index(state).items()}
     from looplab.harness.rulepacks import (
         RulepackValidationError,
         resolve_rulepack_for_run,
@@ -80,6 +81,9 @@ def export(rd: Path, generation: str, selected: list[int], question_card_id: str
         content = report_version(events, seq)
         if content is None:
             raise HTTPException(404, f'report version {seq} unavailable')
+        claim_refs = content.get('claim_refs', [])
+        report_id = f'report:{seq}'
+        withdrawals = invalidated(events, {**dependencies, report_id: claim_refs})
         km = content.get("key_metrics") or {}
         refs = list(km.get("nodes") or [])
         baseline_id = km.get("baseline_node_id")
@@ -87,7 +91,7 @@ def export(rd: Path, generation: str, selected: list[int], question_card_id: str
             refs.append({"node_id": baseline_id})
         # Historical reports remain inspectable as historical prose. Their explicit references
         # can never be exported as current evidence after a withdrawal.
-        if f"report:{seq}" in withdrawals or any(
+        if report_id in withdrawals or any(
                 node_evidence(ref.get("node_id"), ref.get("node_generation",
                               getattr(state.nodes.get(ref.get("node_id")), "attempt", None)))
                 in withdrawals for ref in refs):
@@ -189,6 +193,7 @@ def export(rd: Path, generation: str, selected: list[int], question_card_id: str
     if (direction is not None and direction['matched_registrations'] > len(direction_experiments)) or (direction is None and research['experiments']['has_more']):
         lines += ['', 'Additional registrations are available through the paginated research map.']
     manifest = []
+    api_root = f'/api/runs/{quote(research["run_id"], safe="")}'
     for content in reports:
         seq = content['published_seq']
         lines += ['', f'## Report version {seq}', f'Content SHA-256: {report_digest(content)}', '', content.get('headline') or '', '',
@@ -207,12 +212,19 @@ def export(rd: Path, generation: str, selected: list[int], question_card_id: str
             if values:
                 lines += ['', f'### {key}'] + [f'- {value}' for value in values]
         figures = [f.get('figure_id') for f in content.get('figures') or [] if f.get('figure_id')]
-        root = f'/api/runs/{quote(research["run_id"], safe="")}'
-        figure_refs = [{'figure_id': fid, 'sha256': fid, 'api': f'{root}/report-figures/{fid}'} for fid in figures]
+        figure_refs = [{'figure_id': fid, 'sha256': fid, 'api': f'{api_root}/report-figures/{fid}'} for fid in figures]
         if figure_refs:
             lines += ['', '### Figure references'] + [f'- [{ref["figure_id"]}]({ref["api"]}) (SHA-256 {ref["sha256"]})' for ref in figure_refs]
+        report_api = f'{api_root}/report/versions/{seq}'
+        bindings_api = f'{report_api}/metric-bindings?expected_generation={generation}'
+        if content.get('claim_refs'):
+            lines += ['', '### Research claim references',
+                      *[f'- {ref}' for ref in content['claim_refs']]]
+        if refs.get('metrics') or content.get('claim_refs'):
+            lines += ['', f'[Report evidence bindings]({bindings_api})']
         manifest.append({'report_seq': seq, 'figures': figures, 'figure_refs': figure_refs,
-                         'report_api': f'{root}/report/versions/{seq}', 'content_sha256': report_digest(content)})
+                         'report_api': report_api, 'metric_bindings_api': bindings_api,
+                         'claim_refs': content.get('claim_refs', []), 'content_sha256': report_digest(content)})
     from looplab.events.replay import fold
     from looplab.harness.telemetry import project as project_telemetry
     telemetry = project_telemetry(events, fold(events), generation, include_items=True, limit=20)

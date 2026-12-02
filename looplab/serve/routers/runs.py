@@ -1170,7 +1170,7 @@ def build_router(srv) -> APIRouter:
         """Resolve report references to matching native per-query upload metadata."""
         from looplab.harness.report_bindings import snapshot
         response.headers["Cache-Control"] = "no-store"
-        return snapshot(_run_dir(run_id), expected_generation, seq)
+        return snapshot(_run_dir(run_id), expected_generation, seq, root=srv.root)
 
     @router.get("/api/runs/{run_id}/profile-measurements")
     def get_profile_measurements(run_id: str, response: Response,

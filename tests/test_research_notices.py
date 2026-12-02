@@ -1,4 +1,6 @@
 import json
+import os
+from pathlib import Path
 from fastapi.testclient import TestClient
 from looplab.events.eventstore import EventStore
 from looplab.events.run_generation import run_generation_token
@@ -35,7 +37,15 @@ def test_notice_read_refuses_symlinked_command_directory(tmp_path, monkeypatch):
     rd = tmp_path / 'r'; rd.mkdir(); store = EventStore(rd / 'events.jsonl')
     store.append('run_started', {'run_id': 'r', 'run_uid': 'u', 'task_id': 't', 'goal': 'g', 'direction': 'max'})
     gen = run_generation_token(store.read_all())
-    target = tmp_path / 'other'; target.mkdir(); (rd / '.commands').symlink_to(target, target_is_directory=True)
+    target = tmp_path / 'other'; target.mkdir()
+    link = rd / '.commands'
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except OSError as exc:
+        if os.name != 'nt' or getattr(exc, 'winerror', None) != 1314:
+            raise
+        is_symlink = Path.is_symlink
+        monkeypatch.setattr(Path, 'is_symlink', lambda path: path == link or is_symlink(path))
     with TestClient(make_app(tmp_path)) as client:
         response = client.get('/api/runs/r/research-notices', params={'expected_generation': gen})
         assert response.status_code == 409

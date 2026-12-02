@@ -65,7 +65,18 @@ def report_repetition(report: dict) -> dict:
             'meaning': 'A writing suggestion only: keep cumulative synthesis in the overview and the latest local result in the body; preserve citations and meaningful updates.'}
 
 
-def project(state, experiments: dict, *, notice_dispositions=None, notice_health=None) -> dict:
+def question_context(experiment: dict) -> dict:
+    if experiment.get('question_card_id'):
+        return {'status': 'linked'}
+    arms = [arm for arm in (experiment.get('arms') or {}).values() if isinstance(arm, dict)]
+    if arms and all(arm.get('work_kind') == 'engineering_recovery' for arm in arms):
+        return {'status': 'not_applicable', 'reason': (
+            experiment.get('question_not_applicable_reason') or 'Technical recovery of existing work.')}
+    return {'status': 'statement_only' if experiment.get('question') else 'unknown'}
+
+
+def project(state, experiments: dict, *, notice_dispositions=None, notice_health=None,
+            run_id=None) -> dict:
     research = [m for m in (state.research or []) if isinstance(m, dict)]
     linked_sources = 0
     claims = 0
@@ -84,7 +95,7 @@ def project(state, experiments: dict, *, notice_dispositions=None, notice_health
         if not isinstance(arms, dict):
             continue
         for arm in arms.values():
-            if not isinstance(arm, dict) or arm.get('run_id') not in (None, getattr(state, 'run_id', None)):
+            if not isinstance(arm, dict) or arm.get('run_id') not in (None, '', run_id or getattr(state, 'run_id', None)):
                 continue
             nid, kind = arm.get('node_id'), arm.get('work_kind')
             if type(nid) is int and kind in ('scientific_experiment', 'fit', 'score_only', 'engineering_recovery'):
@@ -107,12 +118,14 @@ def project(state, experiments: dict, *, notice_dispositions=None, notice_health
     counts = None
     if notices is None:
         notice_resolution = 'unknown: notice disposition journal not inspected; check the original receipts and research notices.'
-    elif notice_health is False:
+    elif notice_health is False or (isinstance(notice_health, dict) and not notice_health.get('read_complete')):
         notice_resolution = 'unknown: notice disposition history is incomplete; resolution is not unreviewed.'
     else:
-        counts = {key: sum(row.get('disposition') == key for row in notices if isinstance(row, dict))
+        latest = {row['notice_id']: row for row in notices}
+        counts = {key: sum(row['disposition'] == key for row in latest.values())
                   for key in ('reviewed', 'resolved', 'unreviewed')}
-        notice_resolution = 'Saved dispositions are self-attested, not automatic proof of correction; transient and pre-existing warnings remain unknown.'
+        notice_resolution = ('Saved dispositions are self-attested. Transient and pre-existing warnings remain unknown.'
+                             if latest else 'No dispositions recorded for this generation. Transient and pre-existing warnings remain unknown.')
     return {
         'memo_count': len(research),
         'memos_with_sources': sum(bool(m.get('sources')) for m in research),
@@ -128,7 +141,8 @@ def project(state, experiments: dict, *, notice_dispositions=None, notice_health
         'question_applicable_or_unknown_nodes': len(applicable_nodes),
         'question_applicable_or_unknown_without_card': sum(not bool(n.idea.parent_card_id) for n in applicable_nodes),
         'notice_resolution': notice_resolution,
-        'notice_dispositions': {'status': 'available' if counts is not None else 'unknown', 'counts': counts},
+        'notice_dispositions': {'status': 'available' if counts is not None else 'unknown', 'counts': counts,
+                                'file_present': notice_health.get('file_present') if isinstance(notice_health, dict) else None},
         'suggested_reads': ['/research-map', '/report/versions'],
         'registered_experiments': len(exp),
         'registrations_with_questions': sum(bool(e.get('question')) for e in exp),
@@ -142,7 +156,13 @@ def project(state, experiments: dict, *, notice_dispositions=None, notice_health
             'node_card': 'Link scientific candidates with parent_card_id and code lineage with parent_ids; declare artifact dependencies separately with uses.',
             'evidence': 'For scientific memos link claims to actual sources or terminal nodes; technical retries may explain why literature is not applicable.',
         } if (not all(n.idea.parent_card_id for n in applicable_nodes)
-              or any(not e.get('question_card_id') for e in exp)) else {}),
+              or any(question_context(e)['status'] in ('statement_only', 'unknown') for e in exp)) else {}),
+        'remediation': {
+            'question_card': {'owner': 'external_agent', 'action': 'File a direction Card and reference its id in future registrations.'},
+            'work_kind': {'owner': 'external_agent', 'action': 'Declare job_role at submission and work_kind on registered arms. Legacy roles remain unknown.'},
+            'report': {'owner': 'report_author', 'action': 'Publish a report version with attempt-bound key_metrics and claim_refs, or explain unavailable evidence.'},
+            'notice': {'owner': 'external_agent_or_operator', 'action': 'Review saved command notices and optionally file dispositions through research-notices.'},
+        },
         'interpretation': 'Counts are descriptive only. A source link does not verify a claim; engineering work may not need literature or a separate question. No quality score or admission gate is implied.',
     }
 

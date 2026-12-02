@@ -251,7 +251,8 @@ def normalize_experiment(raw: Any, *, root: Optional[Path] = None) -> dict:
         raise HTTPException(400, "experiment must be an object")
     allowed = {"experiment_id", "title", "question", "hypothesis", "arms", "tests", "metrics",
                "primary_metric", "contrasts", "correction", "alpha", "ci", "bootstrap_replicates",
-               "supersedes", "notes", "relationships", "question_card_id", "research_context"}
+               "supersedes", "notes", "relationships", "question_card_id", "research_context",
+               "question_not_applicable_reason"}
     unknown = set(raw) - allowed
     if unknown:
         raise HTTPException(400, f"experiment has unknown field(s): {', '.join(sorted(unknown))}")
@@ -299,6 +300,12 @@ def normalize_experiment(raw: Any, *, root: Optional[Path] = None) -> dict:
             if work_kind not in ("scientific_experiment", "fit", "score_only", "engineering_recovery"):
                 raise HTTPException(400, "arm work_kind is invalid")
             exp["arms"][label]["work_kind"] = work_kind
+    if "question_not_applicable_reason" in raw:
+        if card_id or exp["question"] or any(
+                arm.get("work_kind") != "engineering_recovery" for arm in exp["arms"].values()):
+            raise HTTPException(400, "question_not_applicable_reason requires engineering-only arms without a question")
+        exp["question_not_applicable_reason"] = _text(
+            raw["question_not_applicable_reason"], "question_not_applicable_reason", required=True)
     relationships = raw.get("relationships", [])
     if not isinstance(relationships, list) or len(relationships) > 128:
         raise HTTPException(400, "relationships must be a list of at most 128 explicit references")

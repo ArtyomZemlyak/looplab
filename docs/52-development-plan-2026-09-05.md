@@ -119,7 +119,7 @@ folded in where an agent showed the third pass was wrong:
 | Docs 13–16 (July reviews) | closed lists; doc 16's SSE blocking read is fixed, the enum gaps closed 2026-09-02 | untagged, stated |
 | Doc 17 (capability matrix) | typed Developer result tracked (`developer-output-has-no-immutable-envelope`); manifest, default-deny auth, deadline watcher, temporal CV shipped; "no first-class Evaluator" is a naming question | — (`no-distance-from-seed-signal` closed 2026-09-08 as the seed-relative displacement over the edit-TYPE vocabulary; §11's SEMANTIC distance over an external corpus is §17's Scoop-Check and unbuilt) |
 | Docs 18–24 (UI, workspace) | Approve/Ratify and DecisionFreshness shipped; doc 21's atlas claims shipped as F7; doc 20's direction → `eval-parallelism-is-in-process-only` (re-pointed) | accessibility evidence untagged (cost unmeasured) |
-| Doc 22 | phases 0–3 shipped; phase 4's golden never added | `parallel-build-has-no-golden-replay`; the shipped shape is a bulk-synchronous barrier → `parallel-build-is-a-bulk-synchronous-barrier` |
+| Doc 22 | parallel draft builds feed completed nodes into evaluation | CPU timing and golden replay cover the handoff |
 | Docs 25, 27, 34 | markers stand (30 / 14 / 4); seven proofs re-pointed (§2.2) | — |
 | Doc 26 | #2 → `no-hack-adjusted-score-reporting` (shape corrected: the Mislead gap); #9 → `prior-injection-hit-rate-unmeasured` (renamed to a citation rate; needs `injected-priors-leave-no-structured-record` first) | — |
 | Doc 28 | NOT SHIPPED and the tree agrees | `deep-research-plan-is-not-durable`, `research-evidence-has-no-exact-span-identity` |
@@ -236,7 +236,7 @@ Mislead gap). Thirty-four gaps minted from the agents' findings, each predicate 
 | Technique | Who | LoopLab today | Verdict |
 |---|---|---|---|
 | **Host-side CONSISTENT per-node scoring on a label-hidden split, then a final pick on a never-seen split** | AIRA₂ (+13.0 / +18.4 is the consistent-scoring half; the never-seen final pick is "marginal"), Arbor's held-out merge margin, HarnessOpt-Bench, MLE-bench's hidden grader | `engine/holdout.py` implements the MARGINAL half (a finish-time top-k re-score) and only for host-graded list-label tasks; `build_holdout_idx` returns an empty partition for `kind == "mlebench"`, whose `apply_host_grade` feeds the PRIVATE grade back to the search; `repo_task` selects on the candidate's own printed number, which is exactly what AIRA₂ replaced | **GAP #1** on both families: `mlebench-search-optimises-the-private-grade`, `repo-task-champion-is-picked-on-the-candidates-own-metric` |
-| **Throughput** | AIRA₂ (static 1:1, remote execution; +14.4 points 1 → 4 GPUs, +0.6 for 4 → 8), ScienceFlow (best full-set number on ≤2 GPUs), Arbor, EurekAgent (3 sessions) | in-process task group + prefetch; two GPUs; the loop holds of §1.4; the build lane is a bulk-synchronous barrier | **GAP #2**: the loop first (#12), the barrier next, the cross-machine pool only at ≥4 workers |
+| **Throughput** | AIRA₂ (static 1:1, remote execution; +14.4 points 1 → 4 GPUs, +0.6 for 4 → 8), ScienceFlow (best full-set number on ≤2 GPUs), Arbor, EurekAgent (3 sessions) | in-process task group, prefetch and streaming draft-to-eval admission | **GAP #2**: cross-machine pool only at ≥4 workers |
 | **Memory** | ML-Master 2.0 (L1 is the decisive tier), HASTE (tiered loading), MLEvolve (−13.64), SkillZip Pro (naive compression costs up to 26 points), SkillAudit / Co-Evolving / ReMe (retention keyed on a READ-side utility), "Break It Down" (task-level skills are net-negative), AIRA-dojo (the only per-operator scoping ablation, and it is null) | L1 held (spans, log, `sibling_digest`, `lineage_lessons`) and served mostly by PULL; L2/L3 present; write-side ranking only (`lesson_hygiene.py::lesson_rank_key`); no record of which priors a proposal was shown; skills flat, unbounded, never demoted | **GAP #3** re-ordered: record → bounds → utility/demotion → tiers → scoping last |
 | **Search** | model routing (four iso-budget confirmations), stagnation-adaptive control (MLEvolve, FML-bench, GEAR), crossover that reads both parents (Frontis-MA1) or their traces (MGM), proxy evaluators that prioritise only (Janus), edit-type diagnostics (EvoTrace), cost-constrained MCTS (MARS) | policies over folded state, cards, graded novelty (this run's history only), ablation refine, operator bandit (OFF), `weighted_parent`, foresight + surrogate; `_ensemble_idea` merge exists but sees no parent code; the stall rule exists and does not time the consult; `proxy.py` KILLS rather than prioritises; no model arm; no cost term | **GAP #4**: re-scoped to what is genuinely absent |
 | **Verification** | AAR's four measures (provenance coverage / soundness, contradiction transparency, audit effort), claims as PROV individuals with evidence bindings, MLE-bench's rule-violation + plagiarism detectors, Protocol Validity's Mislead gap, transcript judges (EvilGenie) | the RECORD is ahead (replayable log, `metric_subject`, verifier verdicts, W3C-PROV, redaction); DETECTION is shape-based and blind to all four 2026 hack classes with numbers; `/prov` exports no claim; no number on the field's own measures | **ahead on mechanisms, unmeasured on the field's measures** |
@@ -842,16 +842,10 @@ mirror uses the same decision. What this is NOT: per-user identity — the owner
 per-deployment credential, so the change is the seam a per-user identity plugs into. Deleted per the
 index rule.*
 
-OPEN[parallel-build-is-a-bulk-synchronous-barrier] the DEFAULT parallel build is still a join over
-a `parallel_build_batch` task group — a barrier, not the steady-state pool AIRA₂ dispatches into as
-soon as any worker is free. Since 2026-09-07 the lane EXISTS
-(`orchestrator.py::_steady_state_build_lane` behind `Settings.steady_state_build`, driven by
-`tests/test_steady_state_build.py`: with two lanes and a slow first build, the third build starts
-before the slow one ends, and the barrier arm of the same test proves the contrast). What is not
-done is the DEFAULT flip, and it should not be made here: the lane asks the researcher for one idea
-per lane instead of a chunk's worth, so the evidence it needs is a real multi-GPU run comparing
-wall clock AND proposal quality — the box queue's `serial-node-build-holds-the-loop` measurement is
-the same evidence. proof:`present:self.tracer.span("parallel_build_batch"@looplab/engine/orchestrator.py`
+*Closed 2026-12-02. Default parallel drafts keep ordered reservations and shared batch proposals.
+Each completed build enters normal evaluator admission as soon as it is ready.
+`tests/test_parallel_build_streaming.py` records a 0.05 s build entering CPU evaluation while its
+0.8 s sibling is building. The checked-in golden search projection still matches.*
 
 *Closed 2026-09-06 (row 17 shipped): the marker `cross-run-tool-results-leave-no-invocation-record`
 stood here. `core/phase_events.py::emit_memory_read` reports every `cross_run_*`, `search_lessons`

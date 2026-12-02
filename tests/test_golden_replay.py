@@ -160,12 +160,13 @@ def test_golden_log_fold_is_idempotent_and_prefix_stable():
 #         _projection(fold(engine.store.read_all())), option=orjson.OPT_INDENT_2 | orjson.OPT_SORT_KEYS))
 #     PY
 # `tests/test_strategist.py::test_parallel_build_replays_deterministically_and_records_fanout` pins
-# the cost guardrail (the `parallel_build_batch` span) on the same construction.
+# the cost guardrail (the `parallel_build_wave` span) on the same construction.
 
 # Fields that differ between two runs of the same search: the run's identity, the archive scope
-# digest keyed on it, and every wall-clock measurement. Everything else must be equal.
+# digest keyed on it, wall-clock measurements, and online diagnostics whose input is the
+# completed prefix at the time of each measurement. Each log must still replay those exactly.
 _VOLATILE = {"run_id", "run_uid", "finalize_scope", "eval_seconds", "total_eval_seconds",
-             "eval_seconds_by_kind"}
+             "eval_seconds_by_kind", "metric_behavior_scans"}
 
 
 def _parallel_run(run_dir):

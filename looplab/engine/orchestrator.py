@@ -131,7 +131,7 @@ from looplab.core.models import BENIGN_TERMINAL_REASONS, Event, NodeStatus, RunS
 # the drain turn below reads it, and the name stays importable from here.
 # `drain_owed` is read by the drain turn below and re-exported under this module's old spelling.
 from looplab.engine.run_boundary import DRAIN_LEFT_FOR_THE_SEARCH, DRAIN_SERVED_INTENTS, drain_owed
-from looplab.core.errors import ConfigRefusal, EnvironmentRefusal
+from looplab.core.errors import BudgetExceeded, ConfigRefusal, EnvironmentRefusal
 from looplab.core.llm_budget import RunBudget
 from looplab.core.phase_events import phase_sink_scope, run_halt_scope
 from looplab.core.llm_broker import (LLMConcurrencyBroker,
@@ -2921,12 +2921,9 @@ class Engine(ConfirmPhaseMixin, NoiseFloorMixin, AblationMixin, NoveltyGateMixin
     async def _steady_state_build_lane(self, creates, state, pairs) -> tuple[RunState, bool]:
         """AIRA₂'s shape: propose and dispatch the next build the moment a LANE frees (doc 52 row 33).
 
-        The chunked fan-out above is a bulk-synchronous barrier — `_fan` builds start together and
-        NOTHING moves until the slowest finishes, so a fast worker cannot propose from a completed
-        sibling's evidence and the loop pays the maximum of every chunk instead of its mean. This is
-        the same work with the join moved: one lane per free (researcher, developer) pair, and the
-        next proposal happens when a lane opens, against a fold that already contains everything
-        that finished.
+        Default draft fan-out streams completed builds to evaluation and joins each wave before
+        asking for the next set of proposals. This lane refills build slots individually and
+        proposes against a fold that contains the siblings that have finished building.
 
         WHAT DOES NOT MOVE, because these are the invariants the barrier was protecting:
 
@@ -3080,6 +3077,134 @@ class Engine(ConfirmPhaseMixin, NoiseFloorMixin, AblationMixin, NoveltyGateMixin
         if budget_stop:
             raise budget_stop[0]
         return fold(self.store.read_all()), started > 0
+
+    async def _build_parallel_draft_waves(self, creates, state, _pb_pairs, ready, budget_stop,
+                                          wall_deadline) -> None:
+        """Reserve diverse drafts in policy order and publish each completed build to eval."""
+        async def build(action, reservation, pair, idea, telemetry):
+            await self._offload_build(functools.partial(
+                self._create_node_guarded, action, pair, reservation, idea, telemetry))
+            if ready is not None:
+                ready.send_nowait({"kind": "evaluate", "node_id": reservation.node_id, "generation": 0})
+
+        _fan = len(_pb_pairs)
+        for _i in range(0, len(creates), _fan):
+            if budget_stop or (wall_deadline is not None and time.time() >= wall_deadline):
+                break
+            _chunk = creates[_i:_i + _fan]
+            # Phase 2: ONE shared-researcher pass produces the DISTINCT seed ideas for this
+            # chunk (avoidance-driven diversity + novelty gate); the fan-out below then only
+            # IMPLEMENTS them per-developer, so we never pay N independent research rolls that
+            # collide. If the researcher can't diversify to the full width, build only as many
+            # nodes as we got distinct ideas — the loop re-plans the rest next iteration.
+            # RE-FOLD before each chunk (review finding #6): a batch WIDER than the fan-out is
+            # built in multiple chunks; earlier chunks' nodes are now in the log, so re-folding
+            # lets THIS chunk's vs-history novelty gate see them and not re-propose their ideas
+            # (the serial path gets this for free — each node lands before the next proposes).
+            # …and the SAME fresh fold is where a STOP ends the batch (WP-STOP): the chunk's paid
+            # batch proposal must not start once the run has halted — the first chunk included,
+            # since this turn's own fold was read before the build that preceded it.
+            _fresh = fold(self.store.read_all())
+            if _fresh.halted:
+                break
+            if _i:
+                state = _fresh
+            # MAIN TASK, before the paid batch proposal and before any reservation: the
+            # node-OPEN floor for this whole chunk (`_refuse_node_open_below_floor`).
+            self._refuse_node_open_below_floor(f"a build chunk of {len(_chunk)} node(s)")
+            # Per-idea FOREAGENT telemetry snapshots captured by _propose_batch (aligned
+            # 1:1 with _ideas), so each build emits ITS OWN
+            # hypothesis_ranked/foresight_selected.
+            _ideas, _telem, _dropped_batch = await self._await_batch_proposal(
+                state, len(_chunk))
+            if not _ideas:
+                self._record_dropped_batch_cards(_dropped_batch)
+                continue
+            # Third and last lane that reserves a node from a proposal without crossing
+            # `_prepare_node_idea`'s `_link` funnel. A dead provider hands the shared batch
+            # researcher N degraded FALLBACKS at once, which is how the same non-proposal used to
+            # become several byte-identical nodes in one chunk. MAIN TASK — this is the loop task,
+            # before any `start_soon`.
+            if (budget_stop or (wall_deadline is not None and time.time() >= wall_deadline)
+                    or any(self._refuse_degraded_proposal(_idea, main_task=True) for _idea in _ideas)):
+                self._record_dropped_batch_cards(_dropped_batch)
+                break
+            _chunk = _chunk[:len(_ideas)]
+            # A STOP THAT LANDED WHILE THE BATCH WAS PROPOSING refuses its ideas here, before the
+            # folded audit rows below are written for nodes that will never exist — the
+            # reservation fence would refuse each of them `halted` anyway. They were paid for,
+            # so each is counted on the DIAGNOSTIC `discarded` beacon (WP-STOP).
+            if self._run_halted_now():
+                for _a in _chunk:
+                    self._beacon_discarded_proposal(
+                        "run_is_stopping", operator=str(_a.get("kind") or ""))
+                self._record_dropped_batch_cards(_dropped_batch)
+                break
+            for _a in _chunk:               # surface the audit events only for what we build
+                if "_scores" in _a:
+                    self.store.append(EV_POLICY_DECISION,
+                                      {"scores": _a["_scores"], "chosen": _a.get("_chosen"),
+                                       "reason": _a.get("_reason")})
+                self._append_rung_promotion(_a)
+            # Proposal is complete before durable reservation: a native Card receipt must
+            # bind the exact immutable statement/action.  The MAIN TASK serially commits
+            # card_added -> node_building for each idea, then workers only implement.
+            # ONE FOLD FOR BOTH HALVES of the score fence. `state` here was folded before the
+            # minutes-long awaited propose above, and `_reserve_node_build._plan` re-folds fresh
+            # under the CAS — so reading the id here and the ATTEMPT there recorded a pair the
+            # proposal was never scored against, and the card then read `current` in exactly the
+            # case the generation is in the receipt to catch. The stale ID is not the defect and
+            # is deliberately kept: see `scored_anchor`.
+            _anchor_id, _anchor_attempt = scored_anchor(state)
+            # WHY each reservation was refused, one list per idea (`RESERVATION_REFUSALS`): a
+            # stop landing between the check above and the CAS is the operator's other process,
+            # and a paid idea it refuses is counted like the ones above.
+            _refusals: list[list] = [[] for _ in _chunk]
+            _reserved = [
+                # `retry_attach` stays off (default): these Ideas came from the shared batch
+                # proposal and never crossed `_prepare_node_idea._link`, so no earlier pass
+                # planned an attach for this pass to agree with.
+                #
+                # The score fence's two halves are bound ABOVE, from one fold, since
+                # 2026-08-31. `state` here is the pre-propose fold and `_plan` re-folds fresh
+                # under the CAS, so reading the id here and the ATTEMPT there recorded a pair
+                # the proposal was never scored against. Half of the original finding was
+                # WRONG and is deliberately not fixed: the stale ID is the correct record —
+                # `cards.py::card_score_fence_state` narrowed champion-equality away on
+                # 2026-08-13 because it killed cards permanently on an unrelated node's win,
+                # and `card_selection` asks only that the anchor be live. Both readers want
+                # the champion the proposal was scored under.
+                self._reserve_node_build(
+                    _a, _idea, scored_against=_anchor_id,
+                    scored_against_attempt=_anchor_attempt,
+                    source="researcher",
+                    steering_context=(
+                        (_tel or {}).get("_steering_context", [])
+                        if isinstance(_tel, dict) else []),
+                    refusal=_refused,
+                )
+                for _a, _idea, _tel, _refused in zip(_chunk, _ideas, _telem, _refusals)
+            ]
+            for _a, _refused in zip(_chunk, _refusals):
+                if _refused == ["halted"]:
+                    self._beacon_discarded_proposal(
+                        "run_is_stopping", operator=str(_a.get("kind") or ""))
+            # Accepted preplanned ids are durable first. Node-less rejects then receive fresh
+            # closed Card ids without shifting any reservation the workers are about to use.
+            self._record_dropped_batch_cards(_dropped_batch)
+            # Build width is independent of evaluation width. Join the builds before the
+            # next shared proposal, with completed nodes already visible to dispatch.
+            with self.tracer.span("parallel_build_wave", fan=_fan, built=len(_chunk),
+                                  parallel_build=self._llm_parallel):
+                async with anyio.create_task_group() as builds:
+                    deferred = _DeferredBudgetStop(builds, budget_stop)
+                    for action, reservation, pair, idea, telemetry in zip(
+                            _chunk, _reserved, _pb_pairs, _ideas, _telem):
+                        if reservation is not None:
+                            deferred.start_soon(build, action, reservation, pair, idea, telemetry)
+            if self._create_paused:
+                self._drain_create_pause()
+                break
 
     async def _handle_create_actions(self, creates, state, *, created_no_terminal,
                                      no_mint_turns, decision_seq, max_es, max_s, start):
@@ -3336,199 +3461,43 @@ class Engine(ConfirmPhaseMixin, NoiseFloorMixin, AblationMixin, NoveltyGateMixin
         # Never while adopted Card builds run (width > 1): they hold pooled pairs from the same
         # `_role_pool` this fan leases, so a pooled Developer would build two nodes at once and cross
         # their `last_files`. With one producer the session is joined before this path runs.
-        _pb_pairs = (self._build_role_pairs(min(self._llm_parallel, len(creates)))
-                     if (self._llm_parallel > 1 and len(creates) > 1
-                         and all(a.get("kind") == "draft" for a in creates)
-                         and not any(META_CARD_ID in a for a in creates)
-                         and not getattr(self, "_spec_build_inflight", None)) else None)
-        if _pb_pairs and len(_pb_pairs) > 1 and self._steady_state_build:
-            # NEVER THE PRIMARY PAIR, and this is the fourth invariant the barrier was protecting.
-            # `_build_role_pairs` returns `[(self.researcher, self.developer)] + pool`, so pair 0 IS
-            # the primary pair — and under the barrier that was safe, because propose-all then
-            # build-all then join means no proposal ever ran while a build held those objects. The
-            # steady lane's whole purpose is to remove that join, so from the moment pair 0 is
-            # leased the main task's next `_await_batch_proposal` calls `self.researcher.propose()`
-            # on the same object a lane is building with (and under the shipped `unified_agent` the
-            # same object is the developer too).
-            #
-            # Driven: with `parallel_build=2` and this flag on, two of eight proposals overlapped a
-            # build holding the shared pair, and the build's own `last_foresight` was read back as
-            # None because the proposal's `finally` had nulled it — `foresight_selected` silently
-            # never written for that node. The mirror direction cross-wires one node's ranking onto
-            # the next, which is the mis-attribution the per-build pooled roles exist to prevent.
-            #
-            # `speculation.py::_producer_role_pair` already states this rule where it is obeyed
-            # ("`_build_role_pairs(1)` is intentionally not used: it returns the primary roles whose
-            # per-build output slots are shared with repairs and ordinary builds") and refuses a
-            # pair equal to the primary. This lane, added later, did not.
-            #
-            # ONE MORE PAIR, not one fewer lane. Simply dropping pair 0 would leave a single lane at
-            # the common `parallel_build=2` and silently turn the flag into the barrier it replaces
-            # — a fix that removes the feature is not a fix. `_build_role_pairs(n + 1)` mints one
-            # extra POOLED pair (the pool is built lazily from `role_factory`, so the cost is one
-            # more role construction, once), and `[1:]` is then exactly `n` pairs none of which is
-            # the primary. Falling back to the BARRIER below when the factory cannot supply two is
-            # the honest alternative to proposing onto a role a lane is holding.
-            _steady_pairs = list(self._build_role_pairs(
-                min(self._llm_parallel, len(creates)) + 1)[1:])
-            _steady_pairs = [_p for _p in _steady_pairs
-                             if (isinstance(_p, tuple) and len(_p) == 2
-                                 and _p[0] is not getattr(self, "researcher", None)
-                                 and _p[1] is not getattr(self, "developer", None))]
-            if len(_steady_pairs) > 1:
-                # The barrier's replacement (doc 52 row 33), opt-in: propose and dispatch as each
-                # lane frees instead of chunk-join-chunk. Same reservations, same worker, same join
-                # before the turn ends — see `_steady_state_build_lane` for what moves and what does
-                # not.
-                state, _built = await self._steady_state_build_lane(creates, state, _steady_pairs)
-                return "continue", state, _no_mint_turns
-        if _pb_pairs and len(_pb_pairs) > 1:
-            _fan = len(_pb_pairs)
-            for _i in range(0, len(creates), _fan):
-                _chunk = creates[_i:_i + _fan]
-                # Phase 2: ONE shared-researcher pass produces the DISTINCT seed ideas for this
-                # chunk (avoidance-driven diversity + novelty gate); the fan-out below then only
-                # IMPLEMENTS them per-developer, so we never pay N independent research rolls that
-                # collide. If the researcher can't diversify to the full width, build only as many
-                # nodes as we got distinct ideas — the loop re-plans the rest next iteration.
-                # RE-FOLD before each chunk (review finding #6): a batch WIDER than the fan-out is
-                # built in multiple chunks; earlier chunks' nodes are now in the log, so re-folding
-                # lets THIS chunk's vs-history novelty gate see them and not re-propose their ideas
-                # (the serial path gets this for free — each node lands before the next proposes).
-                # …and the SAME fresh fold is where a STOP ends the batch (WP-STOP): the chunk's paid
-                # batch proposal must not start once the run has halted — the first chunk included,
-                # since this turn's own fold was read before the build that preceded it.
-                _fresh = fold(self.store.read_all())
-                if _fresh.halted:
-                    break
-                if _i:
-                    state = _fresh
-                # MAIN TASK, before the paid batch proposal and before any reservation: the
-                # node-OPEN floor for this whole chunk (`_refuse_node_open_below_floor`).
-                self._refuse_node_open_below_floor(f"a build chunk of {len(_chunk)} node(s)")
-                # Per-idea FOREAGENT telemetry snapshots captured by _propose_batch (aligned
-                # 1:1 with _ideas), so each build emits ITS OWN
-                # hypothesis_ranked/foresight_selected.
-                _ideas, _telem, _dropped_batch = await self._await_batch_proposal(
-                    state, len(_chunk))
-                if not _ideas:
-                    self._record_dropped_batch_cards(_dropped_batch)
-                    continue
-                # Third and last lane that reserves a node from a proposal without crossing
-                # `_prepare_node_idea`'s `_link` funnel. A dead provider hands the shared batch
-                # researcher N degraded FALLBACKS at once, which is how the same non-proposal used to
-                # become several byte-identical nodes in one chunk. MAIN TASK — this is the loop task,
-                # before any `start_soon`.
-                if any(self._refuse_degraded_proposal(_idea, main_task=True) for _idea in _ideas):
-                    self._record_dropped_batch_cards(_dropped_batch)
-                    break
-                _chunk = _chunk[:len(_ideas)]
-                # A STOP THAT LANDED WHILE THE BATCH WAS PROPOSING refuses its ideas here, before the
-                # folded audit rows below are written for nodes that will never exist — the
-                # reservation fence would refuse each of them `halted` anyway. They were paid for,
-                # so each is counted on the DIAGNOSTIC `discarded` beacon (WP-STOP).
-                if self._run_halted_now():
-                    for _a in _chunk:
-                        self._beacon_discarded_proposal(
-                            "run_is_stopping", operator=str(_a.get("kind") or ""))
-                    self._record_dropped_batch_cards(_dropped_batch)
-                    break
-                for _a in _chunk:               # surface the audit events only for what we build
-                    if "_scores" in _a:
-                        self.store.append(EV_POLICY_DECISION,
-                                          {"scores": _a["_scores"], "chosen": _a.get("_chosen"),
-                                           "reason": _a.get("_reason")})
-                    self._append_rung_promotion(_a)
-                # Proposal is complete before durable reservation: a native Card receipt must
-                # bind the exact immutable statement/action.  The MAIN TASK serially commits
-                # card_added -> node_building for each idea, then workers only implement.
-                # ONE FOLD FOR BOTH HALVES of the score fence. `state` here was folded before the
-                # minutes-long awaited propose above, and `_reserve_node_build._plan` re-folds fresh
-                # under the CAS — so reading the id here and the ATTEMPT there recorded a pair the
-                # proposal was never scored against, and the card then read `current` in exactly the
-                # case the generation is in the receipt to catch. The stale ID is not the defect and
-                # is deliberately kept: see `scored_anchor`.
-                _anchor_id, _anchor_attempt = scored_anchor(state)
-                # WHY each reservation was refused, one list per idea (`RESERVATION_REFUSALS`): a
-                # stop landing between the check above and the CAS is the operator's other process,
-                # and a paid idea it refuses is counted like the ones above.
-                _refusals: list[list] = [[] for _ in _chunk]
-                _reserved = [
-                    # `retry_attach` stays off (default): these Ideas came from the shared batch
-                    # proposal and never crossed `_prepare_node_idea._link`, so no earlier pass
-                    # planned an attach for this pass to agree with.
-                    #
-                    # The score fence's two halves are bound ABOVE, from one fold, since
-                    # 2026-08-31. `state` here is the pre-propose fold and `_plan` re-folds fresh
-                    # under the CAS, so reading the id here and the ATTEMPT there recorded a pair
-                    # the proposal was never scored against. Half of the original finding was
-                    # WRONG and is deliberately not fixed: the stale ID is the correct record —
-                    # `cards.py::card_score_fence_state` narrowed champion-equality away on
-                    # 2026-08-13 because it killed cards permanently on an unrelated node's win,
-                    # and `card_selection` asks only that the anchor be live. Both readers want
-                    # the champion the proposal was scored under.
-                    self._reserve_node_build(
-                        _a, _idea, scored_against=_anchor_id,
-                        scored_against_attempt=_anchor_attempt,
-                        source="researcher",
-                        steering_context=(
-                            (_tel or {}).get("_steering_context", [])
-                            if isinstance(_tel, dict) else []),
-                        refusal=_refused,
-                    )
-                    for _a, _idea, _tel, _refused in zip(_chunk, _ideas, _telem, _refusals)
-                ]
-                for _a, _refused in zip(_chunk, _refusals):
-                    if _refused == ["halted"]:
-                        self._beacon_discarded_proposal(
-                            "run_is_stopping", operator=str(_a.get("kind") or ""))
-                # Accepted preplanned ids are durable first. Node-less rejects then receive fresh
-                # closed Card ids without shifting any reservation the workers are about to use.
-                self._record_dropped_batch_cards(_dropped_batch)
-                # Cost guardrail (Phase 4): surface the concurrent build fan-out width in the
-                # trace (spans.jsonl / OTel). `built` is structurally bounded by `fan` (=len of
-                # the role pool) which is bounded by `parallel_build`, so a batch can never exceed
-                # the configured fan-out — this span makes the actual per-batch cost observable.
-                # THIS JOIN IS A BULK-SYNCHRONOUS BUILD BARRIER, not independent adaptive research
-                # threads: a fast worker cannot select or propose from a completed sibling's
-                # evidence until the slowest build of the chunk and the eval batch after it finish.
-                # The lane that refills a freed worker instead exists, opt-in
-                # (`_steady_state_build_lane`, `Settings.steady_state_build`); flipping the DEFAULT
-                # is the indexed open item `parallel-build-is-a-bulk-synchronous-barrier` (doc 52),
-                # which is owed a multi-GPU measurement. This was an un-indexed `CODEX AGENT` note
-                # until review 2026-09-22 (ES1-08).
-                # The spend ceiling, raised inside one build, is HELD here until the chunk joins
-                # (review 2026-09-22, ENG1-01): `_create_node_guarded` no longer turns it into a
-                # `build_crash`, and letting it cancel the group would cost the siblings their
-                # already-paid builds. Re-raised below, after the join, on this MAIN task.
-                _budget_stop: list[BaseException] = []
-                with self.tracer.span("parallel_build_batch", fan=_fan, built=len(_chunk),
-                                      parallel_build=self._llm_parallel):
-                    async with anyio.create_task_group() as _tg:
-                        _deferred = _DeferredBudgetStop(_tg, _budget_stop)
-                        for _a, _res, _pair, _idea, _tel in zip(
-                                _chunk, _reserved, _pb_pairs, _ideas, _telem):
-                            if _res is None:
-                                continue
-                            # _create_node_guarded: an UNEXPECTED exception in one build becomes a
-                            # node_failed terminal for its already-reserved id (node_building was
-                            # appended up front) instead of tearing down the task group and killing
-                            # the whole run — the rest of the concurrent batch still finishes.
-                            _deferred.start_soon(anyio.to_thread.run_sync,
-                                                 functools.partial(self._create_node_guarded,
-                                                                   _a, _pair, _res, _idea, _tel))
-                # Circuit breaker under concurrency: `start_soon` does not yield, so no worker runs
-                # until the task group JOINS above — the pause flag can only be observed HERE, after
-                # the whole chunk finishes. So a developer/build crash pauses after AT MOST this one
-                # chunk (bounded by the fan-out width), not mid-chunk; stop before the next chunk.
-                # The pause a sibling requested is appended BEFORE the budget stop is re-raised: it
-                # records a hard fault this chunk really had, and the stop starts no new work.
-                if self._create_paused:
-                    self._drain_create_pause()
-                if _budget_stop:
-                    raise _budget_stop[0]
-                if self._create_paused:
-                    break
+        _pb_pairs = []
+        if (self._llm_parallel > 1 and len(creates) > 1
+                and all(a.get("kind") == "draft" for a in creates)
+                and not any(META_CARD_ID in a for a in creates)
+                and not getattr(self, "_spec_build_inflight", None)):
+            # Keep the primary pair available to eval/repair and the next proposal while pooled
+            # builds run. Ask for one extra pair to preserve the configured build width.
+            _pb_pairs = [pair for pair in self._build_role_pairs(
+                min(self._llm_parallel, len(creates)) + 1)[1:]
+                if pair[0] is not self.researcher and pair[1] is not self.developer]
+        if len(_pb_pairs) > 1 and self._steady_state_build:
+            state, _built = await self._steady_state_build_lane(creates, state, _pb_pairs)
+            return "continue", state, _no_mint_turns
+        if len(_pb_pairs) > 1:
+            budget_stop: list[BaseException] = []
+            wall_deadline = None if max_s is None else start + max_s
+            if self._speculation_enabled():
+                # Card mode owns its own attempt admission and resource pins.
+                await self._build_parallel_draft_waves(
+                    creates, state, _pb_pairs, None, budget_stop, wall_deadline)
+            else:
+                ready, completions = anyio.create_memory_object_stream(len(creates))
+                with completions:
+                    async with anyio.create_task_group() as dispatch:
+                        dispatch.start_soon(functools.partial(
+                            self._dispatch_evals, [], state, max_es, ready_builds=completions,
+                            shared_stop=budget_stop, wall_deadline=wall_deadline))
+                        with ready:
+                            try:
+                                await self._build_parallel_draft_waves(
+                                    creates, state, _pb_pairs, ready, budget_stop, wall_deadline)
+                            except BudgetExceeded as exc:
+                                # A later proposal can hit the ceiling while a prior draft
+                                # is evaluating. Join its terminal before raising on this task.
+                                budget_stop.append(exc)
+            if budget_stop:
+                raise budget_stop[0]
             return "continue", state, _no_mint_turns
         for _create_index, a in enumerate(creates):
             reservation = (_card_reservation_by_id.get(a.get(META_CARD_ID))

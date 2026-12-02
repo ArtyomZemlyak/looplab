@@ -4,8 +4,9 @@
 [docs/23 Layer 2](23-hypothesis-card-kanban-2026-07-20.md) (2026-07-20).** Phases 0–3 of §5 shipped;
 Phase 4 is partly outstanding (see §5). The canonical settings are `llm_parallel` (build width) and
 `eval_parallel` (eval width); `parallel_build`/`max_parallel` survive as resume/config aliases.
-Build fan-out is bulk-synchronous: a batch joins at the build barrier before the loop advances; it is
-not a continuously replenished pool of independent research threads.
+**2026-12-02 update.** Default draft fan-out keeps shared proposal batches and sends each completed
+build straight to evaluator admission. The CPU timing and golden replay tests cover this handoff.
+The original design and implementation notes below describe their respective snapshots.
 Original status: design / proposal — 2026-07-19.
 
 **Motivation (as of 2026-07-19 — this paragraph is the pre-implementation snapshot, kept verbatim):** on

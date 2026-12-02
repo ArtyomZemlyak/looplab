@@ -180,6 +180,7 @@ def submit_experiment(api, run_id: str, expected_generation: str, *, key: str, i
     steps = _Steps()
     if not isinstance(idea, dict) or not isinstance(idea.get("operator"), str):
         raise ConfigRefusal("idea must be an object with an operator")
+    idea = dict(idea)
     if not key or len(key) > 120:
         raise ConfigRefusal("key must be a stable non-empty string of at most 120 characters")
     if parent_id is not None and parent_ids is not None:
@@ -249,8 +250,16 @@ def submit_experiment(api, run_id: str, expected_generation: str, *, key: str, i
             missing.append("research_question.id")
         else:
             idea.setdefault("parent_card_id", research_question["id"])
-    plan = (["register experiment"] if experiment else []) + \
-        (["add research question"] if research_question and research_question.get("statement") else []) + \
+    question_card_id = experiment.get("question_card_id") if isinstance(experiment, dict) else None
+    if question_card_id:
+        idea.setdefault("parent_card_id", question_card_id)
+        if idea["parent_card_id"] != question_card_id:
+            missing.append("idea.parent_card_id must match experiment.question_card_id")
+    file_question = isinstance(research_question, dict) and bool(research_question.get("statement"))
+    question_first = file_question and question_card_id == research_question.get("id")
+    question_step = ["add research question"] if file_question else []
+    plan = (question_step if question_first else []) + (["register experiment"] if experiment else []) + \
+        ([] if question_first else question_step) + \
         (["publish research memo"] if memo else []) + \
         [f"decision {p}" for p in decisions] + ["inject_node"]
     if pre_stages:
@@ -286,6 +295,16 @@ def submit_experiment(api, run_id: str, expected_generation: str, *, key: str, i
                             "current_evaluator_digest": current_evaluator_digest})
         return steps.done(message=("dry run: nothing was written" if dry_run and not missing
                                    else "nothing was written"), dry_run=dry_run)
+    def add_question():
+        result = _command(api, run_id, expected_generation, "hypothesis_added", {
+            "id": research_question["id"], "statement": research_question["statement"],
+            "source": "external_agent",
+            **({"concepts": research_question["concepts"]} if research_question.get("concepts") else {}),
+        }, f"{key}:question")
+        return steps.add("add_research_question", result)
+
+    if question_first and not add_question():
+        return steps.done(message="")
     if experiment is not None:
         result = api.request("POST", _run_path(run_id, "/protocol/amendments"), {
             "expected_generation": expected_generation, "action_id": f"{key}:experiment",
@@ -298,14 +317,8 @@ def submit_experiment(api, run_id: str, expected_generation: str, *, key: str, i
                       and detail.get("same_declaration") is True)
         if not steps.add("register_experiment", result, ok=_ok(result) or registered):
             return steps.done(message="")
-    if research_question and research_question.get("statement"):
-        result = _command(api, run_id, expected_generation, "hypothesis_added", {
-            "id": research_question["id"], "statement": research_question["statement"],
-            "source": "external_agent",
-            **({"concepts": research_question["concepts"]} if research_question.get("concepts") else {}),
-        }, f"{key}:question")
-        if not steps.add("add_research_question", result):
-            return steps.done(message="")
+    if file_question and not question_first and not add_question():
+        return steps.done(message="")
     if memo is not None:
         result = _command(api, run_id, expected_generation, "research_completed", {"memo": memo},
                           f"{key}:memo")
