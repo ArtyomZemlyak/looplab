@@ -150,6 +150,21 @@ def event_generation_binds(d: dict, generation: int, *, legacy_attempt: bool = F
     return stamped is _MISSING or (stamped is not None and stamped == generation)
 
 
+def resolve_event_generation(
+    d: dict, default_unstamped: Optional[int] = 0, *, legacy_attempt: bool = False
+) -> tuple[str, Optional[int]]:
+    """Decode an event's lifecycle generation stamp without exposing the internal `_MISSING` sentinel.
+
+    Returns ``("stamped", gen)``, ``("unstamped", default_unstamped)``, or ``("invalid", None)``.
+    """
+    stamped = _event_generation(d, legacy_attempt=legacy_attempt)
+    if stamped is _MISSING:
+        return "unstamped", default_unstamped
+    if stamped is None:
+        return "invalid", None
+    return "stamped", stamped
+
+
 def _generation_matches(n: Node, d: dict, *, legacy_attempt: bool = False) -> bool:
     return event_generation_binds(d, n.attempt, legacy_attempt=legacy_attempt)
 

@@ -12,7 +12,7 @@ from pathlib import Path
 from looplab.core.models import coerce_node_id
 from looplab.core.redact import redact_persisted_text
 from looplab.events.invalidation import node_evidence
-from looplab.events.replay_ctx import _MISSING, _event_generation
+from looplab.events.replay_ctx import resolve_event_generation
 
 MAX_STATUS_BYTES = 4096
 _READ_BYTES = 512 * 1024
@@ -82,10 +82,10 @@ def _apply_log_event(acc: dict, event: dict) -> None:
         if nid in acc["aborted"]:
             return
         cur_gen = acc["node_gen"].get(nid, 0)
-        stamped_gen = _event_generation(payload)
-        if stamped_gen is None:
+        state_tag, gen = resolve_event_generation(payload, cur_gen)
+        if state_tag == "invalid":
             raise ValueError("corrupt generation stamp on node_reset")
-        if stamped_gen is not _MISSING and stamped_gen != cur_gen:
+        if gen != cur_gen:
             return
         new_gen = cur_gen + 1
         acc["node_gen"][nid] = new_gen
@@ -98,10 +98,9 @@ def _apply_log_event(acc: dict, event: dict) -> None:
         return
 
     if kind == "node_eval_started":
-        stamped = _event_generation(payload)
-        if stamped is None:
+        state_tag, gen = resolve_event_generation(payload, cur_gen)
+        if state_tag == "invalid" or gen is None:
             raise ValueError("corrupt generation stamp on node_eval_started")
-        gen = cur_gen if stamped is _MISSING else stamped
         if gen != cur_gen or (nid, gen) in acc["settled_terminals"]:
             return
         raw_att = payload.get("attempt")
@@ -116,20 +115,14 @@ def _apply_log_event(acc: dict, event: dict) -> None:
         return
 
     # Terminal event (`node_evaluated` | `node_failed`):
-    # Decode lifecycle generation via `_event_generation(..., legacy_attempt=True)` so modern
+    # Decode lifecycle generation via `resolve_event_generation(..., legacy_attempt=True)` so modern
     # `(generation, attempt)` pairs bind strictly on `generation`, legacy unstamped logs bind to 0,
     # and corrupt generation stamps fail closed.
-    stamped = _event_generation(payload, legacy_attempt=True)
-    if stamped is None:
+    state_tag, gen = resolve_event_generation(payload, 0, legacy_attempt=True)
+    if state_tag == "invalid" or gen is None:
         raise ValueError("corrupt generation stamp on terminal event")
-    if stamped is _MISSING:
-        if cur_gen != 0:
-            return
-        gen = 0
-    else:
-        if stamped != cur_gen:
-            return
-        gen = stamped
+    if gen != cur_gen:
+        return
 
     # First-terminal-wins per `(node_id, generation)` (`CLAUDE.md` invariant #2).
     if (nid, gen) in acc["settled_terminals"]:

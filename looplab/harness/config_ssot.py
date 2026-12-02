@@ -22,7 +22,7 @@ from looplab.core.redact import bounded_redacted_tree
 from looplab.events.eventstore import EventStore
 from looplab.events.invalidation import invalidated, node_evidence
 from looplab.events.replay import fold
-from looplab.events.replay_ctx import _MISSING, _event_generation
+from looplab.events.replay_ctx import resolve_event_generation
 
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
@@ -140,10 +140,9 @@ def _native_entries(run_dir: Path) -> tuple[list[dict], dict[str, str]]:
     for ev in events:
         if ev.type == "effective_config" and isinstance(ev.data, dict):
             nid = coerce_node_id(ev.data)
-            stamped_gen = _event_generation(ev.data, legacy_attempt=True)
-            if nid is None or stamped_gen is None:
+            state_tag, gen = resolve_event_generation(ev.data, 0, legacy_attempt=True)
+            if nid is None or state_tag == "invalid" or gen is None:
                 continue
-            gen = 0 if stamped_gen is _MISSING else stamped_gen
             merged_cfg: dict = {}
             for key in ("values", "effective", "config"):
                 part = ev.data.get(key)
