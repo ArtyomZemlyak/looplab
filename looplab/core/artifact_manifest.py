@@ -82,7 +82,7 @@ def publish_fullstate(source: Path, store: Path, manifest: dict) -> dict:
                 output = stage / row["path"]
                 output.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(verify_file(source, row), output)
-                with output.open("rb") as stream:
+                with output.open("r+b") as stream:
                     strict_fsync(stream.fileno())
                 strict_fsync_parent(output)
             validate_ddp_manifest(stage, manifest, fullstate=True)

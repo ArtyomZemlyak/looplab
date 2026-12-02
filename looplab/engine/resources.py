@@ -158,6 +158,51 @@ def _ensure_private_devices_dir(directory: Path) -> tuple[os.stat_result, Option
         raise
 
 
+def _windows_range_lock(handle: BinaryIO, offset: int, *, shared: bool) -> None:
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    class Overlapped(ctypes.Structure):
+        _fields_ = [("Internal", ctypes.c_size_t), ("InternalHigh", ctypes.c_size_t),
+                    ("Offset", wintypes.DWORD), ("OffsetHigh", wintypes.DWORD),
+                    ("hEvent", wintypes.HANDLE)]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    lock_file = kernel32.LockFileEx
+    lock_file.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,
+                          wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(Overlapped)]
+    lock_file.restype = wintypes.BOOL
+    overlap = Overlapped(Offset=offset & 0xFFFFFFFF, OffsetHigh=(offset >> 32) & 0xFFFFFFFF)
+    flags = 1 | (0 if shared else 2)
+    ctypes.set_last_error(0)
+    os_handle = msvcrt.get_osfhandle(handle.fileno())
+    if not lock_file(wintypes.HANDLE(os_handle), flags, 0, 1, 0, ctypes.byref(overlap)):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def _windows_range_unlock(handle: BinaryIO, offset: int) -> None:
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    class Overlapped(ctypes.Structure):
+        _fields_ = [("Internal", ctypes.c_size_t), ("InternalHigh", ctypes.c_size_t),
+                    ("Offset", wintypes.DWORD), ("OffsetHigh", wintypes.DWORD),
+                    ("hEvent", wintypes.HANDLE)]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    unlock_file = kernel32.UnlockFileEx
+    unlock_file.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,
+                            wintypes.DWORD, ctypes.POINTER(Overlapped)]
+    unlock_file.restype = wintypes.BOOL
+    overlap = Overlapped(Offset=offset & 0xFFFFFFFF, OffsetHigh=(offset >> 32) & 0xFFFFFFFF)
+    os_handle = msvcrt.get_osfhandle(handle.fileno())
+    ctypes.set_last_error(0)
+    if not unlock_file(wintypes.HANDLE(os_handle), 0, 1, 0, ctypes.byref(overlap)):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
 def _try_acquire_gpu_host_lease(
     path: Path,
     *,
@@ -205,9 +250,7 @@ def _try_acquire_gpu_host_lease(
         descriptor = -1
         try:
             if os.name == "nt":
-                import msvcrt
-
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                _windows_range_lock(handle, _LEASE_LOCK_BYTE, shared=shared)
             else:
                 import fcntl
 
@@ -383,9 +426,7 @@ def _release_gpu_host_lease(handle: BinaryIO) -> None:
     try:
         handle.seek(_LEASE_LOCK_BYTE)
         if os.name == "nt":
-            import msvcrt
-
-            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            _windows_range_unlock(handle, _LEASE_LOCK_BYTE)
         else:
             import fcntl
 

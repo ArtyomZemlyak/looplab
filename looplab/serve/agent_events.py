@@ -50,6 +50,7 @@ import signal
 import string
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -1491,66 +1492,61 @@ Historical incident details omitted."""
 
     @staticmethod
     def _run_command(argv: list[str], timeout: float) -> dict:
-        """Run a notify hook in its own POSIX session/process group with bounded timeout.
-
-        Containment boundary: on timeout, ``os.killpg(proc.pid, SIGKILL)`` terminates the leader
-        and all descendants remaining in ``PGID == proc.pid``. Without a dedicated cgroup,
-        subreaper, or Windows Job Object, descendants that explicitly detach into a new session
-        or process group (``setsid``/``setpgid``) or Windows children lie outside process-group
-        cleanup; such cases are probed on Linux and reported via ``cleanup_scope``,
-        ``cleanup_complete``, and ``detached_descendants_possible``.
-        """
-        try:
-            proc = subprocess.Popen(
-                argv,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                env=_child_env(),
-                start_new_session=True,
-            )
-        except OSError as exc:
-            return {"ok": False, "exit_code": None, "code": "notify_spawn_failed",
-                    "error": f"could not start: {exc.strerror}"}
-        try:
-            _, stderr = proc.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            killpg = getattr(os, "killpg", None)
-            cleanup_scope = "process_group" if callable(killpg) else "leader_only"
-            detached_pids = AgentEventPump._detect_detached_direct_children(proc.pid)
-            if callable(killpg):
+        """Run a notify hook with bounded wait, process-group cleanup and a small stderr tail."""
+        with tempfile.TemporaryFile() as stderr_file:
+            try:
+                proc = subprocess.Popen(
+                    argv,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=stderr_file,
+                    env=_child_env(),
+                    start_new_session=True,
+                )
+            except OSError as exc:
+                return {"ok": False, "exit_code": None, "code": "notify_spawn_failed",
+                        "error": f"could not start: {exc.strerror}"}
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                killpg = getattr(os, "killpg", None)
+                cleanup_scope = ("process_tree" if os.name == "nt" else
+                                 "process_group" if callable(killpg) else "leader_only")
+                detached_pids = AgentEventPump._detect_detached_direct_children(proc.pid)
+                if os.name == "nt":
+                    from looplab.runtime.sandbox import kill_process_tree
+                    kill_process_tree(proc)
+                elif callable(killpg):
+                    try:
+                        killpg(proc.pid, signal.SIGKILL)
+                    except OSError:
+                        pass
                 try:
-                    killpg(proc.pid, signal.SIGKILL)
+                    proc.kill()
                 except OSError:
                     pass
-            try:
-                proc.kill()
-            except OSError:
-                pass
-            leader_reaped = False
-            try:
-                proc.wait(timeout=2.0)
-                leader_reaped = True
-            except subprocess.TimeoutExpired:
-                leader_reaped = proc.poll() is not None
-            for pipe in (proc.stdout, proc.stderr):
-                if pipe is not None:
-                    pipe.close()
-            cleanup_complete = bool(callable(killpg) and leader_reaped and not detached_pids)
-            return {
-                "ok": False,
-                "exit_code": None,
-                "timed_out": True,
-                "code": "notify_timeout",
-                "cleanup_scope": cleanup_scope,
-                "cleanup_complete": cleanup_complete,
-                "detached_descendants_possible": True,
-                "detached_descendant_pids": detached_pids,
-                "error": f"timed out after {timeout:.1f}s",
-            }
-        tail = (stderr or b"")[-400:].decode("utf-8", "replace")
-        return {"ok": proc.returncode == 0, "exit_code": proc.returncode,
-                "error": "" if proc.returncode == 0 else tail}
+                leader_reaped = False
+                try:
+                    proc.wait(timeout=2.0)
+                    leader_reaped = True
+                except subprocess.TimeoutExpired:
+                    leader_reaped = proc.poll() is not None
+                cleanup_complete = bool(callable(killpg) and leader_reaped and not detached_pids)
+                return {
+                    "ok": False,
+                    "exit_code": None,
+                    "timed_out": True,
+                    "code": "notify_timeout",
+                    "cleanup_scope": cleanup_scope,
+                    "cleanup_complete": cleanup_complete,
+                    "detached_descendants_possible": True,
+                    "detached_descendant_pids": detached_pids,
+                    "error": f"timed out after {timeout:.1f}s",
+                }
+            stderr_file.seek(0)
+            tail = stderr_file.read()[-400:].decode("utf-8", "replace")
+            return {"ok": proc.returncode == 0, "exit_code": proc.returncode,
+                    "error": "" if proc.returncode == 0 else tail}
 
 
 def _hook_delivery(state: dict, hook: str) -> dict:

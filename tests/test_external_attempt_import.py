@@ -6,6 +6,7 @@ import pytest
 from looplab.events.eventstore import interprocess_lock
 from looplab.harness.attempt_import import ingest_attempt
 from looplab.harness.external_attempts import ExternalAttemptRefusal
+from tests._host_fixture import directory_link
 
 
 def test_repeated_ingest_is_idempotent_and_never_spawns_or_acquires_lease(tmp_path, monkeypatch):
@@ -53,13 +54,17 @@ def test_ingest_rejects_non_mapping_metrics_and_symlinked_import_dir(tmp_path, m
 
     outside = tmp_path / "outside"
     outside.mkdir()
-    (run / "imported-attempts").symlink_to(outside)
+    imported_dir = run / "imported-attempts"
+    directory_link(imported_dir, outside)
     good = tmp_path / "good.json"
     monkeypatch.setenv("INGEST_SECRET_TOKEN", "my-secret-val-999")
     good.write_text(json.dumps({"version": 1, "attempt_id": "arm-c", "exit_code": 0,
                                 "metrics": {"note": "my-secret-val-999"}}))
     with pytest.raises(ExternalAttemptRefusal, match="symlink"):
         ingest_attempt(good, run, apply=True)
-    (run / "imported-attempts").unlink()
+    if imported_dir.is_symlink():
+        imported_dir.unlink()
+    else:
+        imported_dir.rmdir()
     stored = ingest_attempt(good, run, apply=True)
     assert "my-secret-val-999" not in json.dumps(stored)

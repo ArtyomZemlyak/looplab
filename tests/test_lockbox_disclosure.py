@@ -58,16 +58,24 @@ def test_dev_gate_failure_or_training_principal_is_denied_file_access_before_rea
         "weights_sha256": hashlib.sha256(b"candidate-weights-v1").hexdigest(),
     }
 
-    # 1. Defense-in-depth audit hook + OS isolation block Python open inside vault_dir.
-    probe = run_under_training_lockbox_fence(
-        vault,
-        [
-            sys.executable,
-            "-c",
-            f"open({str(vault / 'disclosure_state.json')!r}, 'rb').read()",
-        ],
-    )
-    assert probe.returncode != 0
+    # 1. Kernel isolation must block the read where available; unsupported hosts fail closed.
+    if probe_training_lockbox_isolation()["os_isolation_available"]:
+        probe = run_under_training_lockbox_fence(
+            vault,
+            [
+                sys.executable,
+                "-c",
+                f"open({str(vault / 'disclosure_state.json')!r}, 'rb').read()",
+            ],
+        )
+        assert probe.returncode != 0
+    else:
+        with pytest.raises(LockboxAccessDenied) as denied_isolation:
+            run_under_training_lockbox_fence(
+                vault,
+                [sys.executable, "-c", f"open({str(vault / 'disclosure_state.json')!r}, 'rb').read()"],
+            )
+        assert denied_isolation.value.code == "isolation_unavailable"
 
     read_calls = []
 

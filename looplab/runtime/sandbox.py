@@ -2337,6 +2337,11 @@ def _kill_tree(proc: "subprocess.Popen") -> None:
             pass
 
 
+def kill_process_tree(proc: "subprocess.Popen") -> None:
+    """Public process-tree termination seam for non-runtime orchestration services."""
+    _kill_tree(proc)
+
+
 class SubprocessSandbox:
     """trusted_local tier. Resource limits enforced portably: wall-clock timeout +
     process-tree kill (here) and output-size caps (truncated). Hard memory/network

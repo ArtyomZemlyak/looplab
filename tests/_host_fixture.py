@@ -2,7 +2,32 @@
 from __future__ import annotations
 
 import threading
+import os
+import subprocess
 from pathlib import Path
+
+
+def process_is_alive(pid: int) -> bool:
+    if os.name == "nt":
+        from looplab.harness.external_attempts import _windows_process_snapshot
+        active, _started = _windows_process_snapshot(pid)
+        return bool(active)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def directory_link(link: Path, target: Path) -> None:
+    """Create a directory reparse point without requiring Windows developer mode."""
+    if os.name == "nt":
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                       check=True, capture_output=True, text=True)
+    else:
+        link.symlink_to(target, target_is_directory=True)
 
 
 def optional_host_path_ready(path: Path | str, *, is_dir: bool = False, timeout_s: float = 2.0) -> bool:

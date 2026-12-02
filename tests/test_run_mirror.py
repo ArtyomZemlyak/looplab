@@ -426,11 +426,11 @@ def test_a_real_run_survives_mirror_wipe_restore_and_folds_identically(tmp_path)
     before = fold(EventStore(src / "run" / "events.jsonl").read_all())
     cfg = _cfg(tmp_path)
     assert mirror_pass(cfg).stuck is None
-    import shutil
+    from looplab.core.atomicio import rmtree_readonly_aware
     kept = {q.relative_to(src / "run").as_posix(): q.read_bytes()
             for q in (src / "run").rglob("*") if q.is_file()
             and run_mirror._skipped(q.relative_to(src / "run").as_posix(), cfg) is None}
-    shutil.rmtree(src / "run")                               # the restart wipes tmpfs
+    rmtree_readonly_aware(src / "run")                   # the restart wipes tmpfs
     cfg.state_path.unlink()
     restored = restore_missing(cfg.dst_root, cfg.src_root)
     assert [r.get("run") for r in restored] == ["run"] and not restored[0]["failures"]

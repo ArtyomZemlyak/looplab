@@ -11,7 +11,8 @@ import pytest
 
 from looplab.engine.evaluate import EvaluateMixin
 from looplab.core.models import Idea, NodeStatus
-from looplab.engine.resources import (ResourceSchedulingMixin, cuda_visible_device_tokens,
+from looplab.engine.resources import (ResourceSchedulingMixin, _release_gpu_host_lease,
+                                      _try_acquire_gpu_host_lease, cuda_visible_device_tokens,
                                       detect_gpu_inventory)
 from looplab.events.types import EV_CARD_DROPPED, EV_CARD_RESOURCE_PINNED
 from looplab.runtime.sandbox import GpuPinUnenforceable
@@ -35,6 +36,11 @@ class _StubLog:
     def append(self, event_type, data=None, **_kwargs):
         self.rows.append(types.SimpleNamespace(
             seq=len(self.rows), type=event_type, data=dict(data or {})))
+
+
+@pytest.fixture(autouse=True)
+def _isolate_fake_pools_from_host_gpu_inventory(monkeypatch):
+    monkeypatch.setattr("looplab.engine.resources.physical_gpu_identities", lambda: [])
 
 
 class _Pool(ResourceSchedulingMixin):
@@ -128,6 +134,20 @@ def test_all_or_nothing_first_fit_and_overdeclaration_clamp():
     pool._release_gpus([1, 2])
     # 99 GPUs / impossible memory clamps to the three-device, 8-GiB-per-device pool envelope.
     assert pool._acquire_gpus(99, 99_999) == [0, 1, 2]
+
+
+def test_shared_legacy_interlock_overlaps_and_still_excludes_whole_pool(tmp_path):
+    lease = tmp_path / "gpu-pool.lock"
+    first = _try_acquire_gpu_host_lease(lease, shared=True)
+    second = _try_acquire_gpu_host_lease(lease, shared=True)
+    assert first is not None and second is not None
+    assert _try_acquire_gpu_host_lease(lease) is None
+    _release_gpu_host_lease(first)
+    _release_gpu_host_lease(second)
+    exclusive = _try_acquire_gpu_host_lease(lease)
+    assert exclusive is not None
+    assert _try_acquire_gpu_host_lease(lease, shared=True) is None
+    _release_gpu_host_lease(exclusive)
 
 
 def test_device_lease_releases_only_the_returned_device(tmp_path):
@@ -271,6 +291,17 @@ def test_a_blocked_peer_can_name_the_holder_where_the_lock_refuses_reads(tmp_pat
     windows_os.name = "nt"
     monkeypatch.setitem(sys.modules, "msvcrt", msvcrt)
     monkeypatch.setattr(resources, "os", windows_os)
+
+    def lock_range(handle, offset, *, shared):
+        handle.seek(offset)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+
+    def unlock_range(handle, offset):
+        handle.seek(offset)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+
+    monkeypatch.setattr(resources, "_windows_range_lock", lock_range)
+    monkeypatch.setattr(resources, "_windows_range_unlock", unlock_range)
 
     lease = tmp_path / "gpu-pool.lock"
     owner = _Pool(ids=(0, 1), lease_path=lease)

@@ -17,6 +17,7 @@ from looplab.events.eventstore import EventStore
 from looplab.harness.client_doctor import DOCTOR_LEDGER, run_client_doctor
 from looplab.harness.external_attempts import wrap_command
 from looplab.serve.server import make_app
+from tests._host_fixture import process_is_alive
 
 
 def _prepare_external_run(root: Path, name: str = "ext-demo") -> Path:
@@ -155,8 +156,7 @@ def test_refused_credential_or_notify_timeout_returns_actionable_code_and_cleans
         assert refused["code"] in ("credential_refused", "access_refused")
         assert refused["agent_connection"] == "refused"
 
-        # 2. A notify hook that spawns a detached child in its session and hangs is killed as a
-        #    whole process group on timeout, leaving zero orphan descendants behind.
+        # 2. A notify hook that spawns a child and hangs is cleaned up at timeout without orphans.
         child_pid_file = tmp_path / "hook_child.pid"
         hang_script = tmp_path / "hang_hook.py"
         hang_script.write_text(
@@ -184,9 +184,7 @@ def test_refused_credential_or_notify_timeout_returns_actionable_code_and_cleans
         deadline = time.monotonic() + 2.0
         alive = True
         while time.monotonic() < deadline:
-            try:
-                os.kill(child_pid, 0)
-            except ProcessLookupError:
+            if not process_is_alive(child_pid):
                 alive = False
                 break
             time.sleep(0.05)
@@ -237,9 +235,7 @@ def test_hanging_mcp_stdio_server_times_out_cleanly_and_detached_hook_boundary_i
     deadline = time.monotonic() + 3.0
     mcp_alive = True
     while time.monotonic() < deadline:
-        try:
-            os.kill(hung_pid, 0)
-        except ProcessLookupError:
+        if not process_is_alive(hung_pid):
             mcp_alive = False
             break
         time.sleep(0.05)
@@ -261,10 +257,14 @@ def test_hanging_mcp_stdio_server_times_out_cleanly_and_detached_hook_boundary_i
     )
     detached_pid = None
     try:
+        hook_started = time.monotonic()
         hook_res = AgentEventPump._run_command([sys.executable, str(detach_hook)], 0.35)
+        assert time.monotonic() - hook_started < 5.0
         assert hook_res["ok"] is False
         assert hook_res["code"] == "notify_timeout"
-        assert hook_res["cleanup_scope"] == "process_group"
+        expected_scope = ("process_tree" if os.name == "nt" else
+                          "process_group" if callable(getattr(os, "killpg", None)) else "leader_only")
+        assert hook_res["cleanup_scope"] == expected_scope
         assert hook_res["detached_descendants_possible"] is True
         detached_pid = int(detached_pid_file.read_text(encoding="utf-8").strip())
         if sys.platform.startswith("linux"):

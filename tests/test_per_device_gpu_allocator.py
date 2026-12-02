@@ -12,6 +12,7 @@ import pytest
 from looplab.engine.resources import PerDeviceGpuAllocator
 from looplab.runtime.sandbox import GpuPinUnenforceable
 from tests._posix_gates import FLOCK
+from tests._host_fixture import directory_link
 
 _INVENTORY = [{"index": index, "uuid": f"GPU-fake-{index}"} for index in range(4)]
 _WORKER = r"""
@@ -197,7 +198,7 @@ def test_allocator_refuses_symlinked_open_mode_or_foreign_devices_directory(tmp_
 
     # 1. Symlinked `<lease>.devices` -> outside directory
     lease_sym = tmp_path / "pool_sym.lock"
-    (tmp_path / "pool_sym.lock.devices").symlink_to(outside)
+    directory_link(tmp_path / "pool_sym.lock.devices", outside)
     alloc_sym = PerDeviceGpuAllocator(lease_sym, inventory=[{"index": 0, "uuid": "GPU-fake-0"}])
     with pytest.raises(GpuPinUnenforceable, match="plain directory"):
         alloc_sym.acquire(devices=["0"], fair=False)
