@@ -61,7 +61,25 @@ def _validate(manifest: dict, base: Path) -> dict:
               "trust": "artifact_verified" if verified else "external_claimed"}
     if config is not None:
         result["config"] = config
+    for field in ("name", "idempotency_key"):
+        if field in manifest:
+            value = manifest[field]
+            if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", value):
+                raise ExternalAttemptRefusal("manifest_invalid", f"invalid import {field}")
+            result[field if field == "name" else "key_digest"] = (
+                value if field == "name" else _digest(value))
     signature = manifest.get("evaluator_signature")
+    evidence = manifest.get("evidence")
+    if "evidence" in manifest:
+        if (not isinstance(evidence, dict) or not evidence
+                or set(evidence) - {"artifacts_durable", "gate_verdict", "publication_verified"}
+                or any(type(evidence[k]) is not bool
+                       for k in ("artifacts_durable", "publication_verified") if k in evidence)
+                or ("gate_verdict" in evidence and evidence["gate_verdict"] not in
+                    ("PASS", "FAIL", "UNKNOWN"))
+                or signature is None):
+            raise ExternalAttemptRefusal("evidence_invalid", "expected signed status evidence")
+        result["evidence"] = evidence
     if signature is not None:
         key = os.environ.get("LOOPLAB_INGEST_EVALUATOR_KEY")
         if (not key or not verified or not isinstance(signature, str)
@@ -106,7 +124,9 @@ def ingest_attempt(manifest_path: Path, run_dir: Path, *, apply: bool = False) -
         if existing and existing["request_digest"] != digest:
             raise ExternalAttemptRefusal("idempotency_conflict", "attempt already has another manifest")
         row = existing or {**bounded_redacted_tree(result, [65536], [4096], env=os.environ),
-                           "request_digest": digest}
+                           "request_digest": digest, "process_exited": True,
+                           "artifacts_durable": False, "gate_verdict": "unverified",
+                           **result.get("evidence", {})}
         ledger = invalidated(EventStore(run_dir / "events.jsonl").read_all())
         if apply and not existing:
             path.parent.mkdir(parents=True, exist_ok=True)

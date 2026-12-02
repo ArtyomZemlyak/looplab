@@ -268,7 +268,7 @@ def _read_source(path: Path) -> dict:
 def _projection(path: Path, row: dict, health: str) -> dict:
     out = {"source": redact_persisted_text(str(path), max_chars=180),
            "source_health": health}
-    for key in ("mode", "status", "trust", "attempt_id", "gate_verdict", "trace_export_health"):
+    for key in ("mode", "status", "trust", "attempt_id", "incarnation", "gate_verdict", "trace_export_health"):
         value = row.get(key)
         out[key] = redact_persisted_text(value, max_chars=100) if isinstance(value, str) else None
     for key in _FIELDS:
@@ -276,7 +276,79 @@ def _projection(path: Path, row: dict, health: str) -> dict:
         out[key] = value if type(value) is bool else None
     if row.get("mode") == "wrapped" and "harness_telemetry" in row:
         out["harness_telemetry"] = compact_cli_telemetry(row["harness_telemetry"])
+    status = row.get("status")
+    out["execution"] = out["status"] or "unknown"
+    out["lease"] = ("released" if row.get("lease_released") is True
+                    else "quarantined" if status == "outcome_unknown" and row.get("devices")
+                    else "held" if row.get("lease_released") is False
+                    else "not_requested" if row.get("mode") == "wrapped" and row.get("devices") == []
+                    else "unknown")
+    out["artifacts"] = ("durable" if row.get("artifacts_durable") is True
+                        else "verified_local" if row.get("artifacts")
+                        else "unverified")
+    out["science"] = out["gate_verdict"] or "unverified"
+    out["publication"] = "published" if row.get("publication_verified") is True else "unverified"
+    out["next_safe_action"] = (
+        "refresh_status" if health != "fresh" or status in ("claimed", "running")
+        else "reconcile_process_tree" if status == "outcome_unknown"
+        else "review_failure" if status in ("failed", "aborted", "INVALIDATED")
+        else "verify_evidence"
+    )
+    if row.get("mode") == "wrapped":
+        from looplab.harness.gpu_telemetry import tail_bytes
+
+        log_path = path.with_suffix(".combined.log")
+        if row.get("log_path") == log_path.name and not log_path.is_symlink():
+            tail = tail_bytes(log_path, 8192).decode("utf-8", "replace")
+            out["log_tail"] = redact_persisted_text(tail[-600:], max_chars=600)
+        telemetry_path = path.with_suffix(".telemetry.jsonl")
+        if row.get("telemetry_path") == telemetry_path.name and not telemetry_path.is_symlink():
+            tail = tail_bytes(telemetry_path, 8192)
+            for line in reversed(tail.split(b"\n")[:-1]):
+                try:
+                    tick = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(tick, dict) and len(encode_status(tick)) <= 900:
+                    if "live_telemetry" not in out:
+                        out["live_telemetry"] = tick
+                    if type(tick.get("step")) is int:
+                        out["step"] = tick["step"]
+                        break
+    for key in ("log_tail", "live_telemetry", "harness_telemetry"):
+        if len(encode_status(out)) <= MAX_STATUS_BYTES - 64:
+            break
+        out.pop(key, None)
     return out
+
+
+def discover_attempts(root: Path, *, name: str = "", idempotency_key: str = "") -> list[Path]:
+    """Find campaign receipts by slug and/or key without requiring native run state."""
+    from looplab.harness.external_attempts import _NAME_RE, _digest
+
+    if not (name or idempotency_key) or (name and (not _NAME_RE.fullmatch(name) or ".." in name)):
+        raise ValueError("specify a safe attempt name or an idempotency key")
+    key = _digest(idempotency_key) if idempotency_key else None
+    pattern = f"{key[:32]}.json" if key else "*.json"
+    names = [root / name] if name else sorted(root.iterdir()) if root.is_dir() else []
+    paths = []
+    for directory in names:
+        attempts = directory / "attempts"
+        if not directory.is_symlink() and not attempts.is_symlink():
+            paths.extend(path for path in attempts.glob(pattern) if not path.is_symlink())
+    imports = root / "imported-attempts"
+    if not imports.is_symlink():
+        for path in imports.glob("*.json"):
+            if path.is_symlink():
+                continue
+            try:
+                row = _read_source(path)
+            except (OSError, ValueError):
+                continue
+            if ((not name or row.get("name", row.get("attempt_id")) == name)
+                    and (not key or row.get("key_digest") == key)):
+                paths.append(path)
+    return sorted(paths)
 
 
 def attempt_status(path: Path, *, timeout: float = 0.25) -> dict:
@@ -320,7 +392,7 @@ def attempt_status(path: Path, *, timeout: float = 0.25) -> dict:
     with _GUARD:
         cached = _CACHE.get(path)
     if cached and time.monotonic() - cached[0] <= 60:
-        return {**cached[1], "source_health": "stale"}
+        return {**cached[1], "source_health": "stale", "next_safe_action": "refresh_status"}
     return _projection(path, {}, "unavailable")
 
 

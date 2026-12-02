@@ -13,12 +13,15 @@ Rules enforced here (OPEN-86-14):
 from __future__ import annotations
 
 import math
+import json
 import os
 import subprocess
 import threading
+from copy import deepcopy
 from typing import Callable
 
 from looplab.core.hardware import query_nvidia_smi
+from looplab.core.node_evidence import open_untrusted_append, open_untrusted_regular
 
 
 def _valid_pct(val) -> float | None:
@@ -124,6 +127,27 @@ def nvidia_smi_gpu_sampler(devices: list[str], *, timeout_s: float = 2.0) -> dic
     return out
 
 
+def tail_bytes(path, limit: int) -> bytes:
+    """Read only a fixed-size suffix, even for long-running streams."""
+    try:
+        with open_untrusted_regular(path) as stream:
+            size = stream.seek(0, 2)
+            stream.seek(max(0, size - limit))
+            return stream.read(limit)
+    except OSError:
+        return b""
+
+
+def append_telemetry(path, row: dict) -> None:
+    """Append one compact advisory observation without rewriting prior evidence."""
+    try:
+        with open_untrusted_append(path) as stream:
+            stream.write(json.dumps(row, separators=(",", ":"), allow_nan=False) + "\n")
+    except OSError:
+        # A telemetry sink becoming unavailable is advisory.
+        return
+
+
 class AttemptGpuTelemetryCollector:
     """Lightweight attempt- and phase-bound per-UUID GPU utilization collector."""
 
@@ -161,9 +185,10 @@ class AttemptGpuTelemetryCollector:
         self.max_sample_gap_s = effective_max_gap
         self._lock = threading.Lock()
         self._poll_ticks: int = 0
-        self._samples_by_uuid: dict[str, list[dict]] = {u: [] for u in self.devices}
-        self._events_by_uuid: dict[str, list[dict]] = {u: [] for u in self.devices}
-        self._missed_by_uuid: dict[str, int] = {u: 0 for u in self.devices}
+        self._stats = {uuid: {
+            "count": 0, "last": None, "streak": 0, "max_streak": 0, "gaps": 0,
+            "sums": {}, "counts": {}, "peaks": {}, "min_sm": None,
+        } for uuid in self.devices}
         self._probe_failures: int = 0
         self._reservations: list[dict] = []
 
@@ -177,55 +202,50 @@ class AttemptGpuTelemetryCollector:
                 "released_at": float(released_at),
             })
 
-    def poll_once(self, sampler: Callable[[list[str]], dict[str, dict] | None], *, timestamp: float) -> None:
+    def poll_once(self, sampler: Callable[[list[str]], dict[str, dict] | None], *, timestamp: float) -> dict:
         """Collect one sample tick from ``sampler(devices)``; probe failures count as misses, never 0%."""
         ts = float(timestamp)
         try:
             reading = sampler(list(self.devices))
-        except Exception:  # noqa: BLE001 — hardware telemetry failure is advisory and never aborts fit
-            with self._lock:
-                self._poll_ticks += 1
-                self._probe_failures += 1
-                for uuid in self.devices:
-                    self._missed_by_uuid[uuid] += 1
-                    self._events_by_uuid[uuid].append({"kind": "miss", "timestamp": ts})
-            return
-        if not isinstance(reading, dict):
-            with self._lock:
-                self._poll_ticks += 1
-                self._probe_failures += 1
-                for uuid in self.devices:
-                    self._missed_by_uuid[uuid] += 1
-                    self._events_by_uuid[uuid].append({"kind": "miss", "timestamp": ts})
-            return
+        except Exception:  # noqa: BLE001 — telemetry never aborts a fit
+            reading = None
         with self._lock:
             self._poll_ticks += 1
-            for uuid in self.devices:
+            if not isinstance(reading, dict):
+                self._probe_failures += 1
+                reading = {}
+            observed = {}
+            for uuid, stats in self._stats.items():
                 item = reading.get(uuid)
-                if not isinstance(item, dict):
-                    self._missed_by_uuid[uuid] += 1
-                    self._events_by_uuid[uuid].append({"kind": "miss", "timestamp": ts})
-                    continue
-                sm = _valid_pct(item.get("sm_pct"))
-                mem = _valid_pct(item.get("mem_pct"))
-                vram_used = _valid_nonneg(item.get("vram_used_mib"))
-                vram_total = _valid_nonneg(item.get("vram_total_mib"))
-                sec_per_step = _valid_nonneg(item.get("sec_per_step"))
+                sm = _valid_pct(item.get("sm_pct")) if isinstance(item, dict) else None
                 if sm is None:
-                    # Missing SM% is a missed sample, never coerced to 0.0%, and breaks low-SM streak.
-                    self._missed_by_uuid[uuid] += 1
-                    self._events_by_uuid[uuid].append({"kind": "miss", "timestamp": ts})
+                    stats.update(last=None, streak=0)
                     continue
+                prev = stats["last"]
+                if prev is not None and (ts < prev or ts - prev > self.max_sample_gap_s):
+                    stats["gaps"] += 1
+                    stats["streak"] = 0
+                stats["last"] = ts
+                stats["count"] += 1
+                stats["streak"] = stats["streak"] + 1 if sm < self.low_sm_threshold_pct else 0
+                stats["max_streak"] = max(stats["max_streak"], stats["streak"])
+                stats["min_sm"] = sm if stats["min_sm"] is None else min(sm, stats["min_sm"])
                 sample_row = {
                     "timestamp": ts,
                     "sm_pct": sm,
-                    "mem_pct": mem,
-                    "vram_used_mib": vram_used,
-                    "vram_total_mib": vram_total,
-                    "sec_per_step": sec_per_step,
+                    "mem_pct": _valid_pct(item.get("mem_pct")),
+                    "vram_used_mib": _valid_nonneg(item.get("vram_used_mib")),
+                    "vram_total_mib": _valid_nonneg(item.get("vram_total_mib")),
+                    "sec_per_step": _valid_nonneg(item.get("sec_per_step")),
                 }
-                self._samples_by_uuid[uuid].append(sample_row)
-                self._events_by_uuid[uuid].append({"kind": "sample", "timestamp": ts, "sm_pct": sm})
+                for field, value in sample_row.items():
+                    if field == "timestamp" or value is None:
+                        continue
+                    stats["sums"][field] = stats["sums"].get(field, 0) + value
+                    stats["counts"][field] = stats["counts"].get(field, 0) + 1
+                    stats["peaks"][field] = max(stats["peaks"].get(field, value), value)
+                observed[uuid] = sample_row
+            return {"timestamp": ts, "devices": observed}
 
     def summarize(self) -> dict:
         """Produce compact per-UUID telemetry summary, reservation GPU-hours and non-lethal warnings."""
@@ -233,77 +253,32 @@ class AttemptGpuTelemetryCollector:
             reservations_snapshot = list(self._reservations)
             poll_ticks = self._poll_ticks
             probe_failures = self._probe_failures
-            samples_snapshot = {u: list(self._samples_by_uuid[u]) for u in self.devices}
-            events_snapshot = {u: list(self._events_by_uuid[u]) for u in self.devices}
-            missed_snapshot = dict(self._missed_by_uuid)
+            stats_snapshot = deepcopy(self._stats)
 
         accounting = integrate_device_reservations(reservations_snapshot if reservations_snapshot else None)
         per_device = {}
         warnings = []
-        for uuid in self.devices:
-            samples = samples_snapshot[uuid]
-            events = events_snapshot[uuid]
-            missed = missed_snapshot[uuid]
-            coverage_ratio = round(len(samples) / poll_ticks, 4) if poll_ticks > 0 else 0.0
-            if not samples:
-                per_device[uuid] = {
-                    "sample_count": 0,
-                    "missed_samples": missed,
-                    "sample_coverage_ratio": coverage_ratio,
-                    "expired_gaps": 0,
-                    "max_consecutive_low_samples": 0,
-                    "mean_sm_pct": None,
-                    "min_sm_pct": None,
-                    "max_sm_pct": None,
-                    "mean_mem_pct": None,
-                    "peak_vram_used_mib": None,
-                    "vram_total_mib": None,
-                    "mean_sec_per_step": None,
-                    "sustained_low_sm": False,
-                }
-                continue
-            sm_vals = [s["sm_pct"] for s in samples]
-            mem_vals = [s["mem_pct"] for s in samples if s["mem_pct"] is not None]
-            vram_vals = [s["vram_used_mib"] for s in samples if s["vram_used_mib"] is not None]
-            totals = [s["vram_total_mib"] for s in samples if s["vram_total_mib"] is not None]
-            step_vals = [s["sec_per_step"] for s in samples if s["sec_per_step"] is not None]
+        for uuid, stats in stats_snapshot.items():
+            def mean(field, places=3):
+                count = stats["counts"].get(field, 0)
+                return round(stats["sums"][field] / count, places) if count else None
 
-            streak = 0
-            max_low_streak = 0
-            expired_gaps = 0
-            prev_sample_ts: float | None = None
-            for ev in events:
-                if ev["kind"] != "sample":
-                    streak = 0
-                    prev_sample_ts = None
-                    continue
-                ts = ev["timestamp"]
-                if prev_sample_ts is not None and (
-                    ts < prev_sample_ts or (ts - prev_sample_ts) > self.max_sample_gap_s
-                ):
-                    expired_gaps += 1
-                    streak = 0
-                prev_sample_ts = ts
-                if ev["sm_pct"] < self.low_sm_threshold_pct:
-                    streak += 1
-                    max_low_streak = max(max_low_streak, streak)
-                else:
-                    streak = 0
-
-            sustained_low = (self.phase == "fit" and max_low_streak >= self.sustained_window_samples)
+            count = stats["count"]
+            max_low_streak = stats["max_streak"]
+            sustained_low = self.phase == "fit" and max_low_streak >= self.sustained_window_samples
             summary_row = {
-                "sample_count": len(samples),
-                "missed_samples": missed,
-                "sample_coverage_ratio": coverage_ratio,
-                "expired_gaps": expired_gaps,
+                "sample_count": count,
+                "missed_samples": poll_ticks - count,
+                "sample_coverage_ratio": round(count / poll_ticks, 4) if poll_ticks else 0.0,
+                "expired_gaps": stats["gaps"],
                 "max_consecutive_low_samples": max_low_streak,
-                "mean_sm_pct": round(sum(sm_vals) / len(sm_vals), 3),
-                "min_sm_pct": min(sm_vals),
-                "max_sm_pct": max(sm_vals),
-                "mean_mem_pct": round(sum(mem_vals) / len(mem_vals), 3) if mem_vals else None,
-                "peak_vram_used_mib": max(vram_vals) if vram_vals else None,
-                "vram_total_mib": max(totals) if totals else None,
-                "mean_sec_per_step": round(sum(step_vals) / len(step_vals), 6) if step_vals else None,
+                "mean_sm_pct": mean("sm_pct"),
+                "min_sm_pct": stats["min_sm"],
+                "max_sm_pct": stats["peaks"].get("sm_pct"),
+                "mean_mem_pct": mean("mem_pct"),
+                "peak_vram_used_mib": stats["peaks"].get("vram_used_mib"),
+                "vram_total_mib": stats["peaks"].get("vram_total_mib"),
+                "mean_sec_per_step": mean("sec_per_step", 6),
                 "sustained_low_sm": sustained_low,
             }
             per_device[uuid] = summary_row

@@ -5,7 +5,7 @@ import hashlib
 import json
 import re
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
 from looplab.core.admission_registry import AdmissionRefusal, check_pre_lease_admission
@@ -13,7 +13,7 @@ from looplab.core.artifact_manifest import verify_file
 from looplab.core.atomicio import atomic_write_text, file_identity
 from looplab.core.gate_contract import canonical_digest
 from looplab.events.eventstore import interprocess_lock
-from looplab.harness.external_attempts import ExternalAttemptRefusal, wrap_command
+from looplab.harness.external_attempts import ExternalAttemptRefusal, _gpu_request, wrap_command
 
 
 def _graph(manifest: dict) -> dict:
@@ -37,7 +37,8 @@ def _graph(manifest: dict) -> dict:
         for path in outputs:
             if (not isinstance(path, str) or not path or Path(path).is_absolute()
                     or ".." in Path(path).parts or Path(path).as_posix() != path
-                    or path in written):
+                    or path == "." or any(Path(path).is_relative_to(other)
+                                             or Path(other).is_relative_to(path) for other in written)):
                 raise ValueError("stage output paths must be unique and relative")
             written.add(path)
         graph[stage_id] = {**stage, "needs": deps, "outputs": outputs}
@@ -55,12 +56,26 @@ def _graph(manifest: dict) -> dict:
 def _files(root: Path, outputs: list[str]) -> list[dict]:
     rows = []
     for path in outputs:
-        file = (root / path).resolve(strict=True)
-        if not file.is_relative_to(root) or not file.is_file():
-            raise ValueError("stage output must be a regular file beneath the workspace")
-        with file.open("rb") as stream:
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        rows.append({"path": path, "sha256": digest})
+        file = root / path
+        if file.resolve(strict=True) != file:
+            raise ValueError("stage output must stay beneath the workspace without symlinks")
+        if file.is_dir():
+            entries = []
+            for child in sorted(file.rglob("*")):
+                relative = child.relative_to(file).as_posix()
+                if child.is_symlink():
+                    raise ValueError("directory outputs cannot contain symlinks")
+                if child.is_dir():
+                    entries.append({"directory": relative})
+                else:
+                    entries.extend(_files(file, [relative]))
+            rows.append({"path": path, "kind": "directory", "sha256": canonical_digest(entries)})
+        elif file.is_file():
+            with file.open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            rows.append({"path": path, "sha256": digest})
+        else:
+            raise ValueError("stage output must be a regular file or directory")
     return rows
 
 
@@ -83,11 +98,9 @@ def _receipt_valid(row, signature, outputs, root):
                 or row.get("producer_sha256") != canonical_digest(
                     {"input": signature, "outputs": artifacts})):
             return False
-        for entry in artifacts:
-            verify_file(root, entry)
+        return artifacts == _files(root, outputs)
     except (OSError, ValueError, TypeError, KeyError):
         return False
-    return True
 
 
 def _output_identity(root, outputs):
@@ -95,7 +108,8 @@ def _output_identity(root, outputs):
     for output in outputs:
         path = root / output
         try:
-            identities[output] = list(file_identity(path.stat()))
+            stat = list(file_identity(path.stat()))
+            identities[output] = [stat, _files(root, [output])] if path.is_dir() else stat
         except FileNotFoundError:
             identities[output] = None
     return identities
@@ -107,6 +121,23 @@ def run_stage_dag(manifest: dict, workspace: Path, journal: Path, *, parallel: i
     if type(parallel) is not int or not 1 <= parallel <= 32:
         raise ValueError("parallel limit must be within 1..32")
     graph = _graph(manifest)
+    dimensions = ("cpu_cores", "ram_mb", "tmpfs_mb")
+
+    def resources(mapping):
+        if not isinstance(mapping, dict) or set(mapping) - set(dimensions):
+            raise ValueError("invalid stage resource envelope")
+        if any(type(value) is not int or value < 0 for value in mapping.values()):
+            raise ValueError("resource values must be nonnegative integers")
+        return mapping
+
+    limits = resources(manifest.get("resources", {}))
+    requests = {name: resources(stage.get("resources", {})) for name, stage in graph.items()}
+    for name, stage in graph.items():
+        if any(requests[name].get(key, 0) > limit for key, limit in limits.items()):
+            raise ValueError(f"stage {name} exceeds the pipeline resource envelope")
+        if stage.get("role", name) in {"bootstrap", "archive", "publish", "prepare"}:
+            if _gpu_request(stage.get("gpus", "auto:0")) is not None:
+                raise ValueError(f"CPU stage {name} cannot request GPUs")
     workspace = workspace.resolve(strict=True)
     identity = manifest.get("inputs")
     if (not isinstance(identity, dict)
@@ -126,8 +157,9 @@ def run_stage_dag(manifest: dict, workspace: Path, journal: Path, *, parallel: i
         stage = graph[name]
         parents = {dep: completed[dep] for dep in stage["needs"]}
         for parent in parents.values():
-            for artifact in parent["artifacts"]:
-                verify_file(workspace, artifact)
+            artifacts = parent["artifacts"]
+            if artifacts != _files(workspace, [entry["path"] for entry in artifacts]):
+                raise ValueError("parent outputs changed")
         signature = canonical_digest({"inputs": identity, "stage": stage,
                                       "parents": {k: v["producer_sha256"]
                                                   for k, v in parents.items()}})
@@ -206,9 +238,30 @@ def run_stage_dag(manifest: dict, workspace: Path, journal: Path, *, parallel: i
 
     with interprocess_lock(journal / "pipeline.lock", required=True, blocking=False):
         with ThreadPoolExecutor(max_workers=parallel) as pool:
-            while ready := [name for name, stage in graph.items() if name not in completed
-                            and all(completed.get(dep, {}).get("status") == "succeeded"
-                                    for dep in stage["needs"])]:
-                # A whole ready layer is settled so a failed sibling cannot lose a successful receipt.
-                completed.update(zip(ready, pool.map(execute, ready)))
+            pending = dict(graph)
+            active = {}
+            reserved = dict.fromkeys(limits, 0)
+            while pending or active:
+                for name, stage in list(pending.items()):
+                    if len(active) >= parallel:
+                        break
+                    if any(completed.get(dep, {}).get("status") != "succeeded"
+                           for dep in stage["needs"]):
+                        continue
+                    request = requests[name]
+                    if any(reserved[key] + request.get(key, 0) > limit
+                           for key, limit in limits.items()):
+                        continue
+                    for key in reserved:
+                        reserved[key] += request.get(key, 0)
+                    active[pool.submit(execute, name)] = name
+                    del pending[name]
+                if not active:
+                    break
+                done, _ = wait(active, return_when=FIRST_COMPLETED)
+                for future in done:
+                    name = active.pop(future)
+                    for key in reserved:
+                        reserved[key] -= requests[name].get(key, 0)
+                    completed[name] = future.result()
     return {name: completed.get(name, {"status": "blocked"}) for name in graph}

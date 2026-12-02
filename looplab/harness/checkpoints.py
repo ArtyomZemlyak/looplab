@@ -30,6 +30,29 @@ from looplab.harness.checkpoint_history import (CHECKPOINT_PHASES as _PHASES,
 _MAX_LEDGER = 16 * 1024 * 1024
 
 
+def respond_external_checkpoint(receipt_path: Path, journal: Path, checkpoint: dict,
+                                request: dict, **verification) -> dict:
+    """Fence a cooperative external barrier against the current wrap receipt."""
+    from looplab.harness.external_attempts import _read, attempt_abort
+    from looplab.harness.midrun_switch import decide_midrun
+
+    row = _read(receipt_path)
+    for key in ("attempt_id", "incarnation", "arm_id"):
+        if not row.get(key) or checkpoint.get(key) != row[key]:
+            raise ValueError("external checkpoint is stale or belongs to a different arm")
+    if request.get("verdict") == "switch_runtime":
+        # A coordinator must first stop the old trainer cooperatively and settle its tree.
+        verification["old_tree_exited"] = lambda: (
+            row.get("process_exited") is True and row.get("descendants_settled") is True
+            and (not row.get("devices") or row.get("lease_released") is True)
+        )
+        verification["prior_gpu_hours"] = row.get("cumulative_gpu_hours", row.get("gpu_hours"))
+    decision = decide_midrun(journal, checkpoint, request, **verification)
+    if decision["verdict"] == "emergency_abort" and row.get("status") == "running":
+        attempt_abort(receipt_path, attempt_id=row["attempt_id"], expected_incarnation=row["incarnation"])
+    return decision
+
+
 class CheckpointSubjectGone(ValueError):
     """`ask` refused because the fold PROVES the asked lifecycle moved: the node's generation is
     past the asked one, or it is the asked one and no longer pending.

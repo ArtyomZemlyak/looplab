@@ -13,6 +13,7 @@ import json
 import math
 import os
 import re
+import signal
 import stat
 import sys
 import time
@@ -38,7 +39,7 @@ from looplab.core.runtime_build import attempt_runtime_builds
 from looplab.events.eventstore import interprocess_lock
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
-_TERMINAL = {"succeeded", "failed", "outcome_unknown"}
+_TERMINAL = {"succeeded", "failed", "aborted", "outcome_unknown"}
 _RETRY_UNKNOWN_AFTER_S = 30.0
 _RETRY_WAIT_CAP_S = 86400.0
 
@@ -706,6 +707,119 @@ def wrap_cli_telemetry_inputs(argv, working: Path, harness_meta, usage_jsonl) ->
     return {"harness_meta": metadata, "usage_jsonl": str(working / usage_jsonl) if usage_jsonl else None}
 
 
+def _settle_tree(ownership: dict, timeout: float) -> bool:
+    from looplab.runtime.sandbox import _owned_process_alive, process_ownership_alive
+
+    def alive():
+        leader = ownership.get("leader")
+        return (bool(leader and _owned_process_alive(*leader) is not False)
+                or process_ownership_alive(ownership))
+
+    deadline = time.monotonic() + timeout
+    while alive():
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return False
+        time.sleep(min(left, 0.1))
+    return True
+
+
+def _record_quarantine_release(path, incarnation, acquired_at, devices, queued_at) -> None:
+    from looplab.harness.gpu_telemetry import integrate_device_reservations
+
+    path = Path(path)
+    _, fd, kind = _open_contained_attempts_dir(path.parent.parent.parent, path.parent.parent.name)
+    try:
+        _verify_attempts_dir_unchanged(path, fd, kind)
+        with interprocess_lock(Path(str(path) + ".lock"), required=True):
+            row = _read(path, dir_fd=fd, dir_kind=kind)
+            if row.get("incarnation") == incarnation:
+                costs = integrate_device_reservations([{
+                    "devices": devices, "queued_at": queued_at, "acquired_at": acquired_at,
+                    "released_at": max(acquired_at, time.monotonic()),
+                }])
+                row.update(lease_released=True, descendants_settled=True,
+                           gpu_hours=costs["gpu_hours"],
+                           queue_wait_seconds=costs["queue_wait_seconds"])
+                _write(path, row, dir_fd=fd, dir_kind=kind)
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def _quarantine_worker(ownership, descriptors, release_args) -> None:
+    while not _settle_tree(ownership, 60):
+        pass
+    for descriptor in descriptors:
+        os.close(descriptor)
+    _record_quarantine_release(*release_args)
+
+
+def _quarantine_lease(lease, ownership, release_args, on_released) -> None:
+    import subprocess
+    import threading
+
+    guardian = None
+    if sys.platform.startswith("linux") and hasattr(lease, "_handles"):
+        # flock follows the open file descriptions into the guardian. Closing our copies without
+        # LOCK_UN lets the quarantine survive the one-shot CLI returning its UNKNOWN receipt.
+        handles = [*lease._handles, lease._global_handle]
+        handles = [handle for handle in handles if handle is not None]
+        descriptors = tuple(handle.fileno() for handle in handles)
+        entry = ("import json,sys; from looplab.harness.external_attempts import _quarantine_worker; "
+                 "_quarantine_worker(*json.loads(sys.argv[1]))")
+        try:
+            guardian = subprocess.Popen(
+                [sys.executable, "-c", entry, json.dumps([ownership, descriptors, release_args])],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                pass_fds=descriptors, start_new_session=True,
+            )
+        except OSError:
+            pass
+        if guardian is not None:
+            for handle in handles:
+                handle.close()
+
+    def reap():
+        if guardian is not None:
+            if guardian.wait() != 0:
+                return
+        else:
+            while not _settle_tree(ownership, 60):
+                pass
+            lease.release()
+            _record_quarantine_release(*release_args)
+        if on_released is not None:
+            on_released()
+
+    threading.Thread(target=reap, name="looplab-attempt-quarantine", daemon=True).start()
+
+
+def attempt_abort(path: Path, *, attempt_id: str, expected_incarnation: str) -> dict:
+    """Request cancellation of one exact live invocation via its supervising wrapper."""
+    path = Path(path)
+    if path.parent.name != "attempts":
+        raise ExternalAttemptRefusal("abort_invalid", "expected a wrapped attempt receipt")
+    _, fd, kind = _open_contained_attempts_dir(path.parent.parent.parent, path.parent.parent.name)
+    try:
+        _verify_attempts_dir_unchanged(path, fd, kind)
+        with interprocess_lock(Path(str(path) + ".lock"), required=True):
+            row = _read(path, dir_fd=fd, dir_kind=kind)
+            if (not attempt_id or not expected_incarnation or row.get("attempt_id") != attempt_id
+                    or row.get("incarnation") != expected_incarnation):
+                raise ExternalAttemptRefusal("attempt_changed", "attempt identity or incarnation changed")
+            if row.get("abort_requested_at") is None:
+                if row.get("status") != "running":
+                    raise ExternalAttemptRefusal("attempt_not_running", "attempt is no longer running")
+                row["abort_requested_at"] = time.time()
+                _write(path, row, dir_fd=fd, dir_kind=kind)
+            return {"attempt_id": attempt_id, "incarnation": expected_incarnation,
+                    "status": row["status"], "abort_requested": True}
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
 def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "auto:0",
                  profile: str = "default", idempotency_key: str = "", cwd=None,
                  allocator_factory=None, sleep=time.sleep, clock=time.monotonic,
@@ -719,12 +833,18 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
                  per_query_file: str | Path | None = None,
                  harness_meta: str | Path | Mapping | None = None,
                  usage_jsonl: str | Path | None = None,
-                 slice_key: str = "family") -> dict:
+                 slice_key: str = "family", descendant_settle_timeout: float = 10.0,
+                 arm_id: str | None = None, continuation: dict | None = None) -> dict:
     """Execute argv exactly once under an external attempt receipt and return that receipt."""
     if not isinstance(name, str) or not _NAME_RE.fullmatch(name) or ".." in name:
         raise ExternalAttemptRefusal("name_invalid", "--name must be a safe 1-64 character slug")
     if not argv or not argv[0] or any(not isinstance(arg, str) or "\x00" in arg for arg in argv):
         raise ExternalAttemptRefusal("argv_invalid", "wrap needs a non-empty argv after --")
+    if (type(descendant_settle_timeout) not in (int, float)
+            or not math.isfinite(descendant_settle_timeout) or descendant_settle_timeout < 0):
+        raise ExternalAttemptRefusal("settle_invalid", "descendant settle timeout must be finite and nonnegative")
+    if arm_id is not None and (not isinstance(arm_id, str) or not _NAME_RE.fullmatch(arm_id)):
+        raise ExternalAttemptRefusal("arm_invalid", "arm_id must be a safe slug")
     working = Path(cwd) if cwd is not None else Path.cwd()
     try:
         working = working.resolve(strict=True)
@@ -774,6 +894,17 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
         )
     request = {"name": name, "argv": list(argv), "cwd": str(working),
                "gpus": gpu_spec, "profile": prof}
+    if arm_id is not None:
+        request["arm_id"] = arm_id
+    if descendant_settle_timeout != 10.0:
+        request["descendant_settle_timeout"] = descendant_settle_timeout
+    if continuation is not None:
+        if continuation.get("arm_id") != arm_id or continuation.get("verdict") != "switch_runtime":
+            raise ExternalAttemptRefusal("switch_invalid", "continuation does not bind the same arm")
+        request["resumes_attempt_id"] = continuation["attempt_id"]
+        request["resume_step"] = continuation["resume_step"]
+        request["fullstate_sha256"] = continuation["fullstate"]["sha256"]
+        request["prior_gpu_hours"] = continuation.get("prior_gpu_hours")
     identity = ({**request, "config_files": config_files, "data_slice": data_slice}
                 if config_files or data_slice else request)
     if cli_capture:
@@ -797,6 +928,8 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
             else:
                 replay = False
                 row = {"version": 1, "trust": "external_observed", "status": "claimed",
+                       "attempt_id": f"{name}:{path.stem}", "incarnation": uuid.uuid4().hex,
+                       "key_digest": _digest(key), "artifacts_durable": False,
                        "request_digest": digest, **public_request,
                        **({"admission": admission_receipt} if admission_receipt is not None else {}),
                        "claimed_at": time.time(), "runtime_builds": attempt_runtime_builds(),
@@ -808,11 +941,12 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
             )
 
         # Deferred by layering and fast-path replay: load sandbox/allocator only when spawning.
-        from looplab.runtime.sandbox import GpuPinUnenforceable, process_ownership_alive
+        from looplab.runtime.sandbox import GpuPinUnenforceable
 
         lease = None
         lease_allocator = None
         ownership = {}
+        settled = None
         spawn_started = False
         queue_started_at = clock()
         lease_acquired_at = None
@@ -895,10 +1029,19 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
 
             resource_tracker = _ProcessResourceTracker()
             launch_receipt = {}
+            log_path = path.with_suffix(".combined.log")
+            telemetry_path = path.with_suffix(".telemetry.jsonl")
+            for sidecar in (log_path, telemetry_path):
+                fd = os.open(sidecar.name if attempts_fd is not None else sidecar,
+                             os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=attempts_fd)
+                os.close(fd)
 
             def spawned(proc):
+                cancellation.process = proc
                 resource_tracker.attach(proc.pid)
                 start = process_start_time(proc.pid)
+                if sys.platform.startswith("linux") and start is not None:
+                    ownership["leader"] = (proc.pid, start)
                 _verify_attempts_dir_unchanged(path, attempts_fd, attempts_kind)
                 with interprocess_lock(Path(str(path) + ".lock"), required=True):
                     row = _read(path, dir_fd=attempts_fd, dir_kind=attempts_kind)
@@ -914,22 +1057,37 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
             with interprocess_lock(Path(str(path) + ".lock"), required=True):
                 row = _read(path, dir_fd=attempts_fd, dir_kind=attempts_kind)
                 row["resolved_launch"] = launch
+                row.update(status="running", log_path=log_path.name,
+                           telemetry_path=telemetry_path.name,
+                           devices=list(lease.physical_ids) if lease is not None else [],
+                           lease_released=False if lease is not None else None)
                 if admission_receipt is not None:
                     row["admission"] = admission_receipt
                 _write(path, row, dir_fd=attempts_fd, dir_kind=attempts_kind)
             spawn_started = True
             stop_telemetry = None
             telemetry_thread = None
-            if collector is not None and effective_sampler is not None:
+            if not cli_capture or collector is not None:
                 import threading
+                from looplab.harness.gpu_telemetry import append_telemetry, tail_bytes
 
                 stop_telemetry = threading.Event()
 
                 def _telemetry_loop():
-                    ticks = 0
-                    while ticks < 4096:
-                        collector.poll_once(effective_sampler, timestamp=clock())
-                        ticks += 1
+                    previous_step = None
+                    while not stop_telemetry.is_set():
+                        tick = (collector.poll_once(effective_sampler, timestamp=clock())
+                                if collector is not None else {"timestamp": clock()})
+                        tail = tail_bytes(log_path, 8192).decode("utf-8", "replace")
+                        matches = re.findall(r'["\']?\b(?:global_step|step)["\']?\s*[:= ]\s*(\d{1,15})', tail)
+                        if matches:
+                            step = int(matches[-1])
+                            if step != previous_step:
+                                tick["step"] = previous_step = step
+                        if collector is not None and previous_step is not None:
+                            tick["step"] = previous_step
+                        if collector is not None or "step" in tick:
+                            append_telemetry(telemetry_path, tick)
                         if stop_telemetry.wait(effective_tel_interval):
                             break
 
@@ -939,15 +1097,39 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
                 telemetry_thread.start()
             cli_telemetry = CliTelemetryCapture(argv) if cli_capture else None
             capture_options = {}
+            if not cli_capture:
+                capture_options["log_path"] = str(log_path)
             if cli_telemetry is not None:
                 capture_options["capture_output"] = False
                 if usage_path is None:
                     capture_options["stdout_consumer"] = cli_telemetry.feed
+            class Cancellation:
+                applied = False
+                process = None
+                grace_end = None
+
+                def is_set(self):
+                    if self.grace_end is not None:
+                        return time.monotonic() >= self.grace_end
+                    current = _read(path, dir_fd=attempts_fd, dir_kind=attempts_kind)
+                    self.applied = current.get("abort_requested_at") is not None
+                    if not self.applied:
+                        return False
+                    self.grace_end = time.monotonic() + 0.5
+                    if self.process is not None and os.name == "posix":
+                        try:
+                            os.killpg(self.process.pid, signal.SIGTERM)
+                        except ProcessLookupError:
+                            pass
+                        return False
+                    return True
+
+            cancellation = Cancellation()
             try:
                 rc, out, err, timed_out = run_argv(
                     argv, str(working), effective_wall_timeout_s, env,
                     max_output_bytes=65536, on_spawn=spawned,
-                    process_ownership=ownership if lease is not None else None,
+                    process_ownership=ownership, cancel=cancellation,
                     launch_receipt=launch_receipt,
                     **capture_options,
                 )
@@ -960,9 +1142,10 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
                     telemetry_thread.join(timeout=max(1.0, effective_tel_interval * 2.0))
             if collector is not None and effective_sampler is not None:
                 collector.poll_once(effective_sampler, timestamp=clock())
+            settled = _settle_tree(ownership, descendant_settle_timeout)
             captured_outputs = _capture_attempt_outputs(
                 working, metrics_file, per_query_file, slice_key=slice_key
-            )
+            ) if settled and not cancellation.applied else {}
             if cli_telemetry is not None:
                 if usage_path is not None:
                     cli_telemetry.read(Path(usage_path))
@@ -976,8 +1159,12 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
                     key: redact_output_tail(value, entropy=True, env=os.environ)
                     for key, value in os.environ.items() if not is_secret_env(key, value)
                 }
-                row.update({"status": "failed" if rc or timed_out else "succeeded",
-                            "exit_code": rc, "timed_out": bool(timed_out), "process_exited": True,
+                status = ("outcome_unknown" if not settled else "aborted" if cancellation.applied
+                          else "failed" if rc or timed_out else "succeeded")
+                row.update({"status": status, "descendants_settled": settled,
+                            "gate_verdict": "unverified",
+                            "exit_code": rc, "timed_out": bool(timed_out and not cancellation.applied),
+                            "process_exited": True,
                             "lease_released": None if lease is None else False,
                             "finished_at": time.time(),
                             "stdout_tail": "" if cli_capture else redact_output_tail(
@@ -986,7 +1173,11 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
                                 err, entropy=True, env=os.environ),
                             "environment": public_env, "secret_env_names": secret_names,
                             "devices": lease.physical_ids if lease is not None else []})
+                if not settled:
+                    row["unknown_reason"] = "process tree did not settle within the configured timeout"
                 row.update(launch_receipt)
+                if lease is None and continuation is not None:
+                    row["cumulative_gpu_hours"] = request["prior_gpu_hours"]
                 if resource_usage is not None:
                     row["resource_usage"] = resource_usage
                 if captured_outputs:
@@ -1025,9 +1216,16 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
             if lease_allocator is not None:
                 lease_allocator.cancel_pending()
             if lease is not None:
-                while process_ownership_alive(ownership):
-                    sleep(0.1)
-                lease.release()
+                if settled is True or (settled is None and _settle_tree(ownership, descendant_settle_timeout)):
+                    lease.release()
+                else:
+                    _quarantine_lease(
+                        lease, ownership, (str(path), row["incarnation"], lease_acquired_at,
+                                           list(lease.physical_ids), queue_started_at),
+                        on_lease_released,
+                    )
+                    lease = None
+            if lease is not None:
                 lease_released_at = max(lease_acquired_at or queue_started_at, clock())
                 from looplab.harness.gpu_telemetry import integrate_device_reservations
                 res_info = integrate_device_reservations([{
@@ -1052,6 +1250,11 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
                         if row:
                             row["lease_released"] = True
                             row["gpu_hours"] = res_info["gpu_hours"]
+                            prior_hours = request.get("prior_gpu_hours")
+                            if continuation is not None:
+                                row["cumulative_gpu_hours"] = (
+                                    prior_hours + row["gpu_hours"] if prior_hours is not None else None
+                                )
                             row["queue_wait_seconds"] = res_info["queue_wait_seconds"]
                             if telemetry_summary is not None:
                                 row["gpu_telemetry"] = telemetry_summary

@@ -50,6 +50,9 @@ def wrap(
     telemetry_interval_s: float = typer.Option(
         2.0, "--telemetry-interval", help="Advisory per-UUID GPU telemetry poll cadence in seconds."
     ),
+    descendant_settle_timeout: float = typer.Option(
+        10.0, "--descendant-settle-timeout", hidden=True
+    ),
     metrics_file: str = typer.Option(
         "", "--metrics-file", hidden=True, help="Optional JSON file of scalar metrics."
     ),
@@ -104,6 +107,7 @@ def wrap(
             stage=stage,
             gpu_sampler=nvidia_smi_gpu_sampler,
             telemetry_interval_s=telemetry_interval_s,
+            descendant_settle_timeout=descendant_settle_timeout,
             metrics_file=metrics_file or None,
             per_query_file=per_query_file or None,
             slice_key=slice_key,
@@ -112,7 +116,7 @@ def wrap(
         )
         result.setdefault("trust_scope", "standalone_wrap")
         typer.echo(json.dumps(result, ensure_ascii=False, sort_keys=True))
-        code = result.get("exit_code")
+        code = result.get("exit_code") if result.get("status") != "outcome_unknown" else None
         raise typer.Exit(code if type(code) is int and code >= 0 else 1)
 
     from looplab.harness.campaign_rbac import CampaignNextStepQueue
@@ -198,7 +202,7 @@ def wrap(
     )
     result["trust_scope"] = "campaign_rbac"
     typer.echo(json.dumps(result, ensure_ascii=False, sort_keys=True))
-    code = result.get("exit_code")
+    code = result.get("exit_code") if result.get("status") != "outcome_unknown" else None
     raise typer.Exit(code if type(code) is int and code >= 0 else 1)
 
 
@@ -218,13 +222,39 @@ def ingest(
 
 
 @app.command()
-def status(source: str = typer.Argument(..., help="Native run directory or attempt receipt.")):
+def status(
+    source: str = typer.Argument("", help="Native run directory or attempt receipt."),
+    run_root: str = typer.Option("", "--run-root"),
+    name: str = typer.Option("", "--name"),
+    idempotency_key: str = typer.Option("", "--idempotency-key"),
+):
     """Read a compact attempt status."""
     from pathlib import Path
 
-    from looplab.harness.status_projection import compare_attempts, encode_status
+    from looplab.harness.status_projection import compare_attempts, discover_attempts, encode_status
 
-    typer.echo(encode_status(compare_attempts([Path(source)])).decode())
+    if source and (run_root or name or idempotency_key):
+        raise typer.BadParameter("use a source or campaign lookup options")
+    if not source and not (run_root and (name or idempotency_key)):
+        raise typer.BadParameter("provide a source or --run-root with a name or key")
+    paths = ([Path(source)] if source else
+             discover_attempts(Path(run_root), name=name, idempotency_key=idempotency_key))
+    typer.echo(encode_status(compare_attempts(paths)).decode())
+
+
+@app.command("attempt-abort")
+def abort_external_attempt(
+    receipt: str,
+    attempt_id: str = typer.Option(..., "--attempt-id"),
+    expected_incarnation: str = typer.Option(..., "--expected-incarnation"),
+):
+    """Request abort of the exact running external attempt."""
+    from pathlib import Path
+
+    from looplab.harness.external_attempts import attempt_abort
+
+    typer.echo(json.dumps(attempt_abort(Path(receipt), attempt_id=attempt_id,
+                                        expected_incarnation=expected_incarnation)))
 
 
 @app.command()
