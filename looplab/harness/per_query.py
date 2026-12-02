@@ -850,6 +850,10 @@ def _caveats(rows: list[dict]) -> list[str]:
     if any((r.get(side) or {}).get("consistency") == "differs_from_measured"
            for r in rows for side in ("treatment_source", "control_source")):
         out.append("some uploads do not reproduce the metric LoopLab measured for their node")
+    if any((r.get(side) or {}).get("consistency") in (None, "unchecked", "no_measured_value")
+           for r in rows for side in ("treatment_source", "control_source")):
+        out.append("some uploads have no successful consistency check against a metric LoopLab "
+                   "measured for their node")
     if rows:
         out.append("intervals are per contrast (not simultaneous); clusters are users, so "
                    "training-seed variance is not included")

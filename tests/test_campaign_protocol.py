@@ -191,6 +191,7 @@ def test_campaign_in_one_run_end_to_end(tmp_path, monkeypatch):
     expect = paired.paired_ratio_delta(pick(hits2), pick(den2), pick(hits0), pick(den0), users)
     assert math.isclose(rare["delta"], expect["estimate"], rel_tol=1e-12)
     assert main["treatment_source"]["source_sha256"] and comp["computed_by"]["engine"] == "looplab"
+    assert not any("no successful consistency check" in c for c in comp["caveats"])
     # A bootstrap interval is offered on request and brackets the estimate.
     boot = client.get("/api/runs/camp/experiments/D4/comparison",
                       params={"bootstrap": 200}, headers=OWNER).json()
@@ -241,6 +242,7 @@ def test_cross_run_arm_and_shared_test_leaderboard_and_campaign_report(tmp_path,
     row = comp["contrasts"][0]
     assert row["status"] == "computed"
     assert row["control_source"]["run_id"] == "run-a" and row["treatment_source"]["run_id"] == "run-b"
+    assert any("no successful consistency check" in c for c in comp["caveats"])
     board = client.get(f"/api/shared-tests/{test_id}", params={"metric": "FUR@200",
                                                                 "reference": "run-a:0"},
                        headers=AGENT).json()

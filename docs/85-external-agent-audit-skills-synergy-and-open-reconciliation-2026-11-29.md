@@ -105,3 +105,46 @@
    `external-command-wrap-and-ingest-missing`, `ddp-archive-hold-and-tmpfs-trace-hardening-missing`, `multi-stage-dag-and-manifest-execution-missing`, `multi-metric-composite-gate-contract-missing`, `invalidation-ledger-and-backprop-missing`, `lockbox-one-shot-disclosure-guard-missing`, `bug-registry-stage-lock-and-killlist-admission-missing`.
 2. **Волна P1 (синергия Reporting/Red-Team, память SSOT и универсальная многоагентная платформа):**
    `adversarial-redteam-panel-and-rulepacks-missing`, `experiment-config-ssot-index-missing`, `campaign-role-rbac-and-next-step-queue-missing`, `per-gpu-utilization-telemetry-and-audit-missing`, `antigravity-mcp-wiring-and-live-handshake-unverified`.
+
+---
+
+## 8. Живая связка Codex ↔ LoopLab ↔ rts-vox (1 декабря 2026)
+
+Проверены `master` `3b10c05e0`, HTTP Harness API на loopback и три завершённые серии внешней
+сессии Codex. Скрипты вызывают `HarnessAPI` напрямую: это поддерживаемый путь, но он не доказывает
+native MCP handshake. Все 13 узлов оценены, `source_health` полон, CLI `replay` для каждой серии
+восстанавливает JSON с фактическим победителем. Процессы обучения/оценки после отчётов остановлены.
+
+- `rts-vox-position-plans-v1`: 300 полных матчей, пять вариантов на одних 60 зеркальных стартах
+  (сиды 20261490/91); `rts-vox-combined-engagement-v1`: 240 полных матчей, четыре варианта на
+  других 60 стартах (20261493/94). В обеих сериях Rules выбран лучшим по основной
+  `family_floor_score`; средние очки отдельных планов местами выше не меняют этот итог.
+- `rts-vox-position-transfer-v1` оценивает 116 уже записанных исходов на 30 стартах 20261492,
+  а не запускает новый бой в scorer. Фиксированные позиции лучше v6 на +6,67 п.п., обученные
+  исключения +5 п.п.; поправленная значимость преимущества исключений над позициями отсутствует.
+  Это перенос заранее проигранных альтернатив, не доказательство политики в новом полном матче.
+  Независимый повтор тем же worker дал `FORMATION_TRIALS 116 30` и TSV побайтно с исходным
+  (SHA-256 `5cb81d9f8a6b5c4294556a28e27b663814cb56cf51fe497665852fa2cb615abf`).
+- По совокупности серий превосходство над Rules в каждом семействе не подтверждено. Приёмочные
+  сиды из текстового протокола в проверенных сериях не использовались; это наблюдение не заменяет
+  движковый Lockbox.
+
+Найдены два дефекта представления/проверки доказательств, не меняющие сами исходы:
+
+1. Все per-query выгрузки этих серий имели `consistency=unchecked`: внешние финализаторы не
+   передавали `measured_check`. Сравнение теперь явно предупреждает также об `unchecked` и
+   `no_measured_value`; руководство требует проверять `matches_measured`, когда метрики совпадают.
+2. У всех 13 node-уведомлений отсутствовала agent-интерпретация. Это невыполнение контракта
+   внешним Codex, а не ошибка измерения LoopLab; итоговый отчёт её не заменяет.
+
+Повторная индексация дерева с учётом четырёх маркеров doc 86 дала 54 `OPEN` и 28 `DECLINED`,
+устаревших предикатов нет. Для этой
+связки актуальны уже существующие `lockbox-one-shot-disclosure-guard-missing`,
+`multi-metric-composite-gate-contract-missing`, `external-harness-version-and-spend-unrecorded`,
+`invalidation-ledger-and-backprop-missing`, `antigravity-mcp-wiring-and-live-handshake-unverified`
+и Windows read-fence пункты: runtime честно предупреждает, что native child в `trusted_local`
+может обойти read fence. Новых канонических маркеров по этим наблюдениям не добавлено.
+
+Отдельный найденный тестовый дефект исправлен: на Windows семь проверок индекса падали на
+ACL-недоступных scratch-каталогах других агентов. Общий walker пропускает такой вложенный каталог,
+но по-прежнему падает на недоступном корне, чтобы не дать пустой ложный PASS.

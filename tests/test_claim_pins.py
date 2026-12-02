@@ -312,6 +312,25 @@ def test_generated_review_sites_do_not_duplicate_source_claims(tmp_path):
     assert check_tree(tmp_path)
 
 
+def test_unreadable_scratch_directory_does_not_disable_indexes(tmp_path, monkeypatch):
+    plan = tmp_path / "docs" / "plan.md"
+    plan.parent.mkdir()
+    plan.write_text("x", encoding="utf-8")
+    blocked = tmp_path / "ui-test-tmp-other-agent"
+    blocked.mkdir()
+    original = Path.iterdir
+
+    def deny_blocked(path):
+        if path == blocked:
+            raise PermissionError(13, "Permission denied")
+        return original(path)
+
+    monkeypatch.setattr(Path, "iterdir", deny_blocked)
+    assert tracked_text_files(tmp_path) == [plan]
+    with pytest.raises(PermissionError):
+        tracked_text_files(blocked)
+
+
 def test_a_pin_cannot_satisfy_itself(tmp_path):
     """The failure `test_open_item_index` was fixed for on 2026-08-19, held here in one place.
 
