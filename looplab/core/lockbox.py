@@ -235,7 +235,8 @@ def sign_lockbox_override(
 _LANDLOCK_LAUNCHER_CODE = """\
 import ctypes, json, os, stat, sys
 
-cfg = json.loads(sys.argv[1])
+with open(sys.argv[1], "r", encoding="utf-8") as _cfg_fh:
+    cfg = json.load(_cfg_fh)
 target_argv = sys.argv[2:]
 
 FS_EXECUTE = 1 << 0
@@ -425,11 +426,27 @@ def run_under_training_lockbox_fence(
             extra_allow = [root_tmp_path, fence_dir, scratch_dir]
             if cwd is not None:
                 extra_allow.append(Path(cwd))
-            cfg = json.dumps({
-                "abi": abi,
-                "allow_paths": _vault_complement_paths(vault_resolved, extra_allow),
-            })
-            exec_argv = [sys.executable, "-I", "-S", "-c", _LANDLOCK_LAUNCHER_CODE, cfg, *exec_argv]
+            cfg_file = fence_dir / "landlock_cfg.json"
+            cfg_file.write_text(
+                json.dumps({
+                    "abi": abi,
+                    "allow_paths": _vault_complement_paths(vault_resolved, extra_allow),
+                }),
+                encoding="utf-8",
+            )
+            try:
+                os.chmod(cfg_file, 0o444)
+            except OSError:
+                pass
+            exec_argv = [
+                sys.executable,
+                "-I",
+                "-S",
+                "-c",
+                _LANDLOCK_LAUNCHER_CODE,
+                str(cfg_file),
+                *exec_argv,
+            ]
         if principal_wrapper:
             exec_argv = [*[str(x) for x in principal_wrapper], *exec_argv]
 

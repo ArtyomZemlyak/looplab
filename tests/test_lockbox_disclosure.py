@@ -224,6 +224,31 @@ def test_os_level_fence_blocks_python_S_python_I_native_cat_openat_and_inherited
     assert res_ok.returncode == 0, res_ok.stderr
     assert (work / "train_out.txt").read_text() == "ok"
 
+    # 7. Crowded parent directory (>200 KiB of sibling paths > Linux 128 KiB MAX_ARG_STRLEN) must not E2BIG
+    crowded = tmp_path / "crowded"
+    crowded_vault = crowded / "vault"
+    crowded_vault.mkdir(parents=True, mode=0o700)
+    crowded_secret = crowded_vault / "secret.bin"
+    crowded_secret.write_bytes(b"top-secret")
+    crowded_work = crowded / "work"
+    crowded_work.mkdir()
+    pad_suffix = "x" * 56
+    for idx in range(2600):
+        os.mkdir(crowded / f"sib_{idx:04d}_{pad_suffix}")
+    res_crowded_ok = run_under_training_lockbox_fence(
+        crowded_vault,
+        [sys.executable, "-S", "-c", "print('crowded-ok')"],
+        cwd=crowded_work,
+    )
+    assert res_crowded_ok.returncode == 0, res_crowded_ok.stderr
+    assert "crowded-ok" in res_crowded_ok.stdout
+    res_crowded_deny = run_under_training_lockbox_fence(
+        crowded_vault,
+        [sys.executable, "-S", "-c", f"open({str(crowded_secret)!r}, 'rb').read()"],
+        cwd=crowded_work,
+    )
+    assert res_crowded_deny.returncode != 0
+
 
 def test_crash_between_plaintext_read_and_commit_never_rereads_on_cold_restart(tmp_path):
     """P0-01 regression: fault injection after reading plaintext (or inside scorer_fn, or leaving

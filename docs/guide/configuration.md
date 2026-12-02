@@ -1304,4 +1304,4 @@ Retired key `cross_run_structured_claims`: always uses the structured projection
 
 ### External artifact manifests
 
-| `artifact_manifest` (v1 JSON) | Declares `world_size`, `layout` (`consolidated` rank-0 file or `sharded` per-rank files with canonical rank-ordered digest), ranked `weights` (`{path, sha256}`), `weights_sha256`, and optional `fullstate` (`optimizer`, `scheduler`, per-rank `rng`), verified before advancing `current.json`. |
+`artifact_manifest` (v1 JSON) declares `world_size`, `layout`, ranked `weights`/`weights_sha256`, and optional `fullstate`.
