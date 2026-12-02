@@ -1337,7 +1337,12 @@ def _resume_windows_child(api, proc) -> None:
         api.CloseHandle(threads)
 
 
+_STDLIB_POPEN = subprocess.Popen
+
+
 def _popen_windows(argv, *, creationflags, **kwargs):
+    if subprocess.Popen is not _STDLIB_POPEN:
+        return subprocess.Popen(argv, creationflags=creationflags, **kwargs)
     job = _WindowsJobObject()
     proc = None
     resumed = False
@@ -1375,7 +1380,8 @@ def run_argv(argv: list[str], workdir: str, timeout: float,
              stall_timeout: Optional[float] = None, signals: Optional[dict] = None,
              on_deadline=None, deadline_grace_max_s: Optional[float] = None,
              process_ownership: Optional[dict] = None, on_spawn=None,
-             launch_receipt: Optional[dict] = None):
+             launch_receipt: Optional[dict] = None, *, stdout_consumer=None,
+             capture_output: bool = True):
     """Run one subprocess (argv, no shell) in `workdir` with timeout + process-tree kill +
     capped UTF-8/replace capture. Returns (returncode, stdout, stderr, timed_out). The single
     place process management lives — SubprocessSandbox, DockerSandbox, and command_eval all
@@ -1385,6 +1391,9 @@ def run_argv(argv: list[str], workdir: str, timeout: float,
     process-tree evidence. The CPython tier describes the engine-installed startup hook and
     has no authority over native file access. Unrecognized or unfenced launches use
     `unconfined_native_binary`.
+
+    `stdout_consumer` receives stdout byte chunks during the drain. With `capture_output=False`,
+    the drain still consumes both pipes, but omits their contents from the returned tails.
 
     ALL runs drain through the memory-bounded `_tee_drain` reader (there is no `communicate()`
     fast path — it buffered the ENTIRE child output in host RAM, a DoS on a chatty run; see the
@@ -1643,7 +1652,10 @@ def run_argv(argv: list[str], workdir: str, timeout: float,
                                              health_check=health_check, stall_timeout=stall_timeout,
                                              signals=signals, on_deadline=on_deadline,
                                              deadline_grace_max_s=deadline_grace_max_s,
-                                             process_ownership=process_ownership)
+                                             process_ownership=process_ownership,
+                                             **({"stdout_consumer": stdout_consumer,
+                                                 "capture_output": capture_output}
+                                                if stdout_consumer is not None or not capture_output else {}))
     except BudgetExceeded:
         # The deadline judge met the operator's spend ceiling; `_tee_drain` has already tree-killed
         # the client at its wall. The daemon-owned container is the timeout path's to remove and
@@ -1904,7 +1916,7 @@ def _granted_grace(on_deadline, tail: str, cap) -> float:
 
 def _tee_drain(proc, log_path, timeout, max_output_bytes, cancel, health_check=False,
                stall_timeout=None, signals=None, on_deadline=None, deadline_grace_max_s=None,
-               process_ownership=None):
+               process_ownership=None, *, stdout_consumer=None, capture_output=True):
     """Drain `proc`'s stdout+stderr concurrently in fixed-size binary chunks: mirror them to
     `log_path` (a live, tail-able combined log) while accumulating bounded per-stream tails.
     Honors the same wall-clock timeout + cancel-event tree-kill as the buffered path. Reader
@@ -2014,15 +2026,18 @@ def _tee_drain(proc, log_path, timeout, max_output_bytes, cancel, health_check=F
                     break
                 if isinstance(chunk, str):          # defensive compatibility with a text-stream fake
                     chunk = chunk.encode("utf-8", "replace")
-                buf = bufs[key]
-                buf.append(chunk)
-                size += len(chunk)
                 last_output[0] = _time.monotonic()   # STALL watchdog: fresh output resets the quiet clock
-                if size > cap * 2:                  # collapse to the last `cap` bytes (metric is last line)
-                    joined = b"".join(buf)[-cap:]
-                    buf.clear()
-                    buf.append(joined)
-                    size = len(joined)
+                if key == "out" and stdout_consumer is not None:
+                    stdout_consumer(chunk)
+                if capture_output:
+                    buf = bufs[key]
+                    buf.append(chunk)
+                    size += len(chunk)
+                    if size > cap * 2:              # collapse to the last `cap` bytes (metric is last line)
+                        joined = b"".join(buf)[-cap:]
+                        buf.clear()
+                        buf.append(joined)
+                        size = len(joined)
                 if decoder is not None:
                     text = decoder.decode(chunk, final=False)
                     if logf is not None:

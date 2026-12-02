@@ -56,6 +56,12 @@ def wrap(
     per_query_file: str = typer.Option(
         "", "--per-query-file", hidden=True, help="Optional CSV/TSV/JSONL/JSON per-query file."
     ),
+    harness_meta: str = typer.Option(
+        "", "--harness-meta", hidden=True, help="JSON file of non-secret harness revision metadata."
+    ),
+    usage_jsonl: str = typer.Option(
+        "", "--usage-jsonl", hidden=True, help="Completed external coding-agent JSON or JSONL file."
+    ),
     slice_key: str = typer.Option(
         "family", "--slice-key", hidden=True, help="Cohort column name for --per-query-file."
     ),
@@ -78,6 +84,11 @@ def wrap(
         raise CliRefusal(
             "launch inputs must contain only config_files, data_slice and hypothesis")
     cred_map = json.loads(credential_refs) if credential_refs else None
+    telemetry_inputs = {}
+    if harness_meta:
+        telemetry_inputs["harness_meta"] = harness_meta
+    if usage_jsonl:
+        telemetry_inputs["usage_jsonl"] = usage_jsonl
 
     if not campaign_dir:
         from looplab.harness.gpu_telemetry import nvidia_smi_gpu_sampler
@@ -96,6 +107,7 @@ def wrap(
             metrics_file=metrics_file or None,
             per_query_file=per_query_file or None,
             slice_key=slice_key,
+            **telemetry_inputs,
             **inputs,
         )
         result.setdefault("trust_scope", "standalone_wrap")
@@ -111,6 +123,9 @@ def wrap(
     role_hdr = declared_role or None
     effective_run_root = Path(run_root) if run_root != "runs" else (cdir / "runs")
     mode = campaign_mode.strip().lower()
+    if telemetry_inputs and mode not in ("direct", "dispatch"):
+        from looplab.cli import CliRefusal
+        raise CliRefusal("wrap telemetry files apply to direct or dispatch launches")
 
     if mode == "snapshot":
         snap = queue.snapshot(token=token, declared_role_header=role_hdr)
@@ -148,6 +163,7 @@ def wrap(
             stage=stage,
             gpu_sampler=nvidia_smi_gpu_sampler,
             telemetry_interval_s=telemetry_interval_s,
+            **telemetry_inputs,
             **inputs,
         )
         typer.echo(json.dumps({"dispatched": disp}, ensure_ascii=False, sort_keys=True))
@@ -177,6 +193,7 @@ def wrap(
         stage=stage,
         gpu_sampler=nvidia_smi_gpu_sampler,
         telemetry_interval_s=telemetry_interval_s,
+        **telemetry_inputs,
         **inputs,
     )
     result["trust_scope"] = "campaign_rbac"

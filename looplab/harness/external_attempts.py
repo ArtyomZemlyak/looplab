@@ -17,6 +17,7 @@ import stat
 import sys
 import time
 import uuid
+from collections.abc import Mapping
 from pathlib import Path
 
 from looplab.core.admission_registry import AdmissionRefusal, check_pre_lease_admission
@@ -25,6 +26,12 @@ from looplab.core.attempt_identity import redact_argv, resolved_launch
 from looplab.core.atomicio import atomic_write_text, same_file_kind
 from looplab.core.envsafe import is_secret_env
 from looplab.core.errors import ConfigRefusal
+from looplab.core.external_telemetry import (
+    CliTelemetryCapture,
+    cli_agent_family,
+    normalize_cli_revision,
+    read_cli_revision,
+)
 from looplab.core.pathsafe import is_reparse
 from looplab.core.redact import redact_output_tail
 from looplab.core.runtime_build import attempt_runtime_builds
@@ -684,6 +691,21 @@ def process_start_time(pid: int):
     return implementation(pid)
 
 
+def wrap_cli_telemetry_inputs(argv, working: Path, harness_meta, usage_jsonl) -> dict | None:
+    if harness_meta is None and not (usage_jsonl or cli_agent_family(argv)):
+        return None
+    metadata = {}
+    if harness_meta is not None:
+        try:
+            metadata = (normalize_cli_revision(harness_meta) if isinstance(harness_meta, Mapping)
+                        else read_cli_revision(working / harness_meta))
+        except (OSError, ValueError):
+            raise ExternalAttemptRefusal(
+                "harness_meta_invalid", "wrap needs JSON harness metadata with safe identifiers and SHA-256 fingerprints"
+            ) from None
+    return {"harness_meta": metadata, "usage_jsonl": str(working / usage_jsonl) if usage_jsonl else None}
+
+
 def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "auto:0",
                  profile: str = "default", idempotency_key: str = "", cwd=None,
                  allocator_factory=None, sleep=time.sleep, clock=time.monotonic,
@@ -695,6 +717,8 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
                  on_lease_released=None,
                  metrics_file: str | Path | None = None,
                  per_query_file: str | Path | None = None,
+                 harness_meta: str | Path | Mapping | None = None,
+                 usage_jsonl: str | Path | None = None,
                  slice_key: str = "family") -> dict:
     """Execute argv exactly once under an external attempt receipt and return that receipt."""
     if not isinstance(name, str) or not _NAME_RE.fullmatch(name) or ".." in name:
@@ -708,6 +732,9 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
         raise ExternalAttemptRefusal("cwd_unavailable", f"cannot resolve wrap cwd {working}: {exc}") from exc
     if not working.is_dir():
         raise ExternalAttemptRefusal("cwd_unavailable", f"wrap cwd is not a directory: {working}")
+    telemetry_inputs = wrap_cli_telemetry_inputs(argv, working, harness_meta, usage_jsonl)
+    cli_capture = telemetry_inputs is not None
+    usage_path = telemetry_inputs["usage_jsonl"] if cli_capture else None
     prof = _profile(profile)
     config_files = config_files or []
     data_slice = data_slice or {}
@@ -749,11 +776,13 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
                "gpus": gpu_spec, "profile": prof}
     identity = ({**request, "config_files": config_files, "data_slice": data_slice}
                 if config_files or data_slice else request)
+    if cli_capture:
+        identity = {**identity, **telemetry_inputs}
     key = idempotency_key or _digest(identity)
     if len(key) > 200 or "\x00" in key:
         raise ExternalAttemptRefusal("key_invalid", "idempotency key is empty or too long")
     digest = _digest(identity)
-    public_request = {**request, "argv": redact_argv(argv, os.environ),
+    public_request = {**request, "argv": ["<withheld>"] if cli_capture else redact_argv(argv, os.environ),
                       "cwd": redact_output_tail(str(working), entropy=True, env=os.environ),
                       "profile": {**prof, "name": redact_output_tail(
                           prof["name"], entropy=True, env=os.environ)}}
@@ -878,7 +907,8 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
                     _write(path, row, dir_fd=attempts_fd, dir_kind=attempts_kind)
 
             env = _environment(lease)
-            launch = resolved_launch(argv=argv, cwd=working, env={**os.environ, **env},
+            launch = resolved_launch(argv=public_request["argv"] if cli_capture else argv,
+                                     cwd=working, env={} if cli_capture else {**os.environ, **env},
                                      config_files=config_files, data_slice=data_slice)
             _verify_attempts_dir_unchanged(path, attempts_fd, attempts_kind)
             with interprocess_lock(Path(str(path) + ".lock"), required=True):
@@ -907,12 +937,19 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
                     target=_telemetry_loop, name=f"looplab-gpu-tel-{name}", daemon=True
                 )
                 telemetry_thread.start()
+            cli_telemetry = CliTelemetryCapture(argv) if cli_capture else None
+            capture_options = {}
+            if cli_telemetry is not None:
+                capture_options["capture_output"] = False
+                if usage_path is None:
+                    capture_options["stdout_consumer"] = cli_telemetry.feed
             try:
                 rc, out, err, timed_out = run_argv(
                     argv, str(working), effective_wall_timeout_s, env,
                     max_output_bytes=65536, on_spawn=spawned,
                     process_ownership=ownership if lease is not None else None,
                     launch_receipt=launch_receipt,
+                    **capture_options,
                 )
             finally:
                 resource_usage = resource_tracker.collect_and_close(
@@ -926,18 +963,27 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
             captured_outputs = _capture_attempt_outputs(
                 working, metrics_file, per_query_file, slice_key=slice_key
             )
+            if cli_telemetry is not None:
+                if usage_path is not None:
+                    cli_telemetry.read(Path(usage_path))
+                captured_outputs["harness_telemetry"] = cli_telemetry.finish(
+                    telemetry_inputs["harness_meta"], source_id=f"{name}:{path.stem}")
             _verify_attempts_dir_unchanged(path, attempts_fd, attempts_kind)
             with interprocess_lock(Path(str(path) + ".lock"), required=True):
                 row = _read(path, dir_fd=attempts_fd, dir_kind=attempts_kind)
                 secret_names = sorted(key for key, value in os.environ.items() if is_secret_env(key, value))
-                public_env = {key: redact_output_tail(value, entropy=True, env=os.environ)
-                              for key, value in os.environ.items() if not is_secret_env(key, value)}
+                public_env = {} if cli_capture else {
+                    key: redact_output_tail(value, entropy=True, env=os.environ)
+                    for key, value in os.environ.items() if not is_secret_env(key, value)
+                }
                 row.update({"status": "failed" if rc or timed_out else "succeeded",
                             "exit_code": rc, "timed_out": bool(timed_out), "process_exited": True,
                             "lease_released": None if lease is None else False,
                             "finished_at": time.time(),
-                            "stdout_tail": redact_output_tail(out, entropy=True, env=os.environ),
-                            "stderr_tail": redact_output_tail(err, entropy=True, env=os.environ),
+                            "stdout_tail": "" if cli_capture else redact_output_tail(
+                                out, entropy=True, env=os.environ),
+                            "stderr_tail": "" if cli_capture else redact_output_tail(
+                                err, entropy=True, env=os.environ),
                             "environment": public_env, "secret_env_names": secret_names,
                             "devices": lease.physical_ids if lease is not None else []})
                 row.update(launch_receipt)
@@ -962,12 +1008,17 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
                     _mark_unknown(
                         path,
                         _read(path, dir_fd=attempts_fd, dir_kind=attempts_kind),
+                        "telemetry-enabled command failed before terminal" if cli_capture else
                         redact_output_tail(f"{type(exc).__name__}: {exc}", entropy=True, env=os.environ),
                         dir_fd=attempts_fd,
                         dir_kind=attempts_kind,
                     )
             if isinstance(exc, (ExternalAttemptRefusal, AdmissionRefusal)):
                 raise
+            if cli_capture:
+                raise ExternalAttemptRefusal(
+                    "spawn_failed", "telemetry-enabled command failed before terminal"
+                ) from None
             raise ExternalAttemptRefusal("spawn_failed", redact_output_tail(
                 f"external attempt failed before terminal: {exc}", entropy=True, env=os.environ)) from exc
         finally:

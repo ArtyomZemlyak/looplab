@@ -9,6 +9,7 @@ import threading
 import time
 from pathlib import Path
 
+from looplab.core.external_telemetry import compact_cli_telemetry
 from looplab.core.models import coerce_node_id
 from looplab.core.redact import redact_persisted_text
 from looplab.events.invalidation import node_evidence
@@ -273,6 +274,8 @@ def _projection(path: Path, row: dict, health: str) -> dict:
     for key in _FIELDS:
         value = row.get(key)
         out[key] = value if type(value) is bool else None
+    if row.get("mode") == "wrapped" and "harness_telemetry" in row:
+        out["harness_telemetry"] = compact_cli_telemetry(row["harness_telemetry"])
     return out
 
 

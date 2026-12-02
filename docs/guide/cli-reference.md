@@ -167,6 +167,30 @@ snapshotted into a run.
 
 | `--name SLUG [--gpus auto:0\|auto:N\|all\|UUID,...] [--profile P] [--idempotency-key KEY] [--run-root DIR] [--launch-inputs JSON] [--admission-registry JSON] [--stage ROLE] [--campaign-dir DIR --campaign-mode MODE] [--telemetry-interval S] -- ARGV...` | Run an existing command unchanged without Task YAML, LLM or UI, preserving exact `argv`, `cwd` and exit code, withholding secret-named env vars, reserving per-UUID physical GPUs, polling advisory utilization telemetry, and persisting an idempotent `external_observed` receipt under `<run-root>/<name>/attempts/` (with optional `--campaign-dir` RBAC, GPU-hour budget reserve/settle and release-driven queue dispatch). |
 
+`wrap` automatically extracts a completed usage summary from the stdout of a directly invoked
+`codex exec --json` or `claude -p --output-format json` (also `stream-json`). For a launcher
+script or a custom agent, pass `--usage-jsonl FILE` before `--` to read a completed JSON or JSONL
+file instead of stdout. Use a file belonging to this invocation. A custom file can contain one
+`{"external_telemetry":{"revision":{},"usage":{"coverage":"delta"}}}` record.
+Supply `input_tokens`, `cached_input_tokens`, `output_tokens`, `total_tokens`, and `cost` with
+a three-letter `currency` when known. Multiple terminal summaries and cumulative usage are
+unavailable. Resumed CLI runs require a custom per-invocation delta for usage to be available.
+
+Use `--harness-meta FILE` for a JSON object with optional `provider`, `model`, `cli_version`,
+`language`, and lowercase SHA-256 fingerprints such as `config_sha256`, `prompt_sha256`,
+`skills_sha256`, `tools_sha256`, and `resource_budget_sha256`. Metadata fills in fields the CLI
+omits and can override the default provider label for a different configured backend.
+The attempt identity binds these declarations. Retrying with the same idempotency key returns the
+original telemetry for the same invocation and metadata.
+
+Telemetry-enabled receipts withhold command arguments, captured output tails and environment
+values. In campaign mode, an already prepared queue entry still carries the arguments needed to
+dispatch it. The `harness_telemetry` block in the receipt and in `status` and `compare` gives the
+revision digest and `agent_declared` usage with `not_independently_attested` provenance. Missing
+counts and cost are JSON `null`. Cached input is shown separately as the CLI reports it. These
+summaries are separate from LoopLab's native LLM ledger and GPU-hour accounting. See the
+[external telemetry audit](../audit/external-harness-telemetry.md).
+
 ---
 
 ## `composite-gate`

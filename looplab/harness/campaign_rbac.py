@@ -38,6 +38,7 @@ from looplab.harness.external_attempts import (
     _profile,
     _read as _read_attempt_receipt,
     process_start_time,
+    wrap_cli_telemetry_inputs,
     wrap_command,
 )
 
@@ -587,6 +588,9 @@ class CampaignNextStepQueue:
 
         cwd_raw = wrap_kwargs.get("cwd")
         resolved_cwd = str(Path(cwd_raw).resolve()) if cwd_raw is not None else str(Path.cwd().resolve())
+        telemetry_inputs = wrap_cli_telemetry_inputs(
+            argv, Path(resolved_cwd), wrap_kwargs.get("harness_meta"), wrap_kwargs.get("usage_jsonl")
+        )
 
         if n_gpus > 0:
             if reserved_gpu_hours is None:
@@ -611,6 +615,8 @@ class CampaignNextStepQueue:
             "cwd": resolved_cwd,
             "reserved_gpu_hours": round(reserve_h, 9),
         }
+        if telemetry_inputs is not None:
+            intent.update(telemetry_inputs)
         req_digest = _digest(intent)
         eff_step_id = step_id or f"direct-{name}-{req_digest[:12]}"
         if not _ID_RE.fullmatch(eff_step_id):
@@ -646,7 +652,7 @@ class CampaignNextStepQueue:
                     "step_id": eff_step_id,
                     "launch_mode": "direct",
                     "name": name,
-                    "argv": list(argv),
+                    "argv": ["<withheld>"] if telemetry_inputs is not None else list(argv),
                     "credential_refs": cleaned_refs,
                     "gpus": gpus,
                     "profile": base_profile,
@@ -707,6 +713,8 @@ class CampaignNextStepQueue:
                     dispatched_chain.append(nxt)
 
         call_kwargs = dict(wrap_kwargs)
+        if telemetry_inputs is not None and call_kwargs.get("harness_meta") is not None:
+            call_kwargs["harness_meta"] = telemetry_inputs["harness_meta"]
         call_kwargs.update({
             "name": name,
             "argv": exec_argv,
