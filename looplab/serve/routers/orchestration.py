@@ -75,6 +75,8 @@ class AgentAckBody(BaseModel):
     recipient: str = Field(pattern=r"^[A-Za-z0-9_.-]{1,64}$")
     action_id: str = Field(pattern=r"^[A-Za-z0-9_.:-]{1,128}$")
     disposition: Literal["acknowledged", "resolved", "declined"]
+    phase: Optional[Literal["working_observed", "effect_started"]] = None
+    evidence_ref: Optional[str] = Field(default=None, min_length=1, max_length=240)
 
 
 def _hook_param(hook: Optional[str]) -> Optional[str]:
@@ -110,7 +112,8 @@ def build_router(srv) -> APIRouter:
         from looplab.serve.agent_ack import acknowledge
         srv.run_dir(run_id)
         return acknowledge(srv.root, run_id, body.expected_generation, body.event_id,
-                           body.recipient, body.action_id, body.disposition)
+                           body.recipient, body.action_id, body.disposition,
+                           phase=body.phase, evidence_ref=body.evidence_ref)
 
     @router.get("/api/runs/{run_id}/agent-event-ack")
     def get_agent_event_ack(run_id: str, expected_generation: str = Query(..., pattern=r"^[0-9a-f]{64}$"),

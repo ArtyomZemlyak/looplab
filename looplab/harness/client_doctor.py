@@ -10,13 +10,14 @@ Verifies the full live round-trip for external agent clients (``antigravity``, `
    hook's POSIX process group on timeout via ``AgentEventPump._run_command``; descendants that
    detach via ``setsid``/``setpgid`` or Windows children without a Job Object remain outside PGID
    containment and are flagged in ``cleanup_complete`` / ``detached_descendants_possible``).
-4. Confirmed generation-bound ``acknowledge_agent_event`` receipt matching the current run
-   generation; unacknowledged deliveries or stale-generation ACKs never receive ``ready=True``.
+4. Generation-bound recipient ACK and separate Working/effect observations. Loopback
+   verification retains the legacy transport verdict; ``live_client_ready`` requires Working evidence.
 
 ``looplab wrap`` remains completely independent of MCP (``wrap_requires_mcp=False``).
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -27,9 +28,10 @@ from urllib.parse import quote
 
 import anyio
 
-from looplab.core.atomicio import append_jsonl_bytes_locked
+from looplab.core.atomicio import append_jsonl_bytes_locked, atomic_write_text
 from looplab.core.errors import ConfigRefusal
 from looplab.core.redact import redact_persisted_text
+from looplab.events.eventstore import interprocess_lock
 
 SUPPORTED_DOCTOR_CLIENTS = ("antigravity", "codex", "claude", "kimi")
 REQUIRED_DOCTOR_TOOLS = frozenset({
@@ -84,6 +86,7 @@ async def _stdio_roundtrip(
     total_timeout_s: float,
     run_root: Path | None,
     mcp_server_command: tuple[str, list[str]] | None = None,
+    recovery_path: Path | None = None,
 ) -> dict:
     from mcp import ClientSession
     from mcp.client.stdio import StdioServerParameters, stdio_client
@@ -159,6 +162,28 @@ async def _stdio_roundtrip(
                         }
 
                     generation = conn["generation"]
+                    recovery = {}
+                    if recovery_path is not None and recovery_path.exists():
+                        try:
+                            recovery = json.loads(recovery_path.read_text(encoding="utf-8"))
+                            if recovery["generation"] != generation:
+                                recovery = {}
+                        except (OSError, ValueError, TypeError, KeyError) as exc:
+                            raise ConfigRefusal("doctor recipient recovery state is unreadable") from exc
+                    if recovery_path is not None and not recovery:
+                        recovery = {
+                            "generation": generation, "unfinished_action_key": probe_id,
+                            "cursor": -1, "signal_phase": None,
+                        }
+
+                    def persist(**changes):
+                        if recovery_path is not None:
+                            recovery.update(changes)
+                            atomic_write_text(recovery_path, json.dumps(recovery, sort_keys=True), mode=0o600)
+
+                    if recovery:
+                        probe_id = recovery["unfinished_action_key"] or recovery["completed_action_key"]
+                        persist()
                     current_phase = "send_agent_handoff"
                     with anyio.fail_after(_step_budget()):
                         handoff_raw = await session.call_tool("send_agent_handoff", {
@@ -185,7 +210,21 @@ async def _stdio_roundtrip(
                             "wrap_requires_mcp": False,
                         }
 
-                    if notify_command is not None:
+                    if recovery.get("cursor", -1) == -1:
+                        persist(cursor=event_id, signal_phase="recorded")
+                    elif recovery["cursor"] != event_id:
+                        raise ConfigRefusal("doctor handoff identity changed during recovery")
+
+                    phase = recovery.get("signal_phase") or "recorded"
+                    if run_root is not None and ack_behavior == "await_external_ack":
+                        from looplab.serve.agent_ack import signal_phase
+                        phase = signal_phase(run_root, run_id, generation, event_id, client_name,
+                                             delivered=phase == "delivered")
+
+                    if notify_command is not None and phase == "recorded" and not recovery.get("notify_started"):
+                        # The outbox remains the recovery path if the wake-up is interrupted.
+                        # A one-shot command with an ambiguous outcome is never blindly repeated.
+                        persist(notify_started=True)
                         current_phase = "notify_command"
                         from looplab.serve.agent_events import AgentEventPump
                         effective_notify_timeout = min(
@@ -215,6 +254,9 @@ async def _stdio_roundtrip(
                                 "error": notify_res.get("error", ""),
                                 "wrap_requires_mcp": False,
                             }
+
+                        phase = "delivered"
+                        persist(signal_phase=phase)
 
                     if ack_behavior == "send_ack":
                         current_phase = "acknowledge_agent_event"
@@ -252,15 +294,48 @@ async def _stdio_roundtrip(
                                 "wrap_requires_mcp": False,
                             }
 
+                    matched = ack_behavior == "send_ack"
                     if run_root is not None:
-                        from looplab.serve.agent_ack import acknowledgements
-                        recorded = acknowledgements(Path(run_root), run_id, generation, recipient=client_name)
-                        matched = any(
-                            row.get("event_id") == event_id and row.get("generation") == generation
-                            for row in recorded
-                        )
-                    else:
-                        matched = (ack_behavior == "send_ack" and not stale_generation)
+                        if ack_behavior == "await_external_ack":
+                            current_phase = "await_external_ack"
+                            ack_deadline = time.monotonic() + _step_budget()
+                            while True:
+                                phase = signal_phase(
+                                    run_root, run_id, generation, event_id, client_name,
+                                    delivered=phase == "delivered",
+                                )
+                                matched = phase in ("external_acked", "working_observed", "effect_started")
+                                if matched or time.monotonic() >= ack_deadline:
+                                    break
+                                await anyio.sleep(min(0.1, max(0, ack_deadline - time.monotonic())))
+                        else:
+                            from looplab.serve.agent_ack import acknowledgements
+                            matched = any(
+                                row.get("event_id") == event_id and row.get("action_id") == f"{probe_id}-ack"
+                                for row in acknowledgements(run_root, run_id, generation, recipient=client_name)
+                            )
+                    if matched and ack_behavior == "await_external_ack":
+                        from looplab.core.run_ref import resolve_run_address
+                        from looplab.events.run_generation import run_generation_token
+                        from looplab.harness.journals import read_event_source
+
+                        address = resolve_run_address(run_root, run_id)
+                        if (address.defect is not None
+                                or run_generation_token(read_event_source(address.path)) != generation):
+                            return {
+                                "ready": False,
+                                "code": "generation_mismatch",
+                                "client": client_name,
+                                "run_id": run_id,
+                                "generation": generation,
+                                "event_id": event_id,
+                                "agent_connection": "stale_generation_ack",
+                                "wrap_requires_mcp": False,
+                            }
+
+                    persist(signal_phase=phase)
+                    if phase == "effect_started":
+                        persist(unfinished_action_key=None, completed_action_key=probe_id)
 
                     if not matched:
                         return {
@@ -271,6 +346,8 @@ async def _stdio_roundtrip(
                             "generation": generation,
                             "event_id": event_id,
                             "agent_connection": "delivery_unacknowledged",
+                            "signal_phase": phase,
+                            "unfinished_action_key": recovery.get("unfinished_action_key"),
                             "wrap_requires_mcp": False,
                         }
 
@@ -283,6 +360,10 @@ async def _stdio_roundtrip(
                         "event_id": event_id,
                         "discovered_tool_count": len(tool_names),
                         "agent_connection": "verified_generation_ack",
+                        "signal_phase": phase,
+                        "unfinished_action_key": recovery.get("unfinished_action_key"),
+                        "live_client_ready": ack_behavior == "await_external_ack"
+                        and phase in ("working_observed", "effect_started"),
                         "wrap_requires_mcp": False,
                     }
     except (TimeoutError, BaseExceptionGroup) as exc:
@@ -309,7 +390,7 @@ def run_client_doctor(
     server_url: str,
     token: str = "",
     run_root: Path | str | None = None,
-    ack_behavior: str = "send_ack",
+    ack_behavior: str = "await_external_ack",
     stale_generation: str = "",
     notify_command: list[str] | None = None,
     notify_timeout_s: float = 5.0,
@@ -336,8 +417,9 @@ def run_client_doctor(
             raise ConfigRefusal(f"{label} must be a positive finite number")
     root_path = Path(run_root).resolve() if run_root is not None else None
     started = time.monotonic()
-    result = anyio.run(
-        lambda: _stdio_roundtrip(
+
+    def run(recovery_path: Path | None = None):
+        return anyio.run(lambda: _stdio_roundtrip(
             server_url=server_url,
             token=token,
             run_id=run_id,
@@ -350,10 +432,23 @@ def run_client_doctor(
             total_timeout_s=float(total_timeout_s),
             run_root=root_path,
             mcp_server_command=mcp_server_command,
-        )
-    )
+            recovery_path=recovery_path,
+        ))
+
+    if root_path is not None and ack_behavior == "await_external_ack":
+        directory = root_path / ".agent-events"
+        directory.mkdir(parents=True, exist_ok=True)
+        scope = hashlib.sha256(json.dumps([run_id, client_name]).encode()).hexdigest()
+        recovery_path = directory / f"doctor-{scope}.json"
+        with interprocess_lock(recovery_path.with_suffix(".lock"), required=True):
+            result = run(recovery_path)
+    else:
+        result = run()
     final = {
         "version": 1,
+        "ack_behavior": ack_behavior,
+        "verification_scope": "transport_loopback_only" if ack_behavior == "send_ack" else "external_client",
+        "live_client_ready": False,
         **result,
         "elapsed_s": round(time.monotonic() - started, 4),
         "checked_at": time.time(),

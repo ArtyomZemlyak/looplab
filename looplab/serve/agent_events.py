@@ -757,6 +757,17 @@ def ledger_rows(root, *, limit: int = 100, run_id: Optional[str] = None) -> list
     return rows[-limit:][::-1]
 
 
+def delivery_observed(root, run_id: str, event_id: int, recipient: str) -> bool:
+    """Return whether the named recipient's transport reported delivery of this event."""
+    directory = events_dir(root)
+    return any(
+        row.get("status") == "delivered" and row.get("hook", DEFAULT_HOOK) == recipient
+        and run_id in (row.get("runs") or []) and event_id in (row.get("event_ids") or [])
+        for path in (directory / LEDGER, directory / f"{LEDGER}.1")
+        for row in _read_jsonl(path)
+    )
+
+
 def _append_ledger(root, row: dict) -> None:
     d = events_dir(root)
     with _lock(root):
@@ -1211,6 +1222,16 @@ Historical incident details omitted."""
             identities = [tuple(v) for v in item.get("event_identities", []) if isinstance(v, list) and len(v) == 4]
             self._awaiting.setdefault(hook, []).append({**item, "argv": argv, "event_identities": identities, "since": now_clock})
 
+    def _externally_acked(self, hook: str) -> set[tuple]:
+        from looplab.harness.journals import read_source
+        from looplab.serve.agent_ack import ACKS, is_loopback_ack
+
+        rows, health = read_source(events_dir(self.root) / ACKS)
+        if not health.get("read_complete"):
+            return set()
+        return {(r.get("event_id"), r.get("run_id"), r.get("run_uid"), r.get("generation"))
+                for r in rows if r.get("recipient") == hook and not is_loopback_ack(r)}
+
     def _check_reactions(self, hook: str, config: dict) -> None:
         """A delivery that exited 0 handed the message over; this checks the agent then acted
         (doc 82 П5): `reacted`, else one `resent_no_reaction` reminder, else `no_reaction`."""
@@ -1218,11 +1239,7 @@ Historical incident details omitted."""
         pending = self._awaiting.get(hook) or []
         keep = []
         now = self.clock()
-        from looplab.harness.journals import read_source
-        from looplab.serve.agent_ack import ACKS
-        acknowledgements, ack_health = read_source(events_dir(self.root) / ACKS)
-        acked_ids = {(r.get("event_id"), r.get("run_id"), r.get("run_uid"), r.get("generation"))
-                     for r in acknowledgements if r.get("recipient") == hook} if ack_health.get("read_complete") else set()
+        acked_ids = self._externally_acked(hook) if pending else set()
         for item in pending:
             base = {"ts": now, "event_ids": item["event_ids"], "runs": item["runs"],
                     "kinds": item["kinds"], **({"hook": hook} if hook != DEFAULT_HOOK else {})}
@@ -1336,8 +1353,12 @@ Historical incident details omitted."""
                 and now - oldest_ts < float(config.get("max_delay_s", 120))
                 and not page["has_more"]):
             return None
-        # Historical incident details omitted.
         fresh, stale = self._still_actionable(rows)
+        if any(row["kind"] == "agent_handoff" for row in fresh):
+            acked_ids = self._externally_acked(hook)
+            fresh = [row for row in fresh if (
+                row["id"], row.get("run_id"), row.get("run_uid"), row.get("generation")
+            ) not in acked_ids]
         if stale and int(delivery.get("attempts", 0)) == 0:      # logged once, not per retry
             _append_ledger(self.root, {
                 "ts": now, "attempt": 0, "status": "dropped_stale",

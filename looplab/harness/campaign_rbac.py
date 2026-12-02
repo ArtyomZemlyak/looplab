@@ -105,6 +105,13 @@ def hash_role_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def _session_identity(session_id: str | None, authority_epoch: int | None) -> dict:
+    if (not isinstance(session_id, str) or not _ID_RE.fullmatch(session_id)
+            or type(authority_epoch) is not int or authority_epoch < 1):
+        raise CampaignRbacRefusal("executor_identity_invalid", "executor session and positive epoch required")
+    return {"session_id": session_id, "authority_epoch": authority_epoch}
+
+
 def create_campaign_policy(
     path: Path,
     *,
@@ -130,6 +137,15 @@ def create_campaign_policy(
             "role": role,
             "token_sha256": hash_role_token(token),
         }
+        if isinstance(spec, dict) and ("session_id" in spec or "authority_epoch" in spec):
+            if role != "sole_gpu_executor":
+                raise CampaignRbacRefusal("policy_invalid", "only the GPU executor can bind a session")
+            principals[principal_id].update(_session_identity(spec.get("session_id"), spec.get("authority_epoch")))
+    executors = [entry for entry in principals.values() if entry["role"] == "sole_gpu_executor"]
+    if any("session_id" in entry for entry in executors) and len(executors) != 1:
+        raise CampaignRbacRefusal("policy_invalid", "session-bound campaigns require exactly one executor")
+    if len({entry["token_sha256"] for entry in principals.values()}) != len(principals):
+        raise CampaignRbacRefusal("policy_invalid", "campaign principals must have distinct tokens")
     policy = {
         "version": 1,
         "budget_gpu_hours": float(budget_gpu_hours),
@@ -137,8 +153,18 @@ def create_campaign_policy(
     }
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write_text(path, json.dumps(policy, sort_keys=True), mode=0o600)
+    with interprocess_lock(_authority_lock(path), required=True):
+        if path.exists():
+            previous = json.loads(path.read_text(encoding="utf-8"))
+            if any("authority_epoch" in entry for entry in previous["principals"].values()):
+                raise CampaignRbacRefusal("policy_invalid", "use executor handoff to change a bound policy")
+        atomic_write_text(path, json.dumps(policy, sort_keys=True), mode=0o600)
     return policy
+
+
+def _authority_lock(path: Path) -> Path:
+    path = path.resolve()
+    return path.with_name(path.name + ".authority.lock")
 
 
 def authenticate_campaign_action(
@@ -147,6 +173,8 @@ def authenticate_campaign_action(
     action: str,
     token: str | None = None,
     declared_role_header: str | None = None,
+    session_id: str | None = None,
+    authority_epoch: int | None = None,
 ) -> dict:
     """Authenticate caller token against campaign policy and verify permission for ``action``.
 
@@ -189,7 +217,16 @@ def authenticate_campaign_action(
             "role_forbidden",
             f"role {matched_role!r} ({matched_id}) is not permitted to perform {action!r}",
         )
-    return {"principal_id": matched_id, "role": matched_role, "action": action}
+    identity = {}
+    if action in ("launch_gpu", "dispatch_prepared_step"):
+        entry = policy["principals"][matched_id]
+        if "session_id" in entry or "authority_epoch" in entry:
+            identity = _session_identity(session_id, authority_epoch)
+            if any(entry.get(key) != value for key, value in identity.items()):
+                raise CampaignRbacRefusal("executor_authority_stale", "executor session or epoch is stale")
+        elif session_id is not None or authority_epoch is not None:
+            raise CampaignRbacRefusal("executor_identity_invalid", "campaign has no bound executor session")
+    return {"principal_id": matched_id, "role": matched_role, "action": action, **identity}
 
 
 def _validate_credential_refs(credential_refs: dict[str, str] | None) -> dict[str, str]:
@@ -340,6 +377,77 @@ class CampaignNextStepQueue:
         self.lock_path = self.campaign_dir / "next_step_queue.lock"
         self.profiles_dir = self.campaign_dir / ".profiles"
 
+    def handoff_executor(
+        self, *, token: str, principal_id: str, expected_epoch: int,
+        session_id: str, new_token: str,
+    ) -> dict:
+        """Rotate session credentials with a director-authorized epoch compare-and-swap."""
+        identity = _session_identity(session_id, expected_epoch)
+        digest = hash_role_token(new_token)
+        with interprocess_lock(_authority_lock(self.policy_path), required=True):
+            policy = self._load_policy()
+            authenticate_campaign_action(policy, token=token, action="manage_budget")
+            entry = policy["principals"].get(principal_id, {})
+            if entry.get("role") != "sole_gpu_executor" or entry.get("authority_epoch") != expected_epoch:
+                raise CampaignRbacRefusal("executor_authority_stale", "executor principal or epoch changed")
+            if entry.get("session_id") == session_id:
+                raise CampaignRbacRefusal("executor_self_handoff", "handoff requires a different session")
+            if any(value["token_sha256"] == digest for value in policy["principals"].values()):
+                raise CampaignRbacRefusal("credential_invalid", "handoff requires a distinct new token")
+            identity["authority_epoch"] += 1
+            entry.update(identity, token_sha256=digest)
+            atomic_write_text(self.policy_path, json.dumps(policy, sort_keys=True), mode=0o600)
+        return {"principal_id": principal_id, **identity}
+
+    def _fence_allocator(self, authorize, factory):
+        from looplab.engine.resources import PerDeviceGpuAllocator
+
+        lock_path = _authority_lock(self.policy_path)
+
+        def verify():
+            try:
+                authorize()
+            except CampaignRbacRefusal as exc:
+                # The wrapper treats this as a pre-spawn refusal and removes its provisional receipt.
+                raise ExternalAttemptRefusal("executor_authority_stale", str(exc)) from exc
+
+        def guarded_factory(path):
+            with interprocess_lock(lock_path, required=True):
+                verify()
+                allocator = (factory or PerDeviceGpuAllocator)(path)
+
+            class GuardedAllocator:
+                def __getattr__(self, name):
+                    return getattr(allocator, name)
+
+                def acquire(self, **request):
+                    with interprocess_lock(lock_path, required=True):
+                        verify()
+                        return allocator.acquire(**request)
+
+            return GuardedAllocator()
+
+        return guarded_factory
+
+    def _authorize_executor(self, *, action, token, declared_role_header, session_id, authority_epoch):
+        # The existing wrap CLI can opt in without changing its command schema.
+        if session_id is None and authority_epoch is None:
+            session_id = os.environ.get("LOOPLAB_EXECUTOR_SESSION_ID")
+            epoch = os.environ.get("LOOPLAB_EXECUTOR_AUTHORITY_EPOCH")
+            authority_epoch = int(epoch) if epoch and re.fullmatch(r"[0-9]{1,18}", epoch) else None
+        return authenticate_campaign_action(
+            self.policy_path, action=action, token=token,
+            declared_role_header=declared_role_header,
+            session_id=session_id, authority_epoch=authority_epoch,
+        )
+
+    @staticmethod
+    def _gpu_claim_pending(item: dict) -> bool:
+        return bool(_gpu_request(item["gpus"])) and (
+            item["status"] == "settlement_pending"
+            or (item["status"] == "claiming" and _pid_alive(item) is not False)
+        )
+
     def _load_policy(self) -> dict:
         try:
             data = json.loads(self.policy_path.read_text(encoding="utf-8"))
@@ -470,13 +578,13 @@ class CampaignNextStepQueue:
         run_root: Path | str | None = None,
         declared_role_header: str | None = None,
         include_dead_claiming: bool = True,
+        session_id: str | None = None,
+        authority_epoch: int | None = None,
     ) -> list[dict]:
         """Reconcile `settlement_pending` (and optionally orphaned `claiming`) items from receipts."""
-        authenticate_campaign_action(
-            self.policy_path,
-            action="dispatch_prepared_step",
-            token=token,
-            declared_role_header=declared_role_header,
+        self._authorize_executor(
+            action="dispatch_prepared_step", token=token, declared_role_header=declared_role_header,
+            session_id=session_id, authority_epoch=authority_epoch,
         )
         target_root = Path(run_root) if run_root is not None else (self.campaign_dir / "runs")
         reconciled: list[dict] = []
@@ -555,6 +663,8 @@ class CampaignNextStepQueue:
         *,
         token: str,
         declared_role_header: str | None = None,
+        session_id: str | None = None,
+        authority_epoch: int | None = None,
         reserved_gpu_hours: float | None = None,
         step_id: str | None = None,
         credential_refs: dict[str, str] | None = None,
@@ -564,12 +674,14 @@ class CampaignNextStepQueue:
         **wrap_kwargs,
     ) -> dict:
         """Guard a direct GPU wrap launch by campaign RBAC, atomic budget reserve, and wall cap."""
-        auth = authenticate_campaign_action(
-            self.policy_path,
-            action="launch_gpu",
-            token=token,
-            declared_role_header=declared_role_header,
-        )
+        def authorize():
+            return self._authorize_executor(
+                action="launch_gpu", token=token,
+                declared_role_header=declared_role_header,
+                session_id=session_id, authority_epoch=authority_epoch,
+            )
+
+        auth = authorize()
         name = str(wrap_kwargs.get("name") or "")
         argv = list(wrap_kwargs.get("argv") or [])
         if not argv or any(not isinstance(a, str) or not a for a in argv):
@@ -578,7 +690,10 @@ class CampaignNextStepQueue:
         _ensure_no_raw_secrets_in_argv(argv, cleaned_refs, os.environ)
 
         gpus = str(wrap_kwargs.get("gpus") if wrap_kwargs.get("gpus") is not None else "auto:0")
-        allocator_factory = wrap_kwargs.get("allocator_factory")
+        original_allocator_factory = allocator_factory = wrap_kwargs.get("allocator_factory")
+        if "authority_epoch" in auth:
+            allocator_factory = self._fence_allocator(authorize, allocator_factory)
+            wrap_kwargs["allocator_factory"] = allocator_factory
         n_gpus = _requested_gpu_count(gpus, allocator_factory=allocator_factory)
         base_profile = str(wrap_kwargs.get("profile") or "default")
         try:
@@ -626,8 +741,13 @@ class CampaignNextStepQueue:
 
         self.campaign_dir.mkdir(parents=True, exist_ok=True)
         with interprocess_lock(self.lock_path, required=True):
+            authorize()
             policy = self._load_policy()
             state = self._read_state_locked()
+            if "authority_epoch" in auth and n_gpus > 0 and any(
+                self._gpu_claim_pending(item) for item in state["items"] if item["step_id"] != eff_step_id
+            ):
+                raise CampaignRbacRefusal("executor_busy", "campaign has another unsettled GPU claim")
             for existing in state["items"]:
                 if existing["step_id"] == eff_step_id:
                     if existing.get("request_digest") != req_digest:
@@ -637,6 +757,8 @@ class CampaignNextStepQueue:
                         )
                     if existing.get("settled") is True:
                         return {**_public_item(existing), "replayed": True}
+                    if existing.get("status") == "claiming" and _pid_alive(existing) is not False:
+                        raise CampaignRbacRefusal("step_already_claimed", "direct step has a live claimant")
                     break
             else:
                 reserved = self._reserved_hours(state["items"])
@@ -698,19 +820,31 @@ class CampaignNextStepQueue:
         user_on_release = wrap_kwargs.get("on_lease_released")
         dispatched_chain: list[dict] = []
 
+        def _dispatch_on_release():
+            if auto_dispatch_queue and n_gpus > 0:
+                try:
+                    nxt = self.dispatch_next_on_release(
+                        token=token, session_id=session_id, authority_epoch=authority_epoch,
+                        run_root=target_root, runner=runner,
+                        allocator_factory=original_allocator_factory, executor_env=executor_env,
+                    )
+                except CampaignRbacRefusal:
+                    if "authority_epoch" not in auth:
+                        raise
+                    try:
+                        authorize()
+                    except CampaignRbacRefusal:
+                        # Rotation fences new work while the previous lease settles normally.
+                        return
+                    raise
+                if nxt is not None:
+                    dispatched_chain.append(nxt)
+
         def _release_hook():
             if user_on_release is not None:
                 user_on_release()
-            if auto_dispatch_queue and n_gpus > 0:
-                nxt = self.dispatch_next_on_release(
-                    token=token,
-                    run_root=target_root,
-                    runner=runner,
-                    allocator_factory=allocator_factory,
-                    executor_env=executor_env,
-                )
-                if nxt is not None:
-                    dispatched_chain.append(nxt)
+            if "authority_epoch" not in auth:
+                _dispatch_on_release()
 
         call_kwargs = dict(wrap_kwargs)
         if telemetry_inputs is not None and call_kwargs.get("harness_meta") is not None:
@@ -727,12 +861,16 @@ class CampaignNextStepQueue:
             "on_lease_released": _release_hook if (user_on_release is not None or auto_dispatch_queue) else None,
         })
         try:
+            authorize()
             receipt = runner(**call_kwargs)
-        except ExternalAttemptRefusal as exc:
+        except (ExternalAttemptRefusal, CampaignRbacRefusal) as exc:
             with interprocess_lock(self.lock_path, required=True):
                 state = self._read_state_locked()
                 for item in state["items"]:
                     if item["step_id"] == eff_step_id and item.get("claim_token") == claim_token:
+                        if isinstance(exc, CampaignRbacRefusal) or exc.code == "executor_authority_stale":
+                            state["items"].remove(item)
+                            break
                         if exc.code == "spawn_failed":
                             item["status"] = "settlement_pending"
                         else:
@@ -752,6 +890,8 @@ class CampaignNextStepQueue:
                 want_gpu=n_gpus > 0,
             )
             self._write_state_locked(state)
+        if "authority_epoch" in auth and settled_status != "settlement_pending":
+            _dispatch_on_release()
         return {
             **receipt,
             "campaign_step_id": eff_step_id,
@@ -873,29 +1013,37 @@ class CampaignNextStepQueue:
         run_root: Path | str | None = None,
         runner=wrap_command,
         declared_role_header: str | None = None,
+        session_id: str | None = None,
+        authority_epoch: int | None = None,
         executor_env: dict[str, str] | None = None,
         **runner_kwargs,
     ) -> dict | None:
         """Claim and execute at most one prepared step upon GPU release; crash- and race-safe."""
-        authenticate_campaign_action(
-            self.policy_path,
-            action="dispatch_prepared_step",
-            token=token,
-            declared_role_header=declared_role_header,
-        )
+        def authorize():
+            return self._authorize_executor(
+                action="dispatch_prepared_step", token=token,
+                declared_role_header=declared_role_header,
+                session_id=session_id, authority_epoch=authority_epoch,
+            )
+
+        auth = authorize()
         target_root = Path(run_root) if run_root is not None else (self.campaign_dir / "runs")
         self.reconcile_settlements(
             token=token,
             run_root=target_root,
             declared_role_header=declared_role_header,
             include_dead_claiming=False,
+            session_id=session_id, authority_epoch=authority_epoch,
         )
 
         self.campaign_dir.mkdir(parents=True, exist_ok=True)
         chosen = None
         claim_token = uuid.uuid4().hex
         with interprocess_lock(self.lock_path, required=True):
+            authorize()
             state = self._read_state_locked()
+            if "authority_epoch" in auth and any(map(self._gpu_claim_pending, state["items"])):
+                return None
             for item in state["items"]:
                 if item.get("status") == "settlement_pending":
                     # An unsettled attempt still holds an ambiguous GPU outcome; do not launch a
@@ -925,6 +1073,9 @@ class CampaignNextStepQueue:
             return None
 
         allocator_factory = runner_kwargs.get("allocator_factory")
+        if "authority_epoch" in auth:
+            allocator_factory = self._fence_allocator(authorize, allocator_factory)
+            runner_kwargs["allocator_factory"] = allocator_factory
         n_gpus = _requested_gpu_count(str(chosen["gpus"]), allocator_factory=allocator_factory)
         gpu_cap_s = (float(chosen["reserved_gpu_hours"]) * 3600.0) if n_gpus > 0 else None
         if n_gpus > 0:
@@ -941,6 +1092,7 @@ class CampaignNextStepQueue:
         )
 
         try:
+            authorize()
             receipt = runner(
                 name=chosen["name"],
                 argv=exec_argv,
@@ -952,12 +1104,15 @@ class CampaignNextStepQueue:
                 **({"max_gpu_seconds_cap": gpu_cap_s} if gpu_cap_s is not None else {}),
                 **runner_kwargs,
             )
-        except ExternalAttemptRefusal as exc:
+        except (ExternalAttemptRefusal, CampaignRbacRefusal) as exc:
             with interprocess_lock(self.lock_path, required=True):
                 state = self._read_state_locked()
                 for item in state["items"]:
                     if item["step_id"] == chosen["step_id"] and item.get("claim_token") == claim_token:
-                        if exc.code == "spawn_failed":
+                        if isinstance(exc, CampaignRbacRefusal) or exc.code == "executor_authority_stale":
+                            item["status"] = "queued"
+                            item["claim_token"] = None
+                        elif exc.code == "spawn_failed":
                             item["status"] = "settlement_pending"
                         else:
                             item["status"] = "refused"
