@@ -61,6 +61,78 @@ def _candidate_output(workdir, name: str, default: str) -> Optional[Path]:
     return resolved
 
 
+def run_external_score(*, stage, split_mode, argv, cwd, timeout, read_scores,
+                       env=None, allow=(), guard=None, disclosure=None):
+    """Run a trusted external score command with explicit split provenance.
+
+    A final scorer receives the disclosed bytes on stdin. The vault, credentials, and
+    plaintext paths are not passed to the command. The caller owns the score policy and
+    must use the same vault for every request against that sealed split.
+    """
+    import os
+    import sys
+    import tempfile
+
+    from looplab.core.envsafe import validate_env_map
+    from looplab.core.lockbox import LockboxAccessDenied, external_split_evidence
+    from looplab.runtime import landlock, read_fence
+    from looplab.runtime.sandbox import require_hermetic_fence, run_argv
+
+    evidence = external_split_evidence(split_mode)
+    if stage != "score":
+        raise LockboxAccessDenied("stage_forbidden", "external split access requires a score stage")
+    if split_mode == "exploratory_reusable":
+        if guard is not None or disclosure is not None:
+            raise LockboxAccessDenied("sealed_split_requires_final", "sealed split requires final mode")
+        rc, out, _err, timed_out = run_argv(argv, cwd, timeout, env, inherit_env=False)
+        return {**evidence, "metrics": read_scores(out) if rc == 0 and not timed_out else None}
+    if guard is None or disclosure is None:
+        raise LockboxAccessDenied("guard_required", "external final score requires a disclosure guard")
+
+    if disclosure.get("operator_override") is not None:
+        raise LockboxAccessDenied("override_forbidden", "external final score is strictly one-shot")
+    declared, refusal = validate_env_map("external scorer env", {} if env is None else env)
+    if refusal or any(key.startswith(("LD_", "DYLD_", "PYTHON"))
+                      or key in {"GCONV_PATH", "GLIBC_TUNABLES"} for key in declared):
+        raise LockboxAccessDenied("environment_forbidden", "unsafe external scorer environment")
+    child_env = {"PATH": os.defpath, "CUDA_VISIBLE_DEVICES": "", **declared}
+    try:
+        child_env[landlock.LANDLOCK_ENV] = read_fence.external_score_allowlist(
+            guard.vault_dir, cwd, allow)
+        receipt = {}
+        rc, _, _, timed_out = run_argv(
+            [sys.executable, "-I", "-S", "-c", "pass"], cwd, min(float(timeout), 10),
+            child_env, launch_receipt=receipt, hermetic=True, inherit_env=False,
+        )
+        require_hermetic_fence(receipt.get("isolation_tier"))
+        if rc != 0 or timed_out:
+            raise ValueError("kernel fence preflight failed")
+    except (ConfigRefusal, landlock.LandlockUnavailable, TypeError, ValueError, OSError) as exc:
+        raise LockboxAccessDenied("isolation_unavailable", "external final score needs a kernel fence") from exc
+
+    def score_bytes(plaintext):
+        with tempfile.TemporaryFile() as sealed_input:
+            sealed_input.write(plaintext)
+            sealed_input.seek(0)
+            receipt = {}
+            rc, out, _err, timed_out = run_argv(
+                argv, cwd, timeout, child_env, stdin=sealed_input, launch_receipt=receipt,
+                hermetic=True, inherit_env=False,
+            )
+        require_hermetic_fence(receipt.get("isolation_tier"))
+        if rc != 0 or timed_out:
+            raise RuntimeError("external final scorer failed")
+        metrics = read_scores(out)
+        if not isinstance(metrics, dict):
+            raise RuntimeError("external final scorer returned no valid metrics")
+        return metrics
+
+    outcome = guard.disclose_and_score_once(
+        **disclosure, scorer_fn=score_bytes, split_mode=split_mode,
+    )
+    return {**outcome, **external_split_evidence(split_mode, receipt=outcome)}
+
+
 class HoldoutGrader:
     """The engine's host-grading + holdout cluster. See the module docstring for the
     `self._e` (engine handle) convention."""
@@ -685,6 +757,15 @@ class HoldoutGrader:
             override_signing_key=override_key or None,
         )
 
+        def _read_scores(out: str) -> dict:
+            reader = scorer.get("metric")
+            if not isinstance(reader, dict):
+                reader = (self._e._eval_spec or {}).get("metric") or {}
+            val = read_metric(out, str(workdir), reader)
+            if val is None:
+                raise RuntimeError("sealed holdout scorer produced no valid metric")
+            return {"metric": float(val)}
+
         def _score_bytes(plaintext: bytes) -> dict:
             tmp_dir = Path(tempfile.mkdtemp(prefix="looplab-sealed-holdout-"))
             try:
@@ -702,31 +783,33 @@ class HoldoutGrader:
                 )
                 if rc != 0 or timed_out:
                     raise RuntimeError(f"sealed holdout scorer failed (rc={rc}, timed_out={timed_out})")
-                reader = scorer.get("metric")
-                if not isinstance(reader, dict):
-                    reader = (self._e._eval_spec or {}).get("metric") or {}
-                val = read_metric(out, str(workdir), reader)
-                if val is None:
-                    raise RuntimeError("sealed holdout scorer produced no valid metric")
-                return {"metric": float(val)}
+                return _read_scores(out)
             finally:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
 
         gate_sha = signed_receipt.get("signed_payload_sha256")
+        disclosure = {
+            "claim_key": claim_key,
+            "principal": "lockbox_evaluator",
+            "evaluator_token": eval_token,
+            "producer": producer,
+            "holdout_id": holdout_id,
+            "signed_gate_receipt": signed_receipt,
+            "invalidated_subjects": revoked_subjects,
+            "computed_gate_verdict": computed_verdict,
+            "require_invalidation_ledger": True,
+            "operator_override": operator_override,
+        }
         try:
-            outcome = guard.disclose_and_score_once(
-                claim_key=claim_key,
-                principal="lockbox_evaluator",
-                evaluator_token=eval_token,
-                producer=producer,
-                holdout_id=holdout_id,
-                signed_gate_receipt=signed_receipt,
-                scorer_fn=_score_bytes,
-                invalidated_subjects=revoked_subjects,
-                computed_gate_verdict=computed_verdict,
-                require_invalidation_ledger=True,
-                operator_override=operator_override,
-            )
+            if "external_score_allowlist" in lb:
+                outcome = run_external_score(
+                    stage="score", split_mode="final_one_shot", argv=argv, cwd=workdir,
+                    timeout=float(scorer.get("timeout") or 1800.0), read_scores=_read_scores,
+                    env=scorer.get("env"), allow=lb["external_score_allowlist"],
+                    guard=guard, disclosure=disclosure,
+                )
+            else:
+                outcome = guard.disclose_and_score_once(**disclosure, scorer_fn=_score_bytes)
         except LockboxAccessDenied as exc:
             return {
                 "metric": None,

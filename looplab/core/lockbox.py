@@ -69,6 +69,23 @@ class LockboxAccessDenied(ConfigRefusal):
         super().__init__(message)
 
 
+def external_split_evidence(split_mode: str, *, receipt: dict | None = None) -> dict:
+    """Project split provenance without certifying a reusable or uncertain disclosure."""
+    if split_mode not in ("exploratory_reusable", "final_one_shot"):
+        raise LockboxAccessDenied("split_mode_invalid", "declare the external score split mode")
+    outcome = receipt or {}
+    return {
+        "split_mode": split_mode,
+        "untouched_holdout": (
+            split_mode == "final_one_shot"
+            and (outcome.get("triple") or {}).get("split_mode") == split_mode
+            and outcome.get("status") == "disclosed"
+            and outcome.get("epoch") == 1
+            and outcome.get("override_id") is None
+        ),
+    }
+
+
 @contextmanager
 def _vault_interprocess_lock(lock_path: Path):
     lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -917,6 +934,7 @@ class LockboxDisclosureGuard:
         computed_gate_verdict: dict | None = None,
         require_invalidation_ledger: bool = False,
         operator_override: dict | None = None,
+        split_mode: str | None = None,
         _fault_after_read: Callable[[bytes], None] | None = None,
     ) -> dict:
         """Verify principal + Dev Gate PASS and execute ``scorer_fn(holdout_bytes)`` at most once.
@@ -925,6 +943,8 @@ class LockboxDisclosureGuard:
         commit fails, any subsequent retry or cold-restart recovery returns ``status="outcome_unknown"``
         without re-reading sealed bytes.
         """
+        if split_mode is not None and (split_mode != "final_one_shot" or operator_override is not None):
+            raise LockboxAccessDenied("split_mode_invalid", "external sealed disclosure is strictly one-shot")
         if not isinstance(claim_key, str) or not _ID_RE.fullmatch(claim_key):
             raise LockboxAccessDenied("claim_invalid", "invalid claim_key")
         if principal != "lockbox_evaluator":
@@ -991,6 +1011,8 @@ class LockboxDisclosureGuard:
                 "holdout_sha256": meta["holdout_sha256"],
                 "gate_receipt_sha256": gate_sha,
             }
+            if split_mode is not None:
+                triple["split_mode"] = split_mode
             triple_sha = canonical_digest(triple)
 
             state.setdefault("claims", {})

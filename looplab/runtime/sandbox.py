@@ -1381,7 +1381,8 @@ def run_argv(argv: list[str], workdir: str, timeout: float,
              on_deadline=None, deadline_grace_max_s: Optional[float] = None,
              process_ownership: Optional[dict] = None, on_spawn=None,
              launch_receipt: Optional[dict] = None, *, stdout_consumer=None,
-             capture_output: bool = True):
+             capture_output: bool = True, gpu_lease=None, stdin=None,
+             hermetic: bool = False, inherit_env: bool = True):
     """Run one subprocess (argv, no shell) in `workdir` with timeout + process-tree kill +
     capped UTF-8/replace capture. Returns (returncode, stdout, stderr, timed_out). The single
     place process management lives — SubprocessSandbox, DockerSandbox, and command_eval all
@@ -1497,7 +1498,7 @@ def run_argv(argv: list[str], workdir: str, timeout: float,
     # trace would otherwise exfiltrate LLM_API_KEY / cloud creds into the durable stdout tail. Drop
     # env vars whose NAME looks secret, but keep everything a process needs (PATH, SYSTEMROOT, …)
     # and always keep what the engine explicitly passes in `env` (e.g. LOOPLAB_EVAL_SEED).
-    base = {k: v for k, v in os.environ.items() if not is_secret_env(k, v)}
+    base = {k: v for k, v in os.environ.items() if not is_secret_env(k, v)} if inherit_env else {}
     full_env = {**base, **{k: str(v) for k, v in (env or {}).items()}}
     for _k, _v in eval_deadline_env(timeout).items():
         full_env.setdefault(_k, _v)      # the eval's own clock; an explicit declaration wins
@@ -1617,15 +1618,36 @@ def run_argv(argv: list[str], workdir: str, timeout: float,
     # buffered path (the parent reads pipes either way).
     if log_path:
         full_env.setdefault("PYTHONUNBUFFERED", "1")
+    if hermetic:
+        require_hermetic_fence("landlock_kernel" if landlock_launch else _UNCONFINED)
+        if launch_receipt is None:
+            raise ConfigRefusal("hermetic launch requires an isolation receipt")
+    from looplab.runtime import lease_supervisor
+
+    if gpu_lease is None and process_ownership is not None and on_spawn is not None:
+        gpu_lease = lease_supervisor.current_lease(full_env.get("CUDA_VISIBLE_DEVICES"))
+    if gpu_lease is not None:
+        if gpu_lease.adopted:
+            raise ConfigRefusal("adopted GPU lease is observation-only")
+        if full_env.get("CUDA_VISIBLE_DEVICES", gpu_lease.cuda_visible_devices) != gpu_lease.cuda_visible_devices:
+            raise ConfigRefusal("launch GPU mask differs from the reserved UUIDs")
+        full_env.update(gpu_lease.group_env)
+        full_env["CUDA_VISIBLE_DEVICES"] = gpu_lease.cuda_visible_devices
+        if gpu_lease._record_path is not None and docker_cidfile is not None:
+            raise ConfigRefusal("local lease supervision does not cover daemon-owned containers")
+    if stdin is not None:
+        kwargs["stdin"] = stdin
     try:
         # Keep the pipes binary and decode only after the bounded drain.  TextIOWrapper.readline()
         # has no size limit: one candidate-controlled, newline-free stdout record can make it buffer
         # the whole record in host RAM before our tail cap gets a chance to run.  `_tee_drain` reads
         # fixed-size binary chunks instead, preserving the public str return values without that DoS.
         popen = _popen_windows if os.name == "nt" else subprocess.Popen
-        proc = popen(
-            argv, cwd=str(wd), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            env=full_env, **kwargs)
+        spawn_kwargs = dict(cwd=str(wd), stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kwargs)
+        if gpu_lease is not None and gpu_lease._record_path is not None:
+            proc = lease_supervisor.launch(gpu_lease, argv, spawn_kwargs, full_env, popen)
+        else:
+            proc = popen(argv, env=full_env, **spawn_kwargs)
     except (OSError, ValueError, IndexError) as e:
         # ValueError: embedded NUL in an agent/operator-authored argv/env item.  IndexError: empty
         # argv.  Both are controlled launch failures, not reasons to crash the whole engine.
@@ -1635,6 +1657,8 @@ def run_argv(argv: list[str], workdir: str, timeout: float,
     job = getattr(proc, "_looplab_windows_job", None)
     if launch_receipt is not None and os.name == "nt":
         launch_receipt["process_tree_backend"] = "win32_job_object" if job else "windows_pid_fallback"
+    elif launch_receipt is not None and getattr(proc, "_looplab_lease_supervisor", False) is True:
+        launch_receipt["process_tree_backend"] = "posix_lease_supervisor"
     # ALWAYS drain through the memory-bounded reader (log_path=None keeps no file but still caps the
     # in-memory tail): `communicate()` buffered the ENTIRE stdout/stderr before clamping, so an
     # adversarial/buggy fast printer on the untrusted solution.py path (which never sets log_path)
@@ -2520,6 +2544,9 @@ def _stop_windows_job(job: _WindowsJobObject) -> None:
 
 
 def _kill_tree(proc: "subprocess.Popen") -> None:
+    if getattr(proc, "_looplab_lease_supervisor", False) is True:
+        proc.send_signal(signal.SIGUSR1)
+        return
     # Job membership survives an exited ancestor and is independent of PID reuse.
     job = getattr(proc, "_looplab_windows_job", None)
     if job is not None:

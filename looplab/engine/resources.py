@@ -19,10 +19,13 @@ import errno
 import hashlib
 import logging
 import os
+import socket
 import stat
+import sys
 import tempfile
 import threading
 import time
+import uuid as uuidlib
 from collections.abc import Mapping
 from pathlib import Path
 from typing import BinaryIO, Optional
@@ -30,9 +33,9 @@ from typing import BinaryIO, Optional
 import anyio
 
 from looplab.core.atomicio import same_file_entry
-from looplab.core.hardware import detect_gpus, gpu_compute_pids, query_nvidia_smi
+from looplab.core.hardware import detect_gpus, gpu_compute_pids, gpu_group_layout, query_nvidia_smi
 from looplab.core.models import effective_card_footprint, normalize_researcher_footprint
-from looplab.runtime import landlock, read_allowlist, read_fence, seccomp
+from looplab.runtime import lease_supervisor, landlock, read_allowlist, read_fence, seccomp
 from looplab.runtime.sandbox import GpuPinUnenforceable, is_secret_env
 
 
@@ -481,6 +484,52 @@ def _normalize_gpu_inventory(rows) -> list[dict]:
     return out
 
 
+def allocate_rendezvous_ports(directory: Path, ports, *,
+                              host: str = "127.0.0.1") -> tuple[list[int], list, list[Path]]:
+    """Reserve ports cooperatively under the same lock root as the device lease."""
+    if any(type(port) is not int or not 0 <= port <= 65535 for port in ports):
+        raise GpuPinUnenforceable("rendezvous ports must be integers in 0..65535")
+    explicit = [port for port in ports if port]
+    if len(explicit) != len(set(explicit)):
+        raise GpuPinUnenforceable("duplicate rendezvous port")
+    chosen, handles, paths = [], [], []
+    probes = []
+    try:
+        for port in ports:
+            for _ in range(32):
+                probe = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET)
+                try:
+                    probe.bind((host, port))
+                    actual = probe.getsockname()[1]
+                    path = directory / f"port-{actual}.lock"
+                    handle = _try_acquire_gpu_host_lease(path)
+                    if handle is not None and not lease_supervisor.quarantined(path):
+                        probes.append(probe)
+                        chosen.append(actual)
+                        handles.append(handle)
+                        paths.append(path)
+                        break
+                    if handle is not None:
+                        _release_gpu_host_lease(handle)
+                except OSError as exc:
+                    raise GpuPinUnenforceable(f"rendezvous bind failed for port {port}") from exc
+                finally:
+                    if probe not in probes:
+                        probe.close()
+                if port:
+                    raise GpuPinUnenforceable(f"rendezvous port {port} is reserved")
+            else:
+                raise GpuPinUnenforceable("no cooperative rendezvous port available")
+    except BaseException:
+        for handle in reversed(handles):
+            _release_gpu_host_lease(handle)
+        raise
+    finally:
+        for probe in probes:
+            probe.close()
+    return chosen, handles, paths
+
+
 class PerDeviceGpuLease:
     """OS-owned reservation of specific physical UUIDs and the shared legacy interlock."""
 
@@ -488,6 +537,15 @@ class PerDeviceGpuLease:
         self.devices = list(devices)
         self._handles = list(handles)
         self._global_handle = global_handle
+        self._spawn_lock = threading.Lock()
+        self._started = False
+        self._registry = None
+        self._record_path = None
+        self._resource_paths = []
+        self._identity = {}
+        self.adopted = False
+        self.observation = None
+        self.group_env = {}
 
     @property
     def physical_ids(self) -> list[str]:
@@ -498,12 +556,19 @@ class PerDeviceGpuLease:
         return ",".join(self.physical_ids)
 
     def release(self) -> None:
-        handles, self._handles = self._handles, []
-        for handle in reversed(handles):
-            _release_gpu_host_lease(handle)
-        if self._global_handle is not None:
-            _release_gpu_host_lease(self._global_handle)
-            self._global_handle = None
+        with self._spawn_lock:
+            if self._registry is not None and self._registry.get(self.cuda_visible_devices) is self:
+                self._registry.pop(self.cuda_visible_devices)
+            handles, self._handles = self._handles, []
+            if self._global_handle is not None:
+                handles.insert(0, self._global_handle)
+                self._global_handle = None
+            for handle in reversed(handles):
+                # LOCK_UN would unlock the supervisor's copy of this open-file description.
+                if self._started:
+                    handle.close()
+                else:
+                    _release_gpu_host_lease(handle)
 
     def __enter__(self):
         return self
@@ -550,14 +615,20 @@ class PerDeviceGpuAllocator:
         return sorted(out)
 
     def _device_path(self, uuid: str) -> Path:
-        digest = hashlib.sha256(uuid.encode("utf-8")).hexdigest()[:32]
+        prefix, suffix = uuid.split("-", 1)
+        canonical_lock_id = f"{prefix.upper()}-{suffix.lower()}"
+        digest = hashlib.sha256(canonical_lock_id.encode("utf-8")).hexdigest()[:32]
         return self.lease_path.with_name(f"{self.lease_path.name}.devices") / f"{digest}.lock"
 
     def _try_device(self, uuid: str):
         path = self._device_path(uuid)
         _st, dfd = _ensure_private_devices_dir(path.parent)
         try:
-            return _try_acquire_gpu_host_lease(path, dir_fd=dfd, entry_name=path.name)
+            handle = _try_acquire_gpu_host_lease(path, dir_fd=dfd, entry_name=path.name)
+            if handle is not None and lease_supervisor.quarantined(path):
+                _release_gpu_host_lease(handle)
+                return None
+            return handle
         finally:
             if dfd is not None:
                 os.close(dfd)
@@ -568,7 +639,9 @@ class PerDeviceGpuAllocator:
             self._ticket.release()
             self._ticket = None
 
-    def acquire(self, *, devices=None, count: Optional[int] = None, fair: bool = True):
+    def acquire(self, *, devices=None, count: Optional[int] = None, fair: bool = True,
+                gpu_groups=None, rendezvous_ports=None, rendezvous_host="127.0.0.1",
+                attempt_id=None, incarnation=None, legacy_mask=None):
         """Return a `PerDeviceGpuLease`, or None on contention; invalid identity/count raises."""
         requested = self._canonical(devices)
         if devices is not None and not requested:
@@ -582,6 +655,48 @@ class PerDeviceGpuAllocator:
             raise GpuPinUnenforceable("name GPU UUIDs/ordinals or a positive count")
         if wanted > len(self.inventory):
             raise GpuPinUnenforceable(f"requested {wanted} GPUs from {len(self.inventory)} visible")
+        try:
+            groups = gpu_group_layout(gpu_groups, wanted) if gpu_groups is not None else []
+        except ValueError as exc:
+            raise GpuPinUnenforceable(str(exc)) from exc
+        ports = rendezvous_ports if rendezvous_ports is not None else [0] * len(groups)
+        if not isinstance(ports, (list, tuple)) or len(ports) != len(groups):
+            raise GpuPinUnenforceable("one rendezvous port per GPU group is required")
+        if legacy_mask is not None:
+            tokens = cuda_visible_device_tokens(legacy_mask) or []
+            mask = [self._canonical([token])[0] for token in tokens]
+            if not requested or mask != requested:
+                raise GpuPinUnenforceable("legacy GPU mask differs from explicit selectors")
+        keyed = attempt_id is not None or incarnation is not None
+        linux = sys.platform == "linux"
+        if keyed and (not linux or not isinstance(attempt_id, str) or not attempt_id
+                      or not (type(incarnation) in (str, int)) or incarnation == ""):
+            raise GpuPinUnenforceable("attempt adoption requires Linux and an attempt/incarnation")
+        directory = self._device_path(self.inventory[0]["uuid"]).parent
+        _st, dfd = _ensure_private_devices_dir(directory)
+        if dfd is not None:
+            os.close(dfd)
+        identity = {"attempt_id": attempt_id, "incarnation": incarnation,
+                    "request": [requested, wanted, [list(g) for g in groups], list(ports),
+                                rendezvous_host]}
+        token = hashlib.sha256(repr((attempt_id, incarnation)).encode()).hexdigest() if keyed else (
+            uuidlib.uuid4().hex)
+        record = directory / f"attempt-{token}.json"
+        if keyed and record.exists():
+            observation = lease_supervisor.read_record(record)
+            if "request" not in observation:
+                raise GpuPinUnenforceable("attempt lease evidence is UNKNOWN")
+            if observation["request"] != identity["request"]:
+                raise GpuPinUnenforceable("attempt lease request conflicts with its incarnation")
+            known_devices = observation.get("devices")
+            if not isinstance(known_devices, list) or len(known_devices) != wanted:
+                raise GpuPinUnenforceable("attempt device evidence is UNKNOWN")
+            lease = PerDeviceGpuLease(known_devices, [], None)
+            lease.adopted = True
+            lease.observation = observation
+            lease.group_env = observation.get("group_env", {})
+            self.cancel_pending()
+            return lease
         from looplab.engine.gpu_queue import GpuQueueTicket
 
         if fair and self._ticket is None:
@@ -593,6 +708,7 @@ class PerDeviceGpuAllocator:
         if global_handle is None:
             return None
         handles, acquired = [], []
+        committed = False
         try:
             candidates = requested
             if not candidates:
@@ -605,26 +721,54 @@ class PerDeviceGpuAllocator:
                     if len(candidates) == wanted:
                         break
             if len(candidates) < wanted:
-                _release_gpu_host_lease(global_handle)
                 return None
             for uuid in candidates[:wanted]:
                 handle = self._try_device(uuid)
                 if handle is None:
-                    for owned in reversed(handles):
-                        _release_gpu_host_lease(owned)
-                    _release_gpu_host_lease(global_handle)
                     return None
                 handles.append(handle)
                 acquired.append(next(row for row in self.inventory if row["uuid"] == uuid))
-        except BaseException:
-            for owned in reversed(handles):
-                _release_gpu_host_lease(owned)
-            _release_gpu_host_lease(global_handle)
+            paths = [self._device_path(row["uuid"]) for row in acquired]
+            if keyed:
+                attempt_handle = _try_acquire_gpu_host_lease(record.with_suffix(".lock"))
+                if attempt_handle is None:
+                    return None
+                handles.append(attempt_handle)
+                if record.exists():
+                    return None
+            chosen_ports, port_handles, port_paths = allocate_rendezvous_ports(
+                directory, ports, host=rendezvous_host)
+            handles.extend(port_handles)
+            paths.extend(port_paths)
+            lease = PerDeviceGpuLease(acquired, handles, global_handle)
+            offset = 0
+            for (name, count, ranks), port in zip(groups, chosen_ports):
+                prefix = f"LOOPLAB_GROUP_{name}_"
+                lease.group_env.update({
+                    prefix + "GPU_UUIDS": ",".join(lease.physical_ids[offset:offset + count]),
+                    prefix + "MASTER_PORT": str(port),
+                    prefix + "RANKS": str(ranks),
+                })
+                offset += count
+            if linux:
+                lease._record_path = record
+                lease._resource_paths = paths
+                lease._identity = {**identity, "devices": acquired, "group_env": lease.group_env}
+                lease._registry = lease_supervisor.register(lease)
+            committed = True
+        except BaseException:  # noqa: BLE001 — release the FIFO ticket before propagating admission failure
+            if ticket is not None:
+                self.cancel_pending()
             raise
+        finally:
+            if not committed:
+                for owned in reversed(handles):
+                    _release_gpu_host_lease(owned)
+                _release_gpu_host_lease(global_handle)
         if ticket is not None:
             ticket.release()
             self._ticket = None
-        return PerDeviceGpuLease(acquired, handles, global_handle)
+        return lease
 
 
 def cuda_visible_device_tokens(value: object) -> Optional[list[str]]:

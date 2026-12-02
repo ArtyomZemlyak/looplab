@@ -41,6 +41,31 @@ _GPU_PROBE_LOCK = threading.Lock()
 NVIDIA_SMI_NO_DEVICES = 6
 
 
+def gpu_group_layout(groups, total: int) -> list[tuple[str, int, int]]:
+    """Validate GPU partitions and normalize names for environment bindings."""
+    if not isinstance(groups, (list, tuple)) or not groups:
+        raise ValueError("gpu_groups must be a non-empty sequence")
+    layout = []
+    names = set()
+    for group in groups:
+        if not isinstance(group, dict) or set(group) != {"name", "count", "ranks"}:
+            raise ValueError("each GPU group needs name, count and ranks")
+        name, count, ranks = group["name"], group["count"], group["ranks"]
+        if (not isinstance(name, str) or not name or not name.isascii()
+                or not name.replace("-", "_").replace("_", "A").isalnum()):
+            raise ValueError("invalid GPU group name")
+        name = name.replace("-", "_").upper()
+        if name in names:
+            raise ValueError(f"duplicate GPU group binding: {name}")
+        if type(count) is not int or count < 1 or type(ranks) is not int or ranks < 1:
+            raise ValueError("GPU group count and ranks must be positive integers")
+        names.add(name)
+        layout.append((name, count, ranks))
+    if sum(count for _, count, _ in layout) != total:
+        raise ValueError("GPU group counts must sum to the requested GPU total")
+    return layout
+
+
 def detect_gpus() -> list[dict]:
     """All visible GPUs as [{index, name, mem_total_mib, mem_free_mib}], best-effort via nvidia-smi
     (no torch dependency — torch may be auto-installed later). Empty list when none/undetectable.

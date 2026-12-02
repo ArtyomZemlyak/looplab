@@ -1366,17 +1366,18 @@ if probe is not None:
 
     probe.update(locals())
     probe["_hook"] = _probe_hook
-    return
+    return LoopLabSourceReadRefused
 
 if _POLICY != "off" and (_ROOTS or _RECORD or _CONFINE or _SELF):
     # Resolve the launcher-set cwd before the first audited open.
     _CWD_REACHES_ROOT = _cwd_reaches_root()
     sys.addaudithook(_hook)
 _chain()
+return LoopLabSourceReadRefused
 '''
 
 _INSTALL = '''
-_install_fence(globals().get("__file__"), globals() if __name__ == %(probe)r else None)
+LoopLabSourceReadRefused = _install_fence(globals().get("__file__"), globals() if __name__ == %(probe)r else None)
 del _install_fence
 '''
 
@@ -1776,3 +1777,23 @@ def violations(run_dir) -> list[str]:
         return [ln for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()]
     except OSError:
         return []
+
+
+def external_score_allowlist(vault, cwd, allow):
+    """Build the trusted scorer's kernel policy, refusing grants overlapping the vault."""
+    from looplab.runtime import landlock
+
+    vault = Path(vault).resolve(strict=True)
+    working = Path(cwd).resolve(strict=True)
+    if not isinstance(allow, (list, tuple)) or not allow:
+        raise ValueError("external final score requires an explicit kernel allowlist")
+    grants = [(str(Path(path).resolve(strict=True)), mode) for path, mode in allow]
+    for path in [working, *(Path(path) for path, _ in grants)]:
+        if path == vault or path in vault.parents or vault in path.parents:
+            raise ValueError(f"external score grant overlaps the lockbox vault: {path}")
+        if path == Path("/proc") or Path("/proc") in path.parents or path in Path("/proc").parents:
+            raise ValueError(f"external score grant overlaps the process filesystem: {path}")
+    encoded = landlock.format_env(grants)
+    if landlock.parse_env(encoded) != grants:
+        raise ValueError("invalid external score allowlist entries")
+    return encoded
