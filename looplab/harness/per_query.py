@@ -57,6 +57,7 @@ from looplab.events.run_generation import run_generation_token
 from looplab.harness.campaign import (METRIC_RE, SLUG_RE, author_of, experiments_of,
                                       read_journal, journal_incomplete)
 from looplab.harness import evaluation_faithfulness as faithfulness
+from looplab.harness.protocol_epochs import ProtocolEpochError, ProtocolEpochLedger
 from looplab.harness.journals import (history_incomplete, read_event_source, read_source,
                                       shape_checked)
 from looplab.trust import paired
@@ -682,19 +683,44 @@ def _resolve_arm(cache: _Root, home_run: str, exp: dict, label: str, test: dict)
                                                       complete=complete and uploads_complete)}
 
 
-def _composite_contrast(kind: str, vectors: dict, clusters) -> dict:
-    """The ONE paired reducer used by both experiment comparisons and composite gates."""
+def _composite_contrast(kind: str, vectors: dict, clusters, spec: dict | None = None) -> dict:
+    spec = spec or {}
+    method = spec.get("ci_method", "normal")
+    units = spec.get("units")
+    if method not in ("normal", "cluster_bootstrap") or units not in (None, "pp", "relative_pct"):
+        raise ValueError("invalid composite confidence method or units")
+    if method == "cluster_bootstrap" and units is None:
+        raise ValueError("cluster bootstrap requires explicit pp or relative_pct units")
+    relative = units == "relative_pct"
     if kind == "mean":
-        return paired.paired_mean_delta(vectors["treatment"], vectors["control"], clusters)
-    if kind == "ratio":
-        return paired.paired_ratio_delta(vectors["num_t"], vectors["den_t"],
-                                        vectors["num_c"], vectors["den_c"], clusters)
-    raise paired.PairedInputError(f"unknown composite metric kind {kind!r}")
+        boot = {"t": vectors["treatment"], "c": vectors["control"]}
+        stats = paired.paired_mean_delta(*boot.values(), clusters, relative=relative)
+    elif kind == "ratio":
+        boot = {short: vectors[long] for short, long in
+                zip(("nt", "dt", "nc", "dc"), ("num_t", "den_t", "num_c", "den_c"))}
+        stats = paired.paired_ratio_delta(*boot.values(), clusters, relative=relative)
+    else:
+        raise paired.PairedInputError(f"unknown composite metric kind {kind!r}")
+    if method == "cluster_bootstrap":
+        interval = paired.cluster_bootstrap(kind, boot, clusters, replicates=spec["replicates"],
+                                            seed=spec["seed"], relative=relative)
+        if "unavailable" in interval:
+            raise paired.PairedInputError(interval["unavailable"])
+        stats.update(interval)
+        stats.update(ci_method=method, p_value_method="cluster_normal")
+    if units is not None:
+        for key in ("estimate", "se", "ci95_low", "ci95_high"):
+            if stats[key] is not None:
+                stats[key] *= 100
+        stats["units"] = units
+    return stats
 
 
 def composite_validator_keys(contract: dict, environ=None) -> dict:
     """Resolve the validator's HMAC key from its namespaced environment variable, never the body."""
-    receipt = contract.get("validator_receipt") or {}
+    receipt = contract.get("validator_receipt") if isinstance(contract, dict) else None
+    if not isinstance(receipt, dict):
+        return {}
     validator_id = str(receipt.get("validator_id") or "")
     suffix = re.sub(r"[^A-Za-z0-9_]", "_", validator_id).upper()
     if not suffix:
@@ -704,13 +730,111 @@ def composite_validator_keys(contract: dict, environ=None) -> dict:
     return {validator_id: value} if value else {}
 
 
-def evaluate_composite_gate(contract: dict, evidence: dict, *, validator_keys=None) -> dict:
-    """Evaluate the versioned contract over `trust/paired.py`, never over the scalar champion."""
-    from looplab.core.gate_contract import evaluate_gate_contract
+def evaluate_composite_gate(contract: dict, evidence: dict, *, validator_keys=None,
+                            npz_root: Path | None = None) -> dict:
+    """Evaluate paired gate conditions from inline data or digest-named NPZ files.
 
+    NPZ files are read from an operator-configured directory, as <sha256>.npz.
+    Each vector file includes query_ids and clusters in the declared cohort order.
+    Statistical options can be set on the contract or overridden per condition.
+    """
+    from looplab.core.binary_cas import SHA256_RE
+    from looplab.core.gate_contract import evaluate_gate_contract
+    from looplab.core.node_evidence import read_bounded_regular_file
+    from zipfile import BadZipFile
+
+    root = npz_root if npz_root is not None else os.environ.get("LOOPLAB_GATE_NPZ_ROOT")
+
+    @functools.lru_cache(maxsize=2)
+    def load(sha):
+        if root is None or not isinstance(sha, str) or not SHA256_RE.fullmatch(sha):
+            raise ValueError("NPZ digest or configured root is unavailable")
+        raw = read_bounded_regular_file(Path(root) / f"{sha}.npz", MAX_UPLOAD_BYTES + 1)
+        if raw is None or len(raw) > MAX_UPLOAD_BYTES or hashlib.sha256(raw).hexdigest() != sha:
+            raise ValueError("NPZ SHA-256 mismatch or unreadable file")
+        try:
+            return read_npz(raw)
+        except (BadZipFile, RuntimeError) as exc:
+            raise ValueError("unreadable NPZ archive") from exc
+
+    def labels(arrays):
+        ids = _labels(arrays, "query_ids")
+        return ids, _labels(arrays, "clusters", len(ids))
+
+    def resolve_cohort(cohort):
+        if "npz_sha256" not in cohort:
+            return cohort.get("query_ids"), cohort.get("clusters")
+        if "query_ids" in cohort or "clusters" in cohort:
+            raise ValueError("cohort has both inline and NPZ labels")
+        return labels(load(cohort["npz_sha256"]))
+
+    def resolve_vectors(vectors, queries, clusters):
+        if "npz_sha256" not in vectors:
+            return vectors
+        if set(vectors) != {"npz_sha256"}:
+            raise ValueError("condition has both inline and NPZ evidence")
+        arrays = load(vectors["npz_sha256"])
+        if labels(arrays) != (queries, clusters):
+            raise ValueError("condition NPZ labels differ from the declared cohort")
+        return {name: _vector(arrays, name, None, len(queries))
+                for name in ("treatment", "control", "num_t", "den_t", "num_c", "den_c")
+                if name in arrays}
+
+    def contrast(kind, vectors, clusters, condition):
+        return _composite_contrast(kind, vectors, clusters, {**defaults, **condition})
+
+    def checked(resolver):
+        def resolve(*args):
+            try:
+                return resolver(*args)
+            except HTTPException as exc:
+                raise ValueError(str(exc)) from exc
+        return resolve
+
+    options = contract if isinstance(contract, dict) else {}
+    defaults = {k: options[k] for k in ("ci_method", "replicates", "seed", "units") if k in options}
     return evaluate_gate_contract(
         contract, evidence, contrast=_composite_contrast, holm=paired.holm,
+        condition_contrast=contrast, verify_npz=load,
+        resolve_cohort=checked(resolve_cohort), resolve_vectors=checked(resolve_vectors),
         validator_keys=composite_validator_keys(contract) if validator_keys is None else validator_keys)
+
+
+def _epoch_comparison(treatment: dict, control: dict, metric: str) -> dict:
+    """Compare exact attempt bindings. Legacy runs without a ledger keep their old behavior."""
+    try:
+        ledgers = []
+        epochs = []
+        for arm in (treatment, control):
+            ledger = ProtocolEpochLedger(arm["rd"], arm["upload"]["run_uid"])
+            try:
+                ledger.path.stat()
+            except FileNotFoundError:
+                ledgers.append(None)
+                epochs.append(None)
+                continue
+            ledgers.append(ledger)
+            epochs.append(ledger.attempt_epoch(arm["upload"]))
+        if epochs == [None, None]:
+            return {"status": "legacy", "offset": 0.0}
+        if (None in epochs or ledgers[0].path != ledgers[1].path
+                or ledgers[0].run_id != ledgers[1].run_id):
+            raise ProtocolEpochError("Epoch-bound comparisons require a common run ledger")
+        candidate, reference = epochs
+        offset = ledgers[0].metric_offset(candidate, reference,
+                                          test_id=treatment["upload"]["test_id"], metric=metric)
+        return {"status": "same_epoch" if candidate == reference else "calibrated",
+                "offset": offset, "treatment_epoch": candidate, "control_epoch": reference}
+    except (ProtocolEpochError, EventStoreLockError, OSError, KeyError) as exc:
+        return {"status": "unknown", "reason": str(exc)}
+
+
+def _calibrated_stats(stats: dict, bridge: dict) -> dict:
+    if bridge["status"] != "calibrated":
+        return stats
+    # Anchor scores are scalar. Their estimation uncertainty is unavailable.
+    return {**stats, "estimate": stats["estimate"] - bridge["offset"],
+            "se": None, "ci95_low": None, "ci95_high": None, "p_two_sided": None}
 
 
 def compare_experiment(root: Path, run_id: str, experiment_id: str, *,
@@ -754,6 +878,14 @@ def compare_experiment(root: Path, run_id: str, experiment_id: str, *,
                    scientific_comparability=faithfulness.compare(
                        faithfulness.vector_verdict(t["faithfulness"], tu, contrast["metric"]),
                        faithfulness.vector_verdict(c["faithfulness"], cu, contrast["metric"])))
+        bridge = _epoch_comparison(t, c, contrast["metric"])
+        if bridge["status"] != "legacy":
+            row["protocol_epoch_comparison"] = bridge
+        if bridge["status"] == "unknown":
+            row["scientific_comparability"] = faithfulness.compare(
+                {"status": "unknown"}, {"status": "unknown"})
+            rows.append({**row, "status": "unavailable", "reason": bridge["reason"]})
+            continue
         clusters = _load_clusters(t["rd"], tu["test_id"])
         tv = _load_vectors(t["rd"], tu, contrast["metric"])
         cv = _load_vectors(c["rd"], cu, contrast["metric"])
@@ -776,6 +908,7 @@ def compare_experiment(root: Path, run_id: str, experiment_id: str, *,
         except paired.PairedInputError as exc:
             rows.append({**row, "status": "unavailable", "reason": str(exc)})
             continue
+        stats = _calibrated_stats(stats, bridge)
         row.update({"status": "computed", "test_id": tu["test_id"],
                     "delta": stats["estimate"], "se": stats["se"],
                     "ci95_low": stats["ci95_low"], "ci95_high": stats["ci95_high"],
@@ -791,7 +924,7 @@ def compare_experiment(root: Path, run_id: str, experiment_id: str, *,
                     # versions in one run are a caveat, never a refusal: the reader decides.
                     "treatment_protocol_version": t.get("protocol_version"),
                     "control_protocol_version": c.get("protocol_version")})
-        if replicates:
+        if replicates and bridge["status"] != "calibrated":
             row["bootstrap"] = paired.cluster_bootstrap(kind, boot_in, clusters,
                                                         replicates=replicates, seed=seed)
         rows.append(row)
@@ -804,17 +937,20 @@ def compare_experiment(root: Path, run_id: str, experiment_id: str, *,
     for i, row in enumerate(rows):
         families.setdefault(row["family"], []).append(i)
     for family, indices in families.items():
-        raw = [rows[i]["p_two_sided"] if rows[i].get("status") == "computed" else 1.0
+        raw = [rows[i]["p_two_sided"] if rows[i].get("p_two_sided") is not None else 1.0
                for i in indices]
         adjusted = paired.holm(raw) if exp["correction"] == "holm" else raw
-        computed = sum(1 for i in indices if rows[i].get("status") == "computed")
+        computed = sum(1 for i in indices if rows[i].get("p_two_sided") is not None)
         for i, p in zip(indices, adjusted):
             if rows[i].get("status") != "computed":
                 continue
+            if rows[i]["p_two_sided"] is None:
+                p = None
             rows[i]["p_adjusted"] = p
             rows[i]["family_size"] = len(indices)
             rows[i]["family_computed"] = computed
-            rows[i]["significant"] = bool(p is not None and p < exp["alpha"])
+            rows[i]["significant"] = None if rows[i]["p_two_sided"] is None else bool(
+                p is not None and p < exp["alpha"])
     return {"version": 1, "run_id": run_id, "experiment": exp, "contrasts": rows,
             "computed_by": {"engine": "looplab", "method": paired.METHOD_VERSION,
                             "ci": "normal approximation, user-clustered (G/(G-1))",
@@ -925,6 +1061,7 @@ def shared_test_leaderboard(root: Path, test_id: str, *, metric: Optional[str] =
             raise HTTPException(404, "reference run:node has no upload for this test")
     rows = []
     scientific_groups: dict[str, list[dict]] = {}
+    epoch_references: dict = {}
     clusters = _load_clusters(entries[0]["rd"], test_id) if entries else None
     ref_vec = _load_vectors(ref["rd"], ref["upload"], chosen) if ref and chosen else None
     for e in entries:
@@ -938,9 +1075,23 @@ def shared_test_leaderboard(root: Path, test_id: str, *, metric: Optional[str] =
         row["scientific_group"] = (canonical_json_digest({"facets": science["facets"], "kind": row["kind"]})
                                    if science["status"] == "attested" and m is not None else None)
         row["scientific_rank"] = None
+        local_epoch = _epoch_comparison(e, e, chosen) if m is not None else {"status": "legacy"}
+        if local_epoch["status"] != "legacy":
+            row["ranking_epoch_comparison"] = local_epoch
         if row["scientific_group"] is not None and row["value"] is not None:
             row["scientific_direction"] = science["facets"]["direction"]
-            scientific_groups.setdefault(row["scientific_group"], []).append(row)
+            group = row["scientific_group"]
+            if local_epoch["status"] != "legacy":
+                group = canonical_json_digest([group, e["run_id"], e["upload"]["run_uid"]])
+                row["scientific_group"] = group
+                if local_epoch["status"] == "same_epoch":
+                    base = epoch_references.setdefault(group, e)
+                    if base is not e:
+                        local_epoch = _epoch_comparison(e, base, chosen)
+                        row["ranking_epoch_comparison"] = local_epoch
+            if local_epoch["status"] != "unknown":
+                row["ranking_value"] = row["value"] - local_epoch["offset"]
+                scientific_groups.setdefault(group, []).append(row)
         if ref_vec is not None and m is not None and e is not ref and clusters is not None:
             vec = _load_vectors(e["rd"], e["upload"], chosen)
             try:
@@ -953,7 +1104,11 @@ def shared_test_leaderboard(root: Path, test_id: str, *, metric: Optional[str] =
                     d = None
             except paired.PairedInputError:
                 d = None
-            if d is not None:
+            bridge = _epoch_comparison(e, ref, chosen)
+            if bridge["status"] != "legacy":
+                row["reference_epoch_comparison"] = bridge
+            if d is not None and bridge["status"] != "unknown":
+                d = _calibrated_stats(d, bridge)
                 row["vs_reference"] = {k: d[k] for k in ("estimate", "se", "ci95_low",
                                                          "ci95_high", "p_two_sided")}
         rows.append(row)
@@ -963,14 +1118,22 @@ def shared_test_leaderboard(root: Path, test_id: str, *, metric: Optional[str] =
         direction, source = ((next(iter(found)), "experiments") if len(found) == 1
                              and next(iter(found)) in ("max", "min") else ("max", "default"))
     sign = -1.0 if direction == "max" else 1.0
-    rows.sort(key=lambda r: (r["value"] is None, sign * (r["value"] or 0.0)))
+    has_bound_epochs = any("ranking_epoch_comparison" in row or "reference_epoch_comparison" in row
+                           for row in rows)
+    if has_bound_epochs:
+        # Epoch-bound groups have independent scales. Preserve observed scores for display.
+        rows.sort(key=lambda r: (r["scientific_group"] or "", "ranking_value" not in r,
+                                 sign * r.get("ranking_value", 0.0)))
+    else:
+        rows.sort(key=lambda r: (r["value"] is None, sign * (r["value"] or 0.0)))
     for group in scientific_groups.values():
-        group.sort(key=lambda r: r["value"], reverse=group[0]["scientific_direction"] == "max")
+        group.sort(key=lambda r: r["ranking_value"], reverse=group[0]["scientific_direction"] == "max")
         for rank, row in enumerate(group, 1):
             row["scientific_rank"] = rank
     return {"version": 1, "test_id": test_id, "metric": chosen, "metrics": metric_names,
             "direction": direction, "direction_source": source,
-            "reference": reference, "entries": rows, "entry_order": "descriptive_value",
+            "reference": reference, "entries": rows,
+            "entry_order": "grouped_epoch_calibrated" if has_bound_epochs else "descriptive_value",
             "computed_by": {"engine": "looplab", "method": paired.METHOD_VERSION,
                             "ci": "normal approximation, user-clustered", "computed_at": time.time()}}
 

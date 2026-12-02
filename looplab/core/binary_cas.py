@@ -6,6 +6,7 @@ import hashlib
 import os
 import re
 import stat
+import sys
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import mkdtemp
@@ -22,6 +23,7 @@ from looplab.core.pathsafe import is_reparse
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _CHUNK_SIZE = 1024 * 1024
 _WRITE_BITS = stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH
+_FICLONE = 0x40049409  # Linux file range clone ioctl
 _LINK_UNAVAILABLE = {errno.EXDEV, errno.ENOTSUP, errno.ENOSYS, errno.EPERM, errno.EMLINK}
 
 
@@ -101,9 +103,8 @@ class BinaryCAS:
             sha256 = _read_artifact(Path(source), copy_to=temp)
             blob = self._blob(sha256)
             blob.parent.mkdir(exist_ok=True)
-            # The digest identifies bytes alone. Uniform permissions keep even a blob
-            # first ingested as data usable later as a native executable.
-            temp.chmod(0o555)
+            # The digest identifies bytes alone. Executable projections get private inodes.
+            temp.chmod(0o444)
             try:
                 durable_no_replace_rename(temp, blob, label="CAS ingest", cross_directory=True)
             except OSError as exc:
@@ -114,16 +115,29 @@ class BinaryCAS:
                 return sha256, blob, True
             return sha256, blob, False
 
-    def materialize(self, sha256: str, dest_path: str | os.PathLike, verify: bool = True) -> Path:
-        """Publish a read-only hardlink or copy at a fresh destination.
+    def materialize(self, sha256: str, dest_path: str | os.PathLike, verify: bool = True, *,
+                    private: bool = False, executable: bool = False) -> Path:
+        """Publish a verified private projection or a read-only projection for a trusted consumer.
 
         Verification hashes the blob before linking, and hashes the copied bytes on fallback.
-        Set `verify=False` only when the caller can establish content integrity separately.
+        Set `executable=True` for a native executable and `private=True` for candidate workspaces.
+        Private projections verify the result and use a copy-on-write clone where supported.
+        Set `verify=False` only when the trusted caller can establish integrity separately.
         """
         blob = self._blob(sha256)
-        _read_artifact(blob, expected=sha256, hash_bytes=verify)
         dest = Path(dest_path)
+        if private or executable:
+            # Candidate code may chmod its own files. Give it a distinct inode, even on POSIX.
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            return self._copy_projection(blob, dest, sha256, verify=True, clone=True,
+                                         mode=0o555 if executable else 0o444)
+        _read_artifact(blob, expected=sha256, hash_bytes=verify)
         dest.parent.mkdir(parents=True, exist_ok=True)
+        mode = stat.S_IMODE(blob.lstat().st_mode)
+        if mode != 0o444 or not verify:
+            # Preserve native executability for previously ingested 0555 blobs.
+            return self._copy_projection(blob, dest, sha256, verify=verify,
+                                         mode=0o555 if mode & 0o111 else 0o444)
         try:
             os.link(blob, dest)
         except FileNotFoundError:
@@ -134,8 +148,33 @@ class BinaryCAS:
             # Windows may report INVALID_FUNCTION, NOT_SAME_DEVICE or NOT_SUPPORTED.
             if exc.errno not in _LINK_UNAVAILABLE and getattr(exc, "winerror", None) not in (1, 17, 50):
                 raise
-            with _staged_blob(dest.parent) as temp:
+            return self._copy_projection(blob, dest, sha256, verify=verify)
+        return dest
+
+    @staticmethod
+    def _copy_projection(blob: Path, dest: Path, sha256: str, *, verify: bool,
+                         clone: bool = False, mode: int = 0o444) -> Path:
+        with _staged_blob(dest.parent) as temp:
+            if clone and sys.platform == "linux":
+                import fcntl
+
+                _read_artifact(blob, expected=sha256, hash_bytes=False)
+                with blob.open("rb") as source, temp.open("xb") as target:
+                    try:
+                        fcntl.ioctl(target, _FICLONE, source.fileno())
+                    except OSError as exc:
+                        if exc.errno not in _LINK_UNAVAILABLE | {errno.EINVAL, errno.ENOTTY}:
+                            raise
+                    else:
+                        os.fsync(target.fileno())
+                        clone = False
+                if clone:
+                    temp.unlink()
+            if temp.exists():
+                temp.chmod(mode)
+                _read_artifact(temp, expected=sha256)
+            else:
                 _read_artifact(blob, copy_to=temp, expected=sha256, hash_bytes=verify)
-                temp.chmod(0o555)
-                durable_no_replace_rename(temp, dest, label="CAS projection", cross_directory=True)
+                temp.chmod(mode)
+            durable_no_replace_rename(temp, dest, label="CAS projection", cross_directory=True)
         return dest

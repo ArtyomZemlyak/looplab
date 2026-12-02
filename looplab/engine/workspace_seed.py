@@ -221,6 +221,19 @@ def _seed_rel_allowed(rel_posix: str, include=(), exclude=()) -> bool:
     return True
 
 
+def _copy_editable_file(source, destination):
+    target = Path(destination)
+    try:
+        info = target.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        # Legacy workdirs can still contain shared inodes from an earlier seeder.
+        if _stat.S_ISLNK(info.st_mode) or (_stat.S_ISREG(info.st_mode) and info.st_nlink > 1):
+            target.unlink()
+    return shutil.copy2(source, target, follow_symlinks=True)
+
+
 def seed_repo_tree(src, dst, ignore, mode: str = "auto", *,
                    include=(), exclude=(), hardlink_readonly: bool = False) -> int:
     """Materialize an editable repo's *source* into a candidate under a seeding ``mode``:
@@ -297,9 +310,11 @@ def seed_repo_tree(src, dst, ignore, mode: str = "auto", *,
                         skipped.add(entry_name)
                 return skipped
 
-            shutil.copytree(src, dst, dirs_exist_ok=True, ignore=_filtered_ignore)
+            shutil.copytree(src, dst, dirs_exist_ok=True, ignore=_filtered_ignore,
+                            copy_function=_copy_editable_file)
         else:
-            shutil.copytree(src, dst, dirs_exist_ok=True, ignore=ignore)
+            shutil.copytree(src, dst, dirs_exist_ok=True, ignore=ignore,
+                            copy_function=_copy_editable_file)
         return SeedCount(-1, nbytes=_tree_bytes(dst), fallback=fallback)
     dst.mkdir(parents=True, exist_ok=True)
     copied = 0
@@ -325,18 +340,9 @@ def seed_repo_tree(src, dst, ignore, mode: str = "auto", *,
             continue
         target = dst / rel
         target.parent.mkdir(parents=True, exist_ok=True)
-        linked = False
-        if hardlink_readonly and not source.is_symlink():
-            try:
-                if target.exists():
-                    target.unlink()
-                os.link(source, target)
-                linked = True
-            except OSError:
-                linked = False
-        if not linked:
-            # Follow a tracked symlink into the candidate instead of preserving an escape from scratch.
-            shutil.copy2(source, target, follow_symlinks=True)
+        # Editable sources always get their own inode, including legacy hardlink_readonly calls.
+        # Follow a tracked symlink into the candidate instead of preserving an escape from scratch.
+        _copy_editable_file(source, target)
         copied += 1
         nbytes += st.st_size
     return SeedCount(copied, nbytes=nbytes)
@@ -556,6 +562,34 @@ class SeedOps:
     copy_input: "Callable | None" = None
 
 
+def _seed_binary_artifacts(work: Path, artifacts: list, mounts: list[str]) -> list[dict]:
+    from looplab.core.binary_cas import BinaryCAS
+    from looplab.core.pathsafe import is_reparse
+    from looplab.events.node_import import portable_relative_name
+
+    rows = []
+    if artifacts and is_reparse(work.lstat()):
+        raise EnvironmentRefusal("CAS artifacts require an ordinary workspace directory")
+    reserved = {".git", *(m.split("/")[0].lower() for m in mounts)}
+    for spec in artifacts:
+        name, defect = portable_relative_name(spec["path"])
+        if defect or name.split("/")[0].lower() in reserved:
+            raise EnvironmentRefusal("Invalid or colliding CAS artifact destination")
+        target = work / name
+        for parent in target.parents:
+            if parent == work:
+                break
+            if parent.exists() or parent.is_symlink():
+                info = parent.lstat()
+                if not _stat.S_ISDIR(info.st_mode) or is_reparse(info):
+                    raise EnvironmentRefusal(f"CAS artifact parent is not a workspace directory: {name}")
+        cas = BinaryCAS(spec["cas_root"])
+        cas.materialize(spec["sha256"], target, private=True, executable=spec.get("executable", False))
+        rows.append({"kind": "binary_cas", "name": name, "sha256": spec["sha256"],
+                     "action": "copy", "read_only": True})
+    return rows
+
+
 def seed_candidate_workspace(repo_spec, workdir, *, seed_mode: str = "auto", ignore=None,
                              ops: "SeedOps | None" = None, capture_base_revision=False,
                              base_archive_dir=None) -> list[dict]:
@@ -687,6 +721,8 @@ def seed_candidate_workspace(repo_spec, workdir, *, seed_mode: str = "auto", ign
                 raise ConfigRefusal("seed_base no longer matches the copied candidate; no evaluation permitted")
             receipt["selection"] = {"kind": "recorded_seed", **pin}
         rows[0]["base_revision"] = receipt
+
+    rows.extend(_seed_binary_artifacts(work, repo_spec.get("binary_cas_artifacts") or [], mounts))
 
     for ref in references:
         if not ref.get("mount"):                 # context-only reference: nothing is materialized

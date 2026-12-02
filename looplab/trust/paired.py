@@ -114,7 +114,7 @@ def ratio_with_ci(num: Sequence[float], den: Sequence[float], clusters: Sequence
 
 
 def paired_mean_delta(treatment: Sequence[float], control: Sequence[float],
-                      clusters: Sequence) -> dict:
+                      clusters: Sequence, *, relative: bool = False) -> dict:
     """mean(treatment - control) over aligned queries, SE clustered by `clusters`."""
     t, c = _finite(treatment, "treatment"), _finite(control, "control")
     if not (len(t) == len(c) == len(clusters)) or not t:
@@ -122,16 +122,23 @@ def paired_mean_delta(treatment: Sequence[float], control: Sequence[float],
     index, groups = _cluster_index(clusters)
     diff = [a - b for a, b in zip(t, c)]
     delta = math.fsum(diff) / len(diff)
-    se = _cluster_se([v - delta for v in diff], index, groups, len(diff))
+    rt, rc = math.fsum(t) / len(t), math.fsum(c) / len(c)
+    if relative:
+        if rc <= 0:
+            raise PairedInputError("relative contrast requires a positive control")
+        delta /= rc
+        influence = [(v - delta * baseline) / rc for v, baseline in zip(diff, c)]
+    else:
+        influence = [v - delta for v in diff]
+    se = _cluster_se(influence, index, groups, len(diff))
     out = _interval(delta, se)
-    out.update({"n": len(t), "clusters": groups,
-                "treatment_value": math.fsum(t) / len(t), "control_value": math.fsum(c) / len(c)})
+    out.update({"n": len(t), "clusters": groups, "treatment_value": rt, "control_value": rc})
     return out
 
 
 def paired_ratio_delta(num_t: Sequence[float], den_t: Sequence[float],
                        num_c: Sequence[float], den_c: Sequence[float],
-                       clusters: Sequence) -> dict:
+                       clusters: Sequence, *, relative: bool = False) -> dict:
     """sum(num_t)/sum(den_t) - sum(num_c)/sum(den_c), delta-method SE clustered by `clusters`.
 
     With a shared denominator (the usual case: the same targets per query) this reduces exactly to
@@ -146,10 +153,14 @@ def paired_ratio_delta(num_t: Sequence[float], den_t: Sequence[float],
         raise PairedInputError("denominator totals must be positive")
     rt, rc = math.fsum(nt) / total_t, math.fsum(nc) / total_c
     index, groups = _cluster_index(clusters)
-    influence = [(a - rt * b) / total_t - (x - rc * y) / total_c
+    if relative and rc <= 0:
+        raise PairedInputError("relative contrast requires a positive control")
+    scale = rc if relative else 1.0
+    control_factor = rt / rc if relative else 1.0
+    influence = [((a - rt * b) / total_t - control_factor * (x - rc * y) / total_c) / scale
                  for a, b, x, y in zip(nt, dt, nc, dc)]
     se = _cluster_se(influence, index, groups, 1.0)
-    out = _interval(rt - rc, se)
+    out = _interval((rt - rc) / scale, se)
     out.update({"n": n, "clusters": groups, "treatment_value": rt, "control_value": rc,
                 "denominator_total": total_t if total_t == total_c else None})
     return out
@@ -178,14 +189,16 @@ def _cluster_sums(columns: Sequence[Sequence[float]], index: Sequence[int], grou
 
 
 def cluster_bootstrap(kind: str, vectors: dict, clusters: Sequence, *, replicates: int = 2000,
-                      seed: int = 0) -> dict:
+                      seed: int = 0, relative: bool = False) -> dict:
     """Percentile 95% interval of the paired contrast by resampling CLUSTERS with replacement.
 
     `vectors` is ``{"t": [...], "c": [...]}`` for ``kind="mean"`` and ``{"nt", "dt", "nc", "dc"}``
     for ``kind="ratio"``. Returns ``{"ci95_low", "ci95_high", "replicates", "seed", "engine"}`` or
     ``{"unavailable": reason}`` when the request exceeds the draw bound for the available engine."""
-    if replicates < 100 or replicates > 100_000:
+    if type(replicates) is not int or not 100 <= replicates <= 100_000:
         raise PairedInputError("replicates must be between 100 and 100000")
+    if type(seed) is not int or seed < 0:
+        raise PairedInputError("seed must be a nonnegative integer")
     index, groups = _cluster_index(clusters)
     if groups < 2:
         return {"unavailable": "fewer than two clusters"}
@@ -195,6 +208,8 @@ def cluster_bootstrap(kind: str, vectors: dict, clusters: Sequence, *, replicate
         cols = [vectors["nt"], vectors["dt"], vectors["nc"], vectors["dc"]]
     else:
         raise PairedInputError(f"unknown metric kind {kind!r}")
+    if any(len(col) != len(clusters) for col in cols):
+        raise PairedInputError("bootstrap vectors must match cluster labels")
     sums = _cluster_sums([_finite(col, "bootstrap vector") for col in cols], index, groups)
     draws = replicates * groups
     try:
@@ -214,12 +229,15 @@ def cluster_bootstrap(kind: str, vectors: dict, clusters: Sequence, *, replicate
             rows = np.repeat(np.arange(stop - start), groups)
             np.add.at(counts, (rows, pick.ravel()), 1.0)
             totals = counts @ arr.T
-            if kind == "mean":
-                stats[start:stop] = (totals[:, 0] - totals[:, 1]) / totals[:, 2]
-            else:
-                with np.errstate(divide="ignore", invalid="ignore"):
-                    stats[start:stop] = totals[:, 0] / totals[:, 1] - totals[:, 2] / totals[:, 3]
+            with np.errstate(divide="ignore", invalid="ignore"):
+                treatment = totals[:, 0] / (totals[:, 2] if kind == "mean" else totals[:, 1])
+                control = totals[:, 1 if kind == "mean" else 2] / totals[:, -1]
+                delta = ((totals[:, 0] - totals[:, 1]) / totals[:, 2]
+                         if kind == "mean" else treatment - control)
+                stats[start:stop] = np.where(control > 0, delta / control, np.nan) if relative else delta
         stats = stats[np.isfinite(stats)]
+        if not stats.size or (relative and stats.size != replicates):
+            return {"unavailable": "bootstrap control or denominator is undefined"}
         low, high = (float(v) for v in np.quantile(stats, [0.025, 0.975]))
         return {"ci95_low": low, "ci95_high": high, "replicates": int(stats.size), "seed": seed,
                 "engine": "numpy"}
@@ -238,13 +256,19 @@ def cluster_bootstrap(kind: str, vectors: dict, clusters: Sequence, *, replicate
                 totals[k] += sums[k][g]
         if kind == "mean":
             stat = (totals[0] - totals[1]) / totals[2]
+            control = totals[1] / totals[2]
         else:
             if totals[1] <= 0 or totals[3] <= 0:
                 continue
-            stat = totals[0] / totals[1] - totals[2] / totals[3]
-        values.append(stat)
+            control = totals[2] / totals[3]
+            stat = totals[0] / totals[1] - control
+        if relative and control <= 0:
+            return {"unavailable": "bootstrap control is zero"}
+        value = stat / control if relative else stat
+        if math.isfinite(value):
+            values.append(value)
     values.sort()
-    if not values:
+    if not values or (relative and len(values) != replicates):
         return {"unavailable": "no finite bootstrap replicate"}
 
     def q(p):

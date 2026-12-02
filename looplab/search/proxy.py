@@ -18,6 +18,7 @@ from typing import Optional
 
 from looplab.core.models import Node, RunState
 from looplab.core.numeric import euclidean, knn_idw
+from looplab.events.fidelity_agreement import FidelityPolicy
 
 
 
@@ -33,10 +34,15 @@ class ProxyScorer:
     skip the bottom `kill_fraction` predicted to be doomed. `warmup` evaluated nodes are required
     before any skip (so the surrogate has signal and a baseline always survives)."""
 
-    def __init__(self, kill_fraction: float = 0.0, warmup: int = 4, k: int = 3):
+    def __init__(self, kill_fraction: float = 0.0, warmup: int = 4, k: int = 3, *,
+                 fidelity_policy: FidelityPolicy | None = None, proxy_steps: int | None = None,
+                 calibration: dict | None = None):
         self.kill_fraction = max(0.0, min(0.9, kill_fraction))
         self.warmup = max(1, warmup)
         self.k = max(1, k)
+        self.fidelity_policy = fidelity_policy
+        self.proxy_steps = proxy_steps
+        self.calibration = dict(calibration) if calibration is not None else None
 
     @staticmethod
     def _numeric(params: dict) -> dict:
@@ -133,6 +139,9 @@ class ProxyScorer:
         and (d) the predicted metric falls in the worst `kill_fraction` quantile of the evaluated
         metrics — i.e. the candidate is predicted to be in the doomed bottom fraction.
         Deterministic; never skips when it would be the best."""
+        if self.fidelity_policy is not None and not self.fidelity_policy.allows(
+                "prune", steps=self.proxy_steps, calibration=self.calibration):
+            return False
         if self.kill_fraction <= 0.0:
             return False
         if self.abstains(state, node, nearest):

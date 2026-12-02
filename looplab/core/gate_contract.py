@@ -11,6 +11,8 @@ import hmac
 import json
 import math
 
+from looplab.core.binary_cas import SHA256_RE
+
 
 def canonical_digest(value) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
@@ -20,6 +22,7 @@ def canonical_digest(value) -> str:
 def cohort_digest(cohort: dict) -> str:
     return canonical_digest({"query_ids": cohort.get("query_ids"),
                              "clusters": cohort.get("clusters"),
+                             **({"npz_sha256": cohort["npz_sha256"]} if "npz_sha256" in cohort else {}),
                              "weights": cohort.get("weights")})
 
 
@@ -72,9 +75,24 @@ def _condition_status(condition: dict, stats: dict, alpha: float) -> str:
     return "fail" if adjusted >= alpha else "pass"
 
 
-def _receipt_status(contract: dict, evidence: dict, validator_keys) -> tuple[str, dict]:
+def _npz_digests(value):
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if key == "npz_sha256":
+                yield child
+            else:
+                yield from _npz_digests(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from _npz_digests(child)
+
+
+def _receipt_status(contract: dict, evidence: dict, validator_keys, rows,
+                    verify_npz) -> tuple[str, dict]:
     receipt = contract.get("validator_receipt")
     if receipt is None:
+        if "project_validator" in contract:
+            return "unknown", {"reason": "project validator receipt is missing"}
         return "not_required", {}
     if not isinstance(receipt, dict):
         return "unknown", {"reason": "validator receipt is not an object"}
@@ -108,17 +126,52 @@ def _receipt_status(contract: dict, evidence: dict, validator_keys) -> tuple[str
     status = payload.get("status")
     if status not in ("PASS", "FAIL", "UNKNOWN") or receipt.get("status") != status:
         return "unknown", {"reason": "validator receipt has no valid verdict"}
+    bindings = {}
+    if "project_validator" in contract:
+        project = contract["project_validator"]
+        winner = payload.get("winner_arm")
+        weights = evidence.get("arm_weights_sha256")
+        npz = sorted(set(_npz_digests(evidence["cohorts"])) |
+                     set(_npz_digests(contract["cohorts"])))
+        script = project["validator_sha256"]
+        arms = project["arms"]
+        if (not isinstance(arms, list) or len(arms) < 2
+                or any(not isinstance(arm, str) or not arm for arm in arms)
+                or len(set(arms)) != len(arms)
+                or validator_id != project.get("validator_id") or mode != project.get("mode", "BLOCKING")
+                or not isinstance(weights, dict) or set(weights) != set(arms)
+                or any(not isinstance(sha, str) or not SHA256_RE.fullmatch(sha)
+                       for sha in [script, *weights.values(), *npz])
+                or (winner not in arms if status == "PASS" else winner is not None)):
+            return "unknown", {"reason": "invalid project validator bindings"}
+        bindings = {"validator_sha256": script, "npz_sha256": npz,
+                    "arm_weights_sha256": weights, "winner_arm": winner,
+                    "condition_statuses": {r["id"]: {"mode": r.get("mode", "BLOCKING"),
+                                                     "status": r["status"]} for r in rows}}
+        if any(payload.get(name) != value for name, value in bindings.items()):
+            return "unknown", {"reason": "project validator evidence bindings mismatch"}
+        if npz and verify_npz is None:
+            return "unknown", {"reason": "project validator NPZ verification is unavailable"}
+        for digest in npz:
+            verify_npz(digest)
     return status, {"validator_id": validator_id, "signed_payload_sha256": actual_sha,
-                    "mode": mode, "status": status}
+                    "mode": mode, "status": status, **bindings}
 
 
 def evaluate_gate_contract(contract: dict, evidence: dict, *, contrast, holm,
-                           validator_keys=None) -> dict:
+                           validator_keys=None, resolve_cohort=None, resolve_vectors=None,
+                           condition_contrast=None, verify_npz=None) -> dict:
     """Evaluate one declarative contract and return its deterministic verdict receipt.
 
     ``contrast(kind, vectors, clusters)`` is the existing paired reducer. ``holm(pvalues)`` is the
-    existing family-adjustment function. Both are injected to keep core layering acyclic.
+    existing family-adjustment function. A condition-aware reducer may additionally receive
+    the declaration as a fourth argument. Resolvers keep evidence digests on the original JSON.
     """
+    def reduce(kind, vectors, clusters, condition):
+        if condition_contrast is not None:
+            return condition_contrast(kind, vectors, clusters, condition)
+        return contrast(kind, vectors, clusters)
+
     try:
         if (not isinstance(contract, dict) or contract.get("version") != 1
                 or not isinstance(contract.get("contract_id"), str) or not contract["contract_id"]):
@@ -135,9 +188,12 @@ def evaluate_gate_contract(contract: dict, evidence: dict, *, contrast, holm,
         if contract.get("gt_digest") != gt or evidence.get("gt_digest") != gt:
             return _unknown("GT digest does not match the declared cohort family",
                             contract=contract, evidence=evidence)
+        cluster_labels = {}
         for name, cohort in cohorts.items():
             actual = evidence_cohorts.get(name)
-            query_ids, clusters = cohort.get("query_ids"), cohort.get("clusters")
+            query_ids, clusters = (resolve_cohort(cohort) if resolve_cohort else
+                                   (cohort.get("query_ids"), cohort.get("clusters")))
+            cluster_labels[name] = (query_ids, clusters)
             if (not isinstance(query_ids, list) or not isinstance(clusters, list)
                     or len(query_ids) != len(clusters) or not query_ids
                     or any(not isinstance(query, str) or not query for query in query_ids)
@@ -161,11 +217,13 @@ def evaluate_gate_contract(contract: dict, evidence: dict, *, contrast, holm,
                 row.update({"status": "unknown", "reason": "condition evidence is missing"})
             else:
                 try:
-                    stats = contrast(condition.get("kind", "mean"), vectors,
-                                     cohorts[cohort]["clusters"])
+                    queries, clusters = cluster_labels[cohort]
+                    if resolve_vectors:
+                        vectors = resolve_vectors(vectors, queries, clusters)
+                    stats = reduce(condition.get("kind", "mean"), vectors, clusters, condition)
                     row.update(stats)
                     row["status"] = "computed"
-                except (ValueError, TypeError, KeyError, ArithmeticError) as exc:
+                except (ValueError, TypeError, KeyError, ArithmeticError, AttributeError) as exc:
                     row.update({"status": "unknown", "reason": f"{type(exc).__name__}: {exc}"[:300]})
             rows.append(row)
         for factorial in contract.get("factorials") or []:
@@ -176,9 +234,10 @@ def evaluate_gate_contract(contract: dict, evidence: dict, *, contrast, holm,
                 if factorial.get("kind", "mean") != "mean" or not isinstance(cells, dict):
                     raise ValueError("factorial evidence requires mean cells")
                 differences = {}
-                cohort_size = len(cohorts[cohort]["clusters"])
+                queries, clusters = cluster_labels[cohort]
+                cohort_size = len(clusters)
                 for name in ("00", "01", "10", "11"):
-                    cell = cells[name]
+                    cell = resolve_vectors(cells[name], queries, clusters) if resolve_vectors else cells[name]
                     if len(cell["treatment"]) != cohort_size or len(cell["control"]) != cohort_size:
                         raise ValueError("factorial cell lengths must match cohort")
                     differences[name] = [float(a) - float(b) for a, b in
@@ -186,13 +245,12 @@ def evaluate_gate_contract(contract: dict, evidence: dict, *, contrast, holm,
                 interaction = [d11 - d10 - d01 + d00 for d11, d10, d01, d00 in
                                zip(differences["11"], differences["10"],
                                    differences["01"], differences["00"])]
-                stats = contrast("mean", {"treatment": interaction,
-                                          "control": [0.0] * len(interaction)},
-                                 cohorts[cohort]["clusters"])
+                vectors = {"treatment": interaction, "control": [0.0] * len(interaction)}
+                stats = reduce("mean", vectors, clusters, factorial)
                 row.update(stats)
                 row["status"] = "computed"
                 row["contrast"] = "interaction=(Y11-Y10)-(Y01-Y00)"
-            except (ValueError, TypeError, KeyError, ArithmeticError) as exc:
+            except (ValueError, TypeError, KeyError, ArithmeticError, AttributeError) as exc:
                 row.update({"status": "unknown", "reason": f"{type(exc).__name__}: {exc}"[:300]})
             rows.append(row)
 
@@ -240,7 +298,7 @@ def evaluate_gate_contract(contract: dict, evidence: dict, *, contrast, holm,
                 if row.get("holm_status") == "unknown_family" and row.get("require_significant"):
                     row["status"] = "unknown"
 
-        receipt_status, receipt = _receipt_status(contract, evidence, validator_keys)
+        receipt_status, receipt = _receipt_status(contract, evidence, validator_keys, rows, verify_npz)
         blocking_unknown = any(row.get("status") == "unknown" and row.get("mode", "BLOCKING") == "BLOCKING"
                                for row in rows)
         blocking_fail = any(row.get("status") == "fail" and row.get("mode", "BLOCKING") == "BLOCKING"
@@ -261,7 +319,7 @@ def evaluate_gate_contract(contract: dict, evidence: dict, *, contrast, holm,
             {"contract": contract, "evidence": evidence, "conditions": rows,
              "validator": result["validator_receipt"], "verdict": verdict})
         return result
-    except (ValueError, TypeError, KeyError, ArithmeticError) as exc:
+    except (ValueError, TypeError, KeyError, ArithmeticError, AttributeError) as exc:
         return _unknown(f"invalid composite gate contract: {type(exc).__name__}: {exc}",
                         contract=contract, evidence=evidence)
 

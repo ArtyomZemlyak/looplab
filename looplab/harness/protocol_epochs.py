@@ -29,6 +29,7 @@ class _Epoch(BaseModel):
 
     binary_sha256: Annotated[str, Field(pattern=SHA256_RE.pattern)]
     calibration: dict[CalibrationArm, FiniteFloat]
+    metric_calibration: dict[str, dict[CalibrationArm, FiniteFloat]] = Field(default_factory=dict)
 
 
 class _Ledger(BaseModel):
@@ -37,6 +38,7 @@ class _Ledger(BaseModel):
     version: Literal[1]
     run_id: str
     epochs: list[_Epoch]
+    attempts: dict[str, int] = Field(default_factory=dict)
 
 
 def _finite_score(value: float) -> float:
@@ -102,14 +104,46 @@ class ProtocolEpochLedger:
                 self._write(ledger)
             return len(ledger.epochs)
 
-    def record_calibration(self, protocol_epoch: int, arm: CalibrationArm, score: float) -> None:
+    @staticmethod
+    def _attempt_key(node_id: int, attempt: int, terminal_seq: int) -> str:
+        fields = (node_id, attempt, terminal_seq)
+        if any(type(value) is not int or value < 0 for value in fields):
+            raise ProtocolEpochError("Invalid evaluator attempt identity")
+        return ":".join(map(str, fields))
+
+    def bind_attempt(self, protocol_epoch: int, *, node_id: int, attempt: int, terminal_seq: int) -> None:
+        """Bind the exact terminal attempt to the evaluator epoch retained at dispatch."""
+        key = self._attempt_key(node_id, attempt, terminal_seq)
+        with interprocess_lock(self._lock_path, required=True):
+            ledger = self._read()
+            self._epoch(ledger, protocol_epoch)
+            previous = ledger.attempts.get(key)
+            if previous is not None and previous != protocol_epoch:
+                raise ProtocolEpochError("Evaluator attempt is already bound to another epoch")
+            if previous is None:
+                ledger.attempts[key] = protocol_epoch
+                self._write(ledger)
+
+    def attempt_epoch(self, upload: dict) -> int:
+        key = self._attempt_key(upload["node_id"], upload["node_generation"], upload["node_terminal_seq"])
+        with interprocess_lock(self._lock_path, required=True):
+            ledger = self._read()
+        epoch = ledger.attempts.get(key)
+        self._epoch(ledger, epoch)
+        return epoch
+
+    def record_calibration(self, protocol_epoch: int, arm: CalibrationArm, score: float, *,
+                           test_id: str | None = None, metric: str | None = None) -> None:
         """Record a completed anchor or stock re-evaluation in its own epoch."""
         if arm not in _ARMS:
             raise ProtocolEpochError("Calibration arm must be 'anchor' or 'stock'")
         score = _finite_score(score)
         with interprocess_lock(self._lock_path, required=True):
             ledger = self._read()
-            calibration = self._epoch(ledger, protocol_epoch).calibration
+            epoch = self._epoch(ledger, protocol_epoch)
+            scope = self._scope(test_id, metric)
+            calibration = (epoch.calibration if scope is None else
+                           epoch.metric_calibration.setdefault(scope, {}))
             if arm in calibration:
                 if calibration[arm] != score:
                     raise ProtocolEpochError(f"Calibration for {arm!r} is already recorded in "
@@ -118,7 +152,16 @@ class ProtocolEpochLedger:
             calibration[arm] = score
             self._write(ledger)
 
-    def _bridge(self, candidate_epoch: int, incumbent_epoch: int) -> tuple[float, float]:
+    @staticmethod
+    def _scope(test_id, metric):
+        if test_id is None and metric is None:
+            return None
+        if not all(isinstance(value, str) and value and ":" not in value for value in (test_id, metric)):
+            raise ProtocolEpochError("Comparison calibration needs both test id and metric")
+        return f"{test_id}:{metric}"
+
+    def _bridge(self, candidate_epoch: int, incumbent_epoch: int, *,
+                test_id: str | None = None, metric: str | None = None) -> tuple[float, float]:
         # Serialize the open with replacement because a Windows reader can deny a writer's rename.
         with interprocess_lock(self._lock_path, required=True):
             ledger = self._read()
@@ -126,9 +169,12 @@ class ProtocolEpochLedger:
         incumbent = self._epoch(ledger, incumbent_epoch)
         if candidate_epoch == incumbent_epoch:
             return 0.0, 0.0
+        scope = self._scope(test_id, metric)
+        left = candidate.calibration if scope is None else candidate.metric_calibration.get(scope, {})
+        right = incumbent.calibration if scope is None else incumbent.metric_calibration.get(scope, {})
         for arm in _ARMS:
-            if arm in candidate.calibration and arm in incumbent.calibration:
-                return candidate.calibration[arm], incumbent.calibration[arm]
+            if arm in left and arm in right:
+                return left[arm], right[arm]
         raise UnbridgedProtocolEpochError(
             f"Cannot compare protocol_epoch {candidate_epoch} with {incumbent_epoch} in "
             f"run {self.run_id!r}. Re-evaluate the same anchor or stock arm in each epoch "
@@ -149,3 +195,8 @@ class ProtocolEpochLedger:
         delta = ((_finite_score(candidate_score) - candidate_anchor)
                  - (_finite_score(incumbent_score) - incumbent_anchor))
         return _finite_score(delta)
+
+    def metric_offset(self, candidate_epoch: int, reference_epoch: int, *, test_id: str, metric: str) -> float:
+        """Offset to subtract from a candidate scored on the same test and metric."""
+        candidate, reference = self._bridge(candidate_epoch, reference_epoch, test_id=test_id, metric=metric)
+        return _finite_score(candidate - reference)

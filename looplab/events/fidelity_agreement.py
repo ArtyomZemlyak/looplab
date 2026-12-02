@@ -36,9 +36,8 @@ apart, never as a disagreement) and Spearman's rho over average ranks when three
 one ruler group have both. Direction-free: two orderings agree or disagree whichever way the
 objective points.
 
-INSTRUMENT, NOT GATE — the house rule for this family (`looplab proxy-accuracy`, `asha-rungs`): it
-reads the fold and decides nothing. Whether the cheap level's ordering may be trusted to promote is
-the operator's call once the number exists.
+The folded report describes the survivors. FidelityPolicy separately checks a frozen cohort
+containing both retained and rejected arms before a proxy may drive a decision.
 """
 from __future__ import annotations
 
@@ -168,3 +167,60 @@ def fidelity_agreement_report(rows: Iterable[dict]) -> dict:
         "agreement": (concordant / pairs) if pairs else None,
         "caveat": CAVEAT,
     }
+
+
+class FidelityPolicy:
+    """Admission rules for a declared proxy budget and a frozen calibration cohort."""
+
+    def __init__(self, *, banned_steps=(), min_agreement: float = 0.8, min_pairs: int = 1):
+        self.banned_steps = frozenset(banned_steps)
+        if any(type(n) is not int or n <= 0 for n in self.banned_steps):
+            raise ValueError("banned proxy budgets must be positive integer step counts")
+        if not 0 < min_agreement <= 1 or type(min_pairs) is not int or min_pairs < 1:
+            raise ValueError("invalid calibration threshold")
+        self.min_agreement = min_agreement
+        self.min_pairs = min_pairs
+
+    def assess(self, *, steps: int | None, dispositions: dict, cheap_scores: dict,
+               full_scores: dict) -> dict:
+        """Certify one exact budget on one matched full ruler and one frozen arm roster.
+
+        Both retained and rejected arms need measured scores at both levels. The
+        caller binds the score maps to the budget, full protocol and arm identities.
+        """
+        if type(steps) is not int or steps <= 0:
+            return {"status": "UNKNOWN", "reason": "proxy budget is missing"}
+        if steps in self.banned_steps:
+            return {"status": "BLOCKED", "reason": "proxy budget is banned"}
+        if set(dispositions.values()) != {"retained", "rejected"}:
+            return {"status": "UNKNOWN", "reason": "calibration requires retained and rejected arms"}
+        missing = [arm for arm in dispositions if _finite(cheap_scores.get(arm)) is None
+                   or _finite(full_scores.get(arm)) is None]
+        if missing:
+            return {"status": "UNKNOWN", "reason": "missing paired calibration scores",
+                    "missing_arms": sorted(missing)}
+        arms = list(dispositions)
+        pairs = concordant = cross_boundary = 0
+        for i, left in enumerate(arms):
+            for right in arms[i + 1:]:
+                cheap = cheap_scores[left] - cheap_scores[right]
+                full = full_scores[left] - full_scores[right]
+                if cheap and full:
+                    pairs += 1
+                    concordant += (cheap > 0) == (full > 0)
+                    cross_boundary += dispositions[left] != dispositions[right]
+        agreement = concordant / pairs if pairs else None
+        status = "UNKNOWN" if pairs < self.min_pairs or not cross_boundary else (
+            "PASS" if agreement >= self.min_agreement else "BLOCKED")
+        return {"status": status, "agreement": agreement, "pairs": pairs, "steps": steps,
+                "cross_boundary_pairs": cross_boundary}
+
+    def allows(self, action: str, *, steps: int | None, calibration: dict | None = None) -> bool:
+        """Use the measurement from assess to authorize pruning or promotion at this budget."""
+        return (action in ("promote", "prune") and type(steps) is int and steps > 0
+                and steps not in self.banned_steps and calibration is not None
+                and calibration.get("steps") == steps and calibration.get("status") == "PASS"
+                and type(calibration.get("pairs")) is int and calibration["pairs"] >= self.min_pairs
+                and type(calibration.get("cross_boundary_pairs")) is int
+                and calibration["cross_boundary_pairs"] > 0
+                and (_finite(calibration.get("agreement")) or 0) >= self.min_agreement)

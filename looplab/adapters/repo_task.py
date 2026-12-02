@@ -2079,6 +2079,27 @@ class NoOpRepoDeveloper:
         return ""
 
 
+class BinaryCasArtifact(BaseModel):
+    """An operator-owned digest projected to a fresh workspace-relative destination."""
+
+    model_config = ConfigDict(extra="forbid")
+    cas_root: str
+    path: str
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    executable: bool = False
+
+    @model_validator(mode="after")
+    def _safe_paths(self):
+        from looplab.events.node_import import portable_relative_name
+
+        name, defect = portable_relative_name(self.path)
+        if defect or name != self.path or name.split("/")[0].lower() == ".git":
+            raise ValueError("binary CAS artifact needs a portable workspace-relative path")
+        if not Path(self.cas_root).is_absolute():
+            raise ValueError("binary CAS root must be absolute")
+        return self
+
+
 class RepoTask(BaseModel):
 
     _refuse_unknown = model_validator(mode="before")(
@@ -2139,6 +2160,8 @@ class RepoTask(BaseModel):
         payload = handler(self)
         if self.seed_base is None and isinstance(payload, dict):
             payload.pop("seed_base", None)
+        if not self.binary_cas_artifacts and isinstance(payload, dict):
+            payload.pop("binary_cas_artifacts", None)
         if self.upstream is None and isinstance(payload, dict):
             payload.pop("upstream", None)
         if self.resource_key is None and isinstance(payload, dict):
@@ -2148,6 +2171,7 @@ class RepoTask(BaseModel):
     # subdir with its own surface/protect. Use this (optionally with editable_path for a
     # root repo) to let the agent edit across several repos in one experiment.
     editables: list[EditableSpec] = Field(default_factory=list)
+    binary_cas_artifacts: list[BinaryCasArtifact] = Field(default_factory=list)
     references: list[ReferenceSpec] = Field(default_factory=list)
     # name -> data input. A value may be a bare abs-path string (all-default permissions) or a
     # DataSpec {path, mount, edit, copy_modify, preprocess, extend}. Mounted read-only at ./<name> unless
@@ -2618,7 +2642,7 @@ class RepoTask(BaseModel):
             if spec.mount:
                 nm = name.rstrip("/")
                 names += [self._normp(nm), self._normp(nm + "/**")]
-        return names + self._eval_protected()
+        return names + self._eval_protected() + [a.path for a in self.binary_cas_artifacts]
 
     def agent_brief(self) -> str:
         """Instruction for the editing agent (used by make_roles as the CliAgentDeveloper
@@ -2742,6 +2766,8 @@ class RepoTask(BaseModel):
             "editables": mounts,                         # Phase 4: every editable repo + mount
             "edit_surface": surface,                     # namespaced union over all repos
             "protected_names": self._protected_names(),
+            **({"binary_cas_artifacts": [a.model_dump() for a in self.binary_cas_artifacts]}
+               if self.binary_cas_artifacts else {}),
             **({"seed_base": dict(self.seed_base)} if self.seed_base is not None else {}),
             **({"upstream": self.upstream, "effective_seed_base": self.effective_seed_base()}
                if self.upstream is not None else {}),
