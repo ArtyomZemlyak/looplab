@@ -554,12 +554,6 @@ def test_versioned_reseal_is_idempotent_and_preserves_prior_blob_on_interrupted_
     import looplab.core.lockbox as lockbox_mod
     real_write = lockbox_mod.strict_atomic_write_text
 
-    def fail_on_meta(path: Path, content: str):
-        if path.name == "metadata.json":
-            raise OSError("injected power loss before commit pointer update")
-        return real_write(path, content)
-
-    # Restore state if fail_on_meta fires after state write: wait — let's fail right when writing state_path too!
     def fail_before_pointer(path: Path, content: str):
         raise OSError("injected power loss after writing versioned blob")
 
@@ -586,6 +580,67 @@ def test_versioned_reseal_is_idempotent_and_preserves_prior_blob_on_interrupted_
     assert sealed_v2["replayed"] is False
     assert sealed_v2["seal_version"] == 2
     assert len(list((vault / ".sealed" / "versions").glob("*.sealed"))) == 2
+
+
+def test_interrupted_reseal_cannot_reset_one_shot_state_for_previous_holdout(tmp_path, monkeypatch):
+    guard, vault, _ = _setup_guard(tmp_path)
+    producer = {"producer_id": "node:old", "weights_sha256": hashlib.sha256(b"old").hexdigest()}
+    receipt = sign_dev_gate_receipt(
+        gate_signing_key="dev-gate-hmac-secret",
+        producer_id=producer["producer_id"],
+        producer_sha256=producer["weights_sha256"],
+        holdout_id="sealed-14d-holdout",
+        gate_verdict="PASS",
+        contract_digest="1" * 64,
+        evidence_digest="2" * 64,
+    )
+    first = guard.disclose_and_score_once(
+        claim_key="claim-old-1", principal="lockbox_evaluator",
+        evaluator_token="lockbox-evaluator-only-token", producer=producer,
+        holdout_id="sealed-14d-holdout", signed_gate_receipt=receipt,
+        scorer_fn=lambda data: {"read": len(data)},
+    )
+    assert first["confirmed_reads"] == 1
+
+    new_src = tmp_path / "new_holdout.jsonl"
+    new_bytes = b'{"query_id": 99, "target": 999}\n'
+    new_src.write_bytes(new_bytes)
+    override = sign_lockbox_override(
+        override_signing_key="director-override-hmac-secret",
+        override_id="RESEAL-CRASH-01", approved_by="director", reason="rotate holdout",
+        producer_sha256="f" * 64, holdout_sha256=hashlib.sha256(new_bytes).hexdigest(),
+        holdout_id="sealed-14d-holdout-v2",
+    )
+    import looplab.core.lockbox as lockbox_mod
+    real_write = lockbox_mod.strict_atomic_write_text
+
+    def fail_on_meta(path: Path, content: str):
+        if path.name == "metadata.json":
+            raise OSError("injected crash between state and metadata")
+        return real_write(path, content)
+
+    monkeypatch.setattr(lockbox_mod, "strict_atomic_write_text", fail_on_meta)
+    with pytest.raises(OSError, match="between state and metadata"):
+        guard.seal_holdout(holdout_id="sealed-14d-holdout-v2", source_file=new_src,
+                           operator_override=override)
+    monkeypatch.setattr(lockbox_mod, "strict_atomic_write_text", real_write)
+
+    state = json.loads((vault / "disclosure_state.json").read_text(encoding="utf-8"))
+    meta = json.loads((vault / ".sealed" / "metadata.json").read_text(encoding="utf-8"))
+    assert state["seal_version"] == 2 and meta["seal_version"] == 1
+    cold_guard = LockboxDisclosureGuard(
+        vault, seal_key="vault-master-seal-secret", gate_signing_key="dev-gate-hmac-secret",
+        evaluator_token="lockbox-evaluator-only-token",
+        override_signing_key="director-override-hmac-secret",
+    )
+    with pytest.raises(LockboxAccessDenied) as denied:
+        cold_guard.disclose_and_score_once(
+            claim_key="claim-old-2", principal="lockbox_evaluator",
+            evaluator_token="lockbox-evaluator-only-token", producer=producer,
+            holdout_id="sealed-14d-holdout", signed_gate_receipt=receipt,
+            scorer_fn=lambda _data: pytest.fail("old holdout must not be read again"),
+        )
+    assert denied.value.code == "vault_commit_mismatch"
 
 
 def _build_passing_gate_fixture():

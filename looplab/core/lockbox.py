@@ -591,9 +591,14 @@ class LockboxDisclosureGuard:
                     blob_check = self._blob_for_meta(existing_meta)
                     if not blob_check.exists():
                         raise LockboxAccessDenied("vault_tampered", "sealed blob missing on replay")
+                    seal_ver = int(existing_meta.get("seal_version", 1))
+                    if (existing_state is None or int(existing_state.get("seal_version", 1)) != seal_ver):
+                        raise LockboxAccessDenied(
+                            "vault_commit_mismatch",
+                            "lockbox state and metadata name different seal versions",
+                        )
                     if remove_plaintext_source:
                         src.unlink()
-                    seal_ver = int(existing_meta.get("seal_version", 1))
                     self._audit("holdout_seal_replayed", {
                         "holdout_id": holdout_id,
                         "holdout_sha256": holdout_sha,
@@ -954,6 +959,11 @@ class LockboxDisclosureGuard:
                 state = json.loads(self.state_path.read_text(encoding="utf-8"))
             except (OSError, ValueError) as exc:
                 raise LockboxAccessDenied("vault_unavailable", f"lockbox vault unavailable: {exc}") from exc
+            if int(state.get("seal_version", 1)) != int(meta.get("seal_version", 1)):
+                raise LockboxAccessDenied(
+                    "vault_commit_mismatch",
+                    "lockbox state and metadata name different seal versions; disclosure is refused",
+                )
 
             if meta.get("holdout_id") != holdout_id:
                 self._audit("access_denied", {"claim_key": claim_key, "code": "holdout_mismatch"})
