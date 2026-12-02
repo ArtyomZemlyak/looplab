@@ -36,6 +36,7 @@ from pathlib import Path
 
 import pytest
 
+from _host_fixture import optional_host_call, optional_host_path_ready
 from _windows_emulation import FakeMsvcrt
 from looplab.events.eventstore import EventStore, interprocess_lock
 from looplab.events.replay import fold
@@ -90,9 +91,12 @@ def _unbackfilled_copy(src: Path, dest: Path) -> Path:
 
 @pytest.fixture(scope="module")
 def v8_rows():
-    if not _V8.exists():
-        pytest.skip("the v8 run is not on this machine")
-    return _as_shipped(EventStore(str(_V8 / "events.jsonl")).read_all())
+    if not optional_host_path_ready(_V8 / "events.jsonl"):
+        pytest.skip("the v8 run is not on this machine or FUSE mount is unavailable")
+    ok, rows = optional_host_call(lambda: _as_shipped(EventStore(str(_V8 / "events.jsonl")).read_all()))
+    if not ok:
+        pytest.skip("the v8 run FUSE read timed out")
+    return rows
 
 
 def test_a_backfill_lands_on_a_node_that_has_no_record(v8_rows):
@@ -186,9 +190,12 @@ def test_a_row_for_a_node_that_has_no_metric_provenance_is_ignored(v8_rows):
 # ---------------------------------------------------------------- the reading, over the real runs
 def test_the_champion_that_put_8192_into_a_task_goal_is_recovered_as_512(tmp_path):
     """The measurement that started all of this, re-derived from the workdir rather than asserted."""
-    if not (_V2 / "nodes" / "node_1").is_dir():
+    if not optional_host_path_ready(_V2 / "nodes" / "node_1", is_dir=True):
         pytest.skip("the v2 node-1 workdir is not on this machine")
-    rows = {r["node_id"]: r for r in bf.plan_run(_unbackfilled_copy(_V2, tmp_path / "v2"))}
+    ok, rows_list = optional_host_call(lambda: bf.plan_run(_unbackfilled_copy(_V2, tmp_path / "v2")))
+    if not ok:
+        pytest.skip("the v2 FUSE read timed out")
+    rows = {r["node_id"]: r for r in rows_list}
     rec = rows[1]["applied_params"]
     diverged = {d["param"]: (d["declared"], d["applied"]) for d in rec["diverged"]}
     assert diverged["train.training.batch_size"] == (8192.0, 512.0)
@@ -202,9 +209,12 @@ def test_two_carriers_that_disagree_are_recorded_as_a_conflict_not_resolved(tmp_
     so it halves the batch and doubles accumulation and deliberately leaves the document alone to
     keep the completed `mine` stage reusable. Picking either number would be an invention; the
     record owes the reader BOTH, with file and line."""
-    if not (_V8 / "nodes" / "node_3").is_dir():
+    if not optional_host_path_ready(_V8 / "nodes" / "node_3", is_dir=True):
         pytest.skip("the v8 node-3 workdir is not on this machine")
-    rows = {r["node_id"]: r for r in bf.plan_run(_unbackfilled_copy(_V8, tmp_path / "v8"))}
+    ok, rows_list = optional_host_call(lambda: bf.plan_run(_unbackfilled_copy(_V8, tmp_path / "v8")))
+    if not ok:
+        pytest.skip("the v8 FUSE read timed out")
+    rows = {r["node_id"]: r for r in rows_list}
     conflicts = {c["param"]: c for c in rows[3]["applied_params"]["conflicts"]}
     readings = {(r["file"], r["line"]): r["applied"]
                 for r in conflicts["train.training.batch_size"]["readings"]}

@@ -60,6 +60,12 @@ NOT_MEMORY_JSONL = {
     "result_commentary.jsonl": "the run's evidence-bound result interpretations (run directory)",
     "protocol_amendments.jsonl": "the run's campaign protocol journal (run directory, doc 81)",
     "manifest.jsonl": "the run's per-query upload manifest (`<run>/per_query/`, doc 81)",
+    "disclosure_audit.jsonl": "per-vault Lockbox disclosure audit ledger (`core/lockbox.py`)",
+    "doctor_receipts.jsonl": "run-root `.agent-events/` MCP doctor preflight audit (`harness/client_doctor.py`)",
+    "cpu_panel_receipts.jsonl": "per-run CPU Red-Team panel receipt ledger (`harness/rulepacks.py`)",
+    "bash_executions.jsonl": "per-invocation direct-arm execution ledger (`harness/sidecar_benchmark.py`)",
+    "wrap_executions.jsonl": "per-invocation sidecar-arm execution ledger (`harness/sidecar_benchmark.py`)",
+    "admission_audit.jsonl": "per-pipeline-journal pre-lease admission audit (`harness/stage_dag.py`)",
 }
 
 # The closed vocabulary of calls that WRITE a store. Generic spellings (`add`, `save`, `write`) are

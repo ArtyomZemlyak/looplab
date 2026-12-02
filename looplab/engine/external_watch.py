@@ -243,7 +243,7 @@ def attempt_failed(res, node=None, objective_key=None, run_direction=None) -> bo
         return True
 
 
-async def settle_external_observations(engine, a, advisory_cancel) -> None:
+async def settle_external_observations(engine, a, advisory_cancel=None) -> None:
     """A returned evaluator preserves unanswered observations without waiting for advisory review."""
     # the external agent's checkpoints: an engine reach into the harness taken only in an
     # external_harness run (`tests/test_package_layering.py` DEFERRED, engine -> harness)

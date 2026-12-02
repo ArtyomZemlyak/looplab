@@ -392,8 +392,9 @@ def test_the_snapshots_root_can_be_redirected_like_every_other(tmp_path):
     Driven the way a leak would actually show: a measurement is planted in the DEFAULT location and
     the run is redirected away from it. Seeing it would mean the redirect does not hold.
     """
+    from _host_fixture import optional_host_path_ready
     live = Path("/home/jovyan/data/looplab-bench/snapshots")
-    if not live.is_dir():
+    if not optional_host_path_ready(live, is_dir=True):
         pytest.skip("no live snapshots tree on this box")
 
     planted = live / "zz-hermetic-probe" / "runs" / "t" / "run"

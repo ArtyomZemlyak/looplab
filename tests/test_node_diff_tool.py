@@ -40,9 +40,13 @@ _RUN = Path("/home/jovyan/data/looplab/runs/rubertlite-dr-unified-v8/events.json
 def real_state():
     """The v8 run, folded exactly as the engine folds it. Skipped rather than faked when the run is
     not on this box — a fabricated stand-in would silently weaken every assertion below."""
-    if not _RUN.exists():
+    from _host_fixture import optional_host_call, optional_host_path_ready
+    if not optional_host_path_ready(_RUN):
         pytest.skip("the v8 run is not on this machine")
-    return fold(EventStore(str(_RUN)).read_all())
+    ok, st = optional_host_call(lambda: fold(EventStore(str(_RUN)).read_all()))
+    if not ok:
+        pytest.skip("the v8 run FUSE read timed out")
+    return st
 
 
 @pytest.fixture()

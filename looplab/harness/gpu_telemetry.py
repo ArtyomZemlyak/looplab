@@ -18,6 +18,8 @@ import subprocess
 import threading
 from typing import Callable
 
+from looplab.core.hardware import query_nvidia_smi
+
 
 def _valid_pct(val) -> float | None:
     if type(val) in (int, float) and not isinstance(val, bool) and math.isfinite(val) and 0.0 <= val <= 100.0:
@@ -71,7 +73,7 @@ def integrate_device_reservations(reservations: list[dict] | None) -> dict:
 
 
 def nvidia_smi_gpu_sampler(devices: list[str], *, timeout_s: float = 2.0) -> dict[str, dict] | None:
-    """Query read-only per-UUID utilization via ``nvidia-smi`` when GPUs are permitted.
+    """Query read-only per-UUID utilization via ``core.hardware.query_nvidia_smi``.
 
     Strictly respects ``CUDA_VISIBLE_DEVICES=""`` (returns ``{}`` immediately without touching
     any GPU binary or driver when host environment disables GPU visibility).
@@ -81,26 +83,17 @@ def nvidia_smi_gpu_sampler(devices: list[str], *, timeout_s: float = 2.0) -> dic
     if os.environ.get("CUDA_VISIBLE_DEVICES") == "":
         return {}
     try:
-        proc = subprocess.run(
-            [
-                "nvidia-smi",
-                "--query-gpu=uuid,utilization.gpu,utilization.memory,memory.used,memory.total",
-                "--format=csv,noheader,nounits",
-            ],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
+        rows = query_nvidia_smi(
+            "uuid,utilization.gpu,utilization.memory,memory.used,memory.total",
             timeout=max(0.2, float(timeout_s)),
-            check=False,
         )
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
-    if proc.returncode != 0:
+    if rows is None:
         return None
     wanted = set(devices)
     out: dict[str, dict] = {}
-    for raw_line in (proc.stdout or "").splitlines():
-        parts = [p.strip() for p in raw_line.split(",")]
+    for parts in rows:
         if len(parts) < 5:
             continue
         uuid = parts[0]

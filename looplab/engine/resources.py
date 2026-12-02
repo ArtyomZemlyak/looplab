@@ -1013,10 +1013,15 @@ class ResourceSchedulingMixin:
                          lease_path, time.monotonic() - waited_since)
 
     def _device_allocator(self, lease_path) -> PerDeviceGpuAllocator:
+        physical = dict(getattr(self, "_gpu_physical_ids", {}) or {})
         existing = getattr(self, "_device_allocator_instance", None)
         if existing is not None and existing.lease_path == Path(lease_path):
-            return existing
-        physical = dict(getattr(self, "_gpu_physical_ids", {}) or {})
+            needed = [str(physical.get(g, g)) for g in self._gpu_ids]
+            if all(
+                (str(int(tok)) if tok.isdecimal() else tok.lower()) in existing._aliases
+                for tok in needed
+            ):
+                return existing
         actual = physical_gpu_identities()
         if actual:
             aliases = {}
@@ -1089,7 +1094,7 @@ class ResourceSchedulingMixin:
                 # shared legacy lock still excludes an old whole-pool writer. Unknown aliases and an
                 # incomplete inventory fail before any logical device is consumed.
                 allocator = self._device_allocator(lease_path)
-                requested = [self._gpu_physical_ids[gpu] for gpu in chosen]
+                requested = [str(self._gpu_physical_ids.get(gpu, gpu)) for gpu in chosen]
                 lease = allocator.acquire(devices=requested)
                 if lease is None:
                     dead = abandoned_gpu_host_lease_holder(lease_path)

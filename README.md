@@ -81,13 +81,10 @@ looplab stop RUN_DIR               # stop without the wrap-up; resumable unless 
 looplab smoke                      # check the configured model endpoint
 ```
 
-`looplab --help` groups all commands, starting with these. Every flag is in the
-[CLI reference](docs/guide/cli-reference.md), and every setting in [Configuration](docs/guide/configuration.md).
-
-`looplab wrap` is the zero-rewrite sidecar for an existing bash/Python/torchrun command. It keeps
-exact `argv`, working directory and exit code, redacts secrets, reserves requested physical GPUs,
-and writes an idempotent `external_observed` receipt under `--run-root`. Repeating the same
-`--idempotency-key` returns that outcome without spawning again. See [`wrap`](docs/guide/cli-reference.md#wrap).
+`looplab --help` groups all commands, starting with these. Every flag (including zero-rewrite
+sidecar [`wrap`](docs/guide/cli-reference.md#wrap), [`ingest`](docs/guide/cli-reference.md#ingest),
+[`status`](docs/guide/cli-reference.md#status) and [`config-ssot`](docs/guide/cli-reference.md#config-ssot))
+is in the [CLI reference](docs/guide/cli-reference.md), and every setting in [Configuration](docs/guide/configuration.md).
 
 ## Good to know
 
@@ -133,8 +130,3 @@ CI runs the suite in four shards, the UI tests, a packaging check and a Windows 
 ## License
 
 MIT — see [LICENSE](LICENSE).
-
-Use `looplab ingest` to validate and register completed external attempts offline and
-`looplab status` or `looplab compare` to inspect native and external receipts in compact JSON.
-Use `looplab config-ssot` to query tested architectures and configurations across native and
-imported runs without mixing incompatible protocols or invalidated priors.

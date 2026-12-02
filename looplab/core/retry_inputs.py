@@ -127,8 +127,9 @@ def _points_into_disposable(raw_path: str, wd_raw: Path, wd_resolved: Path, cana
         while pending:
             directory = pending.pop()
             try:
+                from looplab.core.atomicio import same_file_entry
                 info = directory.stat()
-                identity = (info.st_dev, info.st_ino)
+                identity = same_file_entry(info)
                 if identity in visited:
                     continue
                 visited.add(identity)

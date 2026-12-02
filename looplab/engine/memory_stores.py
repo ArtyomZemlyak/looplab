@@ -140,7 +140,7 @@ MEMORY_STORES: tuple[MemoryStore, ...] = (
         "skill_candidate_actions.jsonl", "external skill action receipts", PRESERVED,
         key="run_uid + action_id", names_run=True, group="skill_receipts",
         reason="the skill outlives its source run; its idempotency and authorship receipts must too",
-        writer="harness/skills.py::publish_skill_candidate"),
+        writer="harness/skills.py::_publish"),
     MemoryStore(
         "concept_curation_log.jsonl", "concept curation log", PRESERVED,
         key="curation_key (the paid input's digest); run_id of the finalize that paid",

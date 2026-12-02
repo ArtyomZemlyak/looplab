@@ -26,7 +26,7 @@ def test_mcp_advertises_run_controls_and_full_settings_discovery():
             # The run-code surface (doc 79 §4, tests/test_code_identity_agent.py).
             "code_worktree", "code_worktrees", "code_overlay",
             # The agent creates its own run (doc 82 П3, tests/test_harness_start_run.py).
-            "start_run"} == {tool.name for tool in tools}
+            "start_run", "composite_gate"} == {tool.name for tool in tools}
     for tool in (t for t in tools if t.name.startswith("upstream_")):
         hints = tool.annotations.model_dump(by_alias=True)
         assert hints["idempotentHint"]

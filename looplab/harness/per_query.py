@@ -39,7 +39,14 @@ from pathlib import Path
 from typing import Any, Optional
 
 import orjson
-from fastapi import HTTPException
+try:
+    from fastapi import HTTPException
+except ModuleNotFoundError:  # pragma: no cover — CLI runs without the [ui] extra
+    class HTTPException(Exception):
+        def __init__(self, status_code: int, detail: Any = None):
+            self.status_code = status_code
+            self.detail = detail
+            super().__init__(str(detail))
 
 from looplab.core.atomicio import append_jsonl_bytes_locked, atomic_write_bytes
 from looplab.core.npyio import NpyFormatError, read_npz

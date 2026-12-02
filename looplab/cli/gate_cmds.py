@@ -7,7 +7,6 @@ from pathlib import Path
 import typer
 
 from looplab.cli import app
-from looplab.harness.per_query import evaluate_composite_gate
 
 
 @app.command("composite-gate")
@@ -20,6 +19,8 @@ def composite_gate(
     Prints PASS/FAIL/UNKNOWN and a deterministic verdict digest. The scalar champion is unchanged.
     A validator key, when required, is read from LOOPLAB_GATE_VALIDATOR_KEY_<VALIDATOR_ID>.
     """
+    from looplab.harness.per_query import evaluate_composite_gate
+
     try:
         contract_body = json.loads(Path(contract).read_text(encoding="utf-8"))
         evidence_body = json.loads(Path(evidence).read_text(encoding="utf-8"))

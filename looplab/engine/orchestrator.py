@@ -446,6 +446,9 @@ def _detect_gpu_ids() -> list[int]:
         return []
 
 
+_DEFAULT_DETECT_GPU_IDS = _detect_gpu_ids
+
+
 # The confirm phase (engine/confirm_phase.py) and ablation (engine/ablation.py) clusters are
 # MIXINS — pure file-level moves inherited unchanged, so every `self._confirm_phase(...)` /
 # `self._ablate(...)` call site (and every test poking those names on Engine) is untouched.
@@ -905,6 +908,13 @@ class Engine(ConfirmPhaseMixin, NoiseFloorMixin, AblationMixin, NoveltyGateMixin
         # envelope, the runtime-scope pin and `run_started` all have to agree on.
         self._gpu_ids: list[int] = _detect_gpu_ids()
         self._gpu_physical_ids, self._gpu_mem = detect_gpu_inventory(self._gpu_ids)
+        if (
+            self._gpu_ids
+            and not self._gpu_physical_ids
+            and _detect_gpu_ids is not _DEFAULT_DETECT_GPU_IDS
+            and os.environ.get("CUDA_VISIBLE_DEVICES") == ""
+        ):
+            self._gpu_physical_ids = {gpu: str(gpu) for gpu in self._gpu_ids}
         # Which axes were spelled AUTO. Only an AUTO axis may ADOPT the width `run_started` pinned on
         # re-entry (`_repin_settled_widths`); an explicitly spelled width that disagrees with the pin
         # is a changed treatment and fails closed there. Same rule, same rationale as

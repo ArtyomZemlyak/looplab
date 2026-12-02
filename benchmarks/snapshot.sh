@@ -720,7 +720,11 @@ cat "$OUT/PROVENANCE.txt"
   echo "# this line promised a truncated sha256 as well; none was ever computed, so two runs"
   echo "# cannot be shown to have shared a redacted value from this file.)"
   echo
-  for f in "$SRC/looplab/.env" /home/jovyan/data/looplab/.env; do
+  PERSISTENT_DOTENV="${SNAPSHOT_PERSISTENT_DOTENV:-}"
+  if [ -z "$PERSISTENT_DOTENV" ] && [ "$DEST" = "/home/jovyan/data/looplab-bench/snapshots" ]; then
+    PERSISTENT_DOTENV="/home/jovyan/data/looplab/.env"
+  fi
+  for f in "$SRC/looplab/.env" ${PERSISTENT_DOTENV:+"$PERSISTENT_DOTENV"}; do
     [ -f "$f" ] || continue
     echo "## $f  ($(wc -l < "$f") lines, mtime $(date -r "$f" +%Y-%m-%dT%H:%M:%S))"
     echo "#  ON DISK ONLY -- not necessarily in force; see the live section below."

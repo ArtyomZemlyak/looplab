@@ -78,14 +78,18 @@ def test_without_a_lineage_map_only_the_childs_own_paths_are_compared():
 def test_the_live_run_reproduces_the_two_cases_this_was_built_for():
     from pathlib import Path
 
+    from _host_fixture import optional_host_call, optional_host_path_ready
     import pytest
     log = Path("/home/jovyan/data/looplab/runs/e5small-dr-unified-v4/events.jsonl")
-    if not log.exists():
+    if not optional_host_path_ready(log):
         pytest.skip("the live run is not on this box")
     from looplab.events.eventstore import EventStore
     from looplab.events.replay import fold
 
-    nodes = fold(EventStore(log).read_all()).nodes
+    ok, folded = optional_host_call(lambda: fold(EventStore(log).read_all()))
+    if not ok:
+        pytest.skip("the live run FUSE read timed out")
+    nodes = folded.nodes
     assert node_knob_delta(nodes[8], nodes[3], nodes) == ["train.training.max_grad_norm"], (
         "node 8's card claims ONE knob and the record must agree")
     assert len(node_knob_delta(nodes[4], nodes[3], nodes)) == 3, (

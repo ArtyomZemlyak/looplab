@@ -12,6 +12,7 @@ from pathlib import Path
 from looplab.core.models import coerce_node_id
 from looplab.core.redact import redact_persisted_text
 from looplab.events.invalidation import node_evidence
+from looplab.core.atomicio import same_file_entry
 from looplab.events.replay_ctx import resolve_event_generation
 
 MAX_STATUS_BYTES = 4096
@@ -150,7 +151,7 @@ def _scan_event_log(log_path: Path) -> dict:
     """Scan `events.jsonl` from byte 0 using a verified incremental watermark, failing closed on corruption."""
     with log_path.open("rb") as stream:
         st = os.fstat(stream.fileno())
-        file_id = (int(st.st_dev), int(st.st_ino))
+        file_id = same_file_entry(st)
         size = int(st.st_size)
 
         with _GUARD:

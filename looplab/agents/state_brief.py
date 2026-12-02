@@ -21,6 +21,7 @@ import json
 from typing import Optional
 
 from looplab.core.advisory_payloads import memo_snapshot_cue, memo_verdict_cue
+from looplab.core.claim_premises import premise_cue as _premise_cue
 from looplab.agents.board_context import rank_board_context
 from looplab.agents.concept_brief import (CONCEPT_AUTHORING_UNSAFE_LINE,
                                         CONCEPT_AUTHORING_CONTEXT_LINE, drop_concept_authoring)
@@ -72,9 +73,7 @@ def next_board_prompt_cards(
         if ranked:
             context_position = {card.id: index for index, card in enumerate(ranked)}
             # Reserve one whole coverage anchor BEFORE the context leaders spend the character
-            # budget. Then display selected rows in relevance order. On a stable population,
-            # each eligible card owns this anchor once per full attempt cycle, even if large
-            # relevant leaders would otherwise consume every character. No card is truncated.
+            # budget, then display selected rows in relevance order without truncating any card.
             coverage = sorted(eligible, key=lambda card: card.id)
             anchor = coverage[attempt % len(coverage)]
             cards = [anchor] + [card for card in ranked if card.id != anchor.id]
@@ -226,22 +225,6 @@ def support_legend(levels) -> str:
     shown = [text for level, text in SUPPORT_LEVEL_TEXT.items() if level in levels]
     return ("SUPPORT, on a supported card, says what the verdict rests on: "
             + "; ".join(shown) + ".")
-
-
-def _premise_cue(card):
-    view = getattr(card, 'premise_review', None)
-    if not view:
-        return ""
-    from looplab.core.claim_premises import valid_public_view
-    if not valid_public_view(view):
-        return " PREMISE_REVIEW=unavailable (not a scientific verdict) "
-    if view.get('state') != 'current':
-        return " PREMISE_REVIEW=" + view['state'] + " (not a scientific verdict) "
-    if view.get('undercut'):
-        return (" PREMISE_UNDERCUT=" + json.dumps([row['premise_id'] for row in view['undercut']])
-                + " (authored premise refutation; child evidence/verdict unchanged) ")
-    uncertain = [row['premise_id'] for row in view.get('premise_status', []) if row['state'] in ('stale', 'unavailable')]
-    return " PREMISE_REVIEW_UNAVAILABLE=" + json.dumps(uncertain) + " " if uncertain else ""
 
 
 def board_prompt_lines(state: RunState, hyp_order: Optional[list[str]] = None,

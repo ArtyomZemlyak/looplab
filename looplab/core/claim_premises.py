@@ -256,3 +256,19 @@ def valid_public_view(value):
         return len(json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode()) <= 16384
     except (ValueError, TypeError, UnicodeError):
         return False
+
+
+def premise_cue(card) -> str:
+    """Render the bounded advisory premise-review cue for a hypothesis-board row."""
+    view = getattr(card, 'premise_review', None)
+    if not view:
+        return ""
+    if not valid_public_view(view):
+        return " PREMISE_REVIEW=unavailable (not a scientific verdict) "
+    if view.get('state') != 'current':
+        return " PREMISE_REVIEW=" + view['state'] + " (not a scientific verdict) "
+    if view.get('undercut'):
+        return (" PREMISE_UNDERCUT=" + json.dumps([row['premise_id'] for row in view['undercut']])
+                + " (authored premise refutation; child evidence/verdict unchanged) ")
+    uncertain = [row['premise_id'] for row in view.get('premise_status', []) if row['state'] in ('stale', 'unavailable')]
+    return " PREMISE_REVIEW_UNAVAILABLE=" + json.dumps(uncertain) + " " if uncertain else ""

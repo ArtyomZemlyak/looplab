@@ -5,14 +5,12 @@ measured utility or authority. Whole-card coverage/budgets are owned by state_br
 """
 from __future__ import annotations
 
-import re
 import unicodedata
 from collections import Counter
 
 from looplab.core.hint_directives import operator_directive_texts
+from looplab.core.text import WORD_RE as _WORD
 
-# Match Unicode words without translating/stemming or inventing model/axis equivalence.
-_WORD = re.compile(r"[^\W_]+", re.UNICODE)
 _STOP = frozenset('the and for from with into this that these those are was were have has will '
                   'our your their then than when where which what how can could should would '
                   'для что как это или при есть надо нужно этого этой которые чтобы также'.split())

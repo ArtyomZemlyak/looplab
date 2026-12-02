@@ -1770,7 +1770,9 @@ def _tee_drain(proc, log_path, timeout, max_output_bytes, cancel, health_check=F
             # Capture parentage while the leader still has it. After it exits, detached DDP ranks
             # are reparented and cannot be discovered by a descendant walk; their recorded PID and
             # starttime remain a precise quarantine identity.
-            _track_process_ownership(proc.pid, process_ownership)
+            proc_pid = getattr(proc, "pid", None)
+            if type(proc_pid) is int:
+                _track_process_ownership(proc_pid, process_ownership)
             _wait_without_reaping(proc, 0.25)
             # The child is finished but still UN-REAPED, so its pid — and therefore the process
             # GROUP id — is still reserved. Sweep now: a clean exit 0 is not proof the group is

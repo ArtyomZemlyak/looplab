@@ -89,13 +89,17 @@ def test_the_live_champion_reads_correctly_end_to_end():
 
     import pytest
 
+    from _host_fixture import optional_host_call, optional_host_path_ready
     log = Path("/home/jovyan/data/looplab/runs/e5small-dr-unified-v4/events.jsonl")
-    if not log.exists():
+    if not optional_host_path_ready(log):
         pytest.skip("the live run is not on this box")
     from looplab.events.eventstore import EventStore
     from looplab.events.replay import fold
 
-    node = fold(EventStore(log).read_all()).nodes[3]
+    ok, folded = optional_host_call(lambda: fold(EventStore(log).read_all()))
+    if not ok:
+        pytest.skip("the live run FUSE read timed out")
+    node = folded.nodes[3]
     out = node_params_brief(node)
     assert "train.training.batch_size=4096.0 (proposed 8192.0)" in out
     assert "train.training.n_epochs=3.0 (proposed 15.0)" in out
@@ -114,13 +118,16 @@ def test_the_researcher_brief_shows_the_applied_coordinates(tmp_path):
     log = "/home/jovyan/data/looplab/runs/e5small-dr-unified-v4/events.jsonl"
     from pathlib import Path
 
+    from _host_fixture import optional_host_call, optional_host_path_ready
     import pytest
-    if not Path(log).exists():
+    if not optional_host_path_ready(log):
         pytest.skip("the live run is not on this box")
     from looplab.events.eventstore import EventStore
     from looplab.events.replay import fold
 
-    state: RunState = fold(EventStore(log).read_all())
+    ok, state = optional_host_call(lambda: fold(EventStore(log).read_all()))
+    if not ok:
+        pytest.skip("the live run FUSE read timed out")
     # Pin the PARENT line, not the champion line: which node is best moves while the run runs, and a
     # test that hard-codes it measures the clock. Node 3 is terminal and its record is frozen.
     brief = _state_brief(state, state.nodes[3])

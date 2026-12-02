@@ -91,11 +91,15 @@ def test_the_budget_covers_the_whole_live_store():
     import json
     from pathlib import Path
 
+    from _host_fixture import optional_host_call, optional_host_path_ready
     store = Path("/home/jovyan/data/looplab-memory/lessons.jsonl")
-    if not store.exists():
+    if not optional_host_path_ready(store):
         pytest.skip("shared memory store not present on this box")
+    ok, raw_lines = optional_host_call(lambda: store.read_text(encoding="utf-8").splitlines())
+    if not ok:
+        pytest.skip("shared memory store FUSE read timed out")
     cut = []
-    for line in store.read_text(encoding="utf-8").splitlines():
+    for line in raw_lines:
         if not line.strip():
             continue
         try:

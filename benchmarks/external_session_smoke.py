@@ -78,9 +78,9 @@ from mcp.client.stdio import StdioServerParameters, stdio_client
 from starlette.responses import JSONResponse
 import uvicorn
 
+from benchmarks import events_read
 from benchmarks.claude_harness_smoke import SCORER, wait_for
 from benchmarks._external_obligation_cycle import settle_obligations
-from looplab.events.eventstore import EventStore
 from looplab.harness.mcp_server import HarnessAPI
 from looplab.serve.protocol import COMMAND_TERMINAL_STATUSES
 from looplab.serve.server import make_app
@@ -319,8 +319,8 @@ def main():
         # Fixture observation only: receipt settlement can precede the engine ACK.
         # Fence that legitimate background append before checking read-only bytes.
         async def pause_ack():
-            return any(row.type == "command_ack" and row.data.get("command_id") == pause["command"]["id"]
-                       for row in EventStore(runs / "demo" / "events.jsonl").read_all())
+            return any(row.get("type") == "command_ack" and (row.get("data") or {}).get("command_id") == pause["command"]["id"]
+                       for row in events_read.read(runs / "demo" / "events.jsonl"))
         await until(pause_ack, bool)
         paused = await client.progress()
         assert paused["recorded_lifecycle"]["paused"] and paused["execution"]["engine_running"] is True
@@ -574,12 +574,12 @@ def main():
         for proc in owned_engines:
             proc.wait(timeout=10)
         assert faults == {"command": True, "answer": True}
-        events = EventStore(runs / "demo" / "events.jsonl").read_all()
-        first_stages = [row for row in events if row.type == "phase_progress"
-            and row.data.get("node_id") == 0 and row.data.get("generation") == 0
-            and row.data.get("phase") == "stage" and row.data.get("status") == "finished"]
+        events = events_read.read(runs / "demo" / "events.jsonl")
+        first_stages = [row for row in events if row.get("type") == "phase_progress"
+            and (row.get("data") or {}).get("node_id") == 0 and (row.get("data") or {}).get("generation") == 0
+            and (row.get("data") or {}).get("phase") == "stage" and (row.get("data") or {}).get("status") == "finished"]
         assert len(first_stages) == 1 + int(args.engine_loss)
-        assert all(row.data["name"] == ("train_eval" if args.monitor else "score") for row in first_stages)
+        assert all(row["data"]["name"] == ("train_eval" if args.monitor else "score") for row in first_stages)
         proof["initial_score_stage_completions"] = len(first_stages)
         if args.monitor:
             rows = [json.loads(line) for line in (runs / "demo" / "harness_checkpoints.jsonl").read_text().splitlines()]

@@ -10,8 +10,8 @@ maintainers' research instruments.
 
 ```text
 looplab init            Scaffold a documented looplab.yaml config template
-looplab wrap            Run an existing command as an idempotent external attempt (no Task/LLM/UI)
-looplab composite-gate  Evaluate a multi-cohort Composite Gate Contract (paired CIs + Holm)
+looplab wrap            Zero-rewrite idempotent external attempt
+looplab composite-gate  Evaluate Composite Gate Contract
 looplab run             Start (or continue) a run from a config/task file or --goal/--kind
 looplab resume          Resume/continue a run (crash, stopped, or finished) by replay
 looplab stop            Stop a run: freeze it, NO wrap-up (resumable)
@@ -99,6 +99,13 @@ looplab gpu-queue       GPU queue
 looplab run-mirror      Mirror run dirs to durable storage
 looplab run-mirror-status Mirror status
 looplab run-mirror-restore Restore a mirrored run
+looplab ingest          Register offline external attempt
+looplab status          Compact attempt status
+looplab compare         Compare attempt status
+looplab invalidate-evidence Withdraw evidence offline
+looplab run-stage-dag   Run/resume stage DAG
+looplab config-ssot     Query config SSOT
+looplab doctor          Live MCP preflight check
 ```
 
 Engine settings from `run -s/--set` (and typed overrides) may also come from `LOOPLAB_*` variables
@@ -139,75 +146,31 @@ believe it should not. It changes nothing else, and it never suppresses a crash'
 
 ## Log level
 
-The CLI configures Python logging once, when it is invoked — never on import, so a program that
-merely imports LoopLab keeps its own logging, and an embedder that configured logging first keeps
-that too. Records arrive on **stderr** as `LEVEL logger: message`; for a run started from the UI
-that is `<run_dir>/engine.stderr.log`, since those engines are spawned as `python -m looplab.cli`
-and come through the same entry point.
+The CLI configures Python logging once when invoked — never on import, so callers importing LoopLab
+keep their own logging configuration. Records write to **stderr** as `LEVEL logger: message`
+(`<run_dir>/engine.stderr.log` for UI-spawned engines).
 
-The default is `WARNING`. Set `LOOPLAB_LOG_LEVEL` to widen it:
+The default is `WARNING`. Set `LOOPLAB_LOG_LEVEL` (`DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`) to widen it:
 
 ```bash
 LOOPLAB_LOG_LEVEL=INFO looplab run --kind quadratic ...
 ```
 
-Any level name Python knows works (`DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`). A value that is
-not a level does **not** stop the command: it falls back to `WARNING` and says so on stderr, so a
-typo in an exported variable is visible rather than silently running at a level you did not ask for.
-
-A deployment variable rather than a setting or a flag, for the same reason as `LOOPLAB_TRACEBACK`:
-it is a property of the shell you are debugging in, it has to work on every command including the
-ones with no settings surface, and it must never be snapshotted into a run.
+An unrecognized level falls back to `WARNING` with a notice on stderr rather than aborting. Like
+`LOOPLAB_TRACEBACK`, it is a shell variable that applies across all commands and is never
+snapshotted into a run.
 
 ---
 
 ## `wrap`
 
-Run an existing command unchanged — no Task YAML, LLM, UI server or candidate ceremony:
-
-```bash
-looplab wrap --name pilot --gpus auto:1 --idempotency-key pilot-v1 -- \
-  torchrun --standalone --nproc_per_node=4 train.py --config exp.yaml "argument with spaces"
-```
-
-`--gpus auto:0` is the default. Other forms are `auto:N`, `all`, or a comma-separated list of
-physical ordinals/UUIDs. `--profile` accepts `default`, `agent-minimal`, `cpu`, `gpu-smoke`, or a
-JSON file with positive `wall_timeout_s` and `max_gpu_seconds`; a GPU timeout above its budget is
-refused before lease or spawn. `--run-root` defaults to `runs`.
-
-The command receives the original `argv` and `cwd`. Its receipt under
-`<run-root>/<name>/attempts/` records their redacted forms, the child PID and start time, device
-UUIDs, exit code, redacted output/environment and trust `external_observed`.
-Secret-named variables are withheld from the child; secret values are masked at the persistence
-boundary. The CLI exits with the child's code. A retry with the same `--idempotency-key` and body
-returns the original receipt without a second spawn. A changed body conflicts. If the claimant or
-its reply is lost, a retry reconciles to the original outcome or `outcome_unknown`, never to a
-second launch.
+| `--name SLUG [--gpus auto:0\|auto:N\|all\|UUID,...] [--profile P] [--idempotency-key KEY] [--run-root DIR] [--launch-inputs JSON] [--admission-registry JSON] [--stage ROLE] [--campaign-dir DIR --campaign-mode MODE] [--telemetry-interval S] -- ARGV...` | Run an existing command unchanged without Task YAML, LLM or UI, preserving exact `argv`, `cwd` and exit code, withholding secret-named env vars, reserving per-UUID physical GPUs, polling advisory utilization telemetry, and persisting an idempotent `external_observed` receipt under `<run-root>/<name>/attempts/` (with optional `--campaign-dir` RBAC, GPU-hour budget reserve/settle and release-driven queue dispatch). |
 
 ---
 
 ## `composite-gate`
 
-Evaluate a versioned multi-metric, multi-cohort promotion contract:
-
-```bash
-looplab composite-gate contract.json evidence.json
-# optional project validator key, never written into the request or receipt:
-export LOOPLAB_GATE_VALIDATOR_KEY_PROJECT_V1=...
-```
-
-Conditions are `BLOCKING` or `INFO`, with paired/clustered intervals and thresholds. Pre-registered
-Holm families must be complete before `require_significant` can pass. `factorials` evaluates the
-`2×2` interaction `(Y11-Y10)-(Y01-Y00)`. GT/cohort/weight mismatches, missing evidence, an
-incomplete family, or an invalid validator signature return `UNKNOWN` and refuse promotion.
-`INFO` failures remain in the report without blocking. The scalar champion is selected separately.
-The optional HMAC validator signs the canonical JSON payload containing `status`, `mode`,
-`gt_digest`, `evidence_digest` and `contract_digest`. The latter hashes the contract with
-`validator_receipt` omitted. The receipt repeats the signed verdict and mode and includes the
-payload SHA256 and signature. A missing or mismatched binding produces `UNKNOWN`.
-
-The command prints the deterministic verdict digest and exits `0` for `PASS`, `1` for `FAIL`, `2`
-for `UNKNOWN`. `POST /api/composite-gate` and MCP `composite_gate` return the same verdict/digest.
+| `CONTRACT_JSON EVIDENCE_JSON` | Evaluate a versioned multi-metric, multi-cohort promotion contract (`BLOCKING` / `INFO` conditions, paired/clustered CIs, complete pre-registered Holm families, `2×2` factorials, and optional HMAC validator receipt via `LOOPLAB_GATE_VALIDATOR_KEY_<ID>`); prints the deterministic verdict digest and exits `0` (`PASS`), `1` (`FAIL`), or `2` (`UNKNOWN`). |
 
 ---
 
@@ -3492,53 +3455,30 @@ Serve a UI over stdio MCP: `codex mcp add looplab -- looplab harness-mcp`. Prote
 
 | `[RUN] --src ROOT [--dst DIR] [--as NAME] [--all-missing] [--no-verify]` | Restores a mirrored run (or every mirrored run absent from `--src`) into a staging directory, verifies each file against the manifest, then renames it into place; refuses an existing run. Then `looplab resume`. |
 
-### Register an external attempt
+## `ingest`
 
-`looplab ingest MANIFEST RUN_DIR` previews a completed external attempt. Pass `--apply`
-to register it under the destination's offline engine lock. The v1 manifest supplies
-`attempt_id`, integer `exit_code`, optional `gpu_hours`, optional `metrics`, and an optional
-`artifacts` list of relative `path` and lowercase `sha256` pairs. Each listed file is checked.
-The receipt distinguishes external claims from verified artifact bytes. An evaluator can
-authenticate the normalized receipt digest with HMAC-SHA256 using the operator-provisioned
-`LOOPLAB_INGEST_EVALUATOR_KEY`. Imports are stored in `imported-attempts/` and do not
-promote native nodes.
+| `MANIFEST RUN_DIR [--apply]` | Validate a completed v1 external attempt manifest (`attempt_id`, `exit_code`, optional `gpu_hours`, `metrics`, relative `artifacts` with `sha256`, optional `LOOPLAB_INGEST_EVALUATOR_KEY` HMAC) and with `--apply` register it under `RUN_DIR/imported-attempts/` while offline. |
 
-### Read compact attempt status
+## `status`
 
-Use `looplab status SOURCE` for one run directory or receipt and `looplab compare SOURCE ...`
-for several. The commands return at most 4 KiB of compact JSON, with omitted rows counted.
-Process exit, lease release, artifact durability and gate verdict are independent fields.
-A missing fact is null. A stalled read may return a recently cached status marked stale.
+| `SOURCE` | Return at most 4 KiB of compact attempt status JSON for one native run directory or external/imported receipt, tracking process exit, lease release, artifact durability, invalidations and gate verdict independently. |
 
-`looplab wrap --launch-inputs INPUTS ...` binds optional `config_files` (relative path and
-SHA256 entries) and a `data_slice` object into the public launch identity. The receipt places
-the sanitized argv, working directory and environment in the resolved launch record, separately
-from subprocess output.
+## `compare`
 
-Use `looplab invalidate-evidence RUN_DIR SUBJECT REASON` offline to withdraw evidence.
-A node attempt uses `node:ID:ATTEMPT` and an imported attempt uses `import:ATTEMPT_ID`.
-The event remains in the journal and the original evidence remains available for audit.
+| `SOURCE...` | Return at most 4 KiB of compact comparison JSON across multiple native runs or attempt receipts, counting omitted rows explicitly. |
 
-Use `looplab run-stage-dag MANIFEST WORKSPACE JOURNAL [--parallel N]` to run an operator-authored
-v1 manifest. Each stage declares an `id`, exact `argv`, `needs` stage IDs, relative `outputs`,
-and optionally the wrapper's `gpus` and `profile`. The top-level `inputs` bind
-`dataset_schema`, `dataset_cutoff`, and `checkpoint` (a checked path/SHA256 pair or null).
-An optional `inputs.files` lists additional checked files. Each output belongs to one stage.
-Use a dedicated workspace and journal for the pipeline. Ready siblings run concurrently.
-A retry reuses completed stages only when the input identity and the output hashes still match.
+## `invalidate-evidence`
 
-`looplab wrap --admission-registry REGISTRY [--stage ROLE] ...` checks a structured v1 Bug
-Registry and Kill-List before acquiring any GPU lease. Open critical bugs block only their
-`affected_stages` until both `fix_commit` and `verification_test` are bound; killed hypotheses
-match on title-invariant scientific factor fingerprints unless an explicit `new_factors`
-coordinate or audited `operator_override` is supplied in `--launch-inputs`.
+| `RUN_DIR SUBJECT REASON` | Append an offline `evidence_invalidated` withdrawal (`node:ID:GENERATION`, `import:ATTEMPT_ID`, or `report:SEQ`) while preserving historical audit records. |
 
-`looplab config-ssot [RUN_ROOT] [--architecture NAME] [--dataset NAME] [--feature TAG] [--protocol-digest HEX]`
-queries the unified Experiment Config & Lineage SSOT Index across native, wrapped and imported
-runs, keeping incompatible protocols separate and excluding invalidated evidence from valid priors.
+## `run-stage-dag`
 
-`looplab doctor --run RUN_ID [--client antigravity|codex|claude|kimi] [--url URL] [--run-root DIR]`
-runs an end-to-end stdio MCP preflight handshake: tool discovery, `connection_check`, addressed
-outbox event delivery and verified generation-bound `acknowledge_agent_event` receipt, cleaning up
-any timed-out notification process group without blind retries while keeping MCP optional for
-`looplab wrap`.
+| `MANIFEST WORKSPACE JOURNAL [--parallel 1..32]` | Execute or resume a v1 fork/join stage pipeline bound to `dataset_schema`, `dataset_cutoff` and `checkpoint`, reusing completed producers only when input and output SHA-256 digests match. |
+
+## `config-ssot`
+
+| `[RUN_ROOT] [--architecture NAME] [--dataset NAME] [--feature TAG] [--protocol-digest HEX]` | Query the unified Experiment Config & Lineage SSOT Index across native, wrapped and imported runs without mixing incompatible protocols or invalidated priors. |
+
+## `doctor`
+
+| `--run RUN_ID [--client antigravity\|codex\|claude\|kimi] [--url SERVER] [--token-env ENV] [--run-root DIR] [--notify-command CMD] [--notify-timeout S]` | Run a bounded live stdio MCP preflight handshake (tool discovery, `connection_check`, outbox handoff, optional notify hook and generation-bound `acknowledge_agent_event` verification); `looplab wrap` never requires MCP. |

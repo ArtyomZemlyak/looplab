@@ -2782,6 +2782,12 @@ assert set(_CONTROL_DECISIONS) == set(CONTROL_EVENTS), (
 # The event type is spelled ONCE, as the mapping key, and stamped onto each spec below (doc 25
 # SC-16). It used to appear twice per entry — key and first argument — so a copy-paste could pair one
 # event's key with another's spec, and NOTHING asserted the two agreed: the mismatch would surface as
+_UNKNOWN_FIELD_NOTES: dict[str, str] = {
+    EV_REPORT_GENERATED: "nest report fields under data.content",
+    EV_RESEARCH_COMPLETED: "nest research memo fields under data.memo",
+}
+
+
 # a control silently running under the wrong engine policy (a NO_SPAWN intent waking a dead engine,
 # or an ENSURE_RUNNING command quietly never spawning one).
 _CONTROL_POLICIES: dict[str, tuple[EnginePolicy, str]] = {
@@ -2842,12 +2848,6 @@ _CONTROL_POLICIES: dict[str, tuple[EnginePolicy, str]] = {
     EV_CARD_DROPPED: (EnginePolicy.NO_SPAWN, "folded_intent"),
     EV_CARD_REOPENED: (EnginePolicy.NO_SPAWN, "folded_intent"),
     EV_CARD_FILED: (EnginePolicy.NO_SPAWN, "folded_intent"),
-}
-
-
-_UNKNOWN_FIELD_NOTES: dict[str, str] = {
-    EV_REPORT_GENERATED: "nest report fields under data.content",
-    EV_RESEARCH_COMPLETED: "nest research memo fields under data.memo",
 }
 
 

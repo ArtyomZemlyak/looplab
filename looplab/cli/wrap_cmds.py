@@ -65,7 +65,8 @@ def wrap(
     argv_list = list(argv or [])
     inputs = json.loads(Path(launch_inputs).read_text(encoding="utf-8")) if launch_inputs else {}
     if not isinstance(inputs, dict) or set(inputs) - {"config_files", "data_slice", "hypothesis"}:
-        raise typer.BadParameter(
+        from looplab.cli import CliRefusal
+        raise CliRefusal(
             "launch inputs must contain only config_files, data_slice and hypothesis")
     cred_map = json.loads(credential_refs) if credential_refs else None
 
@@ -143,7 +144,8 @@ def wrap(
         rc = (disp.get("receipt") or {}).get("exit_code")
         raise typer.Exit(rc if type(rc) is int and rc >= 0 else 1)
     if mode != "direct":
-        raise typer.BadParameter(f"unknown --campaign-mode {campaign_mode!r}")
+        from looplab.cli import CliRefusal
+        raise CliRefusal(f"unknown --campaign-mode {campaign_mode!r}")
 
     from looplab.harness.gpu_telemetry import nvidia_smi_gpu_sampler
 
