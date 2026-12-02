@@ -4843,9 +4843,13 @@ the retry heals, the in-flight one it refuses, and the revoke-then-replay truth.
 the owner's own link list to count capabilities. `ui/test/assistantShareRecovery.test.js` pins BOTH
 surfaces' derivations against vectors computed by the Python implementation, in both directions.
 
-#### SC-11 · MEDIUM · inconsistency · effort: medium — **PARTIALLY RESOLVED (2026-09-08)**
+#### SC-11 · MEDIUM · inconsistency · effort: medium — **RESOLVED (2026-12-02)**
 
-> **OPEN[unconverted-stat-signature-ledger]** the THREE tiers exist in `core/atomicio.py` and the ledger of hand-rolled stat signatures is bounded but not empty — 2 unconverted sites, both now CONFIRMED refusals stating their reason at the site, pinned as a number that may not grow. proof:`line:UNCONVERTED_SIGNATURE_SITES&&= 2@tests/test_file_identity_tiers.py`
+*Closed 2026-12-02. The stat-signature ledger is at zero. Trace revisions combine the canonical
+entry tier and shared size/mtime with descriptor change time. Scope-report storage combines
+`looplab/core/atomicio.py::same_file_kind` and shared size/mtime for path/descriptor comparisons.
+Regression tests cover replacement, reparse points, same-size rewrites, Windows ctime disagreement,
+and byte-for-byte compatibility of existing trace revisions and scope-probe digests.*
 
 **Event-log rewrite/race detection implemented six different ways across serve/**
 
@@ -4955,8 +4959,7 @@ code they described.*
   target — narrowly, so `sig = (st.st_dev, st.st_ino)` is still caught. A known false positive in a
   ledger is worse than noise: it pre-pays for a real signature added to that file later.
 
-**The two that remain are CONFIRMED refusals, and each now states its reason at the SITE** — the
-point being that a reason living only here is a reason the next reader of the code will not find:
+The two remaining signatures had distinct contracts:
 
 * `events/traceview.py::trace_file_revision`. The dev/ino half now calls `trace_file_identity`
   (= `same_file_entry` under the trace sidecar's name), so the hand-spelling is halved; the rest
@@ -4976,15 +4979,11 @@ point being that a reason living only here is a reason the next reader of the co
   migration and it was weighed and refused here: the digest's ONLY use is equality against a freshly
   derived one, so widening it buys no strength that `_stat_identity` does not already have, while
   reading two widths costs every stored report a staleness flip and adds a second shape to a
-  security-relevant fence. It stays counted in the ledger rather than being moved into
-  `DOCUMENTED_VARIANTS`: that dict is FILE-granular, so declaring the file would also pre-authorize
-  the next hand-rolled signature written into it.
+  security-relevant fence.
 
 `tests/test_file_identity_tiers.py` therefore pins the tiers as BEHAVIOUR (growth keeps
-`same_file_entry`; a same-size in-place rewrite defeats it but not `file_identity`), pins all three
-fixed bugs, and turns the remainder into a LEDGER: the count of unconverted hand-rolled signatures
-cannot grow without the test going red, and lowering it is the work. That is a bounded, visible backlog
-instead of an unbounded claim of coverage. Teeth-verified against 5 breakages.
+`same_file_entry`; a same-size in-place rewrite changes `file_identity`), pins the fixed bugs, and
+guards the zero count of undeclared hand-rolled signatures.
 
 The guard is AST-based, not grep: a regex over stat field names flagged thirty INCIDENTAL reads (an
 `st_size` check next to an `st_mtime` sort key), which is not a competing definition. The question is

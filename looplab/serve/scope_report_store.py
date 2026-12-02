@@ -34,7 +34,9 @@ from types import SimpleNamespace
 from typing import Any
 
 
-from looplab.core.atomicio import atomic_write_text, strict_atomic_write_text
+from looplab.core.atomicio import (
+    atomic_write_text, file_size_mtime, same_file_kind, strict_atomic_write_text,
+)
 from looplab.core.comparison import (finite_measurement)
 from looplab.events.eventstore import EventStoreLockError, interprocess_lock
 from looplab.serve.scope_report import (MAX_SCOPE_REPORT_RUNS)
@@ -292,27 +294,16 @@ def _legacy_scope_report_path(reports_dir: Path, scope_type: str, scope_id: str)
 
 
 def _stat_identity(entry: os.stat_result) -> tuple[int, ...]:
-    """A deliberate VARIANT of `core/atomicio.file_identity` (doc 25 SC-11), refused for two reasons.
+    """Compare file kind and content metadata across a path and an open descriptor.
 
-    First, every comparison this feeds is CROSS-SOURCE: `lstat(path)` against `fstat(descriptor)` in
-    `_open_scope_action_lease` and in the bounded report read, which is the same pairing
-    `serve/scope_sources.py` declares its own variant for — Windows reports a divergent `st_ctime`
-    through the two calls, so carrying `st_ctime_ns` would make an ordinary open fail as a conflict.
-    `st_mode` is added for the opposite reason: these are lease/authority fences, so a regular file
-    that became something else must not compare equal.
-
-    Second, it is PERSISTED. `serve/scope_generate.py::ScopeSourceProbes.probe_key` splices this
-    tuple into a 7-field per-file observation whose sha-256 is stored on every scope report and
-    re-derived to answer `stale`. Re-shaping it (`file_identity` reorders and drops `st_mode`) would
-    change every stored digest at once — every existing report would read stale until regenerated —
-    and a two-width reader/writer migration buys nothing here, because the digest's ONLY use is
-    equality against a freshly derived one. So the width stays and this docstring is the reason.
+    The lease and bounded read compare lstat with fstat. Windows can report different ctimes for
+    the same file across those calls, so this fence uses kind, size and mtime (doc 25 SC-11).
+    Preserve the field order hashed by `serve/scope_generate.py::ScopeSourceProbes.probe_key`
+    for existing reports.
     """
-    return (
-        int(entry.st_mode), int(entry.st_dev), int(entry.st_ino),
-        int(entry.st_mtime_ns), int(entry.st_size),
-        int(getattr(entry, "st_file_attributes", 0) or 0),
-    )
+    device, inode, mode, attributes = same_file_kind(entry)
+    size, mtime_ns = file_size_mtime(entry)
+    return mode, device, inode, mtime_ns, size, attributes
 
 
 _SCOPE_ACTION_LEASES_LOCK = threading.Lock()

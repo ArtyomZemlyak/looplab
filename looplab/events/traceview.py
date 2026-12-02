@@ -16,6 +16,7 @@ from collections import defaultdict, deque
 from itertools import islice
 from typing import Optional
 
+from looplab.core.atomicio import file_size_mtime
 from looplab.core.models import RunState
 from looplab.core.redact import is_secret_key_name, redact_persisted_text
 from looplab.core.tracing import retained_input_window
@@ -241,22 +242,11 @@ def trace_file_revision(path: str | os.PathLike) -> Optional[str]:
         # destructive clear approval.  The caller must reject the operation and ask for a new,
         # provable snapshot rather than accept Windows creation time as a mutation fence.
         return None
-    # `trace_file_identity` IS `core/atomicio.same_file_entry` under the trace sidecar's own name
-    # (doc 25 SC-11) — the REPLACEMENT half of this token, now named rather than re-spelled.
-    #
-    # The rest deliberately stays below `file_identity`, and this is a judgement, not an omission:
-    # the two fields that tier would add are already SUBSUMED by `change_token`. On POSIX the token
-    # IS `st_ctime_ns` (`core/trace_files.py::trace_file_change_token`), so adding `st_ctime_ns`
-    # writes the same number into the digest twice; on Windows `st_ctime_ns` is CREATION time and
-    # this module's own contract says it is not mutation proof, while `FILE_BASIC_INFO.ChangeTime`
-    # moves on ANY metadata change — an attribute flip included, which is the one thing
-    # `st_file_attributes` would have caught here. `open_private_trace_file` has already refused a
-    # reparse point outright by then. So the descriptor token is strictly stronger than the upgrade,
-    # and the upgrade would only make a client-held CAS token churn on fields that cannot move
-    # without the token moving first.
+    # Compose the entry tier with the descriptor change token and size/mtime in CAS wire order.
+    # The token supplies POSIX ctime or Windows ChangeTime, including Windows attribute changes.
+    # The private open separately rejects reparse points (doc 25 SC-11).
     identity = (
-        *trace_file_identity(source_stat), change_token,
-        int(source_stat.st_size), int(source_stat.st_mtime_ns),
+        *trace_file_identity(source_stat), change_token, *file_size_mtime(source_stat),
     )
     return hashlib.sha256(
         json.dumps(identity, separators=(",", ":")).encode("ascii")).hexdigest()

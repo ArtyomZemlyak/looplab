@@ -18,6 +18,8 @@ consumer silently spells a third tuple, and pins the three real bugs the unifica
 from __future__ import annotations
 
 import ast
+import hashlib
+import json
 import os
 import stat
 from pathlib import Path
@@ -416,6 +418,149 @@ def test_the_cross_run_cache_notices_a_log_that_gains_a_reparse_point(tmp_path, 
         "the cross-run cache served generation A for a path that gained a reparse point")
 
 
+def test_trace_revision_keeps_the_cas_format_and_detects_rewrite_and_replacement(
+        tmp_path, monkeypatch):
+    from looplab.events import traceview
+
+    source = tmp_path / "spans.jsonl"
+    source.write_bytes(b'{"span":"a"}\n')
+    before = source.stat()
+    change_time = 100
+    monkeypatch.setattr(traceview, "trace_file_change_token", lambda fd, status: change_time)
+
+    # Encode the client-held revision in the existing wire order.
+    old_wire = [before.st_dev, before.st_ino, change_time, before.st_size, before.st_mtime_ns]
+    revision = traceview.trace_file_revision(source)
+    assert revision == hashlib.sha256(
+        json.dumps(old_wire, separators=(",", ":")).encode("ascii")).hexdigest()
+
+    source.write_bytes(b'{"span":"b"}\n')
+    os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = source.stat()
+    assert same_file_entry(after) == same_file_entry(before)
+    assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns)
+    change_time += 1
+    rewritten = traceview.trace_file_revision(source)
+    assert rewritten is not None and rewritten != revision
+
+    # Hold the change time fixed to isolate the entry tier during an atomic replacement.
+    replacement = tmp_path / "replacement.jsonl"
+    replacement.write_bytes(source.read_bytes())
+    os.utime(replacement, ns=(after.st_atime_ns, after.st_mtime_ns))
+    os.replace(replacement, source)
+    swapped = source.stat()
+    assert (swapped.st_size, swapped.st_mtime_ns) == (after.st_size, after.st_mtime_ns)
+    assert same_file_entry(swapped) != same_file_entry(after)
+    replaced = traceview.trace_file_revision(source)
+    assert replaced is not None and replaced != rewritten
+
+
+def test_trace_revision_refuses_a_reparse_point_at_final_probe(tmp_path, monkeypatch):
+    from looplab.events.traceview import trace_file_revision
+
+    source = tmp_path / "spans.jsonl"
+    source.write_bytes(b"{}\n")
+    assert trace_file_revision(source) is not None
+    real_lstat = os.lstat
+    probes = 0
+
+    def lstat(path, *args, **kwargs):
+        nonlocal probes
+        observed = real_lstat(path, *args, **kwargs)
+        if path == source:
+            probes += 1
+            if probes == 3:
+                attributes = getattr(observed, "st_file_attributes", 0)
+                return _WithAttributes(observed, attributes | stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        return observed
+
+    monkeypatch.setattr(os, "lstat", lstat)
+    assert trace_file_revision(source) is None
+    assert probes == 3
+
+
+@pytest.mark.parametrize("change", ["replace", "rewrite", "reparse"])
+def test_scope_report_read_rejects_a_changed_snapshot(tmp_path, monkeypatch, change):
+    from looplab.serve.scope_report_store import _read_json_record, _ScopeReportStorageConflict
+
+    report = tmp_path / "report.json"
+    report.write_bytes(b'{"headline":"a"}')
+    assert _read_json_record(report) == {"headline": "a"}
+    real_lstat = Path.lstat
+    before = real_lstat(report)
+    replacement = tmp_path / "replacement.json"
+    replacement.write_bytes(b'{"headline":"b"}')
+    os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
+    probes = 0
+
+    def lstat(path, *args, **kwargs):
+        nonlocal probes
+        if path != report:
+            return real_lstat(path, *args, **kwargs)
+        probes += 1
+        if probes == 1:
+            return before
+        # The descriptor has closed by the final path probe, so replacement works on Windows.
+        if change == "replace":
+            os.replace(replacement, report)
+        elif change == "rewrite":
+            report.write_bytes(b'{"headline":"b"}')
+            os.utime(report, ns=(before.st_atime_ns, before.st_mtime_ns + 10**9))
+        after = real_lstat(path, *args, **kwargs)
+        assert after.st_size == before.st_size
+        if change == "replace":
+            assert after.st_mtime_ns == before.st_mtime_ns
+            assert same_file_entry(after) != same_file_entry(before)
+        elif change == "rewrite":
+            assert same_file_kind(after) == same_file_kind(before)
+            assert after.st_mtime_ns != before.st_mtime_ns
+        else:
+            attributes = getattr(after, "st_file_attributes", 0)
+            after = _WithAttributes(after, attributes | stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        return after
+
+    monkeypatch.setattr(Path, "lstat", lstat)
+    with pytest.raises(_ScopeReportStorageConflict, match="changed or exceeded"):
+        _read_json_record(report)
+    assert probes == 2
+
+
+def test_scope_report_read_accepts_windows_path_ctime_disagreement(tmp_path, monkeypatch):
+    from _windows_emulation import windows_path_stat_ctime
+    from looplab.serve.scope_report_store import _read_json_record
+
+    report = tmp_path / "report.json"
+    report.write_bytes(b'{"headline":"a"}')
+    answered = windows_path_stat_ctime(monkeypatch)
+    assert _read_json_record(report) == {"headline": "a"}
+    assert report in answered
+
+
+def test_scope_report_probe_keeps_the_persisted_digest(tmp_path):
+    from types import SimpleNamespace
+
+    from looplab.serve.scope_generate import ScopeSourceProbes
+
+    run = tmp_path / "demo"
+    run.mkdir()
+    log = run / "events.jsonl"
+    log.write_bytes(b"{}\n")
+    # The caller supplies the log signature. The probe builds the persisted digest around it.
+    log_sig = ["demo", "", 0, 0, 0, 0, 0]
+    status = log.lstat()
+    stored_key = [
+        log_sig, same_file_kind(run.lstat()),
+        ["present", status.st_mode, status.st_dev, status.st_ino, status.st_mtime_ns,
+         status.st_size, getattr(status, "st_file_attributes", 0), status.st_ctime_ns],
+        ["missing"], ["missing"],
+    ]
+    stored_digest = hashlib.sha256(json.dumps(
+        ["observed", stored_key], sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+    digest, key = ScopeSourceProbes(SimpleNamespace(root=tmp_path)).probe_receipt("demo", log_sig)
+    assert key is not None
+    assert digest == stored_digest
+
+
 # ------------------------------------------------------------------ no third tuple, silently
 
 def _hand_rolled_signature_lines() -> list[str]:
@@ -476,53 +621,12 @@ def _hand_rolled_signature_lines() -> list[str]:
     return offenders
 
 
-# The sites SC-11 named are converted. An AST sweep then found the pattern is far more widespread
-# than the finding's "six different ways" — measured below — so the rest is a LEDGER rather than a
-# silent backlog: the number cannot grow without this test going red, and shrinking it is the work.
-UNCONVERTED_SIGNATURE_SITES = 2
+# The SC-11 ledger is closed. New hand-rolled signatures require a documented contract.
+UNCONVERTED_SIGNATURE_SITES = 0
 
 
-def test_the_backlog_of_hand_rolled_signatures_does_not_grow():
-    """SC-11 said six mechanisms; an AST sweep for tuples built out of `st_*` reads finds far more.
-
-    The cap is the MEASURED count, not a round number with slack: a `<=` with headroom lets a new
-    hand-rolled signature appear as long as an unrelated one is converted in the same tree, which is
-    precisely the drift this ledger exists to stop. Re-measure and re-pin whenever a site converts.
-
-    Converting them all needs per-site judgement — several are deliberately the weak
-    replacement-only tier and correct as they stand — so this pins the COUNT instead of pretending
-    at coverage. A new hand-rolled signature makes this red; converting one and lowering the number
-    is the intended direction of travel.
-
-    The cross-run state cache was the first follow-up conversion: its hand-rolled tuple omitted
-    `st_file_attributes`, so it could not see a file that gained a reparse point. The 2026-09-08
-    pass converted the four sites that spelled `(st_dev, st_ino)` by hand — exactly
-    `same_file_entry`, the replacement tier — and took the ledger from 21 to 17. The second
-    2026-09-08 pass named the tier those conversions kept ALMOST asking for — `same_file_kind`,
-    `(dev, ino, mode, file_attributes)`, the TOCTOU re-validation four sites spelled by hand and two
-    spelled without the Windows reparse field — and converted the five weak (size, mtime_ns) change
-    detectors that could not see a REPLACEMENT: 17 to 5.
-
-    The third 2026-09-08 pass RE-DERIVED each of those five rather than inheriting its verdict, and
-    5 became 2:
-
-      * `events/eventstore.py`'s trusted-growth tuple CONVERTED to `file_identity`. The inherited
-        reason ("converting risks spuriously aborting appends on Windows") does not survive reading
-        the one site that consumes the value: a mismatch costs `read_all` a SHORTCUT and sends it to
-        the prefix-verification arm. Nothing can abort, and the failure direction is toward proof.
-      * `serve/scope_generate.py`'s directory component CONVERTED to `same_file_kind`, which it
-        already was field-for-field and order-for-order — so the persisted probe digest is unchanged
-        and the "persisted width" objection never applied to that half of the file.
-      * `events/span_index.py` was never a signature and is no longer counted as one: the SWEEP was
-        wrong, not the site. `_parallel_assignment_values` above is the fix, and the three locals
-        now say at the site why they stay three.
-      * `events/traceview.py` and `serve/scope_report_store.py` are CONFIRMED refusals, and each now
-        states its reason at the site rather than only in doc 25. traceview's `change_token`
-        strictly subsumes the two fields `file_identity` would add; `_stat_identity` is both an
-        lstat/fstat cross-source comparison (the declared-variant class) and a persisted digest
-        whose only use is equality against a freshly derived one, so a two-width migration buys
-        nothing.
-    """
+def test_no_undocumented_hand_rolled_signatures():
+    """Keep the stat-signature conversions in doc 25 SC-11 in force."""
     offenders = sorted(set(_hand_rolled_signature_lines()))
     undeclared = [o for o in offenders if o.split(":")[0] not in DOCUMENTED_VARIANTS]
     assert len(undeclared) <= UNCONVERTED_SIGNATURE_SITES, (
@@ -550,7 +654,8 @@ def test_the_sites_this_change_converted_stay_converted():
     converted = {"serve/routers/attention.py", "serve/appstate.py", "tools/_runcache.py",
                  "engine/resources.py", "serve/run_commands.py", "serve/engine_proc.py",
                  "serve/routers/runs.py", "engine/lessons.py", "tools/knowledge_tools.py",
-                 "events/eventstore.py", "serve/scope_generate.py"}
+                 "events/eventstore.py", "serve/scope_generate.py", "events/traceview.py",
+                 "serve/scope_report_store.py"}
     offenders = {o.split(":")[0] for o in _hand_rolled_signature_lines()}
     assert not (converted & offenders), (
         f"a converted site went back to a hand-rolled signature: {sorted(converted & offenders)}")
@@ -569,8 +674,8 @@ def test_each_declared_variant_names_the_canonical_it_departs_from(rel):
 
 # ------------------------------------------------------------------ no positional read of a field
 #
-# Review 2026-09-22, SRV2-07 (and the `unconverted-stat-signature-ledger` open item in doc 25 SC-11,
-# whose drift this is the READ side of): `routers/runs.py::_ConceptReplayCache` read the SIZE at [5] of
+# Review 2026-09-22, SRV2-07 (the read side of doc 25 SC-11):
+# `routers/runs.py::_ConceptReplayCache` read the SIZE at [5] of
 # `(path, *file_identity(status))` — where [5] is `st_ctime_ns`. The ledger above stops a NEW tuple
 # being spelled; nothing stopped a reader indexing the canonical one by a layout it does not own, so
 # a same-size rewrite served stale concepts with every signature "converted". The rule below is the

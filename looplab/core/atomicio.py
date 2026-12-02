@@ -20,6 +20,11 @@ import time
 from pathlib import Path
 
 
+def file_size_mtime(info: os.stat_result) -> tuple[int, int]:
+    """Return size and nanosecond mtime for composition with an entry and mutation check."""
+    return int(info.st_size), int(info.st_mtime_ns)
+
+
 def file_identity(info: os.stat_result) -> tuple[int, ...]:
     """The canonical portable stat identity tuple for a `stat`/`lstat`/`fstat`.
 
@@ -49,7 +54,7 @@ def file_identity(info: os.stat_result) -> tuple[int, ...]:
     omitting one.
     """
     return (
-        int(info.st_dev), int(info.st_ino), int(info.st_size), int(info.st_mtime_ns),
+        *same_file_entry(info), *file_size_mtime(info),
         int(info.st_ctime_ns), int(getattr(info, "st_file_attributes", 0) or 0),
     )
 
