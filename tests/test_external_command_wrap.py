@@ -15,6 +15,7 @@ from looplab.cli import app
 from looplab.engine.resources import PerDeviceGpuAllocator
 from looplab.harness.external_attempts import (ExternalAttemptRefusal, _pid_alive, _receipt_path,
                                                wrap_command)
+from tests._host_fixture import directory_link
 
 
 def _script(tmp_path, body="print('done')"):
@@ -289,47 +290,49 @@ def test_wrap_refuses_symlinked_attempts_dir_receipt_and_midflight_replacement(t
 
     # 1. `<run_root>/<name>/attempts` symlinked outside `run_root`
     (run_root / "sym-attempts").mkdir()
-    (run_root / "sym-attempts" / "attempts").symlink_to(outside)
+    directory_link(run_root / "sym-attempts" / "attempts", outside)
     with pytest.raises(ExternalAttemptRefusal) as err_att:
         wrap_command(name="sym-attempts", argv=[sys.executable, str(script)], run_root=run_root)
     assert err_att.value.code == "receipt_path_unsafe"
     assert list(outside.iterdir()) == []
 
     # 2. `<run_root>/<name>` symlinked outside `run_root`
-    (run_root / "sym-parent").symlink_to(outside)
+    directory_link(run_root / "sym-parent", outside)
     with pytest.raises(ExternalAttemptRefusal) as err_par:
         wrap_command(name="sym-parent", argv=[sys.executable, str(script)], run_root=run_root)
     assert err_par.value.code == "receipt_path_unsafe"
     assert list(outside.iterdir()) == []
 
-    # 3. Pre-planted symlink for receipt `.json` or `.json.lock` inside plain `attempts/`
-    from looplab.harness.external_attempts import _digest
-    plain_att = run_root / "sym-file" / "attempts"
-    plain_att.mkdir(mode=0o700, parents=True)
-    receipt_name = f"{_digest('fixed-key')[:32]}.json"
-    target_secret = outside / "victim.json"
-    (plain_att / receipt_name).symlink_to(target_secret)
-    with pytest.raises(ExternalAttemptRefusal) as err_rec:
-        wrap_command(
-            name="sym-file",
-            argv=[sys.executable, str(script)],
-            run_root=run_root,
-            idempotency_key="fixed-key",
-        )
-    assert err_rec.value.code == "receipt_path_unsafe"
-    assert not target_secret.exists()
+    # 3. Pre-planted file links require symlink privilege on Windows; directory/reparse cases above
+    # and the mid-flight case below remain active on every platform.
+    if os.name != "nt":
+        from looplab.harness.external_attempts import _digest
+        plain_att = run_root / "sym-file" / "attempts"
+        plain_att.mkdir(mode=0o700, parents=True)
+        receipt_name = f"{_digest('fixed-key')[:32]}.json"
+        target_secret = outside / "victim.json"
+        (plain_att / receipt_name).symlink_to(target_secret)
+        with pytest.raises(ExternalAttemptRefusal) as err_rec:
+            wrap_command(
+                name="sym-file",
+                argv=[sys.executable, str(script)],
+                run_root=run_root,
+                idempotency_key="fixed-key",
+            )
+        assert err_rec.value.code == "receipt_path_unsafe"
+        assert not target_secret.exists()
 
-    (plain_att / receipt_name).unlink()
-    (plain_att / f"{receipt_name}.lock").symlink_to(outside / "victim.lock")
-    with pytest.raises(ExternalAttemptRefusal) as err_lck:
-        wrap_command(
-            name="sym-file",
-            argv=[sys.executable, str(script)],
-            run_root=run_root,
-            idempotency_key="fixed-key",
-        )
-    assert err_lck.value.code == "receipt_path_unsafe"
-    assert list(outside.iterdir()) == []
+        (plain_att / receipt_name).unlink()
+        (plain_att / f"{receipt_name}.lock").symlink_to(outside / "victim.lock")
+        with pytest.raises(ExternalAttemptRefusal) as err_lck:
+            wrap_command(
+                name="sym-file",
+                argv=[sys.executable, str(script)],
+                run_root=run_root,
+                idempotency_key="fixed-key",
+            )
+        assert err_lck.value.code == "receipt_path_unsafe"
+        assert list(outside.iterdir()) == []
 
     # 4. Mid-flight replacement of `attempts/` while child runs refuses terminal write outside `run_root`
     import shutil
@@ -343,7 +346,7 @@ def test_wrap_refuses_symlinked_attempts_dir_receipt_and_midflight_replacement(t
         res = real_run_argv(*args, **kwargs)
         att_dir = race_root / "raced" / "attempts"
         shutil.rmtree(att_dir)
-        att_dir.symlink_to(outside)
+        directory_link(att_dir, outside)
         return res
 
     old_fn = external_attempts.run_argv

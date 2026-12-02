@@ -21,6 +21,7 @@ from looplab.engine.gpu_queue import (GateReader, GpuQueueTicket, gate_blockers,
                                       queue_status, read_gate, write_gate)
 from looplab.engine.resources import ResourceSchedulingMixin
 from tests._posix_gates import FLOCK
+from tests._host_fixture import directory_link
 
 
 class _Pool(ResourceSchedulingMixin):
@@ -601,5 +602,10 @@ def test_strict_gate_cannot_open_from_an_unfenced_receipt_or_dangling_symlink(tm
     }]}))
     assert read_gate(run)["hold"]
     path.unlink()
-    path.symlink_to(tmp_path / "absent")
+    if os.name == "nt":
+        target = tmp_path / "gate-target"
+        target.mkdir()
+        directory_link(path, target)
+    else:
+        path.symlink_to(tmp_path / "absent")
     assert GateReader(run).blockers()[0]["kind"] == "hold"
