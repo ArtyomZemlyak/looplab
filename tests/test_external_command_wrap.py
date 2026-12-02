@@ -72,6 +72,22 @@ def test_wrap_requires_no_task_yaml_no_llm_and_no_running_ui(tmp_path, monkeypat
     assert not list(root.rglob("config.snapshot.json"))
 
 
+def test_default_idempotency_key_includes_data_slice(tmp_path):
+    script = _script(tmp_path)
+    root = tmp_path / "runs"
+
+    def invoke(fold):
+        return wrap_command(name="shared-inputs", argv=[sys.executable, str(script)],
+                            run_root=root, cwd=tmp_path, data_slice={"fold": fold})
+
+    first = invoke("a")
+    second = invoke("b")
+    replay = invoke("a")
+    assert first["spawned"] is True and second["spawned"] is True
+    assert replay["spawned"] is False and replay["replayed"] is True
+    assert len(list(root.glob("*/attempts/*.json"))) == 2
+
+
 def test_lost_reply_and_concurrent_retry_with_same_key_spawn_once(tmp_path):
     script = _script(tmp_path, """import json, os, time
 with open(os.environ['SPAWNS'], 'a') as fh:

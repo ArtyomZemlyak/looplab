@@ -82,14 +82,12 @@ def _open_contained_attempts_dir(run_root: Path, name: str) -> tuple[Path, int |
     """Create and verify `<run_root>/<name>/attempts` without following symlinks or reparse points."""
     raw_root = Path(run_root)
     try:
-        if raw_root.exists() or raw_root.is_symlink():
-            root_lst = raw_root.lstat()
-            if is_reparse(root_lst) or not stat.S_ISDIR(root_lst.st_mode):
-                raise ExternalAttemptRefusal(
-                    "receipt_path_unsafe", f"run_root {raw_root} must be a plain directory"
-                )
-        else:
-            raw_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        raw_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        root_lst = raw_root.lstat()
+        if is_reparse(root_lst) or not stat.S_ISDIR(root_lst.st_mode):
+            raise ExternalAttemptRefusal(
+                "receipt_path_unsafe", f"run_root {raw_root} must be a plain directory"
+            )
         canonical_root = raw_root.resolve(strict=True)
         canon_lst = canonical_root.lstat()
         if is_reparse(canon_lst) or not stat.S_ISDIR(canon_lst.st_mode):
@@ -108,14 +106,15 @@ def _open_contained_attempts_dir(run_root: Path, name: str) -> tuple[Path, int |
         cur = canonical_root
         for comp in (name, "attempts"):
             cur = cur / comp
-            if cur.exists() or cur.is_symlink():
-                st = cur.lstat()
-                if is_reparse(st) or not stat.S_ISDIR(st.st_mode):
-                    raise ExternalAttemptRefusal(
-                        "receipt_path_unsafe", f"attempt path component {cur} is not a plain directory"
-                    )
-            else:
+            try:
                 cur.mkdir(mode=0o700)
+            except FileExistsError:
+                pass
+            st = cur.lstat()
+            if is_reparse(st) or not stat.S_ISDIR(st.st_mode):
+                raise ExternalAttemptRefusal(
+                    "receipt_path_unsafe", f"attempt path component {cur} is not a plain directory"
+                )
         resolved = attempts_path.resolve(strict=True)
         if canonical_root not in resolved.parents:
             raise ExternalAttemptRefusal(
@@ -483,14 +482,14 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
             technical_retry=bool(h_spec.get("technical_retry", False)),
             audit_log=admission_audit_log,
         )
-    key = idempotency_key or _digest({"name": name, "argv": argv, "cwd": str(working),
-                                      "gpus": gpus, "profile": prof})
-    if len(key) > 200 or "\x00" in key:
-        raise ExternalAttemptRefusal("key_invalid", "idempotency key is empty or too long")
     request = {"name": name, "argv": list(argv), "cwd": str(working),
                "gpus": gpu_spec, "profile": prof}
-    digest = _digest({**request, "config_files": config_files, "data_slice": data_slice}
-                     if config_files or data_slice else request)
+    identity = ({**request, "config_files": config_files, "data_slice": data_slice}
+                if config_files or data_slice else request)
+    key = idempotency_key or _digest(identity)
+    if len(key) > 200 or "\x00" in key:
+        raise ExternalAttemptRefusal("key_invalid", "idempotency key is empty or too long")
+    digest = _digest(identity)
     public_request = {**request, "argv": redact_argv(argv, os.environ),
                       "cwd": redact_output_tail(str(working), entropy=True, env=os.environ),
                       "profile": {**prof, "name": redact_output_tail(
