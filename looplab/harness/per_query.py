@@ -49,12 +49,14 @@ except ModuleNotFoundError:  # pragma: no cover — CLI runs without the [ui] ex
             super().__init__(str(detail))
 
 from looplab.core.atomicio import append_jsonl_bytes_locked, atomic_write_bytes
+from looplab.core.jsonutil import canonical_json_digest
 from looplab.core.npyio import NpyFormatError, read_npz
-from looplab.events.eventstore import EventStore, EventStoreLockError, interprocess_lock
+from looplab.events.eventstore import EventStore, EventStoreLockError, interprocess_lock, log_integrity
 from looplab.events.replay import fold
 from looplab.events.run_generation import run_generation_token
 from looplab.harness.campaign import (METRIC_RE, SLUG_RE, author_of, experiments_of,
                                       read_journal, journal_incomplete)
+from looplab.harness import evaluation_faithfulness as faithfulness
 from looplab.harness.journals import (history_incomplete, read_event_source, read_source,
                                       shape_checked)
 from looplab.trust import paired
@@ -592,9 +594,15 @@ class _Root:
             try:
                 events = EventStore(rd / "events.jsonl").read_all()
                 state = fold(events)
-                rows, _health = read_manifest(rd)
-                proto, _ph = read_journal(rd)
-                self._runs[run_id] = (rd, state, events, current_uploads(rows, state), proto)
+                rows, upload_health = read_manifest(rd)
+                proto, protocol_health = read_journal(rd)
+                generation = run_generation_token(events)
+                uploads = current_uploads([r for r in rows if r.get("run_uid") == state.run_uid
+                                           and r.get("generation") == generation], state)
+                science_complete = (upload_health["read_complete"]
+                                    and log_integrity(rd / "events.jsonl")["complete"])
+                self._runs[run_id] = (rd, state, events, uploads, proto,
+                                      protocol_health["read_complete"], science_complete)
             except (OSError, ValueError):
                 self._runs[run_id] = None
         return self._runs[run_id]
@@ -633,7 +641,7 @@ def _resolve_arm(cache: _Root, home_run: str, exp: dict, label: str, test: dict)
     loaded = cache.run(run_id)
     if loaded is None:
         return {"error": f"run {run_id!r} is unreadable"}
-    rd, state, events, uploads, _proto = loaded
+    rd, state, events, uploads, proto, complete, uploads_complete = loaded
     node_id = arm.get("node_id")
     if node_id is None:
         bound = [u for u in uploads if u.get("experiment_id") == exp["experiment_id"]
@@ -666,7 +674,9 @@ def _resolve_arm(cache: _Root, home_run: str, exp: dict, label: str, test: dict)
         terminal_ts = next((e.ts for e in events if e.seq == node.terminal_event_seq), None)
     return {"rd": rd, "run_id": run_id, "node_id": node_id, "upload": upload,
             "terminal_seq": getattr(node, "terminal_event_seq", None), "terminal_ts": terminal_ts,
-            "protocol_version": getattr(node, "protocol_version", None)}
+            "protocol_version": getattr(node, "protocol_version", None),
+            "faithfulness": faithfulness.node_verdict(proto, state, node,
+                                                      complete=complete and uploads_complete)}
 
 
 def _composite_contrast(kind: str, vectors: dict, clusters) -> dict:
@@ -706,7 +716,7 @@ def compare_experiment(root: Path, run_id: str, experiment_id: str, *,
     loaded = cache.run(run_id)
     if loaded is None:
         raise HTTPException(404, "run is unreadable")
-    rd, state, _events, _uploads, proto = loaded
+    rd, state, _events, _uploads, proto, complete, _uploads_complete = loaded
     exp = experiments_of(proto, state.run_uid).get(experiment_id)
     if exp is None:
         raise HTTPException(404, f"no registered experiment {experiment_id!r}")
@@ -721,7 +731,9 @@ def compare_experiment(root: Path, run_id: str, experiment_id: str, *,
         test = tests[contrast["test"]]
         t = _resolve_arm(cache, run_id, exp, contrast["treatment"], test)
         c = _resolve_arm(cache, run_id, exp, contrast["control"], test)
-        row: dict[str, Any] = {**contrast, "direction": direction[contrast["metric"]]}
+        row: dict[str, Any] = {**contrast, "direction": direction[contrast["metric"]],
+                               "scientific_comparability": faithfulness.compare(
+                                   {"status": "unknown"}, {"status": "unknown"})}
         problems = [x["error"] for x in (t, c) if "error" in x]
         if problems:
             rows.append({**row, "status": "unavailable", "reason": "; ".join(problems)})
@@ -735,6 +747,10 @@ def compare_experiment(root: Path, run_id: str, experiment_id: str, *,
             rows.append({**row, "status": "unavailable",
                          "reason": "the uploads do not match the experiment's frozen test id"})
             continue
+        row.update(_protocol_comparison(proto, state.run_uid, run_id, t, c, complete),
+                   scientific_comparability=faithfulness.compare(
+                       faithfulness.vector_verdict(t["faithfulness"], tu, contrast["metric"]),
+                       faithfulness.vector_verdict(c["faithfulness"], cu, contrast["metric"])))
         clusters = _load_clusters(t["rd"], tu["test_id"])
         tv = _load_vectors(t["rd"], tu, contrast["metric"])
         cv = _load_vectors(c["rd"], cu, contrast["metric"])
@@ -771,8 +787,7 @@ def compare_experiment(root: Path, run_id: str, experiment_id: str, *,
                     # (`Node.protocol_version`, folded from its `node_created` row). Differing
                     # versions in one run are a caveat, never a refusal: the reader decides.
                     "treatment_protocol_version": t.get("protocol_version"),
-                    "control_protocol_version": c.get("protocol_version"),
-                    "same_protocol": _same_protocol(proto, state.run_uid, run_id, t, c)})
+                    "control_protocol_version": c.get("protocol_version")})
         if replicates:
             row["bootstrap"] = paired.cluster_bootstrap(kind, boot_in, clusters,
                                                         replicates=replicates, seed=seed)
@@ -806,20 +821,17 @@ def compare_experiment(root: Path, run_id: str, experiment_id: str, *,
             "caveats": _caveats(rows)}
 
 
-def _same_protocol(proto: list[dict], run_uid: Optional[str], home_run: str, t: dict,
-                   c: dict) -> Optional[bool]:
-    """Were both arms' nodes created under the same TASK/FILES protocol? `Node.protocol_version`
-    counts EVERY amendment of the run (experiment registrations and budget extensions too), so a
-    differing count alone does not mean the task or the base files moved between them — only a
-    `task`/`files` row numbered inside (lower, higher] does. None when either side is unknown or
-    the arms are not both in the home run (`proto` is the home run's journal)."""
+def _protocol_comparison(proto: list[dict], run_uid: Optional[str], home_run: str, t: dict,
+                         c: dict, complete: bool) -> dict:
+    """Keep the task and files protocol flag independent of the scientific verdict."""
     tv, cv = t.get("protocol_version"), c.get("protocol_version")
     if (t["run_id"] != home_run or c["run_id"] != home_run
             or not isinstance(tv, int) or not isinstance(cv, int)):
-        return None
-    low, high = min(tv, cv), max(tv, cv)
-    return not any(row.get("kind") in ("task", "files") and low < row["version"] <= high
-                   and (run_uid is None or row.get("run_uid") == run_uid) for row in proto)
+        return {"same_protocol": None, "changed_facets": []}
+    protocol = faithfulness.protocol_comparison(proto, run_uid, min(tv, cv), max(tv, cv))
+    if not complete and protocol["same_protocol"] is True:
+        protocol["same_protocol"] = None
+    return protocol
 
 
 def _before_result(registration: dict, home_run: str, arm: dict) -> Optional[bool]:
@@ -887,7 +899,7 @@ def shared_test_leaderboard(root: Path, test_id: str, *, metric: Optional[str] =
         loaded = cache.run(rid)
         if loaded is None:
             continue
-        rd, state, _events, uploads, proto = loaded
+        rd, state, _events, uploads, proto, complete, uploads_complete = loaded
         for exp in experiments_of(proto, state.run_uid).values():
             for m in exp.get("metrics") or ():
                 declared.setdefault(m.get("name"), set()).add(m.get("direction"))
@@ -896,6 +908,8 @@ def shared_test_leaderboard(root: Path, test_id: str, *, metric: Optional[str] =
                 node = state.nodes.get(upload["node_id"])
                 idea = getattr(node, "idea", None)
                 entries.append({"rd": rd, "run_id": rid, "upload": upload,
+                                "faithfulness": faithfulness.node_verdict(
+                                    proto, state, node, complete=complete and uploads_complete),
                                 "label": upload.get("arm") or getattr(idea, "theme", None)
                                 or getattr(idea, "operator", None)})
     metric_names = sorted({m for e in entries for m in (e["upload"].get("metrics") or {})})
@@ -907,6 +921,7 @@ def shared_test_leaderboard(root: Path, test_id: str, *, metric: Optional[str] =
         if ref is None:
             raise HTTPException(404, "reference run:node has no upload for this test")
     rows = []
+    scientific_groups: dict[str, list[dict]] = {}
     clusters = _load_clusters(entries[0]["rd"], test_id) if entries else None
     ref_vec = _load_vectors(ref["rd"], ref["upload"], chosen) if ref and chosen else None
     for e in entries:
@@ -914,6 +929,15 @@ def shared_test_leaderboard(root: Path, test_id: str, *, metric: Optional[str] =
         row = {**_upload_provenance(e["run_id"], e["upload"]), "label": e["label"],
                "metric": chosen, "kind": (m or {}).get("kind"), "value": (m or {}).get("value"),
                "ci95_low": (m or {}).get("ci95_low"), "ci95_high": (m or {}).get("ci95_high")}
+        science = faithfulness.vector_verdict(e["faithfulness"], e["upload"], chosen)
+        row["scientific_comparability"] = science["status"]
+        row["scientific_reason"] = science["reason"]
+        row["scientific_group"] = (canonical_json_digest({"facets": science["facets"], "kind": row["kind"]})
+                                   if science["status"] == "attested" and m is not None else None)
+        row["scientific_rank"] = None
+        if row["scientific_group"] is not None and row["value"] is not None:
+            row["scientific_direction"] = science["facets"]["direction"]
+            scientific_groups.setdefault(row["scientific_group"], []).append(row)
         if ref_vec is not None and m is not None and e is not ref and clusters is not None:
             vec = _load_vectors(e["rd"], e["upload"], chosen)
             try:
@@ -937,9 +961,13 @@ def shared_test_leaderboard(root: Path, test_id: str, *, metric: Optional[str] =
                              and next(iter(found)) in ("max", "min") else ("max", "default"))
     sign = -1.0 if direction == "max" else 1.0
     rows.sort(key=lambda r: (r["value"] is None, sign * (r["value"] or 0.0)))
+    for group in scientific_groups.values():
+        group.sort(key=lambda r: r["value"], reverse=group[0]["scientific_direction"] == "max")
+        for rank, row in enumerate(group, 1):
+            row["scientific_rank"] = rank
     return {"version": 1, "test_id": test_id, "metric": chosen, "metrics": metric_names,
             "direction": direction, "direction_source": source,
-            "reference": reference, "entries": rows,
+            "reference": reference, "entries": rows, "entry_order": "descriptive_value",
             "computed_by": {"engine": "looplab", "method": paired.METHOD_VERSION,
                             "ci": "normal approximation, user-clustered", "computed_at": time.time()}}
 

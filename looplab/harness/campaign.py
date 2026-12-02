@@ -46,15 +46,17 @@ from looplab.core.atomicio import append_jsonl_bytes_locked, atomic_write_bytes,
 from looplab.events.eventstore import EventStoreLockError, interprocess_lock
 from looplab.events.replay import fold
 from looplab.events.run_generation import run_generation_token
+from looplab.harness import evaluation_faithfulness as faithfulness
 from looplab.harness.journals import (history_incomplete, read_event_source, read_source,
                                       shape_checked)
 
 JOURNAL = "protocol_amendments.jsonl"
 POLICY = "harness_policy.json"
-AMENDMENT_KINDS = ("experiment", "task", "files", "budget")
+AMENDMENT_KINDS = ("experiment", "task", "files", "budget", faithfulness.KIND)
 # The operator's amendment levels, each including the ones before it.
 POLICY_LEVELS = ("off", "experiments", "inputs", "all")
-_LEVEL_FOR_KIND = {"experiment": "experiments", "task": "inputs", "files": "all", "budget": "experiments"}
+_LEVEL_FOR_KIND = {"experiment": "experiments", "task": "inputs", "files": "all",
+                   "budget": "experiments", faithfulness.KIND: "experiments"}
 DEFAULT_POLICY = {"amendments": "all", "max_agent_added_nodes": None, "implicit_canary": "off",
                   "implicit_canary_timeout": 120.0}
 from looplab.core.execution_scope import JOB_ROLES, EXECUTION_MODES, normalize_execution, scope_error
@@ -89,7 +91,8 @@ def read_journal(rd: Path) -> tuple[list[dict], dict]:
 
 def _journal_row(row: dict) -> bool:
     return (isinstance(row.get("amendment_id"), str) and row.get("kind") in AMENDMENT_KINDS
-            and isinstance(row.get("version"), int))
+            and type(row.get("version")) is int
+            and (row["kind"] != faithfulness.KIND or faithfulness.valid_journal_payload(row)))
 
 
 def journal_incomplete(rd: Path) -> HTTPException:
@@ -555,6 +558,17 @@ def publish_amendment(srv, rd: Path, body, *, agent_token: bool) -> dict:
                     _require_stopped(srv, rd, kind)
                     row["payload"], undo = _apply_file_amendment(rd, body.files)
                     row["summary"] = row["payload"]["summary"]
+                elif kind == faithfulness.KIND:
+                    try:
+                        row["payload"] = faithfulness.prepare_record(
+                            rd, body.evaluation_contract, current, state, agent_token=agent_token)
+                    except PermissionError as exc:
+                        raise HTTPException(403, str(exc)) from exc
+                    except faithfulness.Conflict as exc:
+                        raise HTTPException(409, str(exc)) from exc
+                    except ValueError as exc:
+                        raise HTTPException(400, str(exc)) from exc
+                    row["summary"] = f"evaluation contract: {row['payload']['action']}"
                 try:
                     append_jsonl_bytes_locked(path, _canonical(row))
                 except BaseException:

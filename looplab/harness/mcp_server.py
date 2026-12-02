@@ -1398,10 +1398,11 @@ def _campaign_tools(mcp, api, ToolAnnotations) -> None:
     from looplab.harness import composite
 
     @mcp.tool()
-    def amend_protocol(run_id: str, expected_generation: str, kind: Literal["experiment", "task", "files", "budget"],
+    def amend_protocol(run_id: str, expected_generation: str,
+                       kind: Literal["experiment", "task", "files", "budget", "evaluation_contract"],
                        reason: str, action_id: str, experiment: dict | None = None,
                        task: dict | None = None, files: list[dict] | None = None,
-                       budget: dict | None = None) -> dict:
+                       budget: dict | None = None, evaluation_contract: dict | None = None) -> dict:
         """Append to this run's protocol journal instead of starting a new run.
         kind=experiment pre-registers {experiment_id, hypothesis, arms, tests, metrics, contrasts,
         correction}; registrations are immutable (supersede with a new id). kind=task changes
@@ -1410,11 +1411,14 @@ def _campaign_tools(mcp, api, ToolAnnotations) -> None:
         kind=files changes base-repo files (protected
         ones included) with expected_sha256 CAS — both need a STOPPED engine (pause first) and
         record a diff. kind=budget adds nodes with a reason within the operator's cap.
+        kind=evaluation_contract records a versioned declaration (action=declare with
+        expected_version and contract), independent review or operator attestation in the
+        same journal. Review and attestation require owner access.
         Every row names you as author. Exact retry with the same action_id replays."""
         body = {"expected_generation": expected_generation, "action_id": action_id, "kind": kind,
                 "reason": reason}
         for name, value in (("experiment", experiment), ("task", task), ("files", files),
-                            ("budget", budget)):
+                            ("budget", budget), ("evaluation_contract", evaluation_contract)):
             if value is not None:
                 body[name] = value
         return api.request("POST", f"/api/runs/{quote(run_id, safe='')}/protocol/amendments", body)

@@ -23,16 +23,21 @@ class AmendmentBody(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     expected_generation: str = Field(pattern=r"^[0-9a-fA-F]{64}$")
     action_id: str = Field(min_length=1, max_length=160)
-    kind: Literal["experiment", "task", "files", "budget"]
+    kind: Literal["experiment", "task", "files", "budget", "evaluation_contract"]
     reason: str = Field(min_length=8, max_length=2000)
     experiment: Optional[dict[str, Any]] = None
     task: Optional[dict[str, Any]] = None
     files: Optional[list[dict[str, Any]]] = Field(default=None, max_length=16)
     budget: Optional[dict[str, Any]] = None
+    evaluation_contract: Optional[dict[str, Any]] = None
 
     def request_payload(self) -> dict:
         payload = self.model_dump(exclude={"expected_generation"})
-        given = {k for k in ("experiment", "task", "files", "budget") if payload.get(k) is not None}
+        # Preserve the digest of already published pre-contract amendment bodies.
+        if self.evaluation_contract is None:
+            payload.pop("evaluation_contract")
+        given = {k for k in ("experiment", "task", "files", "budget", "evaluation_contract")
+                 if payload.get(k) is not None}
         if given != {self.kind}:
             raise HTTPException(400, f"a {self.kind} amendment carries exactly the {self.kind!r} field")
         return payload

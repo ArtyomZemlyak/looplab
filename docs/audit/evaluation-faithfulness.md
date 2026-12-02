@@ -1,7 +1,8 @@
-# Evaluation Faithfulness — protocol, no result
+# Evaluation Faithfulness
 
-**Status:** protocol for the related open item in doc 83; no acceptance has run. This checks the meaning of
-an evaluation contract, not whether a scorer merely executed or an agent agrees with its own conclusion.
+- **Status:** implemented and verified on CPU; no live GPU deployment is claimed here.
+
+This audit checks whether an evaluator answers the declared scientific question.
 
 ## Contract under test
 
@@ -38,3 +39,34 @@ agreement is an evidence tier, not a proof of truth. Any post-result contract ed
 Every case resolves to attested, rejected or explicitly unknown with a reason and exact evidence. Unknown
 results cannot enter a common scientific ranking as comparable. Machine validation, independent semantic
 review and operator attestation remain distinct and auditable.
+
+## Recording and reading evidence
+
+Use the existing protocol amendment endpoint or MCP `amend_protocol` with
+`kind="evaluation_contract"`. Supply the record under the `evaluation_contract` field.
+
+1. Declare the contract with `action="declare"`, the current `expected_version` (0 for the
+   first declaration), and the `contract` described by
+   `looplab/harness/evaluation_faithfulness.py::EvaluationContract`. The journal binds the
+   declaration to the original run question, task snapshot digest and canonical evaluator
+   digest. Use the existing `expected_evaluator_digest` candidate pin to bind execution.
+   A new declaration takes effect for later registered nodes and leaves active fits alone.
+2. Read the declaration packet in the run's protocol history. The reviewer inspects the
+   original question, referenced task snapshot and evaluator before reading the candidate's
+   explanation. The owner records `action="review"` with the `contract_digest`, independent
+   reviewer name, verdict, reason, evidence reference and observed scorer/source/data digests.
+   The owner relays the reviewer's findings. Review of a saved vector also names its upload ID,
+   source SHA-256, test ID, metric, node ID and attempt. A later review supersedes the earlier
+   review for that same contract.
+3. Record `action="attest"` with the `contract_digest`, agreeing `review_id` and reason.
+   Machine validation checks the declaration and execution pin. The journal separately preserves
+   the reviewer's observations and the owner's attestation of the review.
+
+Campaign comparisons publish a scientific verdict alongside the computed statistics.
+`same_protocol` records task or base-file changes and names the changed facets, even when a
+review supports scientific comparison. Shared-test reports show descriptive values and assign
+scientific ranks only within matching attested groups. Report metric bindings preserve saved-vector
+source and attempt evidence alongside scalar consistency, including `no_measured_value` for
+an artifact without the requested scalar.
+
+RESULT 2026-12-02: commit=fd01ca6f5 tests=10/10 scope=CPU evaluation-faithfulness acceptance

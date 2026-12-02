@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "language": "ru",
-  "count": 8502,
+  "count": 8507,
   "messages": {
     "# LoopLab run report — {0}": "# Отчёт запуска LoopLab — {0}",
     "## Agent narrative (advisory)": "## Пояснения агента (рекомендации)",
@@ -7984,8 +7984,13 @@
     "Arm / idea": "Плечо / идея",
     "95% CI (users)": "95% ДИ (по пользователям)",
     "Measured check": "Сверка с измерением",
+    "Scientific comparability": "Научная сопоставимость",
+    "Rank within group": "Место в группе",
+    "attested": "подтверждено",
+    "rejected": "отклонено",
     "Uploaded by": "Загрузил",
     "Shared test {0}": "Общий тест {0}",
+    "Observations on shared test {0}": "Наблюдения на общем тесте {0}",
     "No uploads for this test": "Загрузок для этого теста нет",
     "registered {0} by {1}": "зарегистрирован {0}, автор: {1}",
     "at event #{0}": "на событии #{0}",

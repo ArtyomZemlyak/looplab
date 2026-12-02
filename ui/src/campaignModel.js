@@ -118,8 +118,11 @@ export function amendmentView(raw) {
 export function contrastRow(raw) {
   const c = record(raw)
   const t = record(c.treatment_source), k = record(c.control_source)
+  const science = record(c.scientific_comparability)
   const flags = []
   if (c.status !== 'computed') flags.push({ tone: 'warn', label: 'not computed', title: text(c.reason, 500) })
+  if (science.status) flags.push({ tone: science.status === 'attested' ? 'ok' : 'warn',
+    label: science.status, title: text(science.reason, 500) })
   if (c.registered_before_result === false) flags.push({ tone: 'warn', label: 'post hoc',
     title: 'registered after the treatment result existed' })
   if (c.registered_before_result === true) flags.push({ tone: 'ok', label: 'pre-registered',
@@ -137,7 +140,8 @@ export function contrastRow(raw) {
     treatment: text(c.treatment, 64), control: text(c.control, 64),
     delta: finite(c.delta), low: finite(c.ci95_low), high: finite(c.ci95_high),
     p: finite(c.p_two_sided), pAdj: finite(c.p_adjusted),
-    significant: c.significant === true, familySize: Number.isInteger(c.family_size) ? c.family_size : null,
+    significant: c.significant === true && (!science.status || science.status === 'attested'),
+    familySize: Number.isInteger(c.family_size) ? c.family_size : null,
     clusters: Number.isInteger(c.clusters) ? c.clusters : null,
     treatmentWhere: where(t), controlWhere: where(k),
     bootstrap: record(c.bootstrap).ci95_low != null ? record(c.bootstrap) : null,
@@ -167,6 +171,9 @@ export function leaderboardView(board) {
         label: text(e.label, 200), value: finite(e.value),
         low: finite(e.ci95_low), high: finite(e.ci95_high),
         consistency: text(e.consistency, 32), stale: e.stale === true,
+        science: text(e.scientific_comparability, 32), scienceReason: text(e.scientific_reason, 500),
+        scienceGroup: text(e.scientific_group, 64),
+        scienceRank: Number.isInteger(e.scientific_rank) ? e.scientific_rank : null,
         author: authorLabel(e.author),
       }
     }),

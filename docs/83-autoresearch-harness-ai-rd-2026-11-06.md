@@ -312,13 +312,7 @@ Citation rate остаётся диагностикой использовани
   Synthetic HTTP/MCP/CLI/UI acceptance is recorded in [bounded reads](audit/external-read-bounds.md).
   Production incidents in §5 remain historical evidence; this is not a live deployment claim.
 
-- **OPEN[evaluation-faithfulness-not-attested].** Защита scorer доказывает целостность исполнения, но не
-  соответствие target и теста исходному научному намерению.
-  proof:`absent:RESULT 20@docs/audit/evaluation-faithfulness.md`
-  **Исправление:** Evaluation Contract из §6.1, независимый semantic review и явный статус comparability.
-  Приёмка по [протоколу](audit/evaluation-faithfulness.md): намеренно изменённые target/label, cohort,
-  availability или scoring policy выявляются до научного вывода; technical retry может обойтись без
-  literature review; число с неизвестной сопоставимостью не попадает в общий ranking как сравнимое. *(Уточнение 29.11, [doc 85](85-external-agent-audit-skills-synergy-and-open-reconciliation-2026-11-29.md): включает проверку реального сдвига курсора в canary и связку с composite multi-cohort gate.)*
+- *Закрыто 2026-12-02 (`evaluation-faithfulness-not-attested`):* версионируемые `EvaluationContract`, независимый semantic review и операторская аттестация записываются в существующий журнал протокола (`looplab/harness/evaluation_faithfulness.py::EvaluationContract`, `amend_protocol(kind="evaluation_contract")`), ранжирование в кампании требует подтверждённой научной сопоставимости, а `report_bindings` хранит привязку векторных срезов отдельно от скалярной метрики без остановки активного обучения. См. [протокол и результат](audit/evaluation-faithfulness.md).
 
 - **OPEN[external-harness-version-and-spend-unrecorded].** Existing diagnostic checkpoints now record
   bounded, non-secret revision fingerprints and delta usage with exact run/node/attempt identity;
