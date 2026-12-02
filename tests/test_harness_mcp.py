@@ -22,7 +22,7 @@ def test_mcp_advertises_run_controls_and_full_settings_discovery():
             "shared_test_leaderboard", "campaign_supertask", "campaign_report",
             "publish_campaign_narrative", "submit_experiment", "finish_run",
             "retry_node", "stop_node", "resume_per_query_upload",
-            "pending_per_query_uploads",
+            "pending_per_query_uploads", "submit_eval_arms", "upload_per_query_slices",
             # The run-code surface (doc 79 §4, tests/test_code_identity_agent.py).
             "code_worktree", "code_worktrees", "code_overlay",
             # The agent creates its own run (doc 82 П3, tests/test_harness_start_run.py).

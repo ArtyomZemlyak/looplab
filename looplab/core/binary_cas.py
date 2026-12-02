@@ -33,11 +33,19 @@ class BinaryCasIntegrityError(OperatorRefusal):
 
 @contextmanager
 def _staged_blob(parent: Path):
-    staging = Path(mkdtemp(prefix=".cas-", dir=parent))
+    temp = parent / f".cas-{os.getpid()}-{os.urandom(8).hex()}.tmp"
     try:
-        yield staging / "blob"
+        yield temp
     finally:
-        rmtree_readonly_aware(staging)
+        if temp.exists():
+            try:
+                os.chmod(temp, 0o600)
+            except OSError:
+                pass
+            try:
+                temp.unlink()
+            except FileNotFoundError:
+                pass
 
 
 def _read_artifact(path: Path, *, copy_to: Path | None = None,
@@ -103,17 +111,19 @@ class BinaryCAS:
             sha256 = _read_artifact(Path(source), copy_to=temp)
             blob = self._blob(sha256)
             blob.parent.mkdir(exist_ok=True)
-            # The digest identifies bytes alone. Executable projections get private inodes.
-            temp.chmod(0o444)
-            try:
-                durable_no_replace_rename(temp, blob, label="CAS ingest", cross_directory=True)
-            except OSError as exc:
-                # The Win32 write-through rename may report the native collision codes.
-                if not isinstance(exc, FileExistsError) and exc.errno not in (80, 183):
-                    raise
-                _read_artifact(blob, expected=sha256)
-                return sha256, blob, True
-            return sha256, blob, False
+            with _staged_blob(blob.parent) as local_temp:
+                os.replace(temp, local_temp)
+                # The digest identifies bytes alone. Executable projections get private inodes.
+                local_temp.chmod(0o444)
+                try:
+                    durable_no_replace_rename(local_temp, blob, label="CAS ingest")
+                except OSError as exc:
+                    # The Win32 write-through rename may report the native collision codes.
+                    if not isinstance(exc, FileExistsError) and exc.errno not in (80, 183):
+                        raise
+                    _read_artifact(blob, expected=sha256)
+                    return sha256, blob, True
+                return sha256, blob, False
 
     def materialize(self, sha256: str, dest_path: str | os.PathLike, verify: bool = True, *,
                     private: bool = False, executable: bool = False) -> Path:
@@ -176,5 +186,5 @@ class BinaryCAS:
             else:
                 _read_artifact(blob, copy_to=temp, expected=sha256, hash_bytes=verify)
                 temp.chmod(mode)
-            durable_no_replace_rename(temp, dest, label="CAS projection", cross_directory=True)
+            durable_no_replace_rename(temp, dest, label="CAS projection")
         return dest

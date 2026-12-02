@@ -112,7 +112,11 @@ def test_runtime_holds_only_process_execution_modules():
                      # process-execution face of `SubprocessSandbox`: bounded stdio RPC exchange
                      # to an operator-declared worker argv and single-invocation child execution,
                      # importing nothing above `core` while dispatch/scheduling policy stays in `engine/`.
-                     "cluster", "cluster_rpc", "cluster_worker"}, (
+                     "cluster", "cluster_rpc", "cluster_worker",
+                     # `lease_supervisor` (doc 88, OPEN-88-01) is the Linux child-subreaper helper
+                     # holding inherited local GPU lease descriptors across CLI SIGKILL until every
+                     # descendant exits, importing nothing above `core` (stdlib only).
+                     "lease_supervisor"}, (
         "a module that is not process execution landed in runtime again")
 
 

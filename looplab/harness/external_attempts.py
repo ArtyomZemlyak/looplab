@@ -629,9 +629,9 @@ def _replay(
                 "idempotency_conflict", "this idempotency key already names a different invocation")
         if row.get("status") in _TERMINAL:
             out_row = {**row, "replayed": True, "spawned": False}
-            from looplab.harness import evaluation_faithfulness as faithfulness
-            c_sidecar = faithfulness.external_contract_sidecar(path)
+            c_sidecar = path.with_suffix(".contract")
             if c_sidecar.is_file() and not c_sidecar.is_symlink():
+                from looplab.harness import evaluation_faithfulness as faithfulness
                 try:
                     binding = json.loads(c_sidecar.read_text(encoding="utf-8"))
                     out_row["evaluation_contract_binding"] = binding

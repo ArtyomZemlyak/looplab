@@ -63,6 +63,26 @@ def _dotenv_template(name: str) -> bool:
     return ".env." in name and name.endswith(DOTENV_TEMPLATES)
 
 
+def carrier_withheld(p: Path) -> bool:
+    """Whether a parameter carrier must be withheld whole rather than parsed with per-row masking.
+
+    Dotenv dotfiles (`.env`, `.env.local`) and any path matching credential names/suffixes/dirs are
+    withheld whole; named `<stem>.env` knob carriers (`experiment.env`, `cfg/arm.env`) are parsed
+    and masked per key by `runtime_params` / `effective_config`.
+    """
+    name = p.name.lower()
+    if name in SECRET_NAMES:
+        return True
+    if (name.startswith(".env") or ".env." in name) and not _dotenv_template(name):
+        return True
+    if p.suffix.lower() in SECRET_SUFFIX:
+        return True
+    if any(tok in name for tok in SECRET_SUBSTR):
+        return True
+    parts = {part.lower() for part in p.parts}
+    return bool(parts & SECRET_DIRS)
+
+
 def readable(p: Path) -> bool:
     """Allow known text extensions, safe names and explicit dotenv templates after secret checks."""
     if looks_secret(p):

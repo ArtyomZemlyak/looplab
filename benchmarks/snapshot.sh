@@ -699,7 +699,7 @@ fi
   # timings comparable: a restorer reading "nproc 8" out of the file whose stated job is to answer
   # "is this mine?", on an archive whose baselines are keyed `w22x1r3`, gets a contradiction with
   # nothing in the snapshot able to resolve it. So name both, and say which is which.
-  echo "cpus $(nproc --all) on the box | this snapshot pinned to $(nproc) | cpu.max $(cat /sys/fs/cgroup/cpu.max 2>/dev/null) | free $(free -g | awk '/Mem:/{print $7}')G"
+  echo "cpus $(nproc --all) on the box | this snapshot pinned to $(OMP_NUM_THREADS= nproc) | cpu.max $(cat /sys/fs/cgroup/cpu.max 2>/dev/null) | free $(free -g | awk '/Mem:/{print $7}')G"
 } > "$OUT/PROVENANCE.txt"
 cat "$OUT/PROVENANCE.txt"
 

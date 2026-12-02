@@ -255,8 +255,8 @@ def _load_structured_config(text: str, suffix: str):
 
 def _scan_config_path(path: Path, shown: str, values: dict, sources_read: list,
                       *, source: str, stage: Optional[str]) -> None:
-    from looplab.core._pathsafe import looks_secret
-    if looks_secret(Path(shown)) or looks_secret(path):
+    from looplab.core._pathsafe import carrier_withheld
+    if carrier_withheld(Path(shown)) or carrier_withheld(path):
         return
     low = shown.lower()
     text = _read_head(path, LOG_HEAD_BYTES * 4)

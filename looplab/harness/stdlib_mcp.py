@@ -99,7 +99,7 @@ def _annotation_to_json_schema(tp: Any) -> dict[str, Any]:
         return {"type": "object"}
     if tp is list or origin is list:
         item_schema = _annotation_to_json_schema(args[0]) if args else {}
-        return {"type": "array", **({"items": item_schema} if item_schema else {})}
+        return {"type": "array", "items": item_schema or {"type": "string"}}
     return {}
 
 

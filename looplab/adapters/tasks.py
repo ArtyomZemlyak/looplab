@@ -76,6 +76,7 @@ class TaskAdapter(Protocol):
     - `comparison_contract` (attribute) — optional typed scientific comparability identity;
       persisted by launch surfaces and consumed only by cross-run reporting. Third-party adapters
       that do not opt in remain valid TaskAdapter implementations and produce unranked observations.
+    - `fidelity_policy` (attribute) — optional `FidelityPolicy` dict read by `cli/__init__.py`.
     - `gpu_capable() -> bool` — whether this task's solution code can use a GPU AT ALL; consumed by
       `engine/resources.py` (`_task_gpu_capable`) as the second input to an UNSPECIFIED footprint.
       ABSENT MEANS CAPABLE: only an adapter that positively returns False opts out, so a third-party
@@ -102,13 +103,10 @@ class TaskAdapter(Protocol):
 TASK_OPTIONAL_HOOKS: tuple[str, ...] = (
     "llm_roles", "assets", "columns", "leakage_inputs", "shift_inputs", "host_grader", "data_samples",
     "repo_spec", "agent_brief", "eval_spec", "make_onboarder", "onboarder_llm_roles", "params",
-    "comparison_contract", "external_fallback_uses_llm", "bind_run_directory",
-    # Scheduler-facing capability declaration probed by engine/resources.py — registered so an
-    # adapter that renames it goes red instead of silently re-acquiring the host GPU pool lease.
-    "gpu_capable",
+    "comparison_contract", "external_fallback_uses_llm", "bind_run_directory", "gpu_capable",
     # Fields probed like hooks, so a one-sided rename goes red: RepoTask's onboarding command
     # (adapters/repo_developer.py); every model's dump-EXCLUDED `reference_score` (doc 67 67.14).
-    "onboard_command", "reference_score")
+    "onboard_command", "reference_score", "fidelity_policy")
 
 
 _KINDS = {"quadratic": ToyTask, "regression": RegressionTask,

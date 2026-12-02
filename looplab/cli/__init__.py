@@ -982,8 +982,6 @@ def _engine(run_dir: Path, task: TaskAdapter, settings: Settings,
         from looplab.events.fidelity_agreement import FidelityPolicy
         from looplab.search.proxy import ProxyScorer
         raw_fp = getattr(task, "fidelity_policy", None)
-        if raw_fp is None and isinstance(getattr(task, "raw", None), dict):
-            raw_fp = task.raw.get("fidelity_policy")
         fp_kwargs = {}
         if isinstance(raw_fp, dict):
             fp_kwargs["fidelity_policy"] = FidelityPolicy.from_dict(raw_fp)

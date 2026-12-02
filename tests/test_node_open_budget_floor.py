@@ -255,10 +255,12 @@ def test_the_gate_is_asked_on_the_main_task_at_every_open_decision_and_never_in_
     from looplab.engine import card_reservation, orchestrator, speculation
     gate = "self._refuse_node_open_below_floor"
     for owner, name in ((orchestrator.Engine, "_handle_create_actions"),
+                        (orchestrator.Engine, "_build_parallel_draft_waves"),
                         (speculation.SpeculationMixin, "_request_card_build"),
                         (card_reservation.CardReservationMixin, "_stage_card_creates")):
         assert gate in called_names(getattr(owner, name)), f"{name} lost the node-open gate"
-    creates = called_names(orchestrator.Engine._handle_create_actions)
+    creates = (called_names(orchestrator.Engine._handle_create_actions)
+               + called_names(orchestrator.Engine._build_parallel_draft_waves))
     assert creates.count(gate) == 3, (
         "three decisions in the create branch: the Card lane before its claim, each parallel "
         "chunk before its paid proposal, and each serial node")

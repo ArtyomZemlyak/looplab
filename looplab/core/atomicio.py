@@ -14,6 +14,7 @@ import errno
 import math
 import os
 import stat
+import sys
 import tempfile
 import threading
 import time
@@ -231,11 +232,11 @@ def strict_fsync_parent(path: str | os.PathLike) -> None:
     Flushing file contents does not confirm the name that makes those contents discoverable.
     Windows needs a Win32 directory handle, since the CRT's normal open rejects directories.
     """
-    parent = Path(path).parent
-    if os.name == "nt":
-        descriptor = _open_windows_directory_for_flush(parent)
+    parent_str = os.path.dirname(os.path.abspath(os.fspath(path))) or "."
+    if sys.platform == "win32":
+        descriptor = _open_windows_directory_for_flush(Path(parent_str))
     else:
-        descriptor = os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        descriptor = os.open(parent_str, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     try:
         strict_fsync(descriptor)
     finally:

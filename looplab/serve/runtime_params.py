@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import Optional
 
 from looplab.core import param_carriers
-from looplab.core._pathsafe import looks_secret
+from looplab.core._pathsafe import carrier_withheld
 from looplab.core.envsafe import is_secret_env
 from looplab.core.jsonutil import bounded_json_loads
 from looplab.core.node_evidence import read_bounded_regular_file
@@ -288,7 +288,7 @@ def runtime_params(node, *, workdir: Optional[Path], edit_surface=(),
     for path, origin in planned:
         entry = {"path": path, "origin": origin, "format": carrier_format(path)}
         carriers.append(entry)
-        if looks_secret(Path(path)):
+        if carrier_withheld(Path(path)):
             entry["status"] = STATUS_WITHHELD
             continue
         if origin == ORIGIN_AUTHORED:

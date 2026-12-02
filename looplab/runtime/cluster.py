@@ -96,11 +96,13 @@ class ClusterSandbox:
                 state = reply.get('state')
                 if state == 'finished':
                     result = reply.get('result')
+                    tier = result.get('isolation_tier') if isinstance(result, dict) else None
                     if (not isinstance(result, dict) or type(result.get('exit_code')) is not int
                             or type(result.get('timed_out')) is not bool
                             or any(not isinstance(result.get(k), str) or len(result[k].encode('utf-8')) > 256000
                                    for k in ('stdout', 'stderr'))
                             or result.get('metric') is not None and not finite_number(result['metric'], -1e308, 1e308)
+                            or tier not in (None, 'unconfined_native_binary', 'cpython_audit_hook', 'landlock_kernel')
                             or not isinstance(reply.get('host'), str) or not reply['host'].strip()
                             or not finite_number(reply.get('execution_seconds'), 0, 86460)):
 
@@ -111,6 +113,7 @@ class ClusterSandbox:
                     extras = None if timed_out else (json_line_extras(out) or None)
                     res = RunResult(exit_code=result['exit_code'], stdout=out, stderr=result['stderr'],
                         metric=None if timed_out else _parse_metric(out), timed_out=timed_out,
+                        isolation_tier=tier,
                         extra_metrics=extras, extra_metrics_provenance=stdout_extra_metric_channels(extras),
                         trials=None if timed_out else json_line_trials(out))
                     if canonical(asdict(res)) != canonical(result) or reply.get('output_sha256') != {

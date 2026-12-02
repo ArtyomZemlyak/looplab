@@ -236,12 +236,13 @@ def status(
     """Read a compact attempt status."""
     from pathlib import Path
 
+    from looplab.cli import CliRefusal
     from looplab.harness.status_projection import compare_attempts, discover_attempts, encode_status
 
     if source and (run_root or name or idempotency_key):
-        raise typer.BadParameter("use a source or campaign lookup options")
+        raise CliRefusal("use either SOURCE or --run-root lookup options, not both")
     if not source and not (run_root and (name or idempotency_key)):
-        raise typer.BadParameter("provide a source or --run-root with a name or key")
+        raise CliRefusal("provide SOURCE or --run-root with --name / --idempotency-key")
     paths = ([Path(source)] if source else
              discover_attempts(Path(run_root), name=name, idempotency_key=idempotency_key))
     typer.echo(encode_status(compare_attempts(paths)).decode())
