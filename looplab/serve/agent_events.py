@@ -49,6 +49,7 @@ import re
 import signal
 import string
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -1454,7 +1455,51 @@ Historical incident details omitted."""
             _write_json(d / STATE, state)
 
     @staticmethod
+    def _detect_detached_direct_children(leader_pid: int) -> list[int]:
+        """Inspect `/proc/<leader>/task/*/children` on Linux for direct children outside leader PGID."""
+        if not sys.platform.startswith("linux"):
+            return []
+        detached: list[int] = []
+        task_root = Path(f"/proc/{leader_pid}/task")
+        try:
+            tids = list(task_root.iterdir())
+        except OSError:
+            return []
+        seen: set[int] = set()
+        for tid_dir in tids:
+            try:
+                raw_children = (tid_dir / "children").read_text(encoding="ascii").split()
+            except OSError:
+                continue
+            for tok in raw_children:
+                try:
+                    cpid = int(tok)
+                except ValueError:
+                    continue
+                if cpid in seen or cpid == leader_pid:
+                    continue
+                seen.add(cpid)
+                try:
+                    stat_raw = Path(f"/proc/{cpid}/stat").read_bytes()
+                    fields = stat_raw[stat_raw.rindex(b")") + 2:].split()
+                    pgrp = int(fields[2])
+                    if pgrp != leader_pid:
+                        detached.append(cpid)
+                except (OSError, ValueError, IndexError):
+                    continue
+        return sorted(detached)
+
+    @staticmethod
     def _run_command(argv: list[str], timeout: float) -> dict:
+        """Run a notify hook in its own POSIX session/process group with bounded timeout.
+
+        Containment boundary: on timeout, ``os.killpg(proc.pid, SIGKILL)`` terminates the leader
+        and all descendants remaining in ``PGID == proc.pid``. Without a dedicated cgroup,
+        subreaper, or Windows Job Object, descendants that explicitly detach into a new session
+        or process group (``setsid``/``setpgid``) or Windows children lie outside process-group
+        cleanup; such cases are probed on Linux and reported via ``cleanup_scope``,
+        ``cleanup_complete``, and ``detached_descendants_possible``.
+        """
         try:
             proc = subprocess.Popen(
                 argv,
@@ -1470,8 +1515,9 @@ Historical incident details omitted."""
         try:
             _, stderr = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
-            # Reap the entire session/process group so backgrounded hook descendants never leak.
             killpg = getattr(os, "killpg", None)
+            cleanup_scope = "process_group" if callable(killpg) else "leader_only"
+            detached_pids = AgentEventPump._detect_detached_direct_children(proc.pid)
             if callable(killpg):
                 try:
                     killpg(proc.pid, signal.SIGKILL)
@@ -1481,15 +1527,27 @@ Historical incident details omitted."""
                 proc.kill()
             except OSError:
                 pass
+            leader_reaped = False
             try:
                 proc.wait(timeout=2.0)
+                leader_reaped = True
             except subprocess.TimeoutExpired:
-                pass
+                leader_reaped = proc.poll() is not None
             for pipe in (proc.stdout, proc.stderr):
                 if pipe is not None:
                     pipe.close()
-            return {"ok": False, "exit_code": None, "timed_out": True,
-                    "code": "notify_timeout", "error": f"timed out after {timeout:.1f}s"}
+            cleanup_complete = bool(callable(killpg) and leader_reaped and not detached_pids)
+            return {
+                "ok": False,
+                "exit_code": None,
+                "timed_out": True,
+                "code": "notify_timeout",
+                "cleanup_scope": cleanup_scope,
+                "cleanup_complete": cleanup_complete,
+                "detached_descendants_possible": True,
+                "detached_descendant_pids": detached_pids,
+                "error": f"timed out after {timeout:.1f}s",
+            }
         tail = (stderr or b"")[-400:].decode("utf-8", "replace")
         return {"ok": proc.returncode == 0, "exit_code": proc.returncode,
                 "error": "" if proc.returncode == 0 else tail}

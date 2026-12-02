@@ -191,3 +191,88 @@ def test_refused_credential_or_notify_timeout_returns_actionable_code_and_cleans
                 break
             time.sleep(0.05)
         assert alive is False, f"notify hook child process {child_pid} leaked after timeout"
+
+
+def test_hanging_mcp_stdio_server_times_out_cleanly_and_detached_hook_boundary_is_marked(tmp_path):
+    from looplab.serve.agent_events import AgentEventPump
+
+    run_root = tmp_path / "timeout-runs"
+    _prepare_external_run(run_root, "timeout-run")
+
+    # 1. P2-02: Hanging stdio MCP server is bounded by per-call/total timeout, writes `mcp_timeout`
+    #    audit receipt, and terminates the hung MCP child process cleanly.
+    mcp_pid_file = tmp_path / "hung_mcp.pid"
+    hung_mcp = tmp_path / "hung_mcp_server.py"
+    hung_mcp.write_text(
+        "import os, time\n"
+        f"open({str(mcp_pid_file)!r}, 'w').write(str(os.getpid()))\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    t0 = time.monotonic()
+    res = run_client_doctor(
+        client="antigravity",
+        run_id="timeout-run",
+        server_url="http://127.0.0.1:9",
+        run_root=run_root,
+        call_timeout_s=0.35,
+        total_timeout_s=1.2,
+        mcp_server_command=(sys.executable, [str(hung_mcp)]),
+    )
+    elapsed = time.monotonic() - t0
+    assert elapsed < 5.0
+    assert res["ready"] is False
+    assert res["code"] == "mcp_timeout"
+    assert res["phase"] == "initialize"
+    assert res["agent_connection"] == "mcp_timeout"
+
+    ledger_rows = [
+        json.loads(line)
+        for line in (run_root / ".agent-events" / DOCTOR_LEDGER).read_text(encoding="utf-8").splitlines()
+    ]
+    assert ledger_rows[-1]["code"] == "mcp_timeout"
+
+    assert mcp_pid_file.is_file()
+    hung_pid = int(mcp_pid_file.read_text(encoding="utf-8").strip())
+    deadline = time.monotonic() + 3.0
+    mcp_alive = True
+    while time.monotonic() < deadline:
+        try:
+            os.kill(hung_pid, 0)
+        except ProcessLookupError:
+            mcp_alive = False
+            break
+        time.sleep(0.05)
+    assert mcp_alive is False, f"hung MCP stdio process {hung_pid} leaked after mcp_timeout"
+
+    # 2. P2-03: A hook child that detaches into its own session (`start_new_session=True` / setsid)
+    #    escapes PGID killpg; `_run_command` accurately marks `cleanup_complete=False` and reports it!
+    detached_pid_file = tmp_path / "detached.pid"
+    detach_hook = tmp_path / "detach_hook.py"
+    detach_hook.write_text(
+        "import subprocess, sys, time\n"
+        "child = subprocess.Popen(\n"
+        "    [sys.executable, '-c', 'import time; time.sleep(60)'],\n"
+        "    start_new_session=True,\n"
+        ")\n"
+        f"open({str(detached_pid_file)!r}, 'w').write(str(child.pid))\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    detached_pid = None
+    try:
+        hook_res = AgentEventPump._run_command([sys.executable, str(detach_hook)], 0.35)
+        assert hook_res["ok"] is False
+        assert hook_res["code"] == "notify_timeout"
+        assert hook_res["cleanup_scope"] == "process_group"
+        assert hook_res["detached_descendants_possible"] is True
+        detached_pid = int(detached_pid_file.read_text(encoding="utf-8").strip())
+        if sys.platform.startswith("linux"):
+            assert hook_res["cleanup_complete"] is False
+            assert detached_pid in hook_res["detached_descendant_pids"]
+    finally:
+        if detached_pid is not None:
+            try:
+                os.kill(detached_pid, 9)
+            except OSError:
+                pass

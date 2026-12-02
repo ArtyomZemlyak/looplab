@@ -9,30 +9,50 @@ from looplab.harness.sidecar_benchmark import (
 
 def test_matched_cpu_workflow_attributes_dispatch_compute_storage_and_prevents_duplicate_on_fault(
         tmp_path):
-    report = run_paired_sidecar_benchmark(tmp_path / "bench", task_count=4, step_sleep_s=0.02)
+    bench_dir = tmp_path / "bench"
+    report = run_paired_sidecar_benchmark(bench_dir, task_count=4, step_sleep_s=0.35)
 
     cur = report["current"]
     cand = report["candidate"]
     verdict = report["verdict"]
 
-    # Direct bash repeats work under lost-reply and restart fault injection; wrap executes 0 duplicates.
-    assert cur["duplicate_executions"] == 2
-    assert cur["total_executions"] == 6
+    # Direct bash repeats work under symmetric concurrent race + lost-reply retry + cold restart;
+    # wrap executes 0 duplicates across all three faults.
+    assert cur["duplicate_executions"] == 3
+    assert cur["total_executions"] == 7
     assert cand["duplicate_executions"] == 0
     assert cand["total_executions"] == 4
     assert cand["receipt_completeness"] == 1.0
 
-    # Separate dispatch, compute, storage and status intervals are measured within targets.
+    # Scorer is genuinely distinct from worker and verifies 100% task-level output coverage.
+    assert cur["scorer_digest"] != cur["worker_digest"]
+    assert cur["verified_quality"] == 1.0 and cur["scored_tasks"] == 4
+    assert cand["verified_quality"] == 1.0 and cand["scored_tasks"] == 4
+
+    # Separate dispatch, compute, storage, status and observability_overhead_s intervals are measured.
     assert 0.0 <= cand["p95_dispatch_s"] <= 10.0
-    assert cand["p95_compute_s"] >= 0.015
+    assert cand["p95_compute_s"] >= 0.15
     assert cand["p95_storage_s"] >= 0.0
     assert 0.0 <= cand["p95_status_s"] <= 1.0
+    assert cand["observability_overhead_s"] >= 0.0
+    assert cand["total_wall_with_observability_s"] >= cand["total_wall_s"]
 
-    # With matched protocol, complete zero-GPU/zero-LLM CPU costs and identical quality, claim is valid.
+    # Positive verified speedup + non-inferior quality yields owner-approval recommendation (never auto-adopt).
     assert verdict["protocol_comparable"] is True
     assert verdict["costs_complete"] is True
     assert verdict["latency_targets_met"] is True
+    assert verdict["speedup_verified"] is True
     assert verdict["acceleration_claim_allowed"] is True
+    assert verdict["verified_speedup_ratio"] > 1.0
+    assert verdict["owner_approval_required"] is True
+    assert verdict["auto_adopted"] is False
+    assert verdict["adoption_decision"] == "recommend_adopt_candidate"
+
+    # C5-07: Repeated benchmark run in the same work_dir gets a clean isolated namespace without collision.
+    second = run_paired_sidecar_benchmark(bench_dir, task_count=4, step_sleep_s=0.35)
+    assert second["invocation_id"] != report["invocation_id"]
+    assert second["candidate"]["total_executions"] == 4
+    assert second["candidate"]["duplicate_executions"] == 0
 
 
 def test_unknown_external_spend_and_incomparable_quality_never_produce_false_speedup_claim():
@@ -86,3 +106,49 @@ def test_unknown_external_spend_and_incomparable_quality_never_produce_false_spe
     assert inferior_quality["acceleration_claim_allowed"] is False
     assert inferior_quality["verified_speedup_ratio"] is None
     assert inferior_quality["adoption_decision"] == "keep_current"
+
+    # 4. P1-14: Candidate slower than current (`total_wall_s=200` vs `100`) MUST NOT claim speedup or adopt!
+    slowdown = evaluate_acceleration_claim(
+        {**base_current, "total_wall_s": 100.0},
+        {**faster_candidate, "external_spend_usd": 8.0, "total_wall_s": 200.0},
+    )
+    assert slowdown["observed_wall_ratio_unclaimed"] == 0.5
+    assert slowdown["speedup_verified"] is False
+    assert slowdown["acceleration_claim_allowed"] is False
+    assert slowdown["verified_speedup_ratio"] is None
+    assert slowdown["adoption_decision"] == "keep_current"
+    assert "insufficient_wall_time_speedup" in slowdown["withheld_reasons"]
+
+    # 5. P1-14: Using worker script digest as scorer_digest is rejected as incomparable!
+    fake_scorer = evaluate_acceleration_claim(
+        {**base_current, "worker_digest": "b" * 64},
+        {**faster_candidate, "external_spend_usd": 8.0, "worker_digest": "b" * 64},
+    )
+    assert fake_scorer["protocol_comparable"] is False
+    assert fake_scorer["acceleration_claim_allowed"] is False
+
+
+def test_missing_or_failing_frozen_scorer_withholds_quality_and_acceleration_claim(tmp_path):
+    broken_scorer = tmp_path / "broken_scorer.py"
+    broken_scorer.write_text("import sys; sys.exit(3)\n", encoding="utf-8")
+
+    failing_report = run_paired_sidecar_benchmark(
+        tmp_path / "broken_bench",
+        task_count=2,
+        step_sleep_s=0.05,
+        scorer_script=broken_scorer,
+    )
+    assert failing_report["current"]["verified_quality"] is None
+    assert failing_report["candidate"]["verified_quality"] is None
+    assert failing_report["verdict"]["quality_non_inferior"] is False
+    assert failing_report["verdict"]["acceleration_claim_allowed"] is False
+    assert failing_report["verdict"]["adoption_decision"] == "keep_current"
+
+    missing_report = run_paired_sidecar_benchmark(
+        tmp_path / "missing_bench",
+        task_count=2,
+        step_sleep_s=0.05,
+        scorer_script=tmp_path / "does_not_exist.py",
+    )
+    assert missing_report["verdict"]["acceleration_claim_allowed"] is False
+    assert missing_report["verdict"]["adoption_decision"] == "keep_current"

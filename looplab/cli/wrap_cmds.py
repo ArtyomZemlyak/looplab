@@ -47,6 +47,9 @@ def wrap(
     credential_refs: str = typer.Option(
         "", "--credential-refs", help="JSON mapping of `{credential:key}` placeholders to executor env names."
     ),
+    telemetry_interval_s: float = typer.Option(
+        2.0, "--telemetry-interval", help="Advisory per-UUID GPU telemetry poll cadence in seconds."
+    ),
     argv: list[str] = typer.Argument(None, help="Exact command and arguments after --."),
 ) -> None:
     """Run an existing command without Task YAML, LLM or UI, preserving its exit code.
@@ -67,6 +70,8 @@ def wrap(
     cred_map = json.loads(credential_refs) if credential_refs else None
 
     if not campaign_dir:
+        from looplab.harness.gpu_telemetry import nvidia_smi_gpu_sampler
+
         result = wrap_command(
             name=name,
             argv=argv_list,
@@ -76,6 +81,8 @@ def wrap(
             idempotency_key=idempotency_key,
             admission_registry=Path(admission_registry) if admission_registry else None,
             stage=stage,
+            gpu_sampler=nvidia_smi_gpu_sampler,
+            telemetry_interval_s=telemetry_interval_s,
             **inputs,
         )
         result.setdefault("trust_scope", "standalone_wrap")
@@ -118,12 +125,16 @@ def wrap(
         typer.echo(json.dumps(enq, ensure_ascii=False, sort_keys=True))
         raise typer.Exit(0)
     if mode == "dispatch":
+        from looplab.harness.gpu_telemetry import nvidia_smi_gpu_sampler
+
         disp = queue.dispatch_next_on_release(
             token=token,
             run_root=effective_run_root,
             declared_role_header=role_hdr,
             admission_registry=Path(admission_registry) if admission_registry else None,
             stage=stage,
+            gpu_sampler=nvidia_smi_gpu_sampler,
+            telemetry_interval_s=telemetry_interval_s,
             **inputs,
         )
         typer.echo(json.dumps({"dispatched": disp}, ensure_ascii=False, sort_keys=True))
@@ -133,6 +144,8 @@ def wrap(
         raise typer.Exit(rc if type(rc) is int and rc >= 0 else 1)
     if mode != "direct":
         raise typer.BadParameter(f"unknown --campaign-mode {campaign_mode!r}")
+
+    from looplab.harness.gpu_telemetry import nvidia_smi_gpu_sampler
 
     result = queue.launch_gpu_direct(
         token=token,
@@ -148,6 +161,8 @@ def wrap(
         idempotency_key=idempotency_key,
         admission_registry=Path(admission_registry) if admission_registry else None,
         stage=stage,
+        gpu_sampler=nvidia_smi_gpu_sampler,
+        telemetry_interval_s=telemetry_interval_s,
         **inputs,
     )
     result["trust_scope"] = "campaign_rbac"

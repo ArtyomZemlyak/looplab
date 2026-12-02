@@ -254,8 +254,13 @@ def test_execution_combines_same_prefix_activity_with_independent_lock_probe(tmp
     body = response.json()
     assert response.headers["Cache-Control"] == "no-store"
     assert "Authorization" in response.headers["Vary"]
-    assert body["execution"] == {"engine_running": alive, "agent_connection": "not_measured",
-        "recorded_node_counts": {"building": 0, "queued": 2, "evaluating": 1, "pending": 1}}
+    assert body["execution"] == {
+        "engine_running": alive,
+        "agent_connection": "not_measured",
+        "task_or_files_amendable": False,
+        "post_eval_settlement_pending": [],
+        "recorded_node_counts": {"building": 0, "queued": 2, "evaluating": 1, "pending": 1},
+    }
     assert title in body["next_step"]["title"]
     assert body["next_step"]["code"] == "inspect_pending"
     assert {path.name: path.read_bytes() for path in rd.iterdir() if path.is_file()} == before

@@ -19,7 +19,7 @@ import time
 import uuid
 from pathlib import Path
 
-from looplab.core.admission_registry import check_pre_lease_admission
+from looplab.core.admission_registry import AdmissionRefusal, check_pre_lease_admission
 from looplab.core.artifact_manifest import verify_file
 from looplab.core.attempt_identity import redact_argv, resolved_launch
 from looplab.core.atomicio import atomic_write_text, same_file_kind
@@ -431,6 +431,7 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
                  config_files=None, data_slice=None, admission_registry=None,
                  stage: str = "fit", hypothesis: dict | None = None,
                  admission_audit_log=None, gpu_sampler=None,
+                 telemetry_interval_s: float = 2.0,
                  max_gpu_seconds_cap: float | None = None,
                  on_lease_released=None) -> dict:
     """Execute argv exactly once under an external attempt receipt and return that receipt."""
@@ -558,14 +559,45 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
                         float(prof["wall_timeout_s"]),
                         float(max_gpu_seconds_cap) / float(len(lease.physical_ids)),
                     )
-                if gpu_sampler is not None and lease.physical_ids:
-                    from looplab.harness.gpu_telemetry import AttemptGpuTelemetryCollector
-                    collector = AttemptGpuTelemetryCollector(
-                        attempt_id=f"{name}:{path.stem}",
-                        phase=stage,
-                        devices=list(lease.physical_ids),
-                    )
-                    collector.poll_once(gpu_sampler, timestamp=lease_acquired_at)
+
+            # Re-verify admission registry right before spawn so any critical bug or Kill-List
+            # entry added while waiting in the GPU queue blocks execution and releases the lease.
+            if admission_registry is not None and want_gpu:
+                h_spec = hypothesis if isinstance(hypothesis, dict) else {}
+                admission_receipt = check_pre_lease_admission(
+                    admission_registry,
+                    stage=stage,
+                    factors=h_spec.get("factors"),
+                    new_factors=h_spec.get("new_factors"),
+                    operator_override=h_spec.get("operator_override"),
+                    technical_retry=bool(h_spec.get("technical_retry", False)),
+                    audit_log=admission_audit_log,
+                )
+
+            effective_sampler = gpu_sampler
+            if want_gpu and effective_sampler is None:
+                from looplab.harness.gpu_telemetry import nvidia_smi_gpu_sampler
+                effective_sampler = nvidia_smi_gpu_sampler
+            elif effective_sampler is False:
+                effective_sampler = None
+
+            effective_tel_interval = (
+                float(telemetry_interval_s)
+                if type(telemetry_interval_s) in (int, float)
+                and not isinstance(telemetry_interval_s, bool)
+                and math.isfinite(telemetry_interval_s)
+                and telemetry_interval_s > 0
+                else 2.0
+            )
+            if want_gpu and effective_sampler is not None and lease is not None and lease.physical_ids:
+                from looplab.harness.gpu_telemetry import AttemptGpuTelemetryCollector
+                collector = AttemptGpuTelemetryCollector(
+                    attempt_id=f"{name}:{path.stem}",
+                    phase=stage,
+                    devices=list(lease.physical_ids),
+                    expected_cadence_s=effective_tel_interval,
+                    max_sample_gap_s=max(effective_tel_interval * 3.0, 0.5),
+                )
 
             def spawned(proc):
                 start = process_start_time(proc.pid)
@@ -583,13 +615,42 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
             with interprocess_lock(Path(str(path) + ".lock"), required=True):
                 row = _read(path, dir_fd=attempts_fd, dir_kind=attempts_kind)
                 row["resolved_launch"] = launch
+                if admission_receipt is not None:
+                    row["admission"] = admission_receipt
                 _write(path, row, dir_fd=attempts_fd, dir_kind=attempts_kind)
             spawn_started = True
-            rc, out, err, timed_out = run_argv(argv, str(working), effective_wall_timeout_s, env,
-                                               max_output_bytes=65536, on_spawn=spawned,
-                                               process_ownership=ownership if lease is not None else None)
-            if collector is not None and gpu_sampler is not None:
-                collector.poll_once(gpu_sampler, timestamp=clock())
+            stop_telemetry = None
+            telemetry_thread = None
+            if collector is not None and effective_sampler is not None:
+                import threading
+
+                stop_telemetry = threading.Event()
+
+                def _telemetry_loop():
+                    ticks = 0
+                    while ticks < 4096:
+                        collector.poll_once(effective_sampler, timestamp=clock())
+                        ticks += 1
+                        if stop_telemetry.wait(effective_tel_interval):
+                            break
+
+                telemetry_thread = threading.Thread(
+                    target=_telemetry_loop, name=f"looplab-gpu-tel-{name}", daemon=True
+                )
+                telemetry_thread.start()
+            try:
+                rc, out, err, timed_out = run_argv(
+                    argv, str(working), effective_wall_timeout_s, env,
+                    max_output_bytes=65536, on_spawn=spawned,
+                    process_ownership=ownership if lease is not None else None,
+                )
+            finally:
+                if stop_telemetry is not None:
+                    stop_telemetry.set()
+                if telemetry_thread is not None:
+                    telemetry_thread.join(timeout=max(1.0, effective_tel_interval * 2.0))
+            if collector is not None and effective_sampler is not None:
+                collector.poll_once(effective_sampler, timestamp=clock())
             _verify_attempts_dir_unchanged(path, attempts_fd, attempts_kind)
             with interprocess_lock(Path(str(path) + ".lock"), required=True):
                 row = _read(path, dir_fd=attempts_fd, dir_kind=attempts_kind)
@@ -612,7 +673,7 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
             except ExternalAttemptRefusal:
                 has_receipt = False
             if has_receipt:
-                if not spawn_started and isinstance(exc, ExternalAttemptRefusal):
+                if not spawn_started and isinstance(exc, (ExternalAttemptRefusal, AdmissionRefusal)):
                     with interprocess_lock(Path(str(path) + ".lock"), required=True):
                         current = _read(path, dir_fd=attempts_fd, dir_kind=attempts_kind)
                         if current.get("status") == "claimed":
@@ -625,7 +686,7 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
                         dir_fd=attempts_fd,
                         dir_kind=attempts_kind,
                     )
-            if isinstance(exc, ExternalAttemptRefusal):
+            if isinstance(exc, (ExternalAttemptRefusal, AdmissionRefusal)):
                 raise
             raise ExternalAttemptRefusal("spawn_failed", redact_output_tail(
                 f"external attempt failed before terminal: {exc}", entropy=True, env=os.environ)) from exc

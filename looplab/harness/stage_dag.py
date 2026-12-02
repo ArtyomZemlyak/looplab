@@ -135,17 +135,19 @@ def run_stage_dag(manifest: dict, workspace: Path, journal: Path, *, parallel: i
         old = _read_receipt(path)
         if _receipt_valid(old, signature, stage["outputs"], workspace):
             return {**old, "reused": True}
+        stage_role = str(stage.get("role") or name)
+        h_spec = stage.get("hypothesis") if isinstance(stage.get("hypothesis"), dict) else None
+        audit_path = journal / "admission_audit.jsonl"
         if effective_registry is not None:
             try:
-                h_spec = stage.get("hypothesis") if isinstance(stage.get("hypothesis"), dict) else {}
                 check_pre_lease_admission(
                     effective_registry,
-                    stage=str(stage.get("role") or name),
-                    factors=h_spec.get("factors"),
-                    new_factors=h_spec.get("new_factors"),
-                    operator_override=h_spec.get("operator_override"),
-                    technical_retry=bool(h_spec.get("technical_retry", False)),
-                    audit_log=journal / "admission_audit.jsonl",
+                    stage=stage_role,
+                    factors=(h_spec or {}).get("factors"),
+                    new_factors=(h_spec or {}).get("new_factors"),
+                    operator_override=(h_spec or {}).get("operator_override"),
+                    technical_retry=bool((h_spec or {}).get("technical_retry", False)),
+                    audit_log=audit_path,
                 )
             except AdmissionRefusal as exc:
                 row = {"status": "blocked_by_admission", "code": exc.code,
@@ -161,10 +163,23 @@ def run_stage_dag(manifest: dict, workspace: Path, journal: Path, *, parallel: i
                    "previous_outputs": previous_outputs}
         atomic_write_text(path, json.dumps(current, sort_keys=True))
         try:
-            receipt = runner(name=name, argv=stage["argv"], run_root=journal / "attempts",
-                             cwd=workspace, gpus=stage.get("gpus", "auto:0"),
-                             profile=stage.get("profile", "default"), idempotency_key=key,
-                             data_slice=identity)
+            runner_kwargs = {
+                "name": name,
+                "argv": stage["argv"],
+                "run_root": journal / "attempts",
+                "cwd": workspace,
+                "gpus": stage.get("gpus", "auto:0"),
+                "profile": stage.get("profile", "default"),
+                "idempotency_key": key,
+                "data_slice": identity,
+                "stage": stage_role,
+            }
+            if h_spec is not None:
+                runner_kwargs["hypothesis"] = h_spec
+            if effective_registry is not None:
+                runner_kwargs["admission_registry"] = effective_registry
+                runner_kwargs["admission_audit_log"] = audit_path
+            receipt = runner(**runner_kwargs)
             if (receipt.get("status") in {"claimed", "running", "outcome_unknown"}
                     or (receipt.get("devices") and receipt.get("lease_released") is not True)):
                 # Keep the started marker and the same key. Retrying an uncertain outcome as a
@@ -179,6 +194,9 @@ def run_stage_dag(manifest: dict, workspace: Path, journal: Path, *, parallel: i
             artifacts = _files(workspace, stage["outputs"])
             row = {**current, "status": "succeeded", "artifacts": artifacts,
                    "producer_sha256": canonical_digest({"input": signature, "outputs": artifacts})}
+        except AdmissionRefusal as exc:
+            row = {"status": "blocked_by_admission", "code": exc.code,
+                   "reason": str(exc), "input_sha256": signature}
         except (OSError, ValueError) as exc:
             if isinstance(exc, ExternalAttemptRefusal) and exc.code == "spawn_failed":
                 return {**current, "status": "outcome_unknown", "reused": False}
