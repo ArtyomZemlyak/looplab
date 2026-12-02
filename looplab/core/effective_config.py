@@ -279,6 +279,22 @@ def _scan_config_path(path: Path, shown: str, values: dict, sources_read: list,
             return
 
 
+def local_launch_config_paths(argv: list[str], cwd: Path) -> list[Path]:
+    """Resolve existing in-tree files from the supported command config flags."""
+    paths = []
+    for index, arg in enumerate(argv):
+        flag, equals, value = arg.partition("=")
+        if flag not in _CONFIG_FLAGS:
+            continue
+        if not equals:
+            value = argv[index + 1] if index + 1 < len(argv) else ""
+        if value and not value.startswith("-"):
+            path = cwd / value
+            if path.resolve().is_relative_to(cwd) and path.is_file():
+                paths.append(path)
+    return paths
+
+
 def _scan_command_argv(argv, root: Path, values: dict, sources_read: list,
                        *, stage: Optional[str]) -> None:
     from looplab.core.envsafe import is_secret_env

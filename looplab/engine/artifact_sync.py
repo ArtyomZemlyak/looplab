@@ -593,3 +593,22 @@ def _run(engine, node_id, generation, argv, workdir, run_dir, timeout, env=None,
     except (OSError, RuntimeError):     # a full disk; a Replay / deletion fence refusing the writer
         _LOG.warning("artifact sync of node %s: could not record its receipt", node_id,
                      exc_info=True)
+
+
+def verify_directory_durability(source, manifest, *, mount=None, verify_remote=None, timeout=30):
+    """Check independent readbacks. The operator supplies a provider-side verifier."""
+    result = {"local_verified": "unknown", "mount_verified": "unknown",
+              "remote_verified": "unknown"}
+    try:
+        manifest.verify(source, timeout=timeout)
+        result["local_verified"] = True
+        if mount is not None:
+            manifest.verify(mount, timeout=timeout)
+            result["mount_verified"] = True
+        if verify_remote is not None:
+            if verify_remote(manifest.root_sha256, timeout=timeout) is True:
+                result["remote_verified"] = True
+    except (OSError, ValueError):
+        # A partial readback never promotes a tier.
+        pass
+    return result

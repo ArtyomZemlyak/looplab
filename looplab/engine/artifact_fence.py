@@ -271,3 +271,10 @@ def artifact_build_note(kind, uses) -> str:
             "working directories (read-only), joined with os.pathsep, in exactly that order. Read "
             "the prepared files from there instead of re-creating them.")
     return "\n".join(parts)
+
+
+def allows_artifact_cleanup(durability: dict, *, required_tier: str = "remote_verified") -> bool:
+    """Require affirmative readback at the configured retention tier."""
+    if required_tier not in ("mount_verified", "remote_verified"):
+        raise ValueError("cleanup requires a durable target tier")
+    return durability.get("local_verified") is True and durability.get(required_tier) is True

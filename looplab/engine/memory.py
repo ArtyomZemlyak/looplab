@@ -1594,3 +1594,45 @@ def portfolio_digest(capsules: list[dict], *, aliases: Optional[dict] = None,
         "concepts_omitted": n_concepts - retained_concepts,
         **capsule_source_summary(valid_capsules),
     }
+
+
+def project_layered_memory(*, index: str, current: str, decisions: list[dict]) -> dict:
+    """Validate a memory projection before publication, preserving superseded decisions."""
+    from datetime import date
+
+    if not isinstance(index, str) or not isinstance(current, str):
+        raise ValueError("memory index and current must be text")
+    if len(current.encode("utf-8")) > 12_000:
+        raise ValueError("current exceeds 12000 UTF-8 bytes")
+    records = {}
+    dates = {}
+    for record in decisions:
+        decision_id = record["id"]
+        if (not isinstance(decision_id, str) or not decision_id.strip()
+                or decision_id in records
+                or any(not isinstance(record[field], str) or not record[field].strip()
+                       for field in ("topic", "text"))):
+            raise ValueError("invalid or duplicate memory decision")
+        dates[decision_id] = date.fromisoformat(record["date"])
+        records[decision_id] = dict(record)
+
+    superseded = set()
+    for decision_id, record in records.items():
+        previous = record.get("supersedes")
+        if previous is None:
+            continue
+        if (previous not in records or records[previous]["topic"] != record["topic"]
+                or dates[previous] >= dates[decision_id] or previous in superseded):
+            raise ValueError("invalid memory supersedes reference")
+        superseded.add(previous)
+
+    policy, journal = {}, []
+    for decision_id in sorted(records, key=lambda uid: (dates[uid], uid)):
+        record = records[decision_id]
+        if decision_id in superseded:
+            journal.append(record)
+        elif record["topic"] in policy:
+            raise ValueError("multiple active decisions for a memory topic")
+        else:
+            policy[record["topic"]] = record
+    return {"index": index, "policy": policy, "current": current, "journal": journal}

@@ -11,6 +11,9 @@ Domain-neutral governance before any physical accelerator lease is acquired:
 from __future__ import annotations
 
 import copy
+import math
+import os
+from dataclasses import asdict, dataclass
 import json
 import re
 import time
@@ -66,8 +69,10 @@ def _canonicalize_factor_value(value):
     return str(value)
 
 
-def hypothesis_factor_fingerprint(factors: dict) -> str:
+def hypothesis_factor_fingerprint(factors: dict, *, factor_schema_version: int = 1) -> str:
     """Compute a title-invariant SHA256 over normalized scientific factors."""
+    if type(factor_schema_version) is not int or factor_schema_version != 1:
+        raise AdmissionRefusal("factor_schema_unsupported", "unsupported factor schema")
     if not isinstance(factors, dict):
         raise AdmissionRefusal("invalid_hypothesis_factors", "hypothesis factors must be an object")
     cleaned = _canonicalize_factor_value(factors)
@@ -134,7 +139,11 @@ def _validate_kill_entry(raw: dict) -> dict:
     if (not isinstance(kill_id, str) or not _ID_RE.fullmatch(kill_id)
             or not isinstance(title, str) or not isinstance(reason, str) or not reason.strip()):
         raise AdmissionRefusal("registry_invalid", f"invalid kill-list entry {kill_id!r}")
-    computed_fp = hypothesis_factor_fingerprint(factors) if factors is not None else None
+    schema_version = raw.get("factor_schema_version", 1)
+    if type(schema_version) is not int or schema_version != 1:
+        raise AdmissionRefusal("factor_schema_unsupported", "unsupported factor schema")
+    computed_fp = (hypothesis_factor_fingerprint(factors, factor_schema_version=schema_version)
+                   if factors is not None else None)
     if declared_fp is not None:
         if not isinstance(declared_fp, str) or not re.fullmatch(r"[0-9a-f]{64}", declared_fp):
             raise AdmissionRefusal("registry_invalid", f"invalid factor_fingerprint on {kill_id!r}")
@@ -156,14 +165,84 @@ def _validate_kill_entry(raw: dict) -> dict:
         "reason": reason.strip(),
         "factors": copy.deepcopy(factors) if isinstance(factors, dict) else None,
         "factor_fingerprint": fp,
+        "factor_schema_version": schema_version,
         "evidence_refs": list(refs),
     }
 
 
+@dataclass(frozen=True)
+class ProvenProblem:
+    problem_id: str
+    measured_defect: str
+    evidence_refs: list[str]
+    loss_ceiling: float
+    hypothesis_ids: list[str]
+    status: str = "open"
+    resolution_refs: list[str] | None = None
+
+    def __post_init__(self):
+        if (not isinstance(self.problem_id, str) or not _ID_RE.fullmatch(self.problem_id)
+                or not isinstance(self.measured_defect, str) or not self.measured_defect.strip()
+                or type(self.loss_ceiling) not in (int, float)
+                or not 0 <= self.loss_ceiling < math.inf
+                or self.status not in ("open", "closed")):
+            raise ValueError("invalid proven problem")
+        for refs in (self.evidence_refs, self.hypothesis_ids,
+                     *([self.resolution_refs] if self.status == "closed"
+                        or self.resolution_refs is not None else [])):
+            if (not isinstance(refs, list) or not refs
+                    or any(not isinstance(ref, str) or not ref.strip() for ref in refs)):
+                raise ValueError("proven problem requires evidence and hypothesis references")
+
+
+def _receipt_key(spec):
+    name = spec.get("key_env")
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", name):
+        raise ValueError("missing trusted receipt key reference")
+    return os.environ.get(name, "").encode()
+
+
+def _verify_fix(bug):
+    from looplab.harness.scientific_gates import verify_cpu_receipt
+
+    receipt = bug.get("verification_receipt")
+    try:
+        verify_cpu_receipt(receipt, _receipt_key(bug))
+        if (receipt.get("kind") != "bug_fix" or receipt.get("bug_id") != bug["bug_id"]
+                or receipt.get("fix_commit") != bug["fix_commit"]
+                or receipt.get("test") != bug["verification_test"]
+                or type(receipt.get("tests_run")) is not int or receipt["tests_run"] <= 0
+                or type(receipt.get("exit_code")) is not int or receipt["exit_code"] != 0):
+            raise ValueError("CPU test receipt does not match the bug fix")
+    except (TypeError, ValueError) as exc:
+        raise AdmissionRefusal("bug_fix_unverified", str(exc)) from exc
+
+
+def _verify_stage_gates(registry, stage):
+    from looplab.harness.scientific_gates import ActivityGateReceipt, DataGateReceipt
+
+    types = {"activity": ActivityGateReceipt, "data": DataGateReceipt}
+    gates = registry.get("scientific_gates", {})
+    if not isinstance(gates, dict):
+        raise AdmissionRefusal("scientific_gate_refused", "invalid scientific gates")
+    for scope in dict.fromkeys(("*", stage)):
+        if scope not in gates:
+            continue
+        specs = gates[scope]
+        if not isinstance(specs, list) or not specs:
+            raise AdmissionRefusal("scientific_gate_refused", "empty scientific gate policy")
+        for spec in specs:
+            try:
+                types[spec["kind"]](spec["receipt"]).verify(
+                    expected=spec["expected"], key=_receipt_key(spec))
+            except (KeyError, AttributeError, TypeError, ValueError) as exc:
+                raise AdmissionRefusal("scientific_gate_refused", str(exc)) from exc
+
+
 def validate_admission_registry(raw: dict) -> dict:
-    """Validate a structured v1 Bug Registry + Kill-List document (fail closed)."""
-    if not isinstance(raw, dict) or type(raw.get("version")) is not int or raw["version"] != 1:
-        raise AdmissionRefusal("registry_invalid", "admission registry must be a version 1 object")
+    """Validate legacy v1 or receipt-bound v2 stage admission policy."""
+    if not isinstance(raw, dict) or type(raw.get("version")) is not int or raw["version"] not in (1, 2):
+        raise AdmissionRefusal("registry_invalid", "admission registry must be a version 1 or 2 object")
     raw_bugs = raw.get("bugs", [])
     raw_kills = raw.get("kill_list", [])
     if not isinstance(raw_bugs, list) or not isinstance(raw_kills, list):
@@ -174,6 +253,10 @@ def validate_admission_registry(raw: dict) -> dict:
         bug = _validate_bug(item)
         if bug["bug_id"] in seen_bugs:
             raise AdmissionRefusal("registry_invalid", f"duplicate bug_id {bug['bug_id']!r}")
+        if raw["version"] >= 2 or "verification_receipt" in item:
+            for field in ("verification_receipt", "key_env"):
+                if field in item:
+                    bug[field] = copy.deepcopy(item[field])
         seen_bugs.add(bug["bug_id"])
         bugs.append(bug)
     kills = []
@@ -184,7 +267,20 @@ def validate_admission_registry(raw: dict) -> dict:
             raise AdmissionRefusal("registry_invalid", f"duplicate kill_id {entry['kill_id']!r}")
         seen_kills.add(entry["kill_id"])
         kills.append(entry)
-    return {"version": 1, "bugs": bugs, "kill_list": kills}
+    validated = {"version": raw["version"], "bugs": bugs, "kill_list": kills}
+    if "scientific_gates" in raw:
+        validated["scientific_gates"] = copy.deepcopy(raw["scientific_gates"])
+    if "proven_problems" in raw:
+        try:
+            if not isinstance(raw["proven_problems"], list):
+                raise ValueError("proven_problems must be a list")
+            problems = [ProvenProblem(**item) for item in raw["proven_problems"]]
+            if len({problem.problem_id for problem in problems}) != len(problems):
+                raise ValueError("duplicate proven problem ID")
+        except (TypeError, ValueError) as exc:
+            raise AdmissionRefusal("registry_invalid", str(exc)) from exc
+        validated["proven_problems"] = [asdict(problem) for problem in problems]
+    return validated
 
 
 def load_admission_registry(source: dict | Path | str) -> dict:
@@ -201,7 +297,8 @@ def load_admission_registry(source: dict | Path | str) -> dict:
 
 
 def bind_bug_fix(registry: dict, bug_id: str, *, fix_commit: str, verification_test: str,
-                 fixed_at: float | None = None) -> dict:
+                 fixed_at: float | None = None, verification_receipt: dict | None = None,
+                 key_env: str | None = None) -> dict:
     """Return a new validated registry with the bug marked fixed while preserving full history."""
     validated = validate_admission_registry(registry)
     if (not isinstance(fix_commit, str) or not fix_commit.strip()
@@ -227,13 +324,15 @@ def bind_bug_fix(registry: dict, bug_id: str, *, fix_commit: str, verification_t
                 "verification_test": verification_test.strip(),
                 "history": history,
             }
+            if verification_receipt is not None or validated["version"] >= 2:
+                bug.update(verification_receipt=verification_receipt, key_env=key_env)
+                _verify_fix(bug)
         updated_bugs.append(bug)
     if not matched:
         raise AdmissionRefusal("bug_not_found", f"unknown bug_id {bug_id!r}")
     return validate_admission_registry({
-        "version": 1,
+        **validated,
         "bugs": updated_bugs,
-        "kill_list": validated["kill_list"],
     })
 
 
@@ -249,8 +348,7 @@ def register_killed_hypothesis(registry: dict, *, kill_id: str, title: str, fact
         "evidence_refs": evidence_refs or [],
     })
     return validate_admission_registry({
-        "version": 1,
-        "bugs": validated["bugs"],
+        **validated,
         "kill_list": [*validated["kill_list"], entry],
     })
 
@@ -307,6 +405,14 @@ def check_pre_lease_admission(
             f"stage {target_stage!r} is locked by open critical bug(s): {', '.join(blocking_bugs)}",
             details=receipt,
         )
+
+    # Existing v1 policies retain their legacy fix records. Opt into v2 for receipt enforcement.
+    for bug in validated["bugs"]:
+        if (bug["status"] == "fixed" and bug["severity"] == "critical"
+                and ("*" in bug["affected_stages"] or target_stage in bug["affected_stages"])
+                and (validated["version"] >= 2 or "verification_receipt" in bug)):
+            _verify_fix(bug)
+    _verify_stage_gates(validated, target_stage)
 
     if technical_retry or target_stage == "recovery":
         receipt = {
@@ -409,6 +515,7 @@ __all__ = [
     "AdmissionRefusal",
     "BUG_SEVERITIES",
     "BUG_STATUSES",
+    "ProvenProblem",
     "bind_bug_fix",
     "check_pre_lease_admission",
     "hypothesis_factor_fingerprint",
