@@ -234,3 +234,16 @@ def test_kubernetes_requires_exact_gang_and_rejects_replaced_uid(tmp_path):
     assert transport.cancellations == [(KEY, "uid-123")]
     assert transport.observation.state == "RUNNING"
     assert len(transport.allocations) == 1
+
+
+@pytest.mark.parametrize("env", [
+    {"CUDA_VISIBLE_DEVICES": "GPU-local-lease"},
+    {"LOOPLAB_GROUP_A_GPU_UUIDS": "GPU-local-lease"},
+])
+def test_scheduler_submit_refuses_local_gpu_lease_before_transport(tmp_path, env):
+    transport = SchedulerSimulator()
+    backend = SlurmBackend(transport, tmp_path / "intents.sqlite", scheduler_scope="fixture")
+    with pytest.raises(ValueError, match="GPU|environment"):
+        backend.submit(KEY, {"env": env})
+    assert transport.allocations == []
+    assert backend.reconcile(KEY) == ClusterStatus("UNKNOWN")

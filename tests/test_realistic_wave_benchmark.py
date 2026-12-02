@@ -41,6 +41,7 @@ def test_sigkill_quarantines_live_ranks_then_adopts(wave):
     assert killed["lease_quarantined"] and killed["adopted_status"] == "running"
     assert exited["status"] == "exited" and exited["seq"] > killed["seq"]
     assert result["stage_executions"]["fit-a"] == 1
+    assert pair["simulated_gpu_hours_saved"] == pytest.approx(6.75)
     assert pair["simulated_gpu_hours_saved"] > 0
     assert pair["prevented_duplicate_fits"] == pair["direct"]["duplicate_fits"] > 0
 

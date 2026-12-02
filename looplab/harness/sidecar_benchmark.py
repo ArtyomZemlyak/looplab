@@ -1052,8 +1052,7 @@ def _run_wave_arm(root, script, fault, integrated, fit_step_s, score_s):
             details[name] = read(name)
     fit_count = sum(counts[name] for name in ("fit-a", "fit-b"))
     synthetic_seconds = (2 * fit_step_s * (_WAVE_FIT_STEPS * fit_count
-        - (_WAVE_FIT_STEPS - _WAVE_STOP_STEP) * (
-        int(abort) + int(fault == "dead_cli_owner" and not integrated)))
+        - (_WAVE_FIT_STEPS - _WAVE_STOP_STEP) * int(abort))
         + score_s * sum(count for name, count in counts.items() if name.startswith("score-")))
     return {"wall_s": wall, "stage_statuses": {name: row["status"] for name, row in final.items()},
             "initial_stage_statuses": {name: row["status"] for name, row in first.items()},

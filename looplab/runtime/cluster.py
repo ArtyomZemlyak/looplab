@@ -189,7 +189,11 @@ class ClusterCapabilities:
 
 
 class ClusterBackend(Protocol):
-    """Scheduler placement API. UNKNOWN retains ownership of the invocation key."""
+    """Scheduler placement API. UNKNOWN retains ownership of the invocation key.
+
+    A payload's optional ``env`` declares remote process variables, never a host-local
+    GPU lease. Scheduler-owned remote device allocation belongs in the adapter payload.
+    """
 
     def submit(self, invocation_key: str, payload: dict, *, expected_ranks: int = 1) -> ClusterStatus: ...
     def reconcile(self, invocation_key: str) -> ClusterStatus: ...
@@ -264,6 +268,15 @@ class _SchedulerBackend:
                 or not isinstance(payload, dict) or type(expected_ranks) is not int
                 or not 1 <= expected_ranks <= 2**31 - 1):
             raise ValueError("submit requires an invocation key, object payload and positive rank count")
+        environment = payload.get("env", {})
+        if not isinstance(environment, dict):
+            raise ValueError("cluster scheduler payload environment must be an object")
+        clean_environment = dict(environment)
+        if clean_environment.pop("CUDA_VISIBLE_DEVICES", "") not in ("", "-1"):
+            raise ValueError("cluster scheduler payload cannot forward a host-local GPU lease")
+        _, environment_error = validate_env_map("cluster scheduler payload environment", clean_environment)
+        if environment_error:
+            raise ValueError(environment_error)
         request = canonical(payload)
         request_sha = hashlib.sha256(request).hexdigest()
         with closing(sqlite3.connect(self._journal)) as db, db:
