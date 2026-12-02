@@ -1,12 +1,17 @@
-"""Bounded stdio RPC to an operator-declared CPU worker. No daemon, shell, or local GPU lease copy."""
+"""Native CPU worker RPC and opt-in scheduler reconciliation contracts."""
 from __future__ import annotations
 
+from contextlib import closing
+from dataclasses import dataclass
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import sqlite3
 import subprocess
 import time
+from typing import Literal, Protocol
 
 from looplab.core.cluster import (NATIVE_BINDING, MAX_REQUEST, ExecutorOutcomeUnknown,
     canonical, digest, finite_number, normalize_executor, text_assets, validate_binding, validate_receipt)
@@ -166,3 +171,221 @@ class ClusterSandbox:
             pass
         unknown['state'] = 'unknown'
         raise ExecutorOutcomeUnknown(unknown)
+
+
+ClusterState = Literal["UNKNOWN", "REFUSED", "PENDING", "RUNNING", "SUCCEEDED", "FAILED", "CANCELLED"]
+
+
+@dataclass(frozen=True)
+class ClusterStatus:
+    state: ClusterState
+    remote_id: str | None = None
+
+
+@dataclass(frozen=True)
+class ClusterCapabilities:
+    scheduler: str
+    requires_gang: bool
+
+
+class ClusterBackend(Protocol):
+    """Scheduler placement API. UNKNOWN retains ownership of the invocation key."""
+
+    def submit(self, invocation_key: str, payload: dict, *, expected_ranks: int = 1) -> ClusterStatus: ...
+    def reconcile(self, invocation_key: str) -> ClusterStatus: ...
+    def cancel(self, invocation_key: str) -> ClusterStatus: ...
+    def capabilities(self) -> ClusterCapabilities: ...
+
+
+@dataclass(frozen=True)
+class SchedulerObservation:
+    invocation_key: str
+    remote_id: str
+    state: str
+    gang_controller: bool | None = None
+    admitted_ranks: frozenset[int] = frozenset()
+    gang_stalled: bool = False
+
+
+class SchedulerTransport(Protocol):
+    """Trusted adapter for a single scheduler scope; I/O failures use OSError (including timeouts).
+
+    observe reads the exact Slurm allocation (not a sacct job step) or Kubernetes object.
+    With an unknown remote ID it must find exactly one object bound to the invocation
+    key or return None. cancel must conditionally target that same binding, including
+    Kubernetes UID preconditions. For require_gang=True, submit must use scheduler-side
+    enforcement that blocks every rank until all expected ranks are admitted, or refuse
+    before creating an object. A client-side observation alone cannot provide this gate.
+    For a partial Kubernetes gang, observe reports gang_stalled once the admission
+    deadline expires, using scheduler-side evidence.
+    """
+
+    def submit(self, invocation_key: str, payload: dict, *, expected_ranks: int,
+               require_gang: bool) -> SchedulerObservation | None: ...
+    def observe(self, invocation_key: str, remote_id: str | None) -> SchedulerObservation | None: ...
+    def cancel(self, invocation_key: str, remote_id: str) -> None: ...
+    def gang_available(self) -> bool: ...
+
+
+class _SchedulerBackend:
+    """Reference reconcilers share one durable DB across clients of the same scheduler scope.
+
+    Keep the DB on storage with SQLite locking and durability guarantees. A crash
+    after committing intent but before submit leaves UNKNOWN, even if no job exists.
+    There is no automatic expiry, deletion or re-submit of that intent.
+    """
+
+    _capabilities: ClusterCapabilities
+
+    def __init__(self, transport: SchedulerTransport, journal: Path, *, scheduler_scope: str):
+        if not isinstance(scheduler_scope, str) or not scheduler_scope.strip():
+            raise ValueError("scheduler_scope must identify the scheduler endpoint and namespace")
+        self._transport = transport
+        self._journal = Path(journal).resolve()
+        self._scope = digest([self.capabilities().scheduler, scheduler_scope])
+        with closing(sqlite3.connect(self._journal)) as db, db:
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS cluster_invocations (
+                    invocation_key TEXT PRIMARY KEY NOT NULL,
+                    scope TEXT NOT NULL,
+                    request_sha256 TEXT NOT NULL,
+                    expected_ranks INTEGER NOT NULL,
+                    remote_id TEXT,
+                    refused INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE (scope, remote_id)
+                )
+            """)
+
+    def capabilities(self) -> ClusterCapabilities:
+        return self._capabilities
+
+    def submit(self, invocation_key: str, payload: dict, *, expected_ranks: int = 1) -> ClusterStatus:
+        if (not isinstance(invocation_key, str) or not invocation_key.strip()
+                or not isinstance(payload, dict) or type(expected_ranks) is not int
+                or not 1 <= expected_ranks <= 2**31 - 1):
+            raise ValueError("submit requires an invocation key, object payload and positive rank count")
+        request = canonical(payload)
+        request_sha = hashlib.sha256(request).hexdigest()
+        with closing(sqlite3.connect(self._journal)) as db, db:
+            claimed = db.execute(
+                "INSERT INTO cluster_invocations "
+                "(invocation_key, scope, request_sha256, expected_ranks) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(invocation_key) DO NOTHING",
+                (invocation_key, self._scope, request_sha, expected_ranks),
+            ).rowcount == 1
+            if not claimed:
+                existing = db.execute(
+                    "SELECT scope, request_sha256, expected_ranks FROM cluster_invocations "
+                    "WHERE invocation_key = ?", (invocation_key,),
+                ).fetchone()
+                if existing != (self._scope, request_sha, expected_ranks):
+                    return ClusterStatus("REFUSED")
+
+        # Commit before the first scheduler call. Only this caller may issue it.
+        if not claimed:
+            return self.reconcile(invocation_key)
+        require_gang = self.capabilities().requires_gang
+        try:
+            if require_gang and self._transport.gang_available() is not True:
+                with closing(sqlite3.connect(self._journal)) as db, db:
+                    db.execute("UPDATE cluster_invocations SET refused = 1 WHERE invocation_key = ?",
+                               (invocation_key,))
+                return ClusterStatus("REFUSED")
+            observation = self._transport.submit(
+                invocation_key, json.loads(request), expected_ranks=expected_ranks,
+                require_gang=require_gang,
+            )
+        except OSError:
+            return ClusterStatus("UNKNOWN")
+        return self._accept(invocation_key, None, expected_ranks, observation)
+
+    def reconcile(self, invocation_key: str) -> ClusterStatus:
+        with closing(sqlite3.connect(self._journal)) as db:
+            row = db.execute(
+                "SELECT expected_ranks, remote_id, refused FROM cluster_invocations "
+                "WHERE invocation_key = ? AND scope = ?", (invocation_key, self._scope),
+            ).fetchone()
+        if row is None:
+            return ClusterStatus("UNKNOWN")
+        expected_ranks, remote_id, refused = row
+        if refused:
+            return ClusterStatus("REFUSED")
+        try:
+            observation = self._transport.observe(invocation_key, remote_id)
+        except OSError:
+            return ClusterStatus("UNKNOWN", remote_id)
+        return self._accept(invocation_key, remote_id, expected_ranks, observation)
+
+    def cancel(self, invocation_key: str) -> ClusterStatus:
+        status = self.reconcile(invocation_key)
+        if status.state not in ("PENDING", "RUNNING", "UNKNOWN") or status.remote_id is None:
+            return status
+        try:
+            self._transport.cancel(invocation_key, status.remote_id)
+        except OSError:
+            return ClusterStatus("UNKNOWN", status.remote_id)
+        return self.reconcile(invocation_key)
+
+    def _accept(self, invocation_key, remote_id, expected_ranks, observed) -> ClusterStatus:
+        if (not isinstance(observed, SchedulerObservation)
+                or observed.invocation_key != invocation_key
+                or not isinstance(observed.remote_id, str)
+                or not self._remote_id_pattern.fullmatch(observed.remote_id)
+                or remote_id is not None and observed.remote_id != remote_id):
+            return ClusterStatus("UNKNOWN", remote_id)
+        # Compare-and-set also fences a poll racing the first submit reply. A remote
+        # identity cannot belong to two invocation keys in the same scheduler scope.
+        with closing(sqlite3.connect(self._journal)) as db, db:
+            changed = db.execute(
+                "UPDATE OR IGNORE cluster_invocations SET remote_id = ? "
+                "WHERE invocation_key = ? AND scope = ? AND refused = 0 "
+                "AND (remote_id IS NULL OR remote_id = ?)",
+                (observed.remote_id, invocation_key, self._scope, observed.remote_id),
+            ).rowcount
+        if changed != 1:
+            return ClusterStatus("UNKNOWN", remote_id)
+        return ClusterStatus(self._state(observed, expected_ranks), observed.remote_id)
+
+
+class SlurmBackend(_SchedulerBackend):
+    """One sbatch per invocation; consume sacct states as authoritative observations."""
+
+    _capabilities = ClusterCapabilities("slurm", requires_gang=False)
+    _remote_id_pattern = re.compile(r"[1-9][0-9]*")
+    _states = {
+        "PENDING": "PENDING", "CONFIGURING": "PENDING",
+        "RUNNING": "RUNNING", "COMPLETING": "RUNNING",
+        "COMPLETED": "SUCCEEDED", "CANCELLED": "CANCELLED",
+        "FAILED": "FAILED", "TIMEOUT": "FAILED", "NODE_FAIL": "FAILED",
+        "OUT_OF_MEMORY": "FAILED", "PREEMPTED": "FAILED", "BOOT_FAIL": "FAILED",
+        "DEADLINE": "FAILED",
+    }
+
+    def _state(self, observed, expected_ranks) -> ClusterState:
+        if isinstance(observed.state, str):
+            if re.fullmatch(r"CANCELLED by [0-9]+", observed.state):
+                return "CANCELLED"
+            return self._states.get(observed.state, "UNKNOWN")
+        return "UNKNOWN"
+
+
+class KubernetesBackend(_SchedulerBackend):
+    """Pin the object UID and accept execution only with a complete gang admission."""
+
+    _capabilities = ClusterCapabilities("kubernetes", requires_gang=True)
+    _remote_id_pattern = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,255}")
+
+    def _state(self, observed, expected_ranks) -> ClusterState:
+        if observed.state in ("FAILED", "CANCELLED"):
+            return observed.state
+        if observed.gang_controller is not True or observed.gang_stalled is not False:
+            return "UNKNOWN"
+        ranks = observed.admitted_ranks
+        if (not isinstance(ranks, frozenset)
+                or any(type(rank) is not int or not 0 <= rank < expected_ranks for rank in ranks)):
+            return "UNKNOWN"
+        if observed.state == "PENDING":
+            return "PENDING"
+        if observed.state in ("RUNNING", "SUCCEEDED") and len(ranks) == expected_ranks:
+            return observed.state
+        return "UNKNOWN"

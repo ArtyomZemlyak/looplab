@@ -752,6 +752,120 @@ def _validate_panel_identities(
     return auditor_ids, arbiter_id
 
 
+def validate_wave_manifest(manifest: dict, *, expected_snapshot_sha256: str,
+                           trusted_keys: dict[str, bytes] | None = None) -> dict:
+    """Validate a version-1 CPU wave and return its digest and verification status.
+
+    Participants declare their role, principal/session identities and isolation flags.
+    Optional min_model_families (at least two) applies to auditors. Contradictions
+    name their auditor_ids, and resolutions name the contradiction_id, arbiter_id,
+    decision and evidence_refs. The validator checks reference shape and coverage.
+    When keys are configured, every participant signs the canonical JSON digest of
+    the entire manifest excluding the top-level signatures map (HMAC-SHA256).
+    Unsigned validation attests structural consistency only.
+    """
+    def refuse(message):
+        raise RulepackValidationError("wave_manifest_invalid", message)
+
+    def identifier(value):
+        return isinstance(value, str) and _ID_RE.fullmatch(value) is not None
+
+    if (not isinstance(manifest, dict) or type(manifest.get("version")) is not int
+            or manifest["version"] != 1):
+        refuse("expected a version-1 wave manifest")
+    if (not isinstance(expected_snapshot_sha256, str)
+            or not _HEX64.fullmatch(expected_snapshot_sha256)
+            or manifest.get("snapshot_sha256") != expected_snapshot_sha256):
+        refuse("wave snapshot_sha256 must match the expected digest")
+    participants = manifest.get("participants")
+    if not isinstance(participants, list) or not participants:
+        refuse("participants must be a non-empty list")
+    principals, sessions, auditors, arbiters, families = set(), set(), set(), set(), set()
+    for participant in participants:
+        if not isinstance(participant, dict):
+            refuse("each participant must be an object")
+        principal, session = participant.get("principal_id"), participant.get("session_id")
+        if not identifier(principal) or principal in principals:
+            refuse("principal_id must be valid and unique across the wave")
+        if not identifier(session) or session in sessions:
+            refuse("session_id must be valid and unique across the wave")
+        principals.add(principal)
+        sessions.add(session)
+        if participant.get("snapshot_sha256") != expected_snapshot_sha256:
+            refuse("participant snapshot_sha256 differs from the wave snapshot")
+        if (participant.get("cuda_visible_devices") != "" or participant.get("gpu_requested") is not False
+                or participant.get("live_workspace_mutated") is not False
+                or participant.get("meter_truncated") is not False):
+            refuse("participant requires an empty CUDA mask, zero GPU requests, "
+                   "an unchanged live workspace and a complete meter stream")
+        role = participant.get("role")
+        if role == "arbiter":
+            arbiters.add(principal)
+        elif role == "auditor":
+            auditors.add(principal)
+            family = participant.get("model_family")
+            if "min_model_families" in manifest and not identifier(family):
+                refuse("declared diversity requires a model_family for every auditor")
+            if identifier(family):
+                families.add(family.casefold())
+        else:
+            refuse("participant role must be auditor or arbiter")
+    if not auditors or len(arbiters) != 1:
+        refuse("expected at least one auditor and exactly one independent arbiter")
+    if "min_model_families" in manifest:
+        minimum = manifest["min_model_families"]
+        if type(minimum) is not int or minimum < 2 or len(families) < minimum:
+            refuse("declared auditor model-family diversity was not met")
+
+    contradictions, resolutions = manifest.get("contradictions"), manifest.get("resolutions")
+    if not isinstance(contradictions, list) or not isinstance(resolutions, list):
+        refuse("contradictions and resolutions must be explicit lists")
+    unresolved = set()
+    for contradiction in contradictions:
+        if not isinstance(contradiction, dict):
+            refuse("each contradiction must be an object")
+        key, sources = contradiction.get("contradiction_id"), contradiction.get("auditor_ids")
+        if not identifier(key) or key in unresolved:
+            refuse("contradiction_id must be valid and unique")
+        if (not isinstance(sources, list) or len(sources) < 2
+                or any(not identifier(source) or source not in auditors for source in sources)
+                or len(set(sources)) != len(sources)):
+            refuse("a contradiction must cite at least two distinct wave auditors")
+        unresolved.add(key)
+    for resolution in resolutions:
+        if not isinstance(resolution, dict):
+            refuse("each resolution must be an object")
+        key, arbiter = resolution.get("contradiction_id"), resolution.get("arbiter_id")
+        decision, refs = resolution.get("decision"), resolution.get("evidence_refs")
+        if (not identifier(key) or key not in unresolved or not identifier(arbiter)
+                or arbiter not in arbiters or not isinstance(decision, str) or not decision.strip()
+                or not isinstance(refs, list) or not refs
+                or any(not isinstance(ref, str) or not ref.strip() for ref in refs)):
+            refuse("each resolution must be unique, arbiter-authored and backed by evidence_refs")
+        unresolved.remove(key)
+    if unresolved:
+        refuse("every declared contradiction requires an arbiter resolution")
+
+    payload = {key: value for key, value in manifest.items() if key != "signatures"}
+    manifest_sha256 = canonical_json_digest(payload)
+    if not manifest_sha256:
+        refuse("wave manifest must have a canonical JSON representation")
+    if trusted_keys is not None:
+        signatures = manifest.get("signatures")
+        if not isinstance(trusted_keys, dict):
+            refuse("trusted_keys must map principals to signing keys")
+        if not isinstance(signatures, dict) or signatures.keys() != principals:
+            refuse("signatures must cover every wave principal")
+        for principal in principals:
+            secret, signature = trusted_keys.get(principal), signatures[principal]
+            if (not isinstance(secret, bytes) or not secret or not isinstance(signature, str)
+                    or not _HEX64.fullmatch(signature) or not hmac.compare_digest(
+                        signature, hmac.new(secret, manifest_sha256.encode("ascii"),
+                                            hashlib.sha256).hexdigest())):
+                refuse("wave signature is untrusted")
+    return {"manifest_sha256": manifest_sha256, "signatures_verified": trusted_keys is not None}
+
+
 def record_cpu_panel_receipt(
     run_dir: Path,
     *,
