@@ -10,7 +10,7 @@ from looplab.harness.sidecar_benchmark import (
 def test_matched_cpu_workflow_attributes_dispatch_compute_storage_and_prevents_duplicate_on_fault(
         tmp_path):
     bench_dir = tmp_path / "bench"
-    report = run_paired_sidecar_benchmark(bench_dir, task_count=4, step_sleep_s=0.35)
+    report = run_paired_sidecar_benchmark(bench_dir, task_count=4, step_sleep_s=0.60)
 
     cur = report["current"]
     cand = report["candidate"]

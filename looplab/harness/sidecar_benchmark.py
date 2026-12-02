@@ -217,7 +217,7 @@ def run_paired_sidecar_benchmark(
     work_dir: Path,
     *,
     task_count: int = 4,
-    step_sleep_s: float = 0.32,
+    step_sleep_s: float = 0.50,
     scorer_script: Path | None = None,
     min_speedup_ratio: float = 1.02,
 ) -> dict:

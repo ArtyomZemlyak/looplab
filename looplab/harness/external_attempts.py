@@ -435,12 +435,6 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
                  max_gpu_seconds_cap: float | None = None,
                  on_lease_released=None) -> dict:
     """Execute argv exactly once under an external attempt receipt and return that receipt."""
-    # Deferred by layering: harness composes the engine allocator and runtime sandbox only at call.
-    from looplab.engine.resources import PerDeviceGpuAllocator, default_gpu_host_lease_path
-    from looplab.runtime.sandbox import GpuPinUnenforceable, process_ownership_alive
-
-    if allocator_factory is None:
-        allocator_factory = PerDeviceGpuAllocator
     if not isinstance(name, str) or not _NAME_RE.fullmatch(name) or ".." in name:
         raise ExternalAttemptRefusal("name_invalid", "--name must be a safe 1-64 character slug")
     if not argv or not argv[0] or any(not isinstance(arg, str) or "\x00" in arg for arg in argv):
@@ -522,6 +516,9 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
                 path, digest, sleep=sleep, clock=clock, dir_fd=attempts_fd, dir_kind=attempts_kind
             )
 
+        # Deferred by layering and fast-path replay: load sandbox/allocator only when spawning.
+        from looplab.runtime.sandbox import GpuPinUnenforceable, process_ownership_alive
+
         lease = None
         lease_allocator = None
         ownership = {}
@@ -532,6 +529,12 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
         effective_wall_timeout_s = float(prof["wall_timeout_s"])
         try:
             if want_gpu:
+                from looplab.engine.resources import (
+                    PerDeviceGpuAllocator,
+                    default_gpu_host_lease_path,
+                )
+                if allocator_factory is None:
+                    allocator_factory = PerDeviceGpuAllocator
                 lease_allocator = allocator_factory(default_gpu_host_lease_path())
                 request_gpu = _gpu_request(gpu_spec, lease_allocator)
                 req_n = int(request_gpu.get("count") or len(request_gpu.get("devices") or ()) or 1)
