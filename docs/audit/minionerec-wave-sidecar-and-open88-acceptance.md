@@ -30,4 +30,4 @@
 
 Append one dated line per verified acceptance wave (`RESULT <date>: commit=<sha> tests=<passed>/<total> scope=<summary>`) once `OPEN-88-01 .. OPEN-88-20` are closed on CPU.
 
-RESULT 2026-12-02: commit=f2413de35 tests=20/20 scope=CPU closure of OPEN-88-01..20 (R1+R2 code, 6-fault wave benchmark, and full offline pytest green; Live-4GPU/Slurm-K8s/S3/Confluence operational pilots tracked separately)
+RESULT 2026-12-02: commit=dca488621 tests=20/20 scope=CPU closure of OPEN-88-01..20 (R1+R2 code, 6-fault wave benchmark, and full offline pytest green; Live-4GPU/Slurm-K8s/S3/Confluence operational pilots tracked separately)
