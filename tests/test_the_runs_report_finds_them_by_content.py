@@ -43,7 +43,9 @@ def _mk_run(root, rel, *, lines=3, nodes=1, cost=0.25):
 def _run(root, extra=None):
     env = dict(os.environ)
     env["BENCH_ROOT"] = str(root)
+    env["LOOPLAB_RUNS_DIR"] = ""
     env["SNAPSHOT_RUNS_ARCHIVE"] = str(root / "nonexistent-archive")
+    env["SNAPSHOT_DEST"] = str(root / "nonexistent-snapshots")
     r = subprocess.run(["bash", str(TREES)] + ([str(extra)] if extra else []),
                        capture_output=True, text=True, timeout=300, env=env)
     return r

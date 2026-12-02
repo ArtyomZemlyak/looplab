@@ -810,7 +810,9 @@ def _wave_doctor(root):
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
         app = make_app(runs, bind_host="127.0.0.1")
-        server = uvicorn.Server(uvicorn.Config(app, lifespan="off", log_level="error"))
+        server = uvicorn.Server(
+            uvicorn.Config(app, lifespan="off", log_config=None, access_log=False)
+        )
         thread = Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
         thread.start()
         try:
