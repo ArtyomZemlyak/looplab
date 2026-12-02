@@ -612,6 +612,8 @@ _LAYOUT = {
     "upstream_switch": "engine",  # the kill switch and its operator view outside /commands (doc 73 §4.3)
     "cli_hook": "agents",  # an external `claude` agent's notice hook (doc 73 §4.3)
     "upstream_author": "engine",  # the automated upstream author (doc 73 §2.5)
+    "lease_supervisor": "runtime",  # Linux subreaper holding local GPU lease locks across CLI death (doc 88)
+    "decision_power": "trust",  # cluster-paired decision power, MDE and TOST equivalence (doc 88)
 }
 
 

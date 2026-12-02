@@ -979,8 +979,19 @@ def _engine(run_dir: Path, task: TaskAdapter, settings: Settings,
     # to build a scorer nothing called, whose only effect was to trip the speculation gate's
     # "proxy_scorer must be disabled". The field still parses, for snapshot compatibility.
     if settings.proxy_kill_fraction > 0:
+        from looplab.events.fidelity_agreement import FidelityPolicy
         from looplab.search.proxy import ProxyScorer
-        proxy_scorer = ProxyScorer(kill_fraction=settings.proxy_kill_fraction)
+        raw_fp = getattr(task, "fidelity_policy", None)
+        if raw_fp is None and isinstance(getattr(task, "raw", None), dict):
+            raw_fp = task.raw.get("fidelity_policy")
+        fp_kwargs = {}
+        if isinstance(raw_fp, dict):
+            fp_kwargs["fidelity_policy"] = FidelityPolicy.from_dict(raw_fp)
+            if "proxy_steps" in raw_fp:
+                fp_kwargs["proxy_steps"] = raw_fp["proxy_steps"]
+            if isinstance(raw_fp.get("calibration"), dict):
+                fp_kwargs["calibration"] = raw_fp["calibration"]
+        proxy_scorer = ProxyScorer(kill_fraction=settings.proxy_kill_fraction, **fp_kwargs)
     # Every pure-config Settings→Engine knob travels as ONE bundle (BACKLOG §4); only the built
     # OBJECTS (roles, sandbox, policy, strategist, scorers, …) and genuinely CLI-specific values
     # (crash_after comes from a CLI flag, not Settings) remain explicit kwargs.

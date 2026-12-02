@@ -396,17 +396,52 @@ def attempt_status(path: Path, *, timeout: float = 0.25) -> dict:
     return _projection(path, {}, "unavailable")
 
 
+def _contract_verdict_if_bound(path: Path) -> dict | None:
+    from looplab.harness import evaluation_faithfulness as faithfulness
+
+    sidecar = faithfulness.external_contract_sidecar(path)
+    if not sidecar.is_file() or sidecar.is_symlink():
+        return None
+    try:
+        binding = json.loads(sidecar.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"status": "unknown", "reason": "external contract sidecar unreadable"}
+    return faithfulness.external_receipt_verdict(path, binding, observed_digests={})
+
+
 def compare_attempts(paths: list[Path], *, timeout: float = 0.5) -> dict:
     """Project attempts with one shared time and wire-size budget."""
+    from looplab.harness import evaluation_faithfulness as faithfulness
+
     deadline = time.monotonic() + timeout
     result = {"version": 1, "attempts": [], "omitted": len(paths)}
+    verdicts: list[dict] = []
     for path in paths[:12]:
         row = attempt_status(path, timeout=min(0.25, max(0, deadline - time.monotonic())))
+        verdict = _contract_verdict_if_bound(Path(path))
         rows = [*result["attempts"], row]
         updated = {**result, "attempts": rows, "omitted": len(paths) - len(rows)}
+        next_verdicts = [*verdicts, verdict] if verdict is not None else verdicts
+        if len(next_verdicts) >= 2:
+            head = next_verdicts[0]
+            changed: set[str] = set()
+            statuses = []
+            for other in next_verdicts[1:]:
+                cmp = faithfulness.compare(head, other)
+                statuses.append(cmp.get("status"))
+                changed.update(cmp.get("changed_facets") or ())
+            overall = ("rejected" if "rejected" in statuses
+                       else "attested" if all(s == "attested" for s in statuses)
+                       else "unknown")
+            updated["contract_comparability"] = {
+                "comparable": overall != "rejected" and not changed,
+                "status": overall,
+                "changed_facets": sorted(changed),
+            }
         if len(encode_status(updated)) > MAX_STATUS_BYTES:
             break
         result = updated
+        verdicts = next_verdicts
     return result
 
 

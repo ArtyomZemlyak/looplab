@@ -66,7 +66,16 @@ def _threshold(condition: dict, stats: dict) -> str:
 
 
 def _condition_status(condition: dict, stats: dict, alpha: float) -> str:
+    if condition.get("equivalence_margin") is not None:
+        if stats.get("equivalent") is True:
+            return "pass"
+        if stats.get("power_status") == "underpowered_unknown":
+            return "unknown"
+        return "fail"
     status = _threshold(condition, stats)
+    if (status == "fail" and condition.get("power_margin") is not None
+            and stats.get("power_status") == "underpowered_unknown"):
+        return "unknown"
     if status != "pass" or not condition.get("require_significant"):
         return status
     adjusted = stats.get("p_adjusted")

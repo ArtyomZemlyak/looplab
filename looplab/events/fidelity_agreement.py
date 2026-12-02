@@ -181,6 +181,16 @@ class FidelityPolicy:
         self.min_agreement = min_agreement
         self.min_pairs = min_pairs
 
+    @classmethod
+    def from_dict(cls, raw: dict) -> "FidelityPolicy":
+        if not isinstance(raw, dict):
+            raise ValueError("fidelity_policy must be an object")
+        return cls(
+            banned_steps=raw.get("banned_steps", ()),
+            min_agreement=float(raw.get("min_agreement", 0.8)),
+            min_pairs=int(raw.get("min_pairs", 1)),
+        )
+
     def assess(self, *, steps: int | None, dispositions: dict, cheap_scores: dict,
                full_scores: dict) -> dict:
         """Certify one exact budget on one matched full ruler and one frozen arm roster.

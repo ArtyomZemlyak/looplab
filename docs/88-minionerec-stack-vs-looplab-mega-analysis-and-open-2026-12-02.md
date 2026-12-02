@@ -1,6 +1,6 @@
 # 88. Боевой стек MiniOneRec без LoopLab против LoopLab (`69fa0f0ae .. f423d6fa0`): сквозная трёхуровневая валидация, защита от раздувания ядра и реестр `OPEN-88` (2026-12-02)
 
-- **Статус:** утверждённый дизайн-документ и инженерный реестр `OPEN-88-01 .. OPEN-88-20` (третья волна независимой верификации `Carbon 4 High` после `L1` и `L2`).
+- **Статус:** утверждённый дизайн-документ и инженерный реестр `OPEN-88-01 .. OPEN-88-20` (третья волна независимой верификации `Carbon 4 High` после `L1` и `L2`; **Раунд 1 (`OPEN-88-01 .. OPEN-88-18`) закрыт в коде на CPU 2026-12-02, в очереди Раунда 2 остаются `OPEN-88-19` и `OPEN-88-20`**).
 - **Дата:** 2026-12-02.
 - **База верификации:** актуальный `master` @ `f423d6fa0232ba2df34e79265eb44a0517867811` (`622` Python-файла и `344 401` строка в `looplab/`), включая весь свежий диапазон после [doc 87](87-rts-vox-codex-field-audit-and-universal-looplab-2026-12-02.md) (`3eca8c932 -> 037fcce8b -> 0abb2df92 -> 7918e58ca -> c3725ce97 -> 69fa0f0ae -> a0b2160fa -> f423d6fa0`), живые раннеры и валидаторы единой хронологической модели `MiniOneRec / UT1` (`v2.7 .. v3.0`), стандарты `Reporting v3.2` и `Red-Team Director Review` (Режим C), а также живые реестры отказов и закрытых веток.
 - **Метод и граница:** трёхуровневая CPU-триангуляция (`CUDA_VISIBLE_DEVICES=""`) силами трёх семейств моделей — Волна L1 (`4x Codex Sol 6.2 xhigh + 2x Kimi k3.1-pro` против `cb1270d84`), Волна L2 (`2x Kimi k3.1-pro` против `7918e58ca`) и Волна L3 (`Gemini 4 Carbon High` — финальная сверка каждого утверждения с реальным деревом `69fa0f0ae .. f423d6fa0`, очистка закрытых позиций, устранение дублей и отсечение раздувания ядра). Живые GPU-обучения, кластерные планировщики и внешние сервисы в рамках этого аудита не затрагивались.
@@ -137,30 +137,30 @@
 - `Live-4GPU` *(отмечено отдельно)* — кодовая и логическая часть закрывается в `pytest` на CPU, но финальное эксплуатационное подтверждение перед переводом боевых обучений требует согласованного прогона на реальном `4-GPU DDP` стенде в `idle window`.
 - `External` *(отмечено отдельно)* — финальное подтверждение транспорта требует реального планировщика `Slurm/Kubernetes`, живого сервера `Confluence`, удалённого `S3` или живых CLI агентных клиентов.
 
-### Сводная таблица и распределение по непересекающимся шардам Раунда 1
+### Сводная таблица и статус закрытия после Раунда 1 (`2026-12-02`)
 
-| ID | Приоритет | Краткое содержание | Класс приёмки (и внешний стенд для эксплуатационного финала) | Шард реализации |
+| ID | Приоритет | Краткое содержание | Класс приёмки (и внешний стенд для эксплуатационного финала) | Шард / статус CPU-кода |
 |---|---|---|---|---|
-| `OPEN-88-01` | **P0** | Долговечный POSIX lease-супервизор и подхват живого DDP-дерева после `SIGKILL` CLI | `CPU-code` *(экспл. пилот: `Live-4GPU`)* | `SHARD-R1-01` |
-| `OPEN-88-02` | **P0** | Декларативные вложенные GPU-группы (`2+2`) и кооперативная аренда `MASTER_PORT` | `CPU-code` *(экспл. пилот: `Live-4GPU`)* | `SHARD-R1-01` |
-| `OPEN-88-03` | **P0** | Event-driven `Stage-DAG`: старт по готовности родителей, возврат GPU до CPU-стадий и конверты CPU/RAM/tmpfs | `CPU-code` *(экспл. пилот: `Live-4GPU`)* | `SHARD-R1-02` |
-| `OPEN-88-04` | **P0** | Содержательная идентичность запуска (`script + source closure + allowlisted env`) против ложного кэш-хита | `CPU-code` | `SHARD-R1-03` |
-| `OPEN-88-05` | **P0** | Живой лог, потоковая телеметрия без капа `4 096`, `attempt-abort` и конечный settle-таймаут потомков | `CPU-code` *(экспл. пилот: `Live-4GPU`)* | `SHARD-R1-02` |
-| `OPEN-88-06` | **P0** | Свежая подписанная квитанция по-канального CPU Activity Gate и Data Gates до выдачи GPU | `CPU-code` + `CPU-evidence` | `SHARD-R1-03` |
-| `OPEN-88-07` | **P0** | Кооперативный mid-run барьер (шаг `5 750`) и контракт zero-replay переключения на `source-fast` | `CPU-code` *(экспл. пилот: `Live-4GPU`)* | `SHARD-R1-02` |
-| `OPEN-88-08` | **P0** | Профиль `consolidated_fullstate` (единый `.pt` со всеми рангами), рекурсивные манифесты и `local / mount / remote_verified` | `CPU-code` + `CPU-evidence` *(S3 flush: `External`)* | `SHARD-R1-03` |
-| `OPEN-88-09` | **P0** | Подключение `cluster_bootstrap` и `.npz`-ссылок к `Composite Gate` + паритет с проектным судьёй (`INFO` + выбор рукава) | `CPU-code` + `CPU-evidence` | `SHARD-R1-04` |
-| `OPEN-88-10` | **P0** | Монотонная эпоха полномочий `sole_gpu_executor`, `await_external_ack` по умолчанию и курсор восстановления клиента | `CPU-code` *(живые CLI: `External`)* | `SHARD-R1-05` |
-| `OPEN-88-11` | **P1** | Fail-closed запрет отменённых коротких прокси (`2 875`), статистическая мощность (`MDE`), `TOST` и `A/A` дисперсия | `CPU-code` + `CPU-evidence` | `SHARD-R1-04` |
-| `OPEN-88-12` | **P1** | Устранение уязвимости мутабельного `hardlink_readonly` и подключение `BinaryCAS` + `ProtocolEpochLedger` | `CPU-code` | `SHARD-R1-04` |
-| `OPEN-88-13` | **P1** | Лёгкий журнал кампании для `wrap / ingest` без фиктивного `Task`, поиск по имени и 5 осей статуса | `CPU-code` | `SHARD-R1-02` |
-| `OPEN-88-14` | **P1** | Проброс `EvaluationContract` на внешние попытки и онлайн-рёбра инвалидации с 5 квитанциями ремонта дефекта | `CPU-code` | `SHARD-R1-06` |
-| `OPEN-88-15` | **P1** | Доменно-нейтральный `Report Fact Manifest` и приём квитанции валидатора `Reporting v3.2` (включая 300-DPI схемы) | `CPU-code` | `SHARD-R1-06` |
-| `OPEN-88-16` | **P1** | Идемпотентный CPU `Publication Outbox` с постраничным readback, проверкой вложений и контролем 15-минутного SLA | `CPU-code` *(живой Confluence: `External`)* | `SHARD-R1-06` |
-| `OPEN-88-17` | **P1** | Реестр «Доказанных проблем» (`ProvenProblem`), версионированная нормализация `Kill-List` и 4-слойная память | `CPU-code` | `SHARD-R1-03` |
-| `OPEN-88-18` | **P1** | Распространение `Lockbox` и обязательной фенс-аттестации на внешние `score`-команды (`exploratory` vs `final`) | `CPU-code` | `SHARD-R1-01` |
-| `OPEN-88-19` | **P2** | Валидация изолированных агентных CPU-волн (`WaveManifest`) и плагин-интерфейс `ClusterBackend` (`Slurm / Kubernetes`) | `CPU-code` *(реальный кластер: `External Slurm/K8s`)* | `Round 2` |
-| `OPEN-88-20` | **P2** | Многостадийный волновой бенчмарк переноса с 6 инъекциями отказов вместо одношагового 0,5-секундного теста | `CPU-code` *(финальный допуск: `Live-4GPU`)* | `Round 2` |
+| `OPEN-88-01` | **P0** | Долговечный POSIX lease-супервизор и подхват живого DDP-дерева после `SIGKILL` CLI | `CPU-code` *(экспл. пилот: `Live-4GPU`)* | `SHARD-R1-01` · **CPU-closed (R1)** *(пилот `Live-4GPU` open)* |
+| `OPEN-88-02` | **P0** | Декларативные вложенные GPU-группы (`2+2`) и кооперативная аренда `MASTER_PORT` | `CPU-code` *(экспл. пилот: `Live-4GPU`)* | `SHARD-R1-01 + Kimi-A + Carbon` · **CPU-closed (R1)** *(пилот `Live-4GPU` open)* |
+| `OPEN-88-03` | **P0** | Event-driven `Stage-DAG`: старт по готовности родителей, возврат GPU до CPU-стадий и конверты CPU/RAM/tmpfs | `CPU-code` *(экспл. пилот: `Live-4GPU`)* | `SHARD-R1-02` · **CPU-closed (R1)** *(пилот `Live-4GPU` open)* |
+| `OPEN-88-04` | **P0** | Содержательная идентичность запуска (`script + source closure + allowlisted env`) против ложного кэш-хита | `CPU-code` | `SHARD-R1-03 + Kimi-A` · **CLOSED (R1)** |
+| `OPEN-88-05` | **P0** | Живой лог, потоковая телеметрия без капа `4 096`, `attempt-abort` и конечный settle-таймаут потомков | `CPU-code` *(экспл. пилот: `Live-4GPU`)* | `SHARD-R1-02 + Kimi-A + Carbon` · **CPU-closed (R1)** *(пилот `Live-4GPU` open)* |
+| `OPEN-88-06` | **P0** | Свежая подписанная квитанция по-канального CPU Activity Gate и Data Gates до выдачи GPU | `CPU-code` + `CPU-evidence` | `SHARD-R1-03 + Kimi-A + Carbon` · **CPU-closed (R1)** *(внешний подписант на стенде)* |
+| `OPEN-88-07` | **P0** | Кооперативный mid-run барьер (шаг `5 750`) и контракт zero-replay переключения на `source-fast` | `CPU-code` *(экспл. пилот: `Live-4GPU`)* | `SHARD-R1-02` · **CPU-closed (R1)** *(пилот `Live-4GPU` open)* |
+| `OPEN-88-08` | **P0** | Профиль `consolidated_fullstate` (единый `.pt` со всеми рангами), рекурсивные манифесты и `local / mount / remote_verified` | `CPU-code` + `CPU-evidence` *(S3 flush: `External`)* | `SHARD-R1-03` · **CPU-closed (R1)** *(провайдерский S3 flush: `External`)* |
+| `OPEN-88-09` | **P0** | Подключение `cluster_bootstrap` и `.npz`-ссылок к `Composite Gate` + паритет с проектным судьёй (`INFO` + выбор рукава) | `CPU-code` + `CPU-evidence` | `SHARD-R1-04 + Kimi-B + Carbon` · **CLOSED (R1)** |
+| `OPEN-88-10` | **P0** | Монотонная эпоха полномочий `sole_gpu_executor`, `await_external_ack` по умолчанию и курсор восстановления клиента | `CPU-code` *(живые CLI: `External`)* | `SHARD-R1-05 + Carbon` · **CPU-closed (R1)** *(живые CLI: `External`)* |
+| `OPEN-88-11` | **P1** | Fail-closed запрет отменённых коротких прокси (`2 875`), статистическая мощность (`MDE`), `TOST` и `A/A` дисперсия | `CPU-code` + `CPU-evidence` | `SHARD-R1-04 + Carbon` · **CLOSED (R1)** |
+| `OPEN-88-12` | **P1** | Устранение уязвимости мутабельного `hardlink_readonly` и подключение `BinaryCAS` + `ProtocolEpochLedger` | `CPU-code` | `SHARD-R1-04` · **CLOSED (R1)** |
+| `OPEN-88-13` | **P1** | Лёгкий журнал кампании для `wrap / ingest` без фиктивного `Task`, поиск по имени и 5 осей статуса | `CPU-code` | `SHARD-R1-02` · **CLOSED (R1)** |
+| `OPEN-88-14` | **P1** | Проброс `EvaluationContract` на внешние попытки и онлайн-рёбра инвалидации с 5 квитанциями ремонта дефекта | `CPU-code` | `SHARD-R1-06 + Carbon` · **CLOSED (R1)** |
+| `OPEN-88-15` | **P1** | Доменно-нейтральный `Report Fact Manifest` и приём квитанции валидатора `Reporting v3.2` (включая 300-DPI схемы) | `CPU-code` | `SHARD-R1-06` · **CLOSED (R1)** |
+| `OPEN-88-16` | **P1** | Идемпотентный CPU `Publication Outbox` с постраничным readback, проверкой вложений и контролем 15-минутного SLA | `CPU-code` *(живой Confluence: `External`)* | `SHARD-R1-06 + Kimi-B` · **CPU-closed (R1)** *(живой Confluence: `External`)* |
+| `OPEN-88-17` | **P1** | Реестр «Доказанных проблем» (`ProvenProblem`), версионированная нормализация `Kill-List` и 4-слойная память | `CPU-code` | `SHARD-R1-03 + Carbon` · **CLOSED (R1)** |
+| `OPEN-88-18` | **P1** | Распространение `Lockbox` и обязательной фенс-аттестации на внешние `score`-команды (`exploratory` vs `final`) | `CPU-code` | `SHARD-R1-01 + Kimi-A` · **CLOSED (R1)** |
+| `OPEN-88-19` | **P2** | Валидация изолированных агентных CPU-волн (`WaveManifest`) и плагин-интерфейс `ClusterBackend` (`Slurm / Kubernetes`) | `CPU-code` *(реальный кластер: `External Slurm/K8s`)* | **OPEN -> `Round 2`** |
+| `OPEN-88-20` | **P2** | Многостадийный волновой бенчмарк переноса с 6 инъекциями отказов вместо одношагового 0,5-секундного теста | `CPU-code` *(финальный допуск: `Live-4GPU`)* | **OPEN -> `Round 2`** |
 
 ---
 
@@ -308,3 +308,9 @@
 6. Возобновление и переключение на `source-fast` из консолидированного `.pt`-чекпоинта начинаются ровно со следующего шага `K+1` без потери состояния рангов.
 7. `Composite Gate` с перцентильным кластерным бутстрэпом (`2 500` реплик) и видимыми `INFO`-метриками численно совпадает с проектным судьёй.
 8. Публикация пакета страниц `v3.2`, реестр доказанных проблем, `Kill-List` и `Invalidation Ledger` работают на одной ревизии доказательств с подтверждённым постраничным readback.
+
+### 7.1. Итоги верификации Раунда 1 (`2026-12-02`, `Codex -> Kimi -> Carbon 4 High`)
+
+- **Закрыто в коде на CPU (`OPEN-88-01 .. OPEN-88-18`):** все 6 шардов Раунда 1 (`SHARD-R1-01 .. 06`), оба независимых кросс-ревью (`KIMI-R1-A`, `KIMI-R1-B`) и финальные межшардовые стыки `Carbon 4 High` (сквозное связывание `EvaluationContract` в `wrap / ingest / Stage-DAG / compare`, закрытие pre-spawn гонки `authority_epoch`, сохранение `gpu_groups` и `launch_inputs` в `enqueue -> dispatch`, переключение CLI `looplab doctor` на `await_external_ack` по умолчанию, интеграция `decision_power`/`TOST` в `Composite Gate` и `FidelityPolicy` в `ProxyScorer`, публикация 4-слойной памяти, чистота слоёв `core/` и документация `attempt-abort`) сведены и проверены полным прогоном `pytest -m "not docker"` с `0 failed`.
+- **Граница стендов:** CPU-тесты Раунда 1 полностью закрывают кодовую реализацию `OPEN-88-01 .. 18`, но не заменяют согласованный эксплуатационный пилот `Live-4GPU` в `idle window` (`OPEN-88-01/02/03/05/07`) и внешнюю приёмку транспорта (`OPEN-88-08` S3 flush, `OPEN-88-10` живые CLI, `OPEN-88-16` живой Confluence).
+- **Остаток на Раунд 2:** кодовые пакеты `OPEN-88-19` (`WaveManifest` + протокол `ClusterBackend`) и `OPEN-88-20` (многостадийный волновой бенчмарк `wave_topology` с 6 инъекциями отказов). До их слияния канонический маркер приёмки `minionerec-wave-sidecar-and-open88-acceptance` остаётся открытым.

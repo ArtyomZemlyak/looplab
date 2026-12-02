@@ -329,6 +329,11 @@ def vector_verdict(result: dict, upload: dict, metric: str) -> dict:
             "contract_digest": result.get("contract_digest"), "facets": result.get("facets", {})}
 
 
+def external_contract_sidecar(path: Path) -> Path:
+    """Sidecar path storing a bound external EvaluationContract without matching `*.json` globs."""
+    return Path(path).with_suffix(".contract")
+
+
 def bind_external_contract(*, attempt_id: Text, origin: Literal["wrap", "ingest"],
                            attempt_sha256: str, contract: EvaluationContract) -> dict:
     """Bind the declaration to the exact external receipt or imported attempt bytes."""

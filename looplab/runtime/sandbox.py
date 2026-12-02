@@ -2431,6 +2431,11 @@ def _owned_process_alive(pid: int, starttime: int) -> Optional[bool]:
     return True
 
 
+def owned_process_alive(pid: int, starttime: int) -> Optional[bool]:
+    """Public wrapper around `_owned_process_alive` preserving the private monkeypatch seam."""
+    return _owned_process_alive(pid, starttime)
+
+
 def process_ownership_alive(record: Optional[dict]) -> bool:
     """Fail-closed liveness for a recorded attempt's descendants.
 

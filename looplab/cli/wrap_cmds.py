@@ -85,7 +85,7 @@ def wrap(
     inputs = json.loads(Path(launch_inputs).read_text(encoding="utf-8")) if launch_inputs else {}
     launch_fields = {"config_files", "data_slice", "hypothesis", "source_roots", "evaluator_files",
                      "resolved_config", "env_allowlist", "gpu_groups", "rendezvous_ports",
-                     "rendezvous_host", "legacy_mask", "external_score"}
+                     "rendezvous_host", "legacy_mask", "external_score", "evaluation_contract"}
     if not isinstance(inputs, dict) or set(inputs) - launch_fields:
         from looplab.cli import CliRefusal
         raise CliRefusal(f"launch inputs must contain only {sorted(launch_fields)}")
@@ -156,6 +156,8 @@ def wrap(
             cpu_validation_receipt=cpu_validation_receipt,
             credential_refs=cred_map,
             declared_role_header=role_hdr,
+            stage=stage,
+            launch_inputs=inputs or None,
         )
         typer.echo(json.dumps(enq, ensure_ascii=False, sort_keys=True))
         raise typer.Exit(0)

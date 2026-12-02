@@ -9,6 +9,7 @@ import os
 import re
 from pathlib import Path
 
+from looplab.core.atomicio import atomic_write_text
 from looplab.core.pathsafe import is_reparse
 from looplab.core.redact import bounded_redacted_tree
 from looplab.events.eventstore import EventStore
@@ -61,6 +62,31 @@ def _validate(manifest: dict, base: Path) -> dict:
               "trust": "artifact_verified" if verified else "external_claimed"}
     if config is not None:
         result["config"] = config
+    if "job_role" in manifest:
+        if not isinstance(manifest["job_role"], str) or not manifest["job_role"].strip():
+            raise ExternalAttemptRefusal("manifest_invalid", "invalid import job_role")
+        result["job_role"] = manifest["job_role"].strip()
+    if "evaluation_contract" in manifest and manifest["evaluation_contract"] is not None:
+        from pydantic import ValidationError
+        from looplab.harness import evaluation_faithfulness as faithfulness
+        try:
+            if not isinstance(manifest["evaluation_contract"], dict):
+                raise ValueError("evaluation_contract must be an object")
+            contract_obj = faithfulness.EvaluationContract.model_validate(manifest["evaluation_contract"])
+        except (TypeError, ValueError, ValidationError) as exc:
+            raise ExternalAttemptRefusal("evaluation_contract_invalid", str(exc)) from exc
+        prelim = faithfulness.verify(
+            contract_obj,
+            job_role=result.get("job_role"),
+            expected_direction=None,
+            execution_integrity_verified=None,
+        )
+        if prelim.get("status") == "rejected":
+            raise ExternalAttemptRefusal(
+                "evaluation_contract_rejected",
+                str(prelim.get("reason") or "evaluation contract rejected"),
+            )
+        result["evaluation_contract"] = contract_obj.model_dump()
     for field in ("name", "idempotency_key"):
         if field in manifest:
             value = manifest[field]
@@ -131,8 +157,51 @@ def ingest_attempt(manifest_path: Path, run_dir: Path, *, apply: bool = False) -
         if apply and not existing:
             path.parent.mkdir(parents=True, exist_ok=True)
             _write(path, row)
+        contract_extras = {}
+        if "evaluation_contract" in result:
+            from looplab.harness import evaluation_faithfulness as faithfulness
+            contract_obj = faithfulness.EvaluationContract.model_validate(result["evaluation_contract"])
+            attempt_key = f"import:{result['attempt_id']}"
+            sidecar = faithfulness.external_contract_sidecar(path)
+            if apply:
+                if not existing or not sidecar.is_file():
+                    raw_bytes = path.read_bytes()
+                    binding = faithfulness.bind_external_contract(
+                        attempt_id=attempt_key,
+                        origin="ingest",
+                        attempt_sha256=hashlib.sha256(raw_bytes).hexdigest(),
+                        contract=contract_obj,
+                    )
+                    atomic_write_text(sidecar, json.dumps(binding, sort_keys=True), mode=0o600)
+                else:
+                    binding = json.loads(sidecar.read_text(encoding="utf-8"))
+                contract_extras = {
+                    "evaluation_contract_binding": binding,
+                    "evaluation_contract_verdict": faithfulness.external_receipt_verdict(
+                        path, binding, observed_digests={}
+                    ),
+                }
+            else:
+                virtual_sha = hashlib.sha256(json.dumps(row, sort_keys=True).encode("utf-8")).hexdigest()
+                binding = faithfulness.bind_external_contract(
+                    attempt_id=attempt_key,
+                    origin="ingest",
+                    attempt_sha256=virtual_sha,
+                    contract=contract_obj,
+                )
+                contract_extras = {
+                    "evaluation_contract_binding": binding,
+                    "evaluation_contract_verdict": faithfulness.external_verdict(
+                        binding,
+                        attempt_id=attempt_key,
+                        attempt_sha256=virtual_sha,
+                        observed_digests={},
+                        job_role=row.get("job_role"),
+                    ),
+                }
         return {**row, "replayed": bool(existing), "applied": apply,
-                "evidence_status": ledger.get(f"import:{result['attempt_id']}")}
+                "evidence_status": ledger.get(f"import:{result['attempt_id']}"),
+                **contract_extras}
 
 
 def _reject_number(value: str):

@@ -29,6 +29,7 @@ HELP_PANELS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         ("run-stage-dag", "Run or resume a fork/join stage manifest."),
         ("ingest", "Validate or register a completed external attempt."),
         ("status", "Read a compact attempt status."),
+        ("attempt-abort", "Request cancellation of one running external attempt."),
         ("invalidate-evidence", "Withdraw a recorded evidence identity offline."),
         ("compare", "Compare compact attempt statuses."),
         ("tui", "Terminal control plane: start, watch and steer runs by chat."),

@@ -628,7 +628,19 @@ def _replay(
             raise ExternalAttemptRefusal(
                 "idempotency_conflict", "this idempotency key already names a different invocation")
         if row.get("status") in _TERMINAL:
-            return {**row, "replayed": True, "spawned": False}
+            out_row = {**row, "replayed": True, "spawned": False}
+            from looplab.harness import evaluation_faithfulness as faithfulness
+            c_sidecar = faithfulness.external_contract_sidecar(path)
+            if c_sidecar.is_file() and not c_sidecar.is_symlink():
+                try:
+                    binding = json.loads(c_sidecar.read_text(encoding="utf-8"))
+                    out_row["evaluation_contract_binding"] = binding
+                    out_row["evaluation_contract_verdict"] = faithfulness.external_receipt_verdict(
+                        path, binding, observed_digests={}
+                    )
+                except (OSError, ValueError):
+                    pass
+            return out_row
         alive = _pid_alive(row)
         age = time.time() - float(row.get("claimed_at", time.time()))
         # A child reaps just BEFORE its parent writes the terminal receipt. Do not turn that tiny
@@ -797,11 +809,11 @@ def wrap_cli_telemetry_inputs(argv, working: Path, harness_meta, usage_jsonl) ->
 
 
 def _settle_tree(ownership: dict, timeout: float) -> bool:
-    from looplab.runtime.sandbox import _owned_process_alive, process_ownership_alive
+    from looplab.runtime.sandbox import owned_process_alive, process_ownership_alive
 
     def alive():
         leader = ownership.get("leader")
-        return (bool(leader and _owned_process_alive(*leader) is not False)
+        return (bool(leader and owned_process_alive(*leader) is not False)
                 or process_ownership_alive(ownership))
 
     deadline = time.monotonic() + timeout
@@ -927,7 +939,8 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
                  source_roots=(), evaluator_files=(), resolved_config: dict | None = None,
                  env_allowlist=("SEED", "ARM", "LCAP"), gpu_groups=None,
                  rendezvous_ports=None, rendezvous_host="127.0.0.1", legacy_mask=None,
-                 external_score: dict | None = None) -> dict:
+                 external_score: dict | None = None,
+                 evaluation_contract: dict | None = None) -> dict:
     """Execute argv exactly once under an external attempt receipt and return that receipt."""
     if not isinstance(name, str) or not _NAME_RE.fullmatch(name) or ".." in name:
         raise ExternalAttemptRefusal("name_invalid", "--name must be a safe 1-64 character slug")
@@ -977,10 +990,33 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
     if external_score is not None and (stage != "score" or cli_capture):
         raise ExternalAttemptRefusal(
             "external_score_invalid", "protected external scoring needs a score stage without CLI capture")
+    validated_contract = None
+    if evaluation_contract is not None:
+        from pydantic import ValidationError
+        from looplab.harness import evaluation_faithfulness as faithfulness
+        try:
+            if not isinstance(evaluation_contract, dict):
+                raise ValueError("evaluation_contract must be an object")
+            validated_contract = faithfulness.EvaluationContract.model_validate(evaluation_contract)
+        except (TypeError, ValueError, ValidationError) as exc:
+            raise ExternalAttemptRefusal("evaluation_contract_invalid", str(exc)) from exc
+        prelim = faithfulness.verify(
+            validated_contract,
+            job_role=stage,
+            expected_direction=None,
+            execution_integrity_verified=None,
+        )
+        if prelim.get("status") == "rejected":
+            raise ExternalAttemptRefusal(
+                "evaluation_contract_rejected",
+                str(prelim.get("reason") or "evaluation contract rejected before launch"),
+            )
     try:
         launch_config = dict(resolved_config) if resolved_config is not None else {}
         if external_score is not None:
             launch_config["external_score"] = external_score
+        if validated_contract is not None:
+            launch_config["evaluation_contract"] = validated_contract.model_dump()
         launch = resolved_launch(
             argv=argv, cwd=working, env=dict(os.environ), config_files=config_files,
             data_slice=data_slice, source_roots=source_roots, evaluator_files=evaluator_files,
@@ -1197,6 +1233,8 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
             if current_launch != launch:
                 raise ExternalAttemptRefusal(
                     "launch_content_changed", "launch content changed while waiting for execution")
+            if hasattr(lease_allocator, "verify_authority"):
+                lease_allocator.verify_authority()
             _verify_attempts_dir_unchanged(path, attempts_fd, attempts_kind)
             with interprocess_lock(Path(str(path) + ".lock"), required=True):
                 row = _read(path, dir_fd=attempts_fd, dir_kind=attempts_kind)
@@ -1438,7 +1476,31 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
                     pass
                 if on_lease_released is not None:
                     on_lease_released()
-        return {**row, "replayed": False, "spawned": True}
+        contract_extras = {}
+        if validated_contract is not None:
+            from looplab.harness import evaluation_faithfulness as faithfulness
+            try:
+                raw_receipt = path.read_bytes()
+                binding = faithfulness.bind_external_contract(
+                    attempt_id=f"wrap:{name}:{path.stem}",
+                    origin="wrap",
+                    attempt_sha256=hashlib.sha256(raw_receipt).hexdigest(),
+                    contract=validated_contract,
+                )
+                atomic_write_text(
+                    faithfulness.external_contract_sidecar(path),
+                    json.dumps(binding, sort_keys=True),
+                    mode=0o600,
+                )
+                contract_extras = {
+                    "evaluation_contract_binding": binding,
+                    "evaluation_contract_verdict": faithfulness.external_receipt_verdict(
+                        path, binding, observed_digests={}
+                    ),
+                }
+            except OSError:
+                pass
+        return {**row, "replayed": False, "spawned": True, **contract_extras}
     finally:
         if attempts_fd is not None:
             os.close(attempts_fd)

@@ -1636,3 +1636,18 @@ def project_layered_memory(*, index: str, current: str, decisions: list[dict]) -
         else:
             policy[record["topic"]] = record
     return {"index": index, "policy": policy, "current": current, "journal": journal}
+
+
+def publish_layered_memory(directory: Path, *, index: str, current: str,
+                           decisions: list[dict]) -> dict:
+    """Validate 4-layer memory invariants first, then atomically materialize the projection."""
+    projected = project_layered_memory(index=index, current=current, decisions=decisions)
+    root = Path(directory)
+    journal_dir = root / "journal"
+    journal_dir.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(root / "INDEX.md", projected["index"])
+    atomic_write_text(root / "current.md", projected["current"])
+    atomic_write_text(root / "POLICY.json", json.dumps(projected["policy"], sort_keys=True))
+    atomic_write_text(journal_dir / "superseded_decisions.json",
+                      json.dumps(projected["journal"], sort_keys=True))
+    return projected

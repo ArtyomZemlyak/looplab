@@ -87,6 +87,7 @@ _PUBLIC_ITEM_FIELDS = (
     "lease_released",
     "refusal_code",
     "finished_at",
+    "stage",
 )
 _ACTIVE_RESERVATION_STATUSES = frozenset({"queued", "claiming", "settlement_pending"})
 
@@ -419,6 +420,10 @@ class CampaignNextStepQueue:
             class GuardedAllocator:
                 def __getattr__(self, name):
                     return getattr(allocator, name)
+
+                def verify_authority(self):
+                    with interprocess_lock(lock_path, required=True):
+                        verify()
 
                 def acquire(self, **request):
                     with interprocess_lock(lock_path, required=True):
@@ -914,6 +919,8 @@ class CampaignNextStepQueue:
         cpu_validation_receipt: str,
         credential_refs: dict[str, str] | None = None,
         declared_role_header: str | None = None,
+        stage: str = "fit",
+        launch_inputs: dict | None = None,
     ) -> dict:
         """Atomically reserve phase GPU-hour budget and enqueue a CPU-validated next step."""
         auth = authenticate_campaign_action(
@@ -934,6 +941,10 @@ class CampaignNextStepQueue:
             raise CampaignRbacRefusal("budget_invalid", "reserved_gpu_hours must be positive")
         if not argv or any(not isinstance(a, str) or not a for a in argv):
             raise CampaignRbacRefusal("step_invalid", "prepared step requires non-empty argv")
+        if not isinstance(stage, str) or not stage.strip():
+            raise CampaignRbacRefusal("step_invalid", "stage must be a non-empty string")
+        if launch_inputs is not None and not isinstance(launch_inputs, dict):
+            raise CampaignRbacRefusal("step_invalid", "launch_inputs must be an object")
 
         cleaned_refs = _validate_credential_refs(credential_refs)
         _ensure_no_raw_secrets_in_argv(list(argv), cleaned_refs, os.environ)
@@ -956,6 +967,10 @@ class CampaignNextStepQueue:
             "reserved_gpu_hours": round(float(reserved_gpu_hours), 9),
             "cpu_validation_receipt": cpu_validation_receipt.strip(),
         }
+        if stage != "fit":
+            intent["stage"] = stage.strip()
+        if launch_inputs:
+            intent["launch_inputs"] = dict(launch_inputs)
         req_digest = _digest(intent)
 
         self.campaign_dir.mkdir(parents=True, exist_ok=True)
@@ -1002,6 +1017,10 @@ class CampaignNextStepQueue:
                 "pid": None,
                 "pid_starttime": None,
             }
+            if stage != "fit":
+                item["stage"] = stage.strip()
+            if launch_inputs:
+                item["launch_inputs"] = dict(launch_inputs)
             state["items"].append(item)
             self._write_state_locked(state)
             return {**_public_item(item), "replayed": False}
@@ -1091,6 +1110,12 @@ class CampaignNextStepQueue:
             dict(os.environ if executor_env is None else executor_env),
         )
 
+        merged_runner_kwargs = dict(runner_kwargs)
+        for stored_key, stored_val in (chosen.get("launch_inputs") or {}).items():
+            merged_runner_kwargs[stored_key] = stored_val
+        if "stage" in chosen:
+            merged_runner_kwargs["stage"] = chosen["stage"]
+
         try:
             authorize()
             receipt = runner(
@@ -1102,7 +1127,7 @@ class CampaignNextStepQueue:
                 idempotency_key=chosen["idempotency_key"],
                 cwd=chosen["cwd"],
                 **({"max_gpu_seconds_cap": gpu_cap_s} if gpu_cap_s is not None else {}),
-                **runner_kwargs,
+                **merged_runner_kwargs,
             )
         except (ExternalAttemptRefusal, CampaignRbacRefusal) as exc:
             with interprocess_lock(self.lock_path, required=True):

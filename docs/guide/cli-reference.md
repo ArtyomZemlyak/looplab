@@ -101,6 +101,7 @@ looplab run-mirror-status Mirror status
 looplab run-mirror-restore Restore a mirrored run
 looplab ingest          Register offline external attempt
 looplab status          Compact attempt status
+looplab attempt-abort   Request cancellation of one running external attempt
 looplab compare         Compare attempt status
 looplab invalidate-evidence Withdraw evidence offline
 looplab run-stage-dag   Run/resume stage DAG
@@ -166,30 +167,10 @@ snapshotted into a run.
 ## `wrap`
 
 | `--name SLUG [--gpus auto:0\|auto:N\|all\|UUID,...] [--profile P] [--idempotency-key KEY] [--run-root DIR] [--launch-inputs JSON] [--admission-registry JSON] [--stage ROLE] [--campaign-dir DIR --campaign-mode MODE] [--telemetry-interval S] -- ARGV...` | Run an existing command unchanged without Task YAML, LLM or UI, preserving exact `argv`, `cwd` and exit code, withholding secret-named env vars, reserving per-UUID physical GPUs, polling advisory utilization telemetry, and persisting an idempotent `external_observed` receipt under `<run-root>/<name>/attempts/` (with optional `--campaign-dir` RBAC, GPU-hour budget reserve/settle and release-driven queue dispatch). |
+| `--usage-jsonl FILE` | Read a completed single-invocation JSON/JSONL usage delta (`input_tokens`, `cached_input_tokens`, `output_tokens`, `total_tokens`, `cost`, `currency`) from `FILE` instead of auto-capturing `codex exec --json` / `claude -p --output-format json` stdout; multiple terminal summaries and cumulative totals are marked unavailable. |
+| `--harness-meta FILE` | Bind non-secret harness revision metadata (`provider`, `model`, `cli_version`, `language`, and SHA-256 fingerprints such as `config_sha256`, `prompt_sha256`, `skills_sha256`, `tools_sha256`, `resource_budget_sha256`) into the attempt identity and replay receipt. |
 
-`wrap` automatically extracts a completed usage summary from the stdout of a directly invoked
-`codex exec --json` or `claude -p --output-format json` (also `stream-json`). For a launcher
-script or a custom agent, pass `--usage-jsonl FILE` before `--` to read a completed JSON or JSONL
-file instead of stdout. Use a file belonging to this invocation. A custom file can contain one
-`{"external_telemetry":{"revision":{},"usage":{"coverage":"delta"}}}` record.
-Supply `input_tokens`, `cached_input_tokens`, `output_tokens`, `total_tokens`, and `cost` with
-a three-letter `currency` when known. Multiple terminal summaries and cumulative usage are
-unavailable. Resumed CLI runs require a custom per-invocation delta for usage to be available.
-
-Use `--harness-meta FILE` for a JSON object with optional `provider`, `model`, `cli_version`,
-`language`, and lowercase SHA-256 fingerprints such as `config_sha256`, `prompt_sha256`,
-`skills_sha256`, `tools_sha256`, and `resource_budget_sha256`. Metadata fills in fields the CLI
-omits and can override the default provider label for a different configured backend.
-The attempt identity binds these declarations. Retrying with the same idempotency key returns the
-original telemetry for the same invocation and metadata.
-
-Telemetry-enabled receipts withhold command arguments, captured output tails and environment
-values. In campaign mode, an already prepared queue entry still carries the arguments needed to
-dispatch it. The `harness_telemetry` block in the receipt and in `status` and `compare` gives the
-revision digest and `agent_declared` usage with `not_independently_attested` provenance. Missing
-counts and cost are JSON `null`. Cached input is shown separately as the CLI reports it. These
-summaries are separate from LoopLab's native LLM ledger and GPU-hour accounting. See the
-[external telemetry audit](../audit/external-harness-telemetry.md).
+Telemetry-enabled receipts withhold `argv`, output tails and env values, exposing sanitized `harness_telemetry` (`agent_declared`, `not_independently_attested`) in `status` and `compare`, separate from LLM and GPU ledgers ([external telemetry audit](../audit/external-harness-telemetry.md)).
 
 ---
 
@@ -3486,7 +3467,11 @@ Serve a UI over stdio MCP: `codex mcp add looplab -- looplab harness-mcp`. Prote
 
 ## `status`
 
-| `SOURCE` | Return at most 4 KiB of compact attempt status JSON for one native run directory or external/imported receipt, tracking process exit, lease release, artifact durability, invalidations and gate verdict independently. |
+| `[SOURCE] [--run-root DIR --name SLUG \| --idempotency-key KEY]` | Return at most 4 KiB of compact attempt status JSON for one native run directory or external/imported receipt (or campaign lookup), tracking execution, lease, artifacts, science and publication axes plus `next_safe_action`. |
+
+## `attempt-abort`
+
+| `RECEIPT --attempt-id ID --expected-incarnation TOKEN` | Request cancellation of one exact running external attempt fenced by `(attempt_id, expected_incarnation)` (`SIGTERM` with grace window before process-tree termination). |
 
 ## `compare`
 
@@ -3506,7 +3491,7 @@ Serve a UI over stdio MCP: `codex mcp add looplab -- looplab harness-mcp`. Prote
 
 ## `doctor`
 
-| `--run RUN_ID [--client antigravity\|codex\|claude\|kimi] [--url SERVER] [--token-env ENV] [--run-root DIR] [--notify-command CMD] [--notify-timeout S]` | Run a bounded live stdio MCP preflight handshake (tool discovery, `connection_check`, outbox handoff, optional notify hook and generation-bound `acknowledge_agent_event` verification); `looplab wrap` never requires MCP. |
+| `--run RUN_ID [--client antigravity\|codex\|claude\|kimi] [--url SERVER] [--run-root DIR] [--await-external-ack\|--send-ack]` | Run a bounded live stdio MCP preflight handshake (tool discovery, `connection_check`, outbox handoff and generation-bound `acknowledge_agent_event` verification, awaiting an external client ACK by default while marking `--send-ack` as `transport_loopback_only`); `looplab wrap` never requires MCP. |
 
 ## `wait`
 

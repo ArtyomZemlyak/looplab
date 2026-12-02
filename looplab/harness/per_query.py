@@ -713,6 +713,30 @@ def _composite_contrast(kind: str, vectors: dict, clusters, spec: dict | None = 
             if stats[key] is not None:
                 stats[key] *= 100
         stats["units"] = units
+    margin = spec.get("equivalence_margin")
+    if margin is None:
+        margin = spec.get("power_margin")
+    if margin is not None:
+        if kind != "mean" or relative:
+            raise ValueError("decision power and TOST require additive mean contrasts")
+        from looplab.trust.decision_power import decision_power
+        scale = 100.0 if units == "pp" else 1.0
+        aa = [float(x) / scale for x in spec["aa_deltas"]] if spec.get("aa_deltas") is not None else None
+        seeds = [float(x) / scale for x in spec["seed_deltas"]] if spec.get("seed_deltas") is not None else None
+        pwr = decision_power(
+            vectors["treatment"], vectors["control"], clusters,
+            delta=float(margin) / scale,
+            alpha=float(spec.get("alpha", 0.05)),
+            target_power=float(spec.get("target_power", 0.8)),
+            aa_deltas=aa,
+            seed_deltas=seeds,
+        )
+        stats["power_status"] = pwr["status"]
+        stats["mde"] = pwr["mde"] * scale if pwr.get("mde") is not None else None
+        stats["power"] = pwr.get("power")
+        stats["equivalent"] = pwr.get("equivalent")
+        if pwr.get("tost_ci") is not None:
+            stats["tost_ci"] = [pwr["tost_ci"][0] * scale, pwr["tost_ci"][1] * scale]
     return stats
 
 

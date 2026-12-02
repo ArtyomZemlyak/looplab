@@ -342,8 +342,8 @@ def doctor(
                                help="External client profile: antigravity, codex, claude, or kimi."),
     url: str = typer.Option("", "--url", help="LoopLab UI/API base URL (defaults to LOOPLAB_HARNESS_URL or 127.0.0.1:8765)."),
     run_root: str = typer.Option("runs", "--run-root", help="Run root for outbox/ACK audit verification."),
-    await_external_ack: bool = typer.Option(False, "--await-external-ack",
-                                            help="Require an external notify client rather than self-ACK over stdio."),
+    await_external_ack: bool = typer.Option(True, "--await-external-ack/--send-ack",
+                                            help="Await an external notify client ACK by default; --send-ack runs transport loopback only."),
 ) -> None:
     """Verify end-to-end stdio MCP tool discovery, connection_check, event delivery and generation-bound ACK."""
     import os

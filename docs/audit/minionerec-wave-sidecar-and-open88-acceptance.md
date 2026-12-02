@@ -3,7 +3,7 @@
 - **Slug:** `minionerec-wave-sidecar-and-open88-acceptance`
 - **Priority:** `P0`
 - **Origin:** Three-wave mega-analysis (`4x Codex + 2x Kimi` L1 -> `2x Kimi` L2 -> `Carbon 4 High` L3) comparing the live MiniOneRec R&D stack against `looplab` at `69fa0f0ae`, documented in [doc 88](../88-minionerec-stack-vs-looplab-mega-analysis-and-open-2026-12-02.md).
-- **Status:** protocol open; CPU implementation rounds (`SHARD-R1-01 .. SHARD-R1-06`) precede any agreed `Live-4GPU` or external cluster/Confluence pilot.
+- **Status:** protocol open; Round 1 CPU code & cross-shard integration (`OPEN-88-01 .. OPEN-88-18`) verified on CPU (`2026-12-02`); Round 2 (`OPEN-88-19`, `OPEN-88-20`) and agreed `Live-4GPU` / external pilots remain open before final `RESULT` closure.
 
 ## Problem
 
@@ -15,6 +15,11 @@
 2. Многостадийный CPU-бенчмарк волны (`OPEN-88-20`) проходит все 6 сценариев инъекции отказов (`dead_cli_owner`, `failed_5th_scorer`, `midrun_5750_abort`, `fuse_stall`, `partial_confluence_put`, `missed_agent_wakeup`) с нулём дублирующих `fit`, освобождением GPU-аренды до старта CPU-bootstrap/публикации и повтором ровно одной упавшей стадии скоринга.
 3. Эксплуатационное закрытие полного контура фиксируется отдельно и не подменяется CPU-фикстурами: для `OPEN-88-01/02/03/05/07/20` указывается граница `CPU-verified` vs согласованный `Live-4GPU` пилот в `idle window`, а для `OPEN-88-10/16/19` — внешние клиенты, Confluence и `Slurm/Kubernetes`.
 
+## Round 1 CPU progress (2026-12-02)
+
+- **Closed in CPU code (`OPEN-88-01 .. OPEN-88-18`):** merged `SHARD-R1-01 .. SHARD-R1-06` + `KIMI-R1-A` + `KIMI-R1-B` + `Carbon 4 High` cross-shard integration (`EvaluationContract` wired end-to-end across `wrap`, `ingest`, `Stage-DAG`, and `compare_attempts`; pre-spawn `authority_epoch` fence before child launch; `enqueue_prepared_step -> dispatch_next_on_release` preservation of `gpu_groups`, `rendezvous_ports`, `source_roots`, and `external_score`; `looplab doctor` CLI defaulting to `--await-external-ack`; `decision_power` / `TOST` wired into `Composite Gate` and task `fidelity_policy` wired into `ProxyScorer`; 4-layer memory publisher; `core/` purity and `attempt-abort` CLI reference contracts).
+- **Remaining before protocol `RESULT` line:** Round 2 CPU implementation of `OPEN-88-19` (`WaveManifest` arbitration + `ClusterBackend` plugin interface) and `OPEN-88-20` (`wave_topology` 6-fault sidecar benchmark); operational `Live-4GPU` idle-window pilot (`OPEN-88-01/02/03/05/07/20`) and external S3/CLI/Confluence/Slurm-K8s transport checks remain tracked separately from CPU fixtures.
+
 ## Recording closure
 
-Append one dated line per verified acceptance wave (`RESULT <date>: commit=<sha> tests=<passed>/<total> scope=<summary>`).
+Append one dated line per verified acceptance wave (`RESULT <date>: commit=<sha> tests=<passed>/<total> scope=<summary>`) once `OPEN-88-01 .. OPEN-88-20` are closed on CPU.

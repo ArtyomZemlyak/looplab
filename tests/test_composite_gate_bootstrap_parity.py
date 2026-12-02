@@ -146,3 +146,95 @@ def test_invalid_info_validator_receipt_does_not_block_computed_conditions(tmp_p
     assert result["gate_verdict"] == "PASS"
     assert result["promotion_allowed"] is True
     assert result["validator_receipt"]["reason"]
+
+
+def test_independent_project_style_cluster_bootstrap_and_info_guardrails_parity(tmp_path):
+    """Independent reference calculation without calling looplab.trust.paired.cluster_bootstrap."""
+    import random
+
+    queries = [f"q{i}" for i in range(12)]
+    clusters = [f"u{i // 2}" for i in range(12)]
+    control = [0.10, 0.12, 0.20, 0.24, 0.35, 0.31, 0.40, 0.42, 0.50, 0.54, 0.60, 0.62]
+    treatment = [0.14, 0.15, 0.25, 0.27, 0.38, 0.35, 0.44, 0.46, 0.55, 0.58, 0.64, 0.66]
+    # INFO guardrails: DupCos90 (higher = worse duplicates) and IC Repeat@200 micro-threshold
+    dup_cos_t = [0.18] * 12
+    dup_cos_c = [0.12] * 12
+    ic_rep_t = [0.09] * 12
+    ic_rep_c = [0.10] * 12
+
+    by_cluster: dict[str, list[float]] = {}
+    for u, t_val, c_val in zip(clusters, treatment, control):
+        by_cluster.setdefault(u, []).append(t_val - c_val)
+    unique_clusters = list(dict.fromkeys(clusters))
+    rng = random.Random(170)
+    replicates = 2500
+    draws = []
+    for _ in range(replicates):
+        picked = [unique_clusters[rng.randrange(len(unique_clusters))] for _ in unique_clusters]
+        vals = [d for u in picked for d in by_cluster[u]]
+        draws.append(sum(vals) / len(vals))
+    draws.sort()
+    # Independent percentile bounds in percentage points (pp)
+    ref_mean_pp = (sum(t - c for t, c in zip(treatment, control)) / len(queries)) * 100.0
+    assert 3.0 < ref_mean_pp < 5.0
+    assert draws[int(0.025 * replicates)] * 100.0 > 2.0
+
+    labels = {
+        "query_ids": write_npy(queries, dtype="<U4"),
+        "clusters": write_npy(clusters, dtype="<U4"),
+    }
+
+    def store(arrays):
+        raw = write_npz(arrays)
+        sha = hashlib.sha256(raw).hexdigest()
+        (tmp_path / f"{sha}.npz").write_bytes(raw)
+        return {"npz_sha256": sha}
+
+    cohort = store(labels)
+    cohort["digest"] = cohort_digest(cohort)
+    gt = canonical_digest({"cohorts": {"mb3x": cohort["digest"]}, "weights_digest": None})
+    contract = {
+        "version": 1,
+        "contract_id": "ut1-style-parity",
+        "cohorts": {"mb3x": cohort},
+        "gt_digest": gt,
+        "ci_method": "cluster_bootstrap",
+        "units": "pp",
+        "seed": 170,
+        "replicates": replicates,
+        "conditions": [
+            {"id": "ic_product_recall_200", "cohort": "mb3x", "mode": "BLOCKING",
+             "require_ci": True, "min_delta": 2.0},
+            {"id": "dup_cos90", "cohort": "mb3x", "mode": "INFO",
+             "direction": "min", "max_delta": 0.0},
+            {"id": "ic_repeat_200", "cohort": "mb3x", "mode": "INFO",
+             "min_delta": 0.0},
+        ],
+    }
+    evidence = {
+        "gt_digest": gt,
+        "cohorts": {
+            "mb3x": {
+                "digest": cohort["digest"],
+                "conditions": {
+                    "ic_product_recall_200": store({
+                        **labels, "treatment": write_npy(treatment), "control": write_npy(control),
+                    }),
+                    "dup_cos90": store({
+                        **labels, "treatment": write_npy(dup_cos_t), "control": write_npy(dup_cos_c),
+                    }),
+                    "ic_repeat_200": store({
+                        **labels, "treatment": write_npy(ic_rep_t), "control": write_npy(ic_rep_c),
+                    }),
+                },
+            }
+        },
+    }
+    verdict = evaluate_composite_gate(contract, evidence, npz_root=tmp_path)
+    assert verdict["gate_verdict"] == "PASS"
+    assert verdict["promotion_allowed"] is True
+    by_id = {r["id"]: r for r in verdict["conditions"]}
+    assert abs(by_id["ic_product_recall_200"]["estimate"] - ref_mean_pp) < 1e-9
+    assert by_id["ic_product_recall_200"]["ci95_low"] > 2.0
+    assert by_id["dup_cos90"]["status"] == "fail" and by_id["dup_cos90"]["mode"] == "INFO"
+    assert by_id["ic_repeat_200"]["status"] == "fail" and by_id["ic_repeat_200"]["mode"] == "INFO"
