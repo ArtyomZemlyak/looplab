@@ -42,7 +42,7 @@ def _canonicalize_factor_value(value):
     if value is None or isinstance(value, bool):
         return value
     if isinstance(value, int):
-        return float(value) if not isinstance(value, bool) else value
+        return float(value) if -(1 << 53) <= value <= (1 << 53) else value
     if isinstance(value, float):
         return round(value, 12)
     if isinstance(value, str):
@@ -55,11 +55,14 @@ def _canonicalize_factor_value(value):
                 continue
             out[key] = _canonicalize_factor_value(v)
         return out
-    if isinstance(value, (list, tuple, set, frozenset)):
+    if isinstance(value, (list, tuple)):
         items = [_canonicalize_factor_value(item) for item in value]
         if all(isinstance(item, str) for item in items):
             return sorted(items)
         return items
+    if isinstance(value, (set, frozenset)):
+        items = [_canonicalize_factor_value(item) for item in value]
+        return sorted(items, key=canonical_digest)
     return str(value)
 
 

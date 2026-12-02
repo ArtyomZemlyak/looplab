@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
 
 import pytest
@@ -206,3 +208,22 @@ def test_renamed_killed_hypothesis_is_blocked_unless_explicit_new_factor_or_over
     rows = [json.loads(line) for line in audit_log.read_text(encoding="utf-8").splitlines()]
     assert [row["admitted"] for row in rows] == [False, False, True, True, True]
     assert rows[-1]["override_id"] == "OVR-2026-01"
+
+
+def test_factor_fingerprints_preserve_large_int_precision():
+    assert hypothesis_factor_fingerprint({"seed": 2 ** 60}) != hypothesis_factor_fingerprint(
+        {"seed": 2 ** 60 + 1})
+    assert hypothesis_factor_fingerprint({"small": 1}) == hypothesis_factor_fingerprint({"small": 1.0})
+
+
+def test_factor_fingerprint_is_stable_across_python_hash_seeds():
+    code = ("from looplab.core.admission_registry import hypothesis_factor_fingerprint; "
+            "print(hypothesis_factor_fingerprint({'x': {('alpha', 1), ('beta', 2), ('gamma', 3)}}))")
+    outputs = []
+    for seed in ("1", "2", "3", "4"):
+        result = subprocess.run(
+            [sys.executable, "-c", code], env={**os.environ, "PYTHONHASHSEED": seed},
+            capture_output=True, text=True, check=True,
+        )
+        outputs.append(result.stdout.strip())
+    assert len(set(outputs)) == 1
