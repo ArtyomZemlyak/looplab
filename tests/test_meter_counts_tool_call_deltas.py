@@ -7,10 +7,7 @@ a usage frame -- by the gateway's EOF or by an upstream exception -- it was reco
 `metered: false, cost: 0.0` whatever the calibration said, and the calibration itself never learned
 from a tool-call stream, because `observe(0, tokens)` is not evidence.
 
-WHAT IS DELIBERATELY NOT CHANGED, and pinned here so it cannot drift in by accident: the armed delta
-CEILING still counts TEXT deltas only, and `deltas_seen` keeps its text-only meaning. Counting tool
-calls there moves one arm's cuts and not the other's and can cut inside a tool call's JSON -- the
-open item `meter-ceiling-blind-to-tool-call-runaways` owns that measurement.
+The armed ceiling uses the sum of both counters. `deltas_seen` keeps its text-only meaning.
 
 Driven against the REAL handler over REAL sockets, each test with its own upstream, meter and
 ephemeral port. Runaway frames are FAT, for the reason the sibling ceiling test states, and fatter
@@ -63,8 +60,9 @@ def _text_frame(*, fat: bool = False) -> dict:
 class _Upstream(BaseHTTPRequestHandler):
     """The request's last message picks the stream.
 
-    `TOOLS` streams tool-call fragments only; `TEXT` streams content only; `MIXED` alternates a
-    content frame and a tool-call fragment and never stops (fat frames). The ending: `NOUSAGE`
+    `TOOLS` streams tool-call fragments only, `LEGACY` emits function_call, `TEXT` streams content,
+    `REASONING` streams reasoning_content, and `MIXED` alternates content and tool-call fragments.
+    The ending: `NOUSAGE`
     ends tidily with `[DONE]` and no usage frame (the gateway-cut shape the estimate exists for),
     `PRICED` ends with a proper usage frame, `RST` resets the socket after the frames (an upstream
     death by exception), and anything else never ends. `written` counts the frames actually
@@ -83,14 +81,21 @@ class _Upstream(BaseHTTPRequestHandler):
         self.send_header("Transfer-Encoding", "chunked")
         self.end_headers()
         n = 0
+        fat = ending == "NEVER"
         try:
-            for i in range(RUNAWAY if ending == "NEVER" else FRAGMENTS):
+            for i in range(RUNAWAY if fat else FRAGMENTS):
                 if "MIXED" in said:
                     frame = _text_frame(fat=True) if i % 2 == 0 else _tool_frame(i, fat=True)
-                elif "TEXT" in said:
-                    frame = _text_frame()
+                elif "TEXT" in said or "REASONING" in said:
+                    frame = _text_frame(fat=fat)
+                    if "REASONING" in said:
+                        delta = frame["choices"][0]["delta"]
+                        delta["reasoning_content"] = delta.pop("content")
                 else:
-                    frame = _tool_frame(i)
+                    frame = _tool_frame(i, fat=fat)
+                    if "LEGACY" in said:
+                        delta = frame["choices"][0]["delta"]
+                        delta["function_call"] = delta.pop("tool_calls")[0]["function"]
                 self._frame(frame)
                 self.wfile.flush()
                 n += 1
@@ -154,8 +159,8 @@ def meter(tmp_path):
         up.shutdown()
 
 
-def _call(base: str, words: str) -> bytes:
-    payload = {"model": "m", "stream": True,
+def _call(base: str, words: str, *, stream: bool = True) -> bytes:
+    payload = {"model": "m", "stream": stream,
                "messages": [{"role": "user", "content": f"{words} call the tool"}]}
     req = urllib.request.Request(
         base + "/v1/chat/completions", data=json.dumps(payload).encode(),
@@ -246,20 +251,17 @@ def test_an_upstream_death_under_a_tool_call_stream_is_a_priced_cut(meter):
     assert f"0 text + {FRAGMENTS} tool-call forwarded deltas (a FLOOR)" in row["note"], row
 
 
-def test_the_armed_ceiling_still_counts_text_only(meter):
-    """PINNED ON PURPOSE (`meter-ceiling-blind-to-tool-call-runaways` is open): a runaway that
-    alternates text and tool-call frames is cut after CEILING TEXT deltas -- the tool-call fragments
-    in between do not advance it -- and the cut lands on a text frame. The upstream really stops."""
+def test_the_armed_ceiling_sums_text_and_tool_call_deltas(meter):
+    """A mixed runaway cuts at the shared limit and the meter closes the upstream socket."""
     base, log, _srv = meter
     _call(base, "MIXED")
     row = _row(log)
     assert row["stream_cut_by"] == "meter_delta_ceiling", row
-    assert row["deltas_seen"] == CEILING, row
-    # The fragments in between did not advance it: the cut came at the CEILING-th text frame. (Not
-    # "never mid-call" -- the call opened by the previous fragment is left half-written, as it
-    # always could be; that is the open item's second half.)
-    assert row["tool_call_deltas_seen"] == CEILING - 1, row
-    assert f"{CEILING} text + {CEILING - 1} tool-call forwarded deltas" in row["note"], row
+    text = (CEILING + 1) // 2
+    tools = CEILING // 2
+    assert row["deltas_seen"] == text, row
+    assert row["tool_call_deltas_seen"] == tools, row
+    assert f"{text} text + {tools} tool-call forwarded deltas" in row["note"], row
     assert row["cost"] > 0 and row["stream_aborted"] is True, row
     for _ in range(200):
         if _Upstream.written:

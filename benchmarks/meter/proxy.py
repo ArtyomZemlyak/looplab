@@ -39,7 +39,7 @@ tool-call fragments (`generation_delta_kind`) -- plus a prompt side recovered
 from the request (`PromptTokens`), labelled `cost_basis: estimated_from_deltas`; a stream that
 produced neither is recorded `metered=false` -- never as $0.
 
-A stream that runs past `--delta-ceiling` content deltas is ended BY THIS
+A stream that reaches `--delta-ceiling` text, reasoning or tool-call deltas is ended BY THIS
 PROXY, with the same frames and the same price, and the upstream socket is closed so the generation
 stops being billed. That is a cut this file chooses rather than one it survives, and the difference
 is the point: see `abort_is_not_retryable`. The ceiling never enters the request.
@@ -84,18 +84,6 @@ spend: $1.0025` while this meter had it at $2.009.
     beside an unchanged text-only `deltas_seen`, and the frame carries
     `meter_forwarded_tool_call_deltas`. One `TokensPerDelta` serves both arms, so the in-process
     ratios a cut stream is priced at move for both.*
-
-    OPEN[meter-ceiling-blind-to-tool-call-runaways] the other half, split out rather than folded in:
-    the armed delta ceiling still counts TEXT deltas only, so a tool-call runaway is never cut.
-    proof:missing:docs/audit/meter-ceiling-on-tool-call-deltas.md
-    Counting tool calls there is a change to the ruler, not a fix riding on one: 93.3 % of LoopLab's
-    own generation spans made a tool call (doc 56 §246), so it moves the LoopLab arm's cuts, while
-    whether the other arm streams tool calls at all is not recorded anywhere in this repo -- and
-    parity between the arms is the property `DELTA_CEILING_VALUE` was chosen for. It also makes a
-    cut inside a tool call's JSON arguments the COMMON shape rather than a corner one (it reaches the
-    client as malformed JSON rather than a shorter answer, doc 56 §245). Owed: the largest COMPLETE
-    answer per arm re-derived on `deltas_seen + tool_call_deltas_seen` from a campaign log that
-    carries the new column, and a ruling on the mid-argument cut.
 
 USAGE
 -----
@@ -181,22 +169,17 @@ HOP_BY_HOP = {
 # is the `usage` beside it, never this word.
 STREAM_TRUNCATED_FINISH_REASON = "truncated"
 
-# HOW MANY CONTENT DELTAS THIS METER WILL FORWARD BEFORE IT ENDS THE CALL ITSELF. 0 disables it.
+# How many generation deltas this meter will forward before it ends the call. 0 disables it.
 #
 # Measured on `meter/meter.jsonl` (9,235 rows, campaign of 2026-08-20..26). 8,830 streams completed
-# with the gateway's own usage frame; their delta counts are p99 2,577 / max 132,269 for arm A and
-# p99 24,939 / max 126,559 for arm B. 135,000 is above BOTH maxima, so on the whole recorded corpus
-# it truncates zero complete answers in either arm -- which is the property `max_tokens` could not
-# have (doc 53 9b: a cap low enough to matter cut 7.7 % of arm B against 0.06 % of arm A).
+# with the gateway's own usage frame. The text-delta counts were p99 2,577 / max 132,269 for arm A
+# and p99 24,939 / max 126,559 for arm B. Those maxima established 135,000 for the old text
+# counter. Campaign-level parity with the combined counter has yet to be measured.
 #
 # It is deliberately a DELTA COUNT and not a clock. A wall ceiling low enough to pay for itself has
 # measured false positives -- at 900 s it cuts two complete arm-A calls and two arm-B ones, and arm
 # A's largest legitimate completion ran 1,204 s -- because "slow" and "runaway" are the same
 # observable in seconds and different observables in tokens.
-# THE VALUE, when the ceiling is switched on. It clears the largest COMPLETE answer either arm has
-# produced -- 132,269 forwarded deltas on arm A, 126,559 on arm B -- so nothing a model finished
-# saying is ever cut. At 8,192 it would be 2 arm-A calls against 468 arm-B ones, which is a
-# 37x asymmetric handicap between the two arms of a comparison.
 DELTA_CEILING_VALUE = 135_000
 
 # OFF UNLESS ASKED, and this reverses the value it shipped with a few hours ago. The ceiling is a
@@ -398,20 +381,23 @@ def generation_delta_kind(delta) -> str:
     `_reassemble` reads both and two halves of one file disagreeing about what a delta is was a
     measured under-count once already. `"tool_call"` is a `tool_calls[]` fragment carrying a
     function name or argument bytes -- exactly the two fields `_reassemble` concatenates, so a
-    fragment this counts is one the reassembled answer carries (and an id- or type-only fragment,
-    which adds nothing to the answer, counts nothing). A delta carrying both is ONE delta, as text.
-
-    The two kinds are counted APART on purpose (see `meter-ceiling-blind-to-tool-call-runaways` in
-    the module docstring): the price is read off both, the ceiling off the text kind alone.
+    fragment this counts is one the reassembled answer carries. Legacy `function_call` uses the
+    same fields. An id- or type-only fragment counts nothing. A delta carrying both is one delta,
+    as text. Both counters contribute to pricing and the armed ceiling.
     """
     if not isinstance(delta, dict):
         return ""
     if delta.get("content") or delta.get("reasoning_content") or delta.get("reasoning"):
         return "text"
-    for tc in delta.get("tool_calls") or ():
-        fn = tc.get("function") if isinstance(tc, dict) else None
-        if isinstance(fn, dict) and (fn.get("arguments") or fn.get("name")):
-            return "tool_call"
+    legacy = delta.get("function_call")
+    if isinstance(legacy, dict) and (legacy.get("arguments") or legacy.get("name")):
+        return "tool_call"
+    calls = delta.get("tool_calls")
+    if isinstance(calls, list):
+        for tc in calls:
+            fn = tc.get("function") if isinstance(tc, dict) else None
+            if isinstance(fn, dict) and (fn.get("arguments") or fn.get("name")):
+                return "tool_call"
     return ""
 
 
@@ -947,6 +933,7 @@ class Handler(BaseHTTPRequestHandler):
         content: list = []
         reasoning: dict = {}
         tool_calls: dict = {}
+        function_call: dict[str, str] = {}
         finish = None
         usage = None
         base: dict = {}
@@ -967,6 +954,11 @@ class Handler(BaseHTTPRequestHandler):
                 for key in ("reasoning_content", "reasoning"):
                     if d.get(key):
                         reasoning.setdefault(key, []).append(d[key])
+                legacy = d.get("function_call")
+                if isinstance(legacy, dict):
+                    for key in ("name", "arguments"):
+                        if legacy.get(key):
+                            function_call[key] = function_call.get(key, "") + legacy[key]
                 for tc in (d.get("tool_calls") or []):
                     idx = tc.get("index", 0)
                     slot = tool_calls.setdefault(idx, {"index": idx, "type": tc.get("type", "function"),
@@ -984,6 +976,8 @@ class Handler(BaseHTTPRequestHandler):
             message[key] = "".join(parts)
         if tool_calls:
             message["tool_calls"] = [tool_calls[i] for i in sorted(tool_calls)]
+        if function_call:
+            message["function_call"] = function_call
         out = dict(base)
         out["object"] = "chat.completion"
         out["choices"] = [{"index": 0, "message": message, "finish_reason": finish}]
@@ -1315,12 +1309,8 @@ class Handler(BaseHTTPRequestHandler):
         # run's own accounting was short four calls on one task and never said so. A budget that
         # silently under-counts is worse than one that stops early: the arm looks cheap.
         #
-        # TWO COUNTERS SINCE 2026-09-26. `deltas` stays the TEXT count (content + reasoning) it always
-        # was -- the ceiling's input and the row's `deltas_seen`, so every row stays comparable with
-        # the corpus the ceiling's value was measured on. `tool_call_deltas` counts what it never saw:
-        # `tool_calls[]` fragments. The PRICE reads both (a completion delivered as a tool call was
-        # recorded `metered: false, cost: 0.0` when cut); the ceiling reads text alone, because
-        # counting tool calls there moves arm B's cuts and is an open measurement of its own.
+        # Keep the text (content + reasoning) and tool-call counts separate in the ledger.
+        # Pricing and the ceiling both use their sum.
         deltas = 0
         tool_call_deltas = 0
         # THE METER'S OWN CEILING, and the reason it exists is not the money it caps.
@@ -1422,8 +1412,7 @@ class Handler(BaseHTTPRequestHandler):
                             # shape counts ZERO deltas, skips the estimate entirely, and is
                             # recorded `metered: false, cost: 0.0` -- the silent under-count
                             # the estimator exists to close. The same reasoning, since
-                            # 2026-09-26, for a TOOL-CALL fragment -- on its own counter, because
-                            # the text one is also the ceiling's input (`generation_delta_kind`).
+                            # 2026-09-26, for a TOOL-CALL fragment on its own counter.
                             kind = generation_delta_kind(ch.get("delta"))
                             if kind == "text":
                                 deltas += 1
@@ -1475,12 +1464,7 @@ class Handler(BaseHTTPRequestHandler):
                 # tokens it swallowed. `usage_frame_seen` excludes the one case where cutting could
                 # destroy evidence -- the gateway has closed the books, so there is nothing left to
                 # protect the client from and the synthesis below would not run anyway.
-                #
-                # TEXT DELTAS ONLY, deliberately (`meter-ceiling-blind-to-tool-call-runaways`): the
-                # value was measured on this counter. It does NOT make a mid-call cut impossible -- a
-                # stream that interleaves text with an open tool call is cut after a text delta with
-                # the call half-written, exactly as it always could be.
-                if ceiling and deltas >= ceiling and not usage_frame_seen:
+                if ceiling and deltas + tool_call_deltas >= ceiling and not usage_frame_seen:
                     cut_by_meter = True
                     break
             if died.get("exc") is not None:
@@ -1894,9 +1878,8 @@ def build_parser() -> argparse.ArgumentParser:
                          "first-byte timeout, so a queued call is refused rather than abandoned")
     ap.add_argument("--delta-ceiling", type=int,
                     default=int(os.environ.get("METER_DELTA_CEILING", DELTA_CEILING_DEFAULT)),
-                    help="stop forwarding a stream after this many content deltas and close it as "
-                         "a truncated, priced answer (0 = never). Above both arms' largest measured "
-                         "complete answer, so it is symmetric by construction")
+                    help="stop forwarding at this many text, reasoning or tool-call deltas and "
+                         "close the stream as a truncated, priced answer (0 = never)")
     return ap
 
 

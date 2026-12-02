@@ -4316,17 +4316,6 @@ rule this repo set itself — a rule that would have killed a node that went on 
 is disqualified — is failed in three runs out of four. **Not built.** Reading what exists would be the
 stronger claim only if what exists were comparable; measured, it is not.
 
-    OPEN[asha-inert-on-this-task-family] ASHA still has no curve to halve on this task family,
-    and `resource_key` — the one declaration that makes its kill reachable — is unnamed in the
-    task schema an operator authors against. THE READ IS NOW AN INSTRUMENT: `looplab asha-rungs
-    <runs-root>` (`events/asha_curve.py`) reports the CONTRACT rung (the `inert_reason` the
-    engine stamps where it decides the kill is unreachable) beside the OBSERVATIONAL one
-    (distinct resource coordinates per node, and how many nodes share one), with each run's
-    pinned `asha_live` / `asha_live_kill` / `asha_live_min_siblings`; a run with no readable
-    `spans.jsonl` reads UNREADABLE, never as a run without a curve. What remains is the
-    measurement over the bench corpus — and, if it still prints NO CURVE, the two task-side
-    declarations named above. proof:absent:resource_key@looplab/adapters/repo_task.py
-
 **What the remaining half would cost, measured, so the next agent argues from a number.** The only
 comparable quantity is the objective itself, and only the training script can emit it mid-run — so this
 half is a TASK-side contract (`/home/jovyan/data/vectorizer-unified`), which is why the engine's honest
@@ -4335,14 +4324,11 @@ objective evaluation (encode the corpus, build the index, search, score) took **
 one of the four nodes measured, against a `train_runtime` of 18,273 s — **25 % of the training per
 point**. Emitting the five-point curve ASHA wants would MORE THAN DOUBLE the run it is meant to shorten.
 So the task-side fix is a SUBSAMPLED intermediate eval (a query slice, reported as
-`{"recall": …, "step": …}` on one stdout_json line) plus `eval.metric.resource_key` in the task file —
-and the engine-side residue is that `resource_key` reaches the watchdog through a free-form
-`EvalSpec.metric: dict` — it is named in `docs/guide/tasks.md` and in no schema field, no validator and
-no Genesis prompt, so nothing an operator authors against ever mentions the one switch that arms the
-kill. That is what the marker above is pointed at. Whether the corpus has since produced a
-curve at all is now `looplab asha-rungs <runs-root>`'s question to answer: it reports the
-engine's own `inert_reason` beside the distinct resource coordinates each node published, and
-says UNREADABLE rather than "no curve" for a run whose `spans.jsonl` it could not read.
+`{"recall": …, "step": …}` on one stdout_json line) plus `resource_key: step` in the task file.
+As of 2026-12-02, `RepoTask` exposes the resource key to the watchdog through the eval metric spec.
+The existing `eval.metric.resource_key` spelling also works. To measure curve coverage on the
+corpus, `looplab asha-rungs <runs-root>` reports the engine's `inert_reason` and the distinct
+resource coordinates each node published. It reports UNREADABLE if it cannot read the run's spans.
 
 ✅ **Auto-skill promotion runs per CARD on the `lessons_every` pace — landed 2026-09-08.**
   *The named fix is what shipped: `lessons_distill.py::promote_settled_skills` is the ONE promotion

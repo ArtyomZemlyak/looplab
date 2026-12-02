@@ -1161,6 +1161,24 @@ previous verified rows are explicitly stale. Engine liveness and agent connectiv
 remain separate facts. The existing inbox refresh can delay discovery by several
 seconds; it adds no evaluation wait of its own.
 
+## Compiled evaluator binaries and calibration
+
+For an operator-managed stage using a compiled evaluator, ingest the finished binary with
+`looplab/core/binary_cas.py::BinaryCAS.put_file`. Pass the returned digest to
+`looplab/core/binary_cas.py::BinaryCAS.materialize` in the stage workdir before launch. The
+projection is read-only and can share the store's inode. Keep it out of cleanup routines that
+clear read-only attributes on Windows.
+
+Use `looplab/harness/protocol_epochs.py::ProtocolEpochLedger` with that run's directory and
+canonical ID. Register the verified binary digest before dispatch and keep the returned
+`protocol_epoch` with the result. Measure the same anchor or stock arm in each epoch and record
+each result against the epoch that produced it. Use
+`looplab/harness/protocol_epochs.py::ProtocolEpochLedger.compare_across_epochs` to rank by the
+difference between the two scores after subtracting their respective calibration scores. A
+positive delta favors a maximization candidate and a negative delta favors a minimization
+candidate. These are explicit Python APIs for the stage and comparison callers. The protected
+evaluator-contract digest and the engine's built-in champion selection operate independently.
+
 ## Orchestration ([doc 78](../78-external-agent-orchestration-2026-10-14.md))
 
 | `wait_for_next(after=…, coalesce=true)` / `GET /api/agent-events` | Long poll. Coalescing returns fresh direction/progress; history grants no authority. `coalesce=false` is chronological. |

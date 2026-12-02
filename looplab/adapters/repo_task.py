@@ -2141,6 +2141,8 @@ class RepoTask(BaseModel):
             payload.pop("seed_base", None)
         if self.upstream is None and isinstance(payload, dict):
             payload.pop("upstream", None)
+        if self.resource_key is None and isinstance(payload, dict):
+            payload.pop("resource_key", None)
         return payload
     # Multi-repo workspace (Phase 4): additional editable repos, each mounted at its `name`
     # subdir with its own surface/protect. Use this (optionally with editable_path for a
@@ -2178,6 +2180,9 @@ class RepoTask(BaseModel):
         return value
 
     eval: Optional[EvalSpec] = None            # operator-given eval; None when onboard=True
+    resource_key: Optional[str] = Field(
+        default=None, strict=True, min_length=1, max_length=128,
+        description="JSON field emitted beside the objective for ASHA's resource coordinate.")
     # cli_overrides hyperparameter space (Phase 2): name -> (lo, hi). When set with
     # eval.params_style="cli_overrides", the Researcher tunes these and they become CLI
     # overrides on the eval command — driving an existing framework with NO code edits
@@ -2194,6 +2199,25 @@ class RepoTask(BaseModel):
     @classmethod
     def _direction_valid(cls, v):
         return validate_direction(v)
+
+    @model_validator(mode="after")
+    def _resource_key_valid(self):
+        if self.resource_key is not None:
+            if not self.resource_key.strip():
+                raise ValueError("resource_key must name a non-blank stdout_json field")
+            if self.eval is not None:
+                self._resource_metric(self.eval.metric)
+        return self
+
+    def _resource_metric(self, metric: dict) -> dict:
+        if metric.get("kind", "stdout_json") != "stdout_json":
+            raise ValueError("resource_key requires a stdout_json objective metric")
+        if self.resource_key == metric.get("key", "metric"):
+            raise ValueError("resource_key must differ from the objective metric key")
+        nested_key = metric.get("resource_key")
+        if nested_key is not None and nested_key != self.resource_key:
+            raise ValueError("resource_key conflicts with eval.metric.resource_key")
+        return {**metric, "resource_key": self.resource_key}
 
     @model_validator(mode="after")
     def _expand_repo_paths(self):
@@ -2507,7 +2531,10 @@ class RepoTask(BaseModel):
         return self
 
     def eval_spec(self) -> dict:
-        return self.eval.model_dump() if self.eval else {}
+        spec = self.eval.model_dump() if self.eval else {}
+        if spec and self.resource_key is not None:
+            spec["metric"] = self._resource_metric(spec["metric"])
+        return spec
 
     def onboarder_llm_roles(self, settings) -> frozenset[str]:
         """Pure consumer declaration matching `make_onboarder`'s activation gate exactly."""

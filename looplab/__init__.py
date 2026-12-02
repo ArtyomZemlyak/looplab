@@ -97,6 +97,7 @@ _LAYOUT = {
     "phase_events": "core",     # inner agent phases as DIAGNOSTIC events through an engine-installed sink
     "evidence": "core",  # the ONE untrusted-evidence envelope: label + guard sentence + fence
     "evaluator_identity": "core",
+    "binary_cas": "core",
     "retry_inputs": "core",
     "claim_premises": "core",
     "execution_scope": "core",
