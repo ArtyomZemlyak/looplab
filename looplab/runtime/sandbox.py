@@ -16,6 +16,7 @@ Reads the metric from the last stdout line that is JSON containing a "metric" ke
 """
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import json
 import logging
@@ -26,6 +27,7 @@ import subprocess
 import sys
 import threading
 import time
+from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Protocol
@@ -39,6 +41,7 @@ from looplab.core.jsonutil import surrogate_safe
 from looplab.runtime.read_fence import (FENCE_DIR_ENV, WORKDIR_ENV, prepend_pythonpath,
                                         reassert as _reassert_fence)
 from looplab.runtime import landlock as _landlock
+from looplab.runtime import read_fence as _read_fence
 from looplab.runtime import seccomp as _seccomp
 
 # THE EVAL PROCESS'S OWN CLOCK (doc 52 row 15; the doc 52 marker `eval-process-is-not-told-its-deadline`).
@@ -817,6 +820,7 @@ class RunResult:
     # Optional remote CPU receipt, absent for every local sandbox. Appended to preserve positional
     # RunResult callers; native claim/settle and terminal retain the immutable placement evidence.
     executor_receipt: Optional[dict] = None
+    isolation_tier: Optional[str] = None
 
 
 # Distinctive sentinels in the killed stage's stderr, so command_eval/the orchestrator (and run_argv's
@@ -1115,17 +1119,272 @@ except OSError as exc:
 """
 
 
+_UNCONFINED = "unconfined_native_binary"
+
+
+def require_hermetic_fence(isolation_tier: Optional[str]) -> None:
+    """Require kernel read isolation as a prerequisite for a hermetic_fenced claim."""
+    if isolation_tier != "landlock_kernel":
+        raise ConfigRefusal(f"hermetic_fenced requires a kernel read fence (got {isolation_tier})")
+
+
+def _python_audit_fence(argv: list[str], env: dict) -> bool:
+    """Recognize this CPython and an engine-installed fence on its normal site startup path."""
+    if not argv or sys.implementation.name != "cpython" or not os.path.isabs(argv[0]):
+        return False
+    try:
+        if not os.path.samefile(argv[0], sys.executable):
+            return False
+        fence_dir = env.get(FENCE_DIR_ENV) or ""
+        source = _read_fence._INSTALLED.get(fence_dir)
+        if not source or (Path(fence_dir) / "sitecustomize.py").read_text(
+            encoding="utf-8"
+        ) != source:
+            return False
+    except (OSError, ValueError):
+        return False
+    args = iter(argv[1:])
+    for arg in args:
+        if arg == "--" or not arg.startswith("-") or arg == "-":
+            break
+        # -I, -E and -S bypass PYTHONPATH or site. Interpreter options may be bundled.
+        # Help/version can exit zero before initializing Python.
+        options, *terminal = re.split("([cmXW])", arg[1:], maxsplit=1)
+        if arg.startswith("--") or any(flag in options for flag in "IEShV?"):
+            return False
+        if terminal:
+            action, attached_value = terminal
+            if action in {"c", "m"}:
+                break
+            if not attached_value:
+                next(args, None)
+    return True
+
+
+class _JobBasicLimit(ctypes.Structure):
+    _fields_ = [
+        ("PerProcessUserTimeLimit", ctypes.c_int64),
+        ("PerJobUserTimeLimit", ctypes.c_int64),
+        ("LimitFlags", wintypes.DWORD),
+        ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t),
+        ("ActiveProcessLimit", wintypes.DWORD),
+        ("Affinity", ctypes.c_size_t),
+        ("PriorityClass", wintypes.DWORD),
+        ("SchedulingClass", wintypes.DWORD),
+    ]
+
+
+class _JobIoCounters(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_uint64) for name in (
+        "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+        "ReadTransferCount", "WriteTransferCount", "OtherTransferCount",
+    )]
+
+
+class _JobExtendedLimit(ctypes.Structure):
+    _fields_ = [
+        ("BasicLimitInformation", _JobBasicLimit),
+        ("IoInfo", _JobIoCounters),
+        ("ProcessMemoryLimit", ctypes.c_size_t),
+        ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+        ("PeakJobMemoryUsed", ctypes.c_size_t),
+    ]
+
+
+class _JobBasicAccounting(ctypes.Structure):
+    _fields_ = [
+        ("TotalUserTime", ctypes.c_int64),
+        ("TotalKernelTime", ctypes.c_int64),
+        ("ThisPeriodTotalUserTime", ctypes.c_int64),
+        ("ThisPeriodTotalKernelTime", ctypes.c_int64),
+        ("TotalPageFaultCount", wintypes.DWORD),
+        ("TotalProcesses", wintypes.DWORD),
+        ("ActiveProcesses", wintypes.DWORD),
+        ("TotalTerminatedProcesses", wintypes.DWORD),
+    ]
+
+
+class _JobBasicAndIoAccounting(ctypes.Structure):
+    _fields_ = [("BasicInfo", _JobBasicAccounting), ("IoInfo", _JobIoCounters)]
+
+
+def _win32_function(dll, name, result, *arguments):
+    function = getattr(dll, name)
+    function.restype = result
+    function.argtypes = arguments
+    return function
+
+
+class _WindowsJobObject:
+    """Own a non-inheritable job handle until both tree shutdown and accounting finish."""
+
+    _BASIC_AND_IO = 8
+    _EXTENDED_LIMIT = 9
+
+    def __init__(self) -> None:
+        self.api = api = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle, dword, boolean = wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL
+        pointer = ctypes.c_void_p
+        create = _win32_function(api, "CreateJobObjectW", handle, pointer, wintypes.LPCWSTR)
+        set_info = _win32_function(api, "SetInformationJobObject", boolean,
+                                   handle, ctypes.c_int, pointer, dword)
+        self._assign = _win32_function(api, "AssignProcessToJobObject", boolean, handle, handle)
+        self._query = _win32_function(api, "QueryInformationJobObject", boolean,
+                                     handle, ctypes.c_int, pointer, dword, pointer)
+        self._terminate = _win32_function(api, "TerminateJobObject", boolean, handle, dword)
+        self._close = _win32_function(api, "CloseHandle", boolean, handle)
+        self._terminated = False
+        self.handle = create(None, None)
+        if not self.handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        limits = _JobExtendedLimit()
+        # Windows 8+ permits nesting under an inherited job. Withhold both breakaway flags
+        # so CREATE_BREAKAWAY_FROM_JOB cannot let a descendant leave our job.
+        limits.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not set_info(self.handle, self._EXTENDED_LIMIT, ctypes.byref(limits), ctypes.sizeof(limits)):
+            error = ctypes.WinError(ctypes.get_last_error())
+            self.close()
+            raise error
+
+    def assign(self, proc) -> None:
+        if not self._assign(self.handle, int(proc._handle)):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def _information(self, kind, information):
+        if not self._query(self.handle, kind, ctypes.byref(information),
+                           ctypes.sizeof(information), None):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return information
+
+    def terminate(self) -> None:
+        if self._terminated:
+            return
+        if not self._terminate(self.handle, 1):
+            raise ctypes.WinError(ctypes.get_last_error())
+        deadline = time.monotonic() + 5.0
+        while self._information(self._BASIC_AND_IO, _JobBasicAndIoAccounting()).BasicInfo.ActiveProcesses:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Windows Job Object still has active processes after termination")
+            time.sleep(0.01)
+        self._terminated = True
+
+    def resource_usage(self) -> dict:
+        totals = self._information(self._BASIC_AND_IO, _JobBasicAndIoAccounting()).BasicInfo
+        limits = self._information(self._EXTENDED_LIMIT, _JobExtendedLimit())
+        return {
+            "source": "win32_job_object",
+            "cpu_user_seconds": round(totals.TotalUserTime / 10_000_000, 6),
+            "cpu_system_seconds": round(totals.TotalKernelTime / 10_000_000, 6),
+            "cpu_total_seconds": round((totals.TotalUserTime + totals.TotalKernelTime) / 10_000_000, 6),
+            # Retain the receipt's nullable RSS field. Job peaks measure committed memory.
+            "peak_rss_bytes": None,
+            "peak_job_memory_bytes": limits.PeakJobMemoryUsed,
+            "peak_process_memory_bytes": limits.PeakProcessMemoryUsed,
+            "process_count": totals.TotalProcesses,
+        }
+
+    def close(self) -> None:
+        if self.handle:
+            if not self._close(self.handle):
+                _LOG.warning("CloseHandle for Windows Job Object failed: %s", ctypes.get_last_error())
+            self.handle = None
+
+
+class _ThreadEntry(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ThreadID", wintypes.DWORD),
+        ("th32OwnerProcessID", wintypes.DWORD),
+        ("tpBasePri", wintypes.LONG),
+        ("tpDeltaPri", wintypes.LONG),
+        ("dwFlags", wintypes.DWORD),
+    ]
+
+
+def _resume_windows_child(api, proc) -> None:
+    # Popen closes the primary thread handle from CreateProcess. A suspended child has run no
+    # instructions, so its primary thread can be found by PID with the documented Toolhelp API.
+    handle, dword, boolean = wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL
+    snapshot = _win32_function(api, "CreateToolhelp32Snapshot", handle, dword, dword)
+    first = _win32_function(api, "Thread32First", boolean, handle, ctypes.POINTER(_ThreadEntry))
+    advance = _win32_function(api, "Thread32Next", boolean, handle, ctypes.POINTER(_ThreadEntry))
+    open_thread = _win32_function(api, "OpenThread", handle, dword, boolean, dword)
+    resume = _win32_function(api, "ResumeThread", dword, handle)
+    threads = snapshot(0x00000004, 0)  # TH32CS_SNAPTHREAD
+    if threads == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        entry = _ThreadEntry(dwSize=ctypes.sizeof(_ThreadEntry))
+        found = first(threads, ctypes.byref(entry))
+        while found:
+            if entry.th32OwnerProcessID == proc.pid:
+                thread = open_thread(0x0002, False, entry.th32ThreadID)  # THREAD_SUSPEND_RESUME
+                if not thread:
+                    raise ctypes.WinError(ctypes.get_last_error())
+                try:
+                    if resume(thread) == 0xFFFFFFFF:
+                        raise ctypes.WinError(ctypes.get_last_error())
+                    return
+                finally:
+                    api.CloseHandle(thread)
+            entry.dwSize = ctypes.sizeof(entry)
+            found = advance(threads, ctypes.byref(entry))
+        raise OSError(f"could not find the primary thread for suspended process {proc.pid}")
+    finally:
+        api.CloseHandle(threads)
+
+
+def _popen_windows(argv, *, creationflags, **kwargs):
+    job = _WindowsJobObject()
+    proc = None
+    resumed = False
+    try:
+        proc = subprocess.Popen(argv, creationflags=creationflags | 0x00000004,  # CREATE_SUSPENDED
+                                **kwargs)
+        try:
+            job.assign(proc)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) != 5:  # ERROR_ACCESS_DENIED (incompatible inherited job)
+                raise
+            _LOG.warning("Windows Job Object assignment denied; using PID-based cleanup: %s", exc)
+            job.close()
+        else:
+            proc._looplab_windows_job = job
+        _resume_windows_child(job.api, proc)
+        resumed = True
+        return proc
+    finally:
+        if not resumed:
+            job.close()
+            if proc is not None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=10)
+                finally:
+                    proc.stdout.close()
+                    proc.stderr.close()
+
+
 def run_argv(argv: list[str], workdir: str, timeout: float,
              env: Optional[dict] = None, max_output_bytes: int = 64_000, cancel=None,
              log_path: Optional[str] = None, mem_bytes: Optional[int] = None,
              fsize_bytes: Optional[int] = None, health_check: bool = False,
              stall_timeout: Optional[float] = None, signals: Optional[dict] = None,
              on_deadline=None, deadline_grace_max_s: Optional[float] = None,
-             process_ownership: Optional[dict] = None, on_spawn=None):
+             process_ownership: Optional[dict] = None, on_spawn=None,
+             launch_receipt: Optional[dict] = None):
     """Run one subprocess (argv, no shell) in `workdir` with timeout + process-tree kill +
     capped UTF-8/replace capture. Returns (returncode, stdout, stderr, timed_out). The single
     place process management lives — SubprocessSandbox, DockerSandbox, and command_eval all
     route through it so timeouts/tree-kill/encoding behave identically everywhere.
+
+    `launch_receipt` is reset on each launch and receives the command's read isolation tier and Windows
+    process-tree evidence. The CPython tier describes the engine-installed startup hook and
+    has no authority over native file access. Unrecognized or unfenced launches use
+    `unconfined_native_binary`.
 
     ALL runs drain through the memory-bounded `_tee_drain` reader (there is no `communicate()`
     fast path — it buffered the ENTIRE child output in host RAM, a DoS on a chatty run; see the
@@ -1166,6 +1425,9 @@ def run_argv(argv: list[str], workdir: str, timeout: float,
     wd = Path(workdir).resolve()
     wd.mkdir(parents=True, exist_ok=True)
     argv = list(argv)
+    if launch_receipt is not None:
+        launch_receipt.clear()
+        launch_receipt["isolation_tier"] = _UNCONFINED
     docker_cidfile: Optional[Path] = None
     # Killing the local `docker run` CLI does NOT necessarily stop the daemon-owned container. Attach
     # a unique host cidfile at the universal argv choke point (covers DockerSandbox and command-eval),
@@ -1247,6 +1509,7 @@ def run_argv(argv: list[str], workdir: str, timeout: float,
     # workdir plus the declared data/reference sources, and nothing else). The marker itself is left
     # in the env: it is inert without the PYTHONPATH entry and it tells an operator inspecting a
     # container that the run had a fence.
+    python_fenced = landlock_launch = False
     if not _docker_run:
         # RE-ASSERT THE FENCE FIRST (2026-09-08). The generated `sitecustomize.py` is created once
         # per engine and lives in a directory the eval OWNS, so every filesystem rung over it rests
@@ -1260,6 +1523,8 @@ def run_argv(argv: list[str], workdir: str, timeout: float,
         # fenced process's startup) and is a no-op for a fence this process did not install.
         _reassert_fence(full_env.get(FENCE_DIR_ENV) or "")
         prepend_pythonpath(full_env, full_env.get(FENCE_DIR_ENV) or "")
+        if launch_receipt is not None:
+            python_fenced = _python_audit_fence(argv, full_env)
         # THE LAUNCH'S OWN WORKDIR, for the fence's record rule (2026-09-06): the one directory
         # under the run record this process may write. Set, never defaulted — `wd` is per LAUNCH
         # (a node's workdir, a confirm-phase workdir, the metric adapter's exec in the node
@@ -1290,6 +1555,11 @@ def run_argv(argv: list[str], workdir: str, timeout: float,
                 sys.executable,
                 _landlock.format_env([(str(wd), "readwrite")] + _landlock.parse_env(_ll)),
                 argv)
+            landlock_launch = sys.platform == "linux"
+            if landlock_launch and launch_receipt is not None:
+                # Only the trusted fail-closed launcher can attest a successful kernel launch.
+                # Prevent a task's site customization from running before it and exiting zero.
+                argv[1:1] = ["-I", "-S"]
         # THE SYSCALL FENCE (runtime/seccomp.py, doc 52 row 28), outermost so its filter is in force
         # for the allow-list launcher too: the engine stamps the policy name in `seccomp.SECCOMP_ENV`
         # (`engine/resources.py::_fenced_env`); absent — the default, `Settings.syscall_fence="off"` —
@@ -1298,6 +1568,8 @@ def run_argv(argv: list[str], workdir: str, timeout: float,
         _sc = full_env.get(_seccomp.SECCOMP_ENV) or ""
         if _sc:
             argv = _seccomp.launch_argv(sys.executable, _sc, argv)
+            if landlock_launch and launch_receipt is not None:
+                argv[1:1] = ["-I", "-S"]
     # Run the child in UTF-8 mode so its `open()`/stdio default to UTF-8 even on Windows (whose
     # default is cp1252). LLM-written solutions and real benchmark data (mle-bench CSVs) are UTF-8 and
     # routinely crash with a cp1252 UnicodeDecodeError on the Windows host path. (The Docker/untrusted
@@ -1341,7 +1613,8 @@ def run_argv(argv: list[str], workdir: str, timeout: float,
         # has no size limit: one candidate-controlled, newline-free stdout record can make it buffer
         # the whole record in host RAM before our tail cap gets a chance to run.  `_tee_drain` reads
         # fixed-size binary chunks instead, preserving the public str return values without that DoS.
-        proc = subprocess.Popen(
+        popen = _popen_windows if os.name == "nt" else subprocess.Popen
+        proc = popen(
             argv, cwd=str(wd), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env=full_env, **kwargs)
     except (OSError, ValueError, IndexError) as e:
@@ -1350,19 +1623,22 @@ def run_argv(argv: list[str], workdir: str, timeout: float,
         if docker_cidfile is not None:
             docker_cidfile.unlink(missing_ok=True)
         return -1, "", f"failed to launch: {e}", False
-    if on_spawn is not None:
-        try:
-            on_spawn(proc)
-        except BaseException:
-            # A receipt that could not be recorded must not leave an invisible process behind.
-            _kill_tree(proc)
-            proc.wait(timeout=10)
-            raise
+    job = getattr(proc, "_looplab_windows_job", None)
+    if launch_receipt is not None and os.name == "nt":
+        launch_receipt["process_tree_backend"] = "win32_job_object" if job else "windows_pid_fallback"
     # ALWAYS drain through the memory-bounded reader (log_path=None keeps no file but still caps the
     # in-memory tail): `communicate()` buffered the ENTIRE stdout/stderr before clamping, so an
     # adversarial/buggy fast printer on the untrusted solution.py path (which never sets log_path)
     # could accumulate its whole output in HOST RAM for up to `timeout` seconds — a host-memory DoS.
     try:
+        if on_spawn is not None:
+            try:
+                on_spawn(proc)
+            except BaseException:
+                # A receipt that could not be recorded must not leave an invisible process behind.
+                _kill_tree(proc)
+                proc.wait(timeout=10)
+                raise
         rc, out, err, timed_out = _tee_drain(proc, log_path, timeout, max_output_bytes, cancel,
                                              health_check=health_check, stall_timeout=stall_timeout,
                                              signals=signals, on_deadline=on_deadline,
@@ -1380,6 +1656,21 @@ def run_argv(argv: list[str], workdir: str, timeout: float,
             except OSError:
                 pass
         raise
+    finally:
+        if job is not None:
+            try:
+                _stop_windows_job(job)
+                if job.handle and launch_receipt is not None:
+                    launch_receipt["resource_usage"] = job.resource_usage()
+            except OSError as exc:
+                _LOG.warning("Windows Job Object accounting unavailable: %s", exc)
+            finally:
+                job.close()
+    if launch_receipt is not None and rc == 0 and not timed_out:
+        if landlock_launch:
+            launch_receipt["isolation_tier"] = "landlock_kernel"
+        elif python_fenced:
+            launch_receipt["isolation_tier"] = "cpython_audit_hook"
     if docker_cidfile is not None:
         # Defense-in-depth: the cidfile now lives in the host temp dir (unreachable by the container),
         # but never let a cleanup hiccup (a FUSE OSError, or — pre-#5 — untrusted code having replaced
@@ -1976,7 +2267,7 @@ def _wait_without_reaping(proc: "subprocess.Popen", timeout: float) -> None:
 
 
 def _reap_process_group(proc: "subprocess.Popen") -> None:
-    """SIGKILL whatever is still alive in the exited child's process group.
+    """Shut down the exited child's Windows job or POSIX process group.
 
     A metric-producing parent can exit 0 while a descendant it redirected keeps running — a
     DataLoader worker, a background trainer, a `nohup`-ed helper — and that descendant keeps holding
@@ -1988,8 +2279,13 @@ def _reap_process_group(proc: "subprocess.Popen") -> None:
     exited its children are already reparented, so no walk can find it from here — the residual
     `_kill_tree`'s RTA-03 paragraph states (review 2026-09-22).
     """
+    if os.name == "nt":
+        job = getattr(proc, "_looplab_windows_job", None)
+        if job is not None:
+            _stop_windows_job(job)
+        return
     pid = getattr(proc, "pid", None)
-    if os.name == "nt" or not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return
     if getattr(proc, "returncode", None) is not None:
         # Same fence `_kill_tree` documents: once the child has been COLLECTED its pid is free for
@@ -2199,7 +2495,21 @@ def _descendant_killers(pid: int, spare: set) -> list:
     return [_proc_killer(child_pid, start) for child_pid, start in found]
 
 
+def _stop_windows_job(job: _WindowsJobObject) -> None:
+    if job.handle:
+        try:
+            job.terminate()
+        except OSError as exc:
+            _LOG.warning("Windows Job Object termination did not settle; closing job: %s", exc)
+            job.close()
+
+
 def _kill_tree(proc: "subprocess.Popen") -> None:
+    # Job membership survives an exited ancestor and is independent of PID reuse.
+    job = getattr(proc, "_looplab_windows_job", None)
+    if job is not None:
+        _stop_windows_job(job)
+        return
     # POSIX: kill the whole SESSION/process group in ONE atomic syscall. The child was spawned with
     # start_new_session=True (see run_argv), so it is its own session/group leader — os.getpgid(pid) ==
     # pid, so killpg targets ONLY the eval's group, never the engine — and SIGKILL to the group reaps
@@ -2309,19 +2619,8 @@ def _kill_tree(proc: "subprocess.Popen") -> None:
     # reached when psutil is absent, which is exactly when an unguarded group kill would take the
     # engine down with the child. There the single `proc.kill()` below is all that is safe.
     #
-    # NEITHER Windows path is ATOMIC, and that is a known, unfixed gap rather than an oversight. Both
-    # psutil's `children(recursive=True)` above and `taskkill /T` here ENUMERATE a tree and then kill
-    # its members, so a process the doomed tree spawns between the enumeration and the kill survives
-    # — the exact race a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` does not have, because
-    # membership is inherited at CreateProcess time and closing the handle kills everything at once.
-    # It is not adopted here because the fix does not live in this function: the job must be created
-    # and the child ASSIGNED to it at SPAWN (`run_argv`), with the breakaway cases handled, which is
-    # a Windows-only code path no box in this repo can execute (this one is Linux; the suite has
-    # never run under `os.name == "nt"`). Note the scope of what it would buy: this is the
-    # trusted_local tier, which this module's own header states is NOT a security boundary — under
-    # the Docker tiers a runaway is bounded by `--pids-limit`, the in-container coreutils `timeout`
-    # and `--rm`, none of which routes through here. So the missing Job Object is a leaked-process
-    # robustness fix on the operator's own box, not a hole in the untrusted tier.
+    # The Windows PID walk is best-effort for processes started outside run_argv and for hosts
+    # that deny nested job assignment. A late-spawned or orphaned descendant can escape it.
     try:
         if os.name == "nt":
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
@@ -2366,16 +2665,18 @@ class SubprocessSandbox:
         # Through a rename, never through the name: a repair reuses this workdir, and the attempt
         # before it may have left `solution.py` as a link to anything the engine can write.
         atomic_write_text(wd / "solution.py", code, mode=0o644)
+        launch_receipt = {}
         rc, out, err, to = _run_argv(
             [self.python, "solution.py"],  # by name, relative to cwd -> no path doubling
             str(wd), timeout, env, self.max_output_bytes, cancel,
-            mem_bytes=self.mem_bytes, fsize_bytes=self.fsize_bytes)
+            mem_bytes=self.mem_bytes, fsize_bytes=self.fsize_bytes, launch_receipt=launch_receipt)
         # Discard metric/trials/extras from a TIMED-OUT run: a process killed at the deadline may have
         # printed a partial/misleading metric line before hanging. Matches DockerSandbox.run and
         # command_eval.run_command_eval, which both null these out on timeout.
         _extras = None if to else (json_line_extras(out) or None)
         return RunResult(exit_code=rc, stdout=out, stderr=err,
                          metric=(None if to else _parse_metric(out)), timed_out=to,
+                         isolation_tier=launch_receipt.get("isolation_tier"),
                          extra_metrics=_extras,
                          extra_metrics_provenance=stdout_extra_metric_channels(_extras),
                          trials=(None if to else json_line_trials(out)))

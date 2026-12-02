@@ -10,8 +10,8 @@ Rules (defense in depth, because tool RESULTS are fed to a possibly-REMOTE model
   - `looks_secret(path)`: credential files (.env, keys, ~/.ssh, ~/.aws, …, anything containing
     secret/credential/password/api_key/private/id_rsa) are refused for read AND write AND hidden from
     listings — so a secret (incl. the server's LLM API key) can't reach the model or be clobbered.
-  - `readable(path)`: an ALLOWLIST of known source/doc/config extensions (+ a few safe extensionless
-    names) — used by the read scout so an unrecognized dotfile can't be slurped.
+  - `readable(path)`: an ALLOWLIST of known source/doc/config extensions, safe names and explicit
+    dotenv templates — used by the read scout so an unrecognized dotfile can't be slurped.
 """
 from __future__ import annotations
 
@@ -29,7 +29,8 @@ TEXT_EXT = {".py", ".md", ".txt", ".json", ".yaml", ".yml", ".toml", ".cfg", ".i
 # ... plus a few KNOWN-safe files that have no usable suffix (Path.suffix wouldn't match them).
 SAFE_NAMES = {"makefile", "dockerfile", "readme", "license", "licence", "changelog", "notice",
               "authors", "requirements", "pipfile", "procfile", "manifest.in", "containerfile",
-              ".gitignore", ".dockerignore", ".env.example"}
+              ".gitignore", ".dockerignore"}
+DOTENV_TEMPLATES = (".example", ".sample", ".template")
 
 # Credential files — never read/written, and hidden from listings. Defense in depth ON TOP of the allowlist.
 SECRET_NAMES = {"secrets.json", "credentials", ".netrc", ".pgpass", ".npmrc", ".pypirc",
@@ -46,7 +47,8 @@ def looks_secret(p: Path) -> bool:
     name = p.name.lower()
     if name in SECRET_NAMES:
         return True
-    if name.startswith(".env") and name != ".env.example":      # .env, .env.local, .env.prod, …
+    if ((name.startswith(".env") or name.endswith(".env") or ".env." in name)
+            and not _dotenv_template(name)):
         return True
     if p.suffix.lower() in SECRET_SUFFIX:
         return True
@@ -56,9 +58,17 @@ def looks_secret(p: Path) -> bool:
     return bool(parts & SECRET_DIRS)
 
 
+def _dotenv_template(name: str) -> bool:
+    # Recognize the dotenv component and an explicit template suffix, e.g. .env.dev.example.
+    return ".env." in name and name.endswith(DOTENV_TEMPLATES)
+
+
 def readable(p: Path) -> bool:
-    """Allowlist gate: a known source/doc/config extension, or a known safe extensionless name."""
-    return p.suffix.lower() in TEXT_EXT or p.name.lower() in SAFE_NAMES
+    """Allow known text extensions, safe names and explicit dotenv templates after secret checks."""
+    if looks_secret(p):
+        return False
+    name = p.name.lower()
+    return name in SAFE_NAMES or _dotenv_template(name) or p.suffix.lower() in TEXT_EXT
 
 
 def resolve_roots(roots) -> list[Path]:

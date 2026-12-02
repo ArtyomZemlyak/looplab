@@ -360,7 +360,7 @@ def _windows_process_snapshot(pid: int) -> tuple[bool | None, int | None]:
 
 
 class _ProcessResourceTracker:
-    """Cross-platform CPU time and peak RSS sampler for `wrap_command` (including `gpus='auto:0'`)."""
+    """Collect Windows job totals or the platform's fallback process counters."""
 
     def __init__(self) -> None:
         self._win_handle = None
@@ -389,12 +389,12 @@ class _ProcessResourceTracker:
         except (OSError, ValueError, TypeError, AttributeError, ImportError):
             self._win_handle = None
 
-    def collect_and_close(self) -> dict | None:
+    def collect_and_close(self, job_usage: dict | None = None) -> dict | None:
         if os.name == "nt":
             handle = self._win_handle
             self._win_handle = None
             if not handle:
-                return None
+                return job_usage
             try:
                 import ctypes
                 from ctypes import wintypes
@@ -425,13 +425,6 @@ class _ProcessResourceTracker:
                     ]
 
                 try:
-                    creation, exit_, kernel, user = (wintypes.FILETIME() for _ in range(4))
-                    if not get_times(
-                        handle, *(ctypes.byref(v) for v in (creation, exit_, kernel, user))
-                    ):
-                        return None
-                    kernel_s = ((kernel.dwHighDateTime << 32) | kernel.dwLowDateTime) * 1e-7
-                    user_s = ((user.dwHighDateTime << 32) | user.dwLowDateTime) * 1e-7
                     peak_rss: int | None = None
                     counters = _PROCESS_MEMORY_COUNTERS()
                     counters.cb = ctypes.sizeof(_PROCESS_MEMORY_COUNTERS)
@@ -447,6 +440,17 @@ class _ProcessResourceTracker:
                     get_mem.restype = wintypes.BOOL
                     if get_mem(handle, ctypes.byref(counters), counters.cb):
                         peak_rss = int(counters.PeakWorkingSetSize)
+                    if job_usage is not None:
+                        if job_usage.get("peak_rss_bytes") is None and peak_rss is not None:
+                            job_usage = dict(job_usage, peak_rss_bytes=peak_rss)
+                        return job_usage
+                    creation, exit_, kernel, user = (wintypes.FILETIME() for _ in range(4))
+                    if not get_times(
+                        handle, *(ctypes.byref(v) for v in (creation, exit_, kernel, user))
+                    ):
+                        return None
+                    kernel_s = ((kernel.dwHighDateTime << 32) | kernel.dwLowDateTime) * 1e-7
+                    user_s = ((user.dwHighDateTime << 32) | user.dwLowDateTime) * 1e-7
                     return {
                         "cpu_user_seconds": round(user_s, 6),
                         "cpu_system_seconds": round(kernel_s, 6),
@@ -457,7 +461,7 @@ class _ProcessResourceTracker:
                 finally:
                     close_handle(handle)
             except (OSError, ValueError, TypeError, AttributeError, ImportError):
-                return None
+                return job_usage
 
         if self._rusage_before is None:
             return None
@@ -861,6 +865,7 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
                 )
 
             resource_tracker = _ProcessResourceTracker()
+            launch_receipt = {}
 
             def spawned(proc):
                 resource_tracker.attach(proc.pid)
@@ -907,9 +912,11 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
                     argv, str(working), effective_wall_timeout_s, env,
                     max_output_bytes=65536, on_spawn=spawned,
                     process_ownership=ownership if lease is not None else None,
+                    launch_receipt=launch_receipt,
                 )
             finally:
-                resource_usage = resource_tracker.collect_and_close()
+                resource_usage = resource_tracker.collect_and_close(
+                    launch_receipt.pop("resource_usage", None))
                 if stop_telemetry is not None:
                     stop_telemetry.set()
                 if telemetry_thread is not None:
@@ -933,6 +940,7 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
                             "stderr_tail": redact_output_tail(err, entropy=True, env=os.environ),
                             "environment": public_env, "secret_env_names": secret_names,
                             "devices": lease.physical_ids if lease is not None else []})
+                row.update(launch_receipt)
                 if resource_usage is not None:
                     row["resource_usage"] = resource_usage
                 if captured_outputs:
