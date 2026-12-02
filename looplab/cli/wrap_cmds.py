@@ -50,6 +50,15 @@ def wrap(
     telemetry_interval_s: float = typer.Option(
         2.0, "--telemetry-interval", help="Advisory per-UUID GPU telemetry poll cadence in seconds."
     ),
+    metrics_file: str = typer.Option(
+        "", "--metrics-file", hidden=True, help="Optional JSON file of scalar metrics."
+    ),
+    per_query_file: str = typer.Option(
+        "", "--per-query-file", hidden=True, help="Optional CSV/TSV/JSONL/JSON per-query file."
+    ),
+    slice_key: str = typer.Option(
+        "family", "--slice-key", hidden=True, help="Cohort column name for --per-query-file."
+    ),
     argv: list[str] = typer.Argument(None, help="Exact command and arguments after --."),
 ) -> None:
     """Run an existing command without Task YAML, LLM or UI, preserving its exit code.
@@ -84,6 +93,9 @@ def wrap(
             stage=stage,
             gpu_sampler=nvidia_smi_gpu_sampler,
             telemetry_interval_s=telemetry_interval_s,
+            metrics_file=metrics_file or None,
+            per_query_file=per_query_file or None,
+            slice_key=slice_key,
             **inputs,
         )
         result.setdefault("trust_scope", "standalone_wrap")
@@ -265,3 +277,28 @@ def config_ssot(
         protocol_digest=protocol_digest or None,
     )
     typer.echo(json.dumps(result, ensure_ascii=False, sort_keys=True))
+
+
+@app.command()
+def wait(
+    source: str = typer.Argument(..., help="Run directory or external attempt receipt to wait on."),
+    node: int | None = typer.Option(None, "--node", help="Wait for one experiment id to settle."),
+    until: str = typer.Option(
+        "settled", "--until", help="Completion condition: settled, evaluated, or finished."
+    ),
+    timeout: float = typer.Option(600.0, "--timeout", help="Maximum wait time in seconds."),
+    poll_interval: float = typer.Option(0.25, "--poll-interval", help="Check interval in seconds."),
+) -> None:
+    """Block until a run, experiment or external attempt settles and print a compact JSON receipt."""
+    from looplab.harness.external_attempts import wait_for_target
+
+    summary = wait_for_target(
+        source,
+        node_id=node,
+        until=until,
+        timeout_s=timeout,
+        poll_interval_s=poll_interval,
+    )
+    typer.echo(json.dumps(summary, ensure_ascii=False, sort_keys=True))
+    if summary.get("timed_out"):
+        raise typer.Exit(1)

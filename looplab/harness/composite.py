@@ -339,6 +339,30 @@ def submit_experiment(api, run_id: str, expected_generation: str, *, key: str, i
                                "read result_notices after the node is terminal"))
 
 
+_OVERVIEW_KEYS = ("summary", "objective", "recommendation", "key_findings",
+                  "evidence", "limitations", "next_steps")
+
+
+def _normalize_final_report(report: dict) -> dict:
+    """Backfill `campaign_overview` from top-level fields (and vice versa) without caller duplication."""
+    if not isinstance(report, dict):
+        return report
+    out = dict(report)
+    existing = out.get("campaign_overview")
+    overview = dict(existing) if isinstance(existing, dict) else {}
+    changed = False
+    for field in _OVERVIEW_KEYS:
+        if field in out and field not in overview:
+            overview[field] = out[field]
+            changed = True
+        elif field in overview and field not in out:
+            out[field] = overview[field]
+            changed = True
+    if overview and ("campaign_overview" not in out or changed):
+        out["campaign_overview"] = overview
+    return out
+
+
 def finish_run(api, run_id: str, expected_generation: str, *, key: str,
                report: Optional[dict] = None, reviews: Optional[list] = None,
                reason: str = "campaign complete", dry_run: bool = False) -> dict:
@@ -350,14 +374,15 @@ def finish_run(api, run_id: str, expected_generation: str, *, key: str,
     gates = {k: body.get(k) for k in ("finish_report_due", "finish_pending_nodes",
                                       "finish_reviews_due", "finish_blockers", "next_step")
              if k in body}
+    normalized_report = _normalize_final_report(report) if isinstance(report, dict) else report
     if dry_run:
         steps.steps.append({"step": "validate", "ok": True, "gates": gates,
-                            "plan": (["report"] if report else []) +
+                            "plan": (["report"] if normalized_report else []) +
                                     [f"review {r.get('phase_id')}" for r in reviews or []] + ["finalize"]})
         return steps.done(message="dry run: nothing was written", dry_run=True)
-    if report is not None:
-        result = _command(api, run_id, expected_generation, "report_generated", {"content": report},
-                          f"{key}:report")
+    if normalized_report is not None:
+        result = _command(api, run_id, expected_generation, "report_generated",
+                          {"content": normalized_report}, f"{key}:report")
         if not steps.add("final_report", result):
             return steps.done(message="")
     for review in reviews or []:
@@ -616,8 +641,181 @@ def campaign_supertask(api, name: str, run_ids: list, supertask_id: Optional[str
                       supertask_id=supertask_id)
 
 
-__all__ = ["campaign_supertask", "finish_run", "resume_per_query_upload", "retry_node",
-           "submit_experiment", "upload_per_query"]
+def _load_tabular_rows(path: Optional[str], rows: Optional[list[dict]]) -> list[dict]:
+    import csv
+    import json
+
+    if rows is not None:
+        if not isinstance(rows, list) or not rows or any(not isinstance(r, dict) for r in rows):
+            raise ConfigRefusal("rows must be a non-empty list of row objects")
+        return [dict(r) for r in rows]
+    if not path:
+        raise ConfigRefusal("upload_per_query_slices requires either `path` or `rows`")
+    source = Path(path).expanduser()
+    if not source.is_file():
+        raise ConfigRefusal("path must be a readable local CSV, JSONL or JSON file")
+    if source.stat().st_size > MAX_UPLOAD_FILE_BYTES:
+        raise ConfigRefusal(f"per-query files are at most {MAX_UPLOAD_FILE_BYTES} bytes")
+    text = source.read_text(encoding="utf-8-sig")
+    suffix = source.suffix.lower()
+    if suffix == ".csv" or suffix == ".tsv":
+        delim = "\t" if suffix == ".tsv" else ","
+        parsed = [dict(r) for r in csv.DictReader(text.splitlines(), delimiter=delim)]
+    elif suffix == ".jsonl":
+        parsed = [json.loads(line) for line in text.splitlines() if line.strip()]
+    else:
+        raw = json.loads(text)
+        parsed = list(raw["rows"]) if isinstance(raw, dict) and isinstance(raw.get("rows"), list) else raw
+    if not isinstance(parsed, list) or not parsed or any(not isinstance(r, dict) for r in parsed):
+        raise ConfigRefusal("table must contain at least one row object")
+    return parsed
+
+
+def upload_per_query_slices(
+    api,
+    run_id: str,
+    expected_generation: str,
+    *,
+    node_id: int,
+    action_id: str,
+    metrics: dict,
+    path: Optional[str] = None,
+    rows: Optional[list[dict]] = None,
+    query_key: str = "id",
+    cluster_key: Optional[str] = None,
+    slice_key: str = "family",
+    include_all: bool = True,
+    experiment_id: Optional[str] = None,
+    arm: Optional[str] = None,
+    measured_check: Optional[dict] = None,
+    dry_run: bool = False,
+) -> dict:
+    """Upload `all` plus every distinct `row[slice_key]` cohort from ONE table in a single call."""
+    import json
+    import tempfile
+
+    if not isinstance(metrics, dict) or not metrics:
+        raise ConfigRefusal("metrics must be a non-empty mapping of metric_name -> direction/spec")
+    records = _load_tabular_rows(path, rows)
+    buckets: dict[str, list[dict]] = {}
+    if include_all:
+        buckets["all"] = records
+    if slice_key:
+        for row in records:
+            val = row.get(slice_key)
+            if val is not None and str(val).strip():
+                label = str(val).strip()
+                if label != "all":
+                    buckets.setdefault(label, []).append(row)
+    if not buckets:
+        buckets["all"] = records
+
+    steps = _Steps()
+    uploaded: list[str] = []
+    with tempfile.TemporaryDirectory(prefix="looplab-pq-slices-") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        for cohort, subset in buckets.items():
+            payload_obj: dict[str, Any] = {
+                query_key: [str(r[query_key]) for r in subset],
+            }
+            if cluster_key:
+                payload_obj[cluster_key] = [str(r[cluster_key]) for r in subset]
+            for m_name in metrics:
+                payload_obj[m_name] = [float(r[m_name]) for r in subset]
+            slice_file = tmp_root / f"slice_{len(uploaded)}.json"
+            slice_file.write_text(json.dumps(payload_obj, ensure_ascii=False), encoding="utf-8")
+            sub_action = f"{action_id}:{cohort}"
+            res = upload_per_query(
+                api,
+                run_id,
+                expected_generation,
+                node_id=node_id,
+                path=str(slice_file),
+                metrics=metrics,
+                action_id=sub_action,
+                test_label=cohort,
+                experiment_id=experiment_id,
+                arm=arm,
+                query_key=query_key,
+                cluster_key=cluster_key,
+                measured_check=measured_check,
+                dry_run=dry_run,
+            )
+            if not steps.add(f"upload:{cohort}", res):
+                return steps.done(message="", uploaded_slices=uploaded)
+            uploaded.append(cohort)
+    return steps.done(
+        message=(f"dry run validated {len(uploaded)} slice(s)"
+                 if dry_run else f"uploaded {len(uploaded)} per-query slice(s): {', '.join(uploaded)}"),
+        dry_run=dry_run,
+        uploaded_slices=uploaded,
+    )
+
+
+def submit_eval_arms(
+    api,
+    run_id: str,
+    expected_generation: str,
+    *,
+    key: str,
+    arms: list[dict],
+    experiment: Optional[dict] = None,
+    experiment_reason: str = "",
+    decisions: Optional[dict] = None,
+    dry_run: bool = False,
+) -> dict:
+    """Submit multiple ready-made evaluation arms in one idempotent call without a dummy `train` stage."""
+    if not isinstance(arms, list) or not arms:
+        raise ConfigRefusal("arms must be a non-empty list of {arm, files?, code_from?, idea?} objects")
+    steps = _Steps()
+    submitted: list[dict] = []
+    for idx, spec in enumerate(arms):
+        if not isinstance(spec, dict) or not isinstance(spec.get("arm"), str) or not spec["arm"].strip():
+            raise ConfigRefusal(f"arms[{idx}] must include a non-empty string `arm` name")
+        arm_name = spec["arm"].strip()
+        idea = dict(spec.get("idea") or {})
+        idea.setdefault("operator", "draft")
+        idea.setdefault("rationale", f"Evaluate pre-registered arm {arm_name!r}")
+        params = dict(idea.get("params") or {})
+        if experiment and isinstance(experiment.get("experiment_id"), str):
+            params.setdefault("experiment_id", experiment["experiment_id"])
+        params.setdefault("arm", arm_name)
+        idea["params"] = params
+        res = submit_experiment(
+            api,
+            run_id,
+            expected_generation,
+            key=f"{key}:arm:{arm_name}",
+            idea=idea,
+            files=spec.get("files"),
+            code=spec.get("code"),
+            deleted=spec.get("deleted"),
+            code_from=spec.get("code_from"),
+            parent_id=spec.get("parent_id"),
+            job_role=spec.get("job_role", "score"),
+            experiment=experiment if idx == 0 else None,
+            experiment_reason=experiment_reason if idx == 0 else "",
+            decisions=decisions,
+            dry_run=dry_run,
+        )
+        ok = bool(res.get("ok"))
+        steps.steps.append({"step": f"arm:{arm_name}", "ok": ok, "result": res})
+        if not ok:
+            return steps.done(message="", submitted_arms=submitted)
+        submitted.append({"arm": arm_name, "steps": res.get("steps", [])})
+    return steps.done(
+        message=(f"dry run validated {len(submitted)} evaluation arm(s)"
+                 if dry_run else f"submitted {len(submitted)} evaluation arm(s)"),
+        dry_run=dry_run,
+        submitted_arms=submitted,
+    )
+
+
+finalize_campaign = finish_run
+
+__all__ = ["campaign_supertask", "finalize_campaign", "finish_run", "resume_per_query_upload",
+           "retry_node", "submit_eval_arms", "submit_experiment", "upload_per_query",
+           "upload_per_query_slices"]
 
 
 # The startup statuses `serve/start_record.py::start_public` reports while an engine is coming up.

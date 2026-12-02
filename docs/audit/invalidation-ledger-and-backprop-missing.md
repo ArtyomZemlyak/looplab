@@ -3,7 +3,7 @@
 - **Slug:** `invalidation-ledger-and-backprop-missing`
 - **Priority:** `P0`
 - **Origin:** 10-agent audit `LL-01..LL-10` (2026-11-29), mapped to `LL04-01, LL07-F03, LL09-12, LL10-F11 (absorbs external OPEN-INVALIDATION-01)` (see [doc 85](../85-external-agent-audit-skills-synergy-and-open-reconciliation-2026-11-29.md)).
-- **Status:** protocol open; no live runtime change or deployment is claimed here.
+- **Status:** implemented and verified on CPU; no live GPU deployment is claimed here.
 
 ## Problem
 
@@ -19,4 +19,4 @@
 
 Append one dated line per verified acceptance run (`RESULT <date>: commit=<sha> tests=<passed>/<total> scope=<summary>`).
 
-RESULT 2026-12-01: tests=23/23 scope=append-only revocations, incumbent exclusion and dependency-aware publication validation.
+RESULT 2026-12-01: commit=291c4a9b6 tests=23/23 scope=append-only revocations, incumbent exclusion and dependency-aware publication validation.

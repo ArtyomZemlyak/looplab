@@ -359,6 +359,217 @@ def _windows_process_snapshot(pid: int) -> tuple[bool | None, int | None]:
         close_handle(handle)
 
 
+class _ProcessResourceTracker:
+    """Cross-platform CPU time and peak RSS sampler for `wrap_command` (including `gpus='auto:0'`)."""
+
+    def __init__(self) -> None:
+        self._win_handle = None
+        self._rusage_before = None
+        if os.name != "nt":
+            try:
+                import resource
+                self._rusage_before = resource.getrusage(resource.RUSAGE_CHILDREN)
+            except (OSError, ValueError, AttributeError, ImportError):
+                self._rusage_before = None
+
+    def attach(self, pid: int) -> None:
+        if os.name != "nt" or type(pid) is not int or pid <= 0:
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            open_process = kernel32.OpenProcess
+            open_process.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            open_process.restype = wintypes.HANDLE
+            handle = open_process(0x1000, False, pid)
+            if handle:
+                self._win_handle = handle
+        except (OSError, ValueError, TypeError, AttributeError, ImportError):
+            self._win_handle = None
+
+    def collect_and_close(self) -> dict | None:
+        if os.name == "nt":
+            handle = self._win_handle
+            self._win_handle = None
+            if not handle:
+                return None
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                get_times = kernel32.GetProcessTimes
+                get_times.argtypes = [
+                    wintypes.HANDLE,
+                    *(ctypes.POINTER(wintypes.FILETIME) for _ in range(4)),
+                ]
+                get_times.restype = wintypes.BOOL
+                close_handle = kernel32.CloseHandle
+                close_handle.argtypes = [wintypes.HANDLE]
+                close_handle.restype = wintypes.BOOL
+
+                class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+                    _fields_ = [
+                        ("cb", wintypes.DWORD),
+                        ("PageFaultCount", wintypes.DWORD),
+                        ("PeakWorkingSetSize", ctypes.c_size_t),
+                        ("WorkingSetSize", ctypes.c_size_t),
+                        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                        ("PagefileUsage", ctypes.c_size_t),
+                        ("PeakPagefileUsage", ctypes.c_size_t),
+                    ]
+
+                try:
+                    creation, exit_, kernel, user = (wintypes.FILETIME() for _ in range(4))
+                    if not get_times(
+                        handle, *(ctypes.byref(v) for v in (creation, exit_, kernel, user))
+                    ):
+                        return None
+                    kernel_s = ((kernel.dwHighDateTime << 32) | kernel.dwLowDateTime) * 1e-7
+                    user_s = ((user.dwHighDateTime << 32) | user.dwLowDateTime) * 1e-7
+                    peak_rss: int | None = None
+                    counters = _PROCESS_MEMORY_COUNTERS()
+                    counters.cb = ctypes.sizeof(_PROCESS_MEMORY_COUNTERS)
+                    get_mem = getattr(kernel32, "K32GetProcessMemoryInfo", None)
+                    if get_mem is None:
+                        psapi = ctypes.WinDLL("psapi", use_last_error=True)
+                        get_mem = psapi.GetProcessMemoryInfo
+                    get_mem.argtypes = [
+                        wintypes.HANDLE,
+                        ctypes.POINTER(_PROCESS_MEMORY_COUNTERS),
+                        wintypes.DWORD,
+                    ]
+                    get_mem.restype = wintypes.BOOL
+                    if get_mem(handle, ctypes.byref(counters), counters.cb):
+                        peak_rss = int(counters.PeakWorkingSetSize)
+                    return {
+                        "cpu_user_seconds": round(user_s, 6),
+                        "cpu_system_seconds": round(kernel_s, 6),
+                        "cpu_total_seconds": round(user_s + kernel_s, 6),
+                        "peak_rss_bytes": peak_rss,
+                        "source": "win32_process_times",
+                    }
+                finally:
+                    close_handle(handle)
+            except (OSError, ValueError, TypeError, AttributeError, ImportError):
+                return None
+
+        if self._rusage_before is None:
+            return None
+        try:
+            import resource
+
+            after = resource.getrusage(resource.RUSAGE_CHILDREN)
+            user_s = max(0.0, float(after.ru_utime - self._rusage_before.ru_utime))
+            sys_s = max(0.0, float(after.ru_stime - self._rusage_before.ru_stime))
+            scale = 1 if sys.platform == "darwin" else 1024
+            peak_rss = int(after.ru_maxrss) * scale if after.ru_maxrss > 0 else None
+            return {
+                "cpu_user_seconds": round(user_s, 6),
+                "cpu_system_seconds": round(sys_s, 6),
+                "cpu_total_seconds": round(user_s + sys_s, 6),
+                "peak_rss_bytes": peak_rss,
+                "source": "posix_rusage_children",
+            }
+        except (OSError, ValueError, TypeError, AttributeError, ImportError):
+            return None
+
+
+def _capture_attempt_outputs(
+    working: Path,
+    metrics_file: str | Path | None,
+    per_query_file: str | Path | None,
+    slice_key: str = "family",
+) -> dict:
+    """Read optional scalar `--metrics-file` and `--per-query-file` outputs produced by `wrap`."""
+    import csv
+
+    captured: dict = {}
+    if metrics_file:
+        mpath = Path(metrics_file)
+        if not mpath.is_absolute():
+            mpath = working / mpath
+        try:
+            mpath = mpath.resolve(strict=True)
+            if is_reparse(mpath.lstat()) or not mpath.is_file():
+                raise ValueError("metrics_file must be a regular file")
+            raw_bytes = mpath.read_bytes()
+            parsed = json.loads(raw_bytes.decode("utf-8"),
+                                parse_constant=lambda val: (_ for _ in ()).throw(ValueError(val)))
+            if not isinstance(parsed, dict):
+                raise ValueError("metrics_file must contain a JSON object")
+            scalars = {
+                str(k): float(v)
+                for k, v in parsed.items()
+                if type(v) in (int, float) and not isinstance(v, bool) and math.isfinite(v)
+            }
+            captured["metrics"] = scalars
+            captured["metrics_sha256"] = hashlib.sha256(raw_bytes).hexdigest()
+        except (OSError, ValueError) as exc:
+            captured["metrics_error"] = redact_output_tail(str(exc), entropy=True, env=os.environ)
+
+    if per_query_file:
+        pqpath = Path(per_query_file)
+        if not pqpath.is_absolute():
+            pqpath = working / pqpath
+        try:
+            pqpath = pqpath.resolve(strict=True)
+            if is_reparse(pqpath.lstat()) or not pqpath.is_file():
+                raise ValueError("per_query_file must be a regular file")
+            raw_bytes = pqpath.read_bytes()
+            text = raw_bytes.decode("utf-8-sig")
+            suf = pqpath.suffix.lower()
+            if suf in (".csv", ".tsv"):
+                delim = "\t" if suf == ".tsv" else ","
+                rows = [dict(r) for r in csv.DictReader(text.splitlines(), delimiter=delim)]
+            elif suf == ".jsonl":
+                rows = [json.loads(line) for line in text.splitlines() if line.strip()]
+            else:
+                obj = json.loads(text)
+                rows = list(obj["rows"]) if isinstance(obj, dict) and isinstance(obj.get("rows"), list) else obj
+            if not isinstance(rows, list) or not rows or any(not isinstance(r, dict) for r in rows):
+                raise ValueError("per_query_file must contain row objects")
+            numeric_cols: dict[str, list[float]] = {}
+            slice_buckets: dict[str, dict[str, list[float]]] = {}
+            for row in rows:
+                cohort = str(row.get(slice_key) or "").strip() if slice_key else ""
+                for col, val in row.items():
+                    if col in ("id", "key", "keys", "query", "arena", "side", "split", slice_key):
+                        continue
+                    try:
+                        num = float(val) if type(val) in (int, float, str) and str(val).strip() != "" else None
+                    except ValueError:
+                        num = None
+                    if num is not None and math.isfinite(num):
+                        numeric_cols.setdefault(col, []).append(num)
+                        if cohort:
+                            slice_buckets.setdefault(cohort, {}).setdefault(col, []).append(num)
+            summary: dict = {
+                "n_queries": len(rows),
+                "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+                "means": {col: round(sum(vals) / len(vals), 6) for col, vals in sorted(numeric_cols.items()) if vals},
+            }
+            if slice_buckets:
+                summary["slices"] = {
+                    cohort: {
+                        col: round(sum(vals) / len(vals), 6)
+                        for col, vals in sorted(cols.items())
+                        if vals
+                    }
+                    for cohort, cols in sorted(slice_buckets.items())
+                }
+            captured["per_query_summary"] = summary
+        except (OSError, ValueError) as exc:
+            captured["per_query_error"] = redact_output_tail(str(exc), entropy=True, env=os.environ)
+
+    return captured
+
+
 def _pid_alive(row: dict) -> bool | None:
     """False only when this exact PID/starttime is gone; None means unsupported/unreadable."""
     pid, start = row.get("pid"), row.get("pid_starttime")
@@ -477,7 +688,10 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
                  admission_audit_log=None, gpu_sampler=None,
                  telemetry_interval_s: float = 2.0,
                  max_gpu_seconds_cap: float | None = None,
-                 on_lease_released=None) -> dict:
+                 on_lease_released=None,
+                 metrics_file: str | Path | None = None,
+                 per_query_file: str | Path | None = None,
+                 slice_key: str = "family") -> dict:
     """Execute argv exactly once under an external attempt receipt and return that receipt."""
     if not isinstance(name, str) or not _NAME_RE.fullmatch(name) or ".." in name:
         raise ExternalAttemptRefusal("name_invalid", "--name must be a safe 1-64 character slug")
@@ -646,7 +860,10 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
                     max_sample_gap_s=max(effective_tel_interval * 3.0, 0.5),
                 )
 
+            resource_tracker = _ProcessResourceTracker()
+
             def spawned(proc):
+                resource_tracker.attach(proc.pid)
                 start = process_start_time(proc.pid)
                 _verify_attempts_dir_unchanged(path, attempts_fd, attempts_kind)
                 with interprocess_lock(Path(str(path) + ".lock"), required=True):
@@ -692,12 +909,16 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
                     process_ownership=ownership if lease is not None else None,
                 )
             finally:
+                resource_usage = resource_tracker.collect_and_close()
                 if stop_telemetry is not None:
                     stop_telemetry.set()
                 if telemetry_thread is not None:
                     telemetry_thread.join(timeout=max(1.0, effective_tel_interval * 2.0))
             if collector is not None and effective_sampler is not None:
                 collector.poll_once(effective_sampler, timestamp=clock())
+            captured_outputs = _capture_attempt_outputs(
+                working, metrics_file, per_query_file, slice_key=slice_key
+            )
             _verify_attempts_dir_unchanged(path, attempts_fd, attempts_kind)
             with interprocess_lock(Path(str(path) + ".lock"), required=True):
                 row = _read(path, dir_fd=attempts_fd, dir_kind=attempts_kind)
@@ -712,6 +933,10 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
                             "stderr_tail": redact_output_tail(err, entropy=True, env=os.environ),
                             "environment": public_env, "secret_env_names": secret_names,
                             "devices": lease.physical_ids if lease is not None else []})
+                if resource_usage is not None:
+                    row["resource_usage"] = resource_usage
+                if captured_outputs:
+                    row.update(captured_outputs)
                 _write(path, row, dir_fd=attempts_fd, dir_kind=attempts_kind)
         except BaseException as exc:
             try:
@@ -781,3 +1006,141 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
     finally:
         if attempts_fd is not None:
             os.close(attempts_fd)
+
+
+def _node_status_str(node) -> str:
+    raw = getattr(node, "status", None)
+    return str(getattr(raw, "value", raw) or "")
+
+
+def _draft_node_commentary(node, baseline_metric: float | None) -> str:
+    status = _node_status_str(node)
+    metric = getattr(node, "metric", None)
+    if status == "failed":
+        reason = getattr(node, "failure_reason", None) or "eval_failed"
+        return f"Node {node.id} failed ({reason}); inspect stage logs before branching."
+    if metric is None:
+        return f"Node {node.id} settled ({status}) without a scalar metric."
+    if baseline_metric is not None:
+        delta = float(metric) - float(baseline_metric)
+        return (
+            f"Node {node.id} evaluated at metric={metric:.6g} "
+            f"(delta={delta:+.6g} vs node 0={baseline_metric:.6g})."
+        )
+    return f"Node {node.id} evaluated at metric={metric:.6g}."
+
+
+def wait_for_target(
+    source: str | Path,
+    *,
+    node_id: int | None = None,
+    until: str = "settled",
+    timeout_s: float = 600.0,
+    poll_interval_s: float = 0.25,
+    sleep=time.sleep,
+    clock=time.monotonic,
+) -> dict:
+    """Block without shell sleep loops until a native run, node or external attempt settles."""
+    if until not in ("settled", "evaluated", "finished"):
+        raise ExternalAttemptRefusal("wait_invalid", "--until must be settled, evaluated or finished")
+    if type(timeout_s) not in (int, float) or isinstance(timeout_s, bool) or not math.isfinite(timeout_s) or timeout_s < 0:
+        raise ExternalAttemptRefusal("wait_invalid", "--timeout must be a non-negative finite number")
+    if type(poll_interval_s) not in (int, float) or isinstance(poll_interval_s, bool) or poll_interval_s <= 0:
+        raise ExternalAttemptRefusal("wait_invalid", "--poll-interval must be positive")
+
+    target = Path(source)
+    deadline = clock() + float(timeout_s)
+
+    def _inspect_once() -> tuple[bool, dict]:
+        if target.is_file():
+            row = _read(target)
+            st = str(row.get("status") or "missing")
+            done = st in _TERMINAL
+            return done, {
+                "kind": "external_attempt",
+                "settled": done,
+                "status": st,
+                "exit_code": row.get("exit_code"),
+                "metrics": row.get("metrics"),
+                "resource_usage": row.get("resource_usage"),
+                "per_query_summary": row.get("per_query_summary"),
+            }
+        events_path = target / "events.jsonl"
+        if events_path.is_file():
+            from looplab.events.eventstore import EventStore
+            from looplab.events.replay import fold
+
+            state = fold(EventStore(events_path).read_all())
+            nodes = state.nodes
+            base_node = nodes.get(0)
+            base_metric = getattr(base_node, "metric", None) if base_node is not None else None
+            if node_id is not None:
+                n = nodes.get(int(node_id))
+                if n is None:
+                    return False, {
+                        "kind": "native_run",
+                        "settled": False,
+                        "node_id": int(node_id),
+                        "status": "not_created",
+                    }
+                n_st = _node_status_str(n)
+                done = n_st in ("done", "evaluated", "failed")
+                return done, {
+                    "kind": "native_run",
+                    "settled": done,
+                    "node_id": int(node_id),
+                    "status": n_st,
+                    "metric": n.metric,
+                    "extra_metrics": dict(getattr(n, "extra_metrics", {}) or {}),
+                    "commentary_draft": _draft_node_commentary(n, base_metric if n.id != 0 else None),
+                }
+            pending = sorted(
+                nid for nid, n in nodes.items() if _node_status_str(n) not in ("done", "evaluated", "failed")
+            )
+            halted = bool(getattr(state, "halted", False))
+            if until == "finished":
+                done = halted and not pending
+            else:
+                done = bool(nodes) and not pending
+            latest_id = max(nodes) if nodes else None
+            latest = nodes[latest_id] if latest_id is not None else None
+            latest_st = _node_status_str(latest) if latest is not None else None
+            return done, {
+                "kind": "native_run",
+                "settled": done,
+                "halted": halted,
+                "node_count": len(nodes),
+                "pending_nodes": pending[:16],
+                "latest_node_id": latest_id,
+                "latest_status": latest_st,
+                "latest_metric": getattr(latest, "metric", None),
+                "commentary_draft": (
+                    _draft_node_commentary(latest, base_metric if latest.id != 0 else None)
+                    if latest is not None and latest_st in ("done", "evaluated", "failed")
+                    else None
+                ),
+            }
+        attempts_glob = sorted(target.glob("attempts/*.json")) or sorted(target.glob("*/attempts/*.json"))
+        if attempts_glob:
+            latest_path = attempts_glob[-1]
+            row = _read(latest_path)
+            st = str(row.get("status") or "missing")
+            done = st in _TERMINAL
+            return done, {
+                "kind": "external_attempt",
+                "settled": done,
+                "receipt": latest_path.name,
+                "status": st,
+                "exit_code": row.get("exit_code"),
+                "metrics": row.get("metrics"),
+                "resource_usage": row.get("resource_usage"),
+            }
+        return False, {"kind": "unknown", "settled": False, "status": "waiting_for_source"}
+
+    while True:
+        done, summary = _inspect_once()
+        if done:
+            return {**summary, "timed_out": False}
+        if clock() >= deadline:
+            return {**summary, "timed_out": True}
+        sleep(min(float(poll_interval_s), max(0.01, deadline - clock())))

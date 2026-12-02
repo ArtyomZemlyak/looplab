@@ -106,6 +106,7 @@ looplab invalidate-evidence Withdraw evidence offline
 looplab run-stage-dag   Run/resume stage DAG
 looplab config-ssot     Query config SSOT
 looplab doctor          Live MCP preflight check
+looplab wait            Block until a run, node or external attempt settles
 ```
 
 Engine settings from `run -s/--set` (and typed overrides) may also come from `LOOPLAB_*` variables
@@ -3482,3 +3483,7 @@ Serve a UI over stdio MCP: `codex mcp add looplab -- looplab harness-mcp`. Prote
 ## `doctor`
 
 | `--run RUN_ID [--client antigravity\|codex\|claude\|kimi] [--url SERVER] [--token-env ENV] [--run-root DIR] [--notify-command CMD] [--notify-timeout S]` | Run a bounded live stdio MCP preflight handshake (tool discovery, `connection_check`, outbox handoff, optional notify hook and generation-bound `acknowledge_agent_event` verification); `looplab wrap` never requires MCP. |
+
+## `wait`
+
+| `SOURCE [--node ID] [--until settled\|evaluated\|finished] [--timeout S] [--poll-interval S]` | Block without shell `sleep` loops until a native run directory, a specific `--node`, or an `external_attempts` receipt reaches a terminal state, printing a compact JSON summary with metrics, resource usage and a `commentary_draft` (exits `1` on `--timeout`). |

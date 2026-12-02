@@ -168,6 +168,7 @@ nav:
       - Tracing: 08-tracing-architecture.md
   - Design records:
       - Index: 00-INDEX.md
+      - "Field audit on rts-vox and universal LoopLab upgrades (2026-12-02)": 87-rts-vox-codex-field-audit-and-universal-looplab-2026-12-02.md
       - "LoopLab vs bash, OpenResearch, Skills, harnesses and OPEN backlog (2026-12-01)": 86-looplab-vs-bash-openresearch-skills-harnesses-and-open-2026-12-01.md
       - "External agent audit, skills synergy and OPEN reconciliation (2026-11-29)": 85-external-agent-audit-skills-synergy-and-open-reconciliation-2026-11-29.md
       - "External engine idle and OPEN review (2026-11-17)": 84-external-engine-idle-review-2026-11-17.md

@@ -3,7 +3,7 @@
 - **Slug:** `runtime-build-stamp-and-idle-rollout-unattested`
 - **Priority:** `P1`
 - **Origin:** Multi-model Wave 1–2 audit (2026-12-01), mapped to `OPEN-86-09` and `looplab/harness/progress.py:170-213` (see [doc 86](../86-looplab-vs-bash-openresearch-skills-harnesses-and-open-2026-12-01.md)).
-- **Status:** protocol open; no live runtime change or deployment is claimed here.
+- **Status:** implemented and verified on CPU; no live GPU deployment is claimed here.
 
 ## Problem
 
@@ -19,4 +19,4 @@
 
 Append one dated line per verified acceptance run (`RESULT <date>: commit=<sha> tests=<passed>/<total> scope=<summary>`).
 
-RESULT 2026-12-01: tests=22/22 scope=process-start package identity, API/worker receipts and offline rollout fencing.
+RESULT 2026-12-01: commit=ca6014602 tests=22/22 scope=process-start package identity, API/worker receipts and offline rollout fencing.

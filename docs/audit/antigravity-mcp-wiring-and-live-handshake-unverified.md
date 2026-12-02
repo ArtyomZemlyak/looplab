@@ -3,7 +3,7 @@
 - **Slug:** `antigravity-mcp-wiring-and-live-handshake-unverified`
 - **Priority:** `P1`
 - **Origin:** 10-agent audit `LL-01..LL-10` (2026-11-29), mapped to `LL01-03, LL09-01, LL10-F02` (see [doc 85](../85-external-agent-audit-skills-synergy-and-open-reconciliation-2026-11-29.md)).
-- **Status:** protocol open; no live runtime change or deployment is claimed here.
+- **Status:** implemented and verified on CPU; no live GPU deployment is claimed here.
 
 ## Problem
 
@@ -19,4 +19,4 @@
 
 Append one dated line per verified acceptance run (`RESULT <date>: commit=<sha> tests=<passed>/<total> scope=<summary>`).
 
-RESULT 2026-12-01: tests=2/2 scope=live stdio MCP doctor preflight round-trip, generation-bound agent_event ACK verification, and notify-hook process-group cleanup on timeout.
+RESULT 2026-12-01: commit=806c77acb tests=2/2 scope=live stdio MCP doctor preflight round-trip, generation-bound agent_event ACK verification, and notify-hook process-group cleanup on timeout.

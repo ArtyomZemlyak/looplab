@@ -3,7 +3,7 @@
 - **Slug:** `bug-registry-stage-lock-and-killlist-admission-missing`
 - **Priority:** `P0`
 - **Origin:** 10-agent audit `LL-01..LL-10` (2026-11-29), mapped to `LL05-F02, LL05-F03` (see [doc 85](../85-external-agent-audit-skills-synergy-and-open-reconciliation-2026-11-29.md)).
-- **Status:** protocol open; no live runtime change or deployment is claimed here.
+- **Status:** implemented and verified on CPU; no live GPU deployment is claimed here.
 
 ## Problem
 
@@ -19,4 +19,4 @@
 
 Append one dated line per verified acceptance run (`RESULT <date>: commit=<sha> tests=<passed>/<total> scope=<summary>`).
 
-RESULT 2026-12-01: tests=2/2 scope=pre-lease Bug Registry stage locks, fix+test reopenings, and title-invariant Kill-List factor admission with technical-retry and audited override semantics.
+RESULT 2026-12-01: commit=92b93fa2d tests=2/2 scope=pre-lease Bug Registry stage locks, fix+test reopenings, and title-invariant Kill-List factor admission with technical-retry and audited override semantics.

@@ -121,9 +121,10 @@ def test_the_help_a_user_reads_cites_no_internal_document_and_fits_a_screen():
     offenders = {}
     for name in users:
         text = _help80(name)
-        cited = [line.strip() for line in text.splitlines() if _CITATION.search(line)]
-        if cited or len(text.splitlines()) > 60:
-            offenders[name] = (len(text.splitlines()), cited[:2])
+        lines = text.rstrip().splitlines()  # strip legacy-Windows trailing blank line after bottom box border
+        cited = [line.strip() for line in lines if _CITATION.search(line)]
+        if cited or len(lines) > 60:
+            offenders[name] = (len(lines), cited[:2])
     assert offenders == {}
 
 

@@ -413,6 +413,18 @@ class HarnessAPI:
             result = self._unknown_write({"status": None}, "transport_error")
         else:
             result = self._result(response, method=verb, read_only=read_only)
+            if (saved is not None and suffix in ACTION_ROUTES
+                    and result.get("status") in (400, 422)):
+                # A pure 400/422 validation or state-precondition refusal applied no server write:
+                # retire the rejected local record so a same-key composite resume can send the fix.
+                try:
+                    if store.retire_rejected(
+                        run_id, generation, saved["request_id"],
+                        expected_request_hash=saved["request_sha256"],
+                    ):
+                        saved = {**saved, "server_effects": "rejected_retired"}
+                except (OSError, ValueError, EventStoreLockError, InterprocessLockContended):
+                    pass
         return {**result, "client_request": saved} if saved is not None else result
 
     def wait_for_next(self, after: int | None = None, timeout_s: float = 120.0,
@@ -994,10 +1006,16 @@ class HarnessAPI:
 
 def build_server(api: HarnessAPI):
     try:
-        from mcp.server.mcpserver import MCPServer as FastMCP
+        try:
+            from mcp.server.mcpserver import MCPServer as FastMCP
+        except ImportError:
+            from mcp.server.fastmcp import FastMCP
+        from mcp.types import ToolAnnotations
     except ImportError:
-        from mcp.server.fastmcp import FastMCP
-    from mcp.types import ToolAnnotations
+        from looplab.harness.stdlib_mcp import (
+            StdlibMcpServer as FastMCP,
+            StdlibToolAnnotations as ToolAnnotations,
+        )
 
     mcp = FastMCP("looplab", instructions=MCP_INSTRUCTIONS)
 
@@ -1618,6 +1636,68 @@ def _campaign_tools(mcp, api, ToolAnnotations) -> None:
         return composite.retry_node(api, run_id, expected_generation, node_id=node_id, key=key,
                                     from_stage=from_stage, generation=generation,
                                     resume_inputs=resume_inputs)
+
+    @mcp.tool()
+    def upload_per_query_slices(
+        run_id: str,
+        expected_generation: str,
+        node_id: int,
+        action_id: str,
+        metrics: dict,
+        path: str | None = None,
+        rows: list[dict] | None = None,
+        query_key: str = "id",
+        cluster_key: str | None = None,
+        slice_key: str = "family",
+        include_all: bool = True,
+        experiment_id: str | None = None,
+        arm: str | None = None,
+        measured_check: dict | None = None,
+        dry_run: bool = False,
+    ) -> dict:
+        """Upload `all` plus every distinct `row[slice_key]` cohort from ONE CSV/JSONL/JSON table."""
+        return composite.upload_per_query_slices(
+            api,
+            run_id,
+            expected_generation,
+            node_id=node_id,
+            action_id=action_id,
+            metrics=metrics,
+            path=path,
+            rows=rows,
+            query_key=query_key,
+            cluster_key=cluster_key,
+            slice_key=slice_key,
+            include_all=include_all,
+            experiment_id=experiment_id,
+            arm=arm,
+            measured_check=measured_check,
+            dry_run=dry_run,
+        )
+
+    @mcp.tool()
+    def submit_eval_arms(
+        run_id: str,
+        expected_generation: str,
+        key: str,
+        arms: list[dict],
+        experiment: dict | None = None,
+        experiment_reason: str = "",
+        decisions: dict | None = None,
+        dry_run: bool = False,
+    ) -> dict:
+        """Submit multiple ready-made evaluation arms in one call without a dummy `train` stage."""
+        return composite.submit_eval_arms(
+            api,
+            run_id,
+            expected_generation,
+            key=key,
+            arms=arms,
+            experiment=experiment,
+            experiment_reason=experiment_reason,
+            decisions=decisions,
+            dry_run=dry_run,
+        )
 
 
 def stdio_credential(token: str | None = None) -> str:

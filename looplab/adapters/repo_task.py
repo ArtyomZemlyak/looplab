@@ -224,6 +224,8 @@ class EditableSpec(BaseModel):
     # only. "all": force a full recursive copy (the legacy behavior; use for small repos or when
     # untracked files are needed at eval time).
     seed_mode: str = ""
+    seed_include: list[str] = Field(default_factory=list)
+    seed_exclude: list[str] = Field(default_factory=list)
 
 
 class DataSpec(BaseModel):
@@ -2097,6 +2099,8 @@ class RepoTask(BaseModel):
     protect: list[str] = Field(default_factory=list)   # paths the agent must NOT overwrite
     # How the root editable_path is materialized per node; see EditableSpec.seed_mode.
     seed_mode: str = ""                        # "" -> Settings.seed_mode | auto | tracked | all
+    seed_include: list[str] = Field(default_factory=list)
+    seed_exclude: list[str] = Field(default_factory=list)
     seed_base: Optional[dict] = None           # immutable initial run/bundle seed reference (doc 72)
     upstream: Optional[dict] = None            # operator-declared gate; absent preserves legacy behavior
     _upstream_run_dir: Optional[str] = PrivateAttr(default=None)
@@ -2345,13 +2349,25 @@ class RepoTask(BaseModel):
         calling back into its own caller."""
         out: list[dict] = []
         if self.editable_path:
-            out.append({"name": ".", "path": self.editable_path,
-                        "surface": list(self.edit_surface), "protect": list(self.protect),
-                        "seed_mode": self.seed_mode})
+            root_mount = {"name": ".", "path": self.editable_path,
+                          "surface": list(self.edit_surface), "protect": list(self.protect),
+                          "seed_mode": self.seed_mode}
+            if self.seed_include:
+                root_mount["seed_include"] = list(self.seed_include)
+            if self.seed_exclude:
+                root_mount["seed_exclude"] = list(self.seed_exclude)
+            out.append(root_mount)
         for e in self.editables:
-            out.append({"name": e.name, "path": e.path,
-                        "surface": list(e.surface), "protect": list(e.protect),
-                        "seed_mode": (e.seed_mode or self.seed_mode)})
+            sub_mount = {"name": e.name, "path": e.path,
+                         "surface": list(e.surface), "protect": list(e.protect),
+                         "seed_mode": (e.seed_mode or self.seed_mode)}
+            inc = e.seed_include or self.seed_include
+            exc = e.seed_exclude or self.seed_exclude
+            if inc:
+                sub_mount["seed_include"] = list(inc)
+            if exc:
+                sub_mount["seed_exclude"] = list(exc)
+            out.append(sub_mount)
         if self.seed_base is not None:
             from looplab.engine.seed_base import pinned_editables
             out = pinned_editables(out, self.effective_seed_base())

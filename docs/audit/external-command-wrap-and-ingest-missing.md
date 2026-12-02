@@ -3,7 +3,7 @@
 - **Slug:** `external-command-wrap-and-ingest-missing`
 - **Priority:** `P0`
 - **Origin:** 10-agent audit `LL-01..LL-10` (2026-11-29), mapped to `LL01-01, LL02-02, LL09-02, LL09-03, LL10-F04, LL10-F05` (see [doc 85](../85-external-agent-audit-skills-synergy-and-open-reconciliation-2026-11-29.md)).
-- **Status:** protocol open; no live runtime change or deployment is claimed here.
+- **Status:** implemented and verified on CPU; no live GPU deployment is claimed here.
 
 ## Problem
 
@@ -21,6 +21,6 @@
 
 Append one dated line per verified acceptance run (`RESULT <date>: commit=<sha> tests=<passed>/<total> scope=<summary>`).
 
-PROGRESS 2026-12-01: commit=<pending> tests=4/4 wrap acceptance scope=OPEN-86-01 zero-rewrite argv/cwd/exit preservation, secret redaction, per-UUID lease/budget refusal and exactly-once idempotent external_observed receipts; post-hoc ingest remains OPEN-86-07, so this canonical item is not closed.
+PROGRESS 2026-12-01: commit=b1a718f9a tests=4/4 wrap acceptance scope=OPEN-86-01 zero-rewrite argv/cwd/exit preservation, secret redaction, per-UUID lease/budget refusal and exactly-once idempotent external_observed receipts; post-hoc ingest remains OPEN-86-07, so this canonical item is not closed.
 
-RESULT 2026-12-01: tests=2/2 scope=offline manifest ingest, artifact hashes and explicit trust, alongside the C1 wrapper.
+RESULT 2026-12-01: commit=dfa3f6592 tests=2/2 scope=offline manifest ingest, artifact hashes and explicit trust, alongside the C1 wrapper.

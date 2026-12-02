@@ -3,7 +3,7 @@
 - **Slug:** `adversarial-redteam-panel-and-rulepacks-missing`
 - **Priority:** `P1`
 - **Origin:** 10-agent audit `LL-01..LL-10` (2026-11-29), mapped to `LL04-04, LL04-07, LL05-F01, LL05-F08, LL10-F08, LL10-F13` (see [doc 85](../85-external-agent-audit-skills-synergy-and-open-reconciliation-2026-11-29.md)).
-- **Status:** protocol open; no live runtime change or deployment is claimed here.
+- **Status:** implemented and verified on CPU; no live GPU deployment is claimed here.
 
 ## Problem
 
@@ -19,4 +19,4 @@
 
 Append one dated line per verified acceptance run (`RESULT <date>: commit=<sha> tests=<passed>/<total> scope=<summary>`).
 
-RESULT 2026-12-01: tests=2/2 scope=domain-neutral versioned Rulepack negative self-tests, pre-export lineage/cohort/link gating, and generation-bound CPU Red-Team panel receipts without GPU or skill mutation.
+RESULT 2026-12-01: commit=31ec89706 tests=2/2 scope=domain-neutral versioned Rulepack negative self-tests, pre-export lineage/cohort/link gating, and generation-bound CPU Red-Team panel receipts without GPU or skill mutation.

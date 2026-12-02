@@ -3,7 +3,7 @@
 - **Slug:** `resolved-config-and-artifact-contract-heuristic`
 - **Priority:** `P1`
 - **Origin:** Multi-model Wave 1–2 audit (2026-12-01), mapped to `OPEN-86-10` and `looplab/core/effective_config.py:46-48` (see [doc 86](../86-looplab-vs-bash-openresearch-skills-harnesses-and-open-2026-12-01.md)).
-- **Status:** protocol open; no live runtime change or deployment is claimed here.
+- **Status:** implemented and verified on CPU; no live GPU deployment is claimed here.
 
 ## Problem
 
@@ -19,4 +19,4 @@
 
 Append one dated line per verified acceptance run (`RESULT <date>: commit=<sha> tests=<passed>/<total> scope=<summary>`).
 
-RESULT 2026-12-01: tests=8/8 scope=resolved wrap launch identity, generic DDP manifests and atomic fullstate generations.
+RESULT 2026-12-01: commit=469177caf tests=8/8 scope=resolved wrap launch identity, generic DDP manifests and atomic fullstate generations.

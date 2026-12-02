@@ -19,4 +19,4 @@
 
 Append one dated line per verified acceptance run (`RESULT <date>: commit=<sha> tests=<passed>/<total> scope=<summary>`).
 
-RESULT 2026-12-01: commit=<pending> tests=31/31 scope=12-condition BLOCKING/INFO verdicts, paired CIs and complete Holm families, GT/cohort/weight refusal, 2x2 interaction, signed project validator and identical CLI/MCP/HTTP verdict digests; scalar champion remains separate.
+RESULT 2026-12-01: commit=e154b9787 tests=31/31 scope=12-condition BLOCKING/INFO verdicts, paired CIs and complete Holm families, GT/cohort/weight refusal, 2x2 interaction, signed project validator and identical CLI/MCP/HTTP verdict digests; scalar champion remains separate.

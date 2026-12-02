@@ -3,7 +3,7 @@
 - **Slug:** `campaign-role-rbac-and-next-step-queue-missing`
 - **Priority:** `P1`
 - **Origin:** 10-agent audit `LL-01..LL-10` (2026-11-29), mapped to `LL08-01, LL08-03, LL08-05` (see [doc 85](../85-external-agent-audit-skills-synergy-and-open-reconciliation-2026-11-29.md)).
-- **Status:** protocol open; no live runtime change or deployment is claimed here.
+- **Status:** implemented and verified on CPU; no live GPU deployment is claimed here.
 
 ## Problem
 
@@ -19,4 +19,4 @@
 
 Append one dated line per verified acceptance run (`RESULT <date>: commit=<sha> tests=<passed>/<total> scope=<summary>`).
 
-RESULT 2026-12-01: tests=1/1 scope=token-authenticated Director/SoleExecutor/CPUAuditor campaign RBAC and atomic budget-reserving Next-Step Queue with single-dispatch race and crash recovery.
+RESULT 2026-12-01: commit=ac9b0544a tests=1/1 scope=token-authenticated Director/SoleExecutor/CPUAuditor campaign RBAC and atomic budget-reserving Next-Step Queue with single-dispatch race and crash recovery.

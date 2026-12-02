@@ -193,7 +193,36 @@ def _tree_bytes(root: Path) -> Optional[int]:
     return total
 
 
-def seed_repo_tree(src, dst, ignore, mode: str = "auto") -> int:
+def _match_seed_glob(rel_posix: str, pattern: str) -> bool:
+    import fnmatch
+    from pathlib import PurePosixPath
+
+    pat = pattern.replace("\\", "/").strip("/")
+    if not pat:
+        return False
+    if pat == "**":
+        return True
+    if pat.endswith("/**"):
+        prefix = pat[:-3]
+        return rel_posix == prefix or rel_posix.startswith(prefix + "/")
+    p = PurePosixPath(rel_posix)
+    if p.match(pat) or fnmatch.fnmatchcase(rel_posix, pat):
+        return True
+    if "**/" in pat:
+        return _match_seed_glob(rel_posix, pat.replace("**/", "", 1))
+    return False
+
+
+def _seed_rel_allowed(rel_posix: str, include=(), exclude=()) -> bool:
+    if include and not any(_match_seed_glob(rel_posix, pat) for pat in include):
+        return False
+    if exclude and any(_match_seed_glob(rel_posix, pat) for pat in exclude):
+        return False
+    return True
+
+
+def seed_repo_tree(src, dst, ignore, mode: str = "auto", *,
+                   include=(), exclude=(), hardlink_readonly: bool = False) -> int:
     """Materialize an editable repo's *source* into a candidate under a seeding ``mode``:
 
     - ``auto`` (default) / ``tracked``: copy git-tracked files so a tree bloated with untracked
@@ -249,12 +278,36 @@ def seed_repo_tree(src, dst, ignore, mode: str = "auto") -> int:
         except Exception:  # noqa: BLE001 - git missing / not a repo -> copytree fallback
             tracked = None
     if tracked is None:
-        shutil.copytree(src, dst, dirs_exist_ok=True, ignore=ignore)
+        if include or exclude:
+            base_ignore = ignore
+
+            def _filtered_ignore(directory, names):
+                skipped = set(base_ignore(directory, names)) if callable(base_ignore) else set()
+                rel_dir = Path(directory).relative_to(src).as_posix()
+                for entry_name in names:
+                    if entry_name in skipped:
+                        continue
+                    rel_item = entry_name if rel_dir == "." else f"{rel_dir}/{entry_name}"
+                    candidate = Path(directory) / entry_name
+                    if candidate.is_dir():
+                        if exclude and any(_match_seed_glob(rel_item, pat) for pat in exclude):
+                            skipped.add(entry_name)
+                        continue
+                    if not _seed_rel_allowed(rel_item, include=include, exclude=exclude):
+                        skipped.add(entry_name)
+                return skipped
+
+            shutil.copytree(src, dst, dirs_exist_ok=True, ignore=_filtered_ignore)
+        else:
+            shutil.copytree(src, dst, dirs_exist_ok=True, ignore=ignore)
         return SeedCount(-1, nbytes=_tree_bytes(dst), fallback=fallback)
     dst.mkdir(parents=True, exist_ok=True)
     copied = 0
     nbytes = 0
     for rel in tracked:
+        rel_posix = rel.replace("\\", "/")
+        if (include or exclude) and not _seed_rel_allowed(rel_posix, include=include, exclude=exclude):
+            continue
         source = src / rel
         # ONE `stat` answers both questions the loop asks — is it a directory (a submodule), and how
         # many bytes will the copy write — where `is_dir()` + `exists()` took two, so the byte total
@@ -272,8 +325,18 @@ def seed_repo_tree(src, dst, ignore, mode: str = "auto") -> int:
             continue
         target = dst / rel
         target.parent.mkdir(parents=True, exist_ok=True)
-        # Follow a tracked symlink into the candidate instead of preserving an escape from scratch.
-        shutil.copy2(source, target, follow_symlinks=True)
+        linked = False
+        if hardlink_readonly and not source.is_symlink():
+            try:
+                if target.exists():
+                    target.unlink()
+                os.link(source, target)
+                linked = True
+            except OSError:
+                linked = False
+        if not linked:
+            # Follow a tracked symlink into the candidate instead of preserving an escape from scratch.
+            shutil.copy2(source, target, follow_symlinks=True)
         copied += 1
         nbytes += st.st_size
     return SeedCount(copied, nbytes=nbytes)
@@ -546,7 +609,13 @@ def seed_candidate_workspace(repo_spec, workdir, *, seed_mode: str = "auto", ign
         rows.extend(seed_pinned_workspace(pin, editables, work))
     for editable in (() if pin is not None else editables):
         mode = editable.get("seed_mode") or seed_mode or "auto"
-        count = _seed_tree(editable["path"], _target(editable), ignore, mode)
+        inc = tuple(editable.get("seed_include") or ())
+        exc = tuple(editable.get("seed_exclude") or ())
+        if inc or exc:
+            count = seed_repo_tree(editable["path"], _target(editable), ignore, mode,
+                                   include=inc, exclude=exc)
+        else:
+            count = _seed_tree(editable["path"], _target(editable), ignore, mode)
         # The name is the DECLARED one, verbatim: each caller renders it its own way (the engine
         # prints it raw into `workspace_seeded`, the tool normalizes a root "" to "."), and a
         # normalization here would silently rewrite one of two existing receipts. `bytes` and

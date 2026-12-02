@@ -323,6 +323,35 @@ class ClientActions(ClientRequests):
                                   {"method": "POST", "path": path, "body": body, "idempotency_key": key},
                                   credential=credential)
 
+    def retire_rejected(self, run_id, generation, request_id, *, expected_request_hash):
+        """Retire an action record ONLY after the server definitively rejected it with HTTP 4xx.
+
+        `composite.py::submit_experiment` instructs the caller to repeat with the SAME key and
+        correct only rejected steps. Accepted (2xx) and unobserved/ambiguous (5xx, transport)
+        outcomes keep their saved body forever; a definite 4xx author error applied no server
+        mutation, so retiring the exact rejected record lets a same-key resume send the fix."""
+        if (not isinstance(request_id, str) or not re.fullmatch(self.identity_pattern, request_id)
+                or not isinstance(expected_request_hash, str)):
+            return False
+        directory = self._directory(run_id, generation)
+        generation = _generation(generation)
+        try:
+            self._check_directory(directory)
+        except FileNotFoundError:
+            return False
+        lock = directory / ".lock"
+        if lock.exists() or lock.is_symlink():
+            _normal(lock)
+        with interprocess_lock(lock, required=True, blocking=False):
+            path = directory / (request_id + ".json")
+            if not path.exists() and not path.is_symlink():
+                return False
+            row = self._read(path, run_id, generation)
+            if row["request_sha256"] != expected_request_hash:
+                return False
+            path.unlink()
+            return True
+
     def _summary(self, row):
         return {"request_id": row["request_id"], "request_sha256": row["request_sha256"],
                 "path": row["request"]["path"], "action_id": row["request"]["body"]["action_id"],

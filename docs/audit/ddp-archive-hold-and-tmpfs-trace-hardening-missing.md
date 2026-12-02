@@ -3,7 +3,7 @@
 - **Slug:** `ddp-archive-hold-and-tmpfs-trace-hardening-missing`
 - **Priority:** `P0`
 - **Origin:** 10-agent audit `LL-01..LL-10` (2026-11-29), mapped to `LL03-01, LL03-03, LL03-04, LL03-05, LL03-07, LL03-09, LL03-10, LL03-12, LL03-18, LL10-F19` (see [doc 85](../85-external-agent-audit-skills-synergy-and-open-reconciliation-2026-11-29.md)).
-- **Status:** protocol open; no live runtime change or deployment is claimed here.
+- **Status:** implemented and verified on CPU; no live GPU deployment is claimed here.
 
 ## Problem
 
@@ -21,6 +21,6 @@
 
 Append one dated line per verified acceptance run (`RESULT <date>: commit=<sha> tests=<passed>/<total> scope=<summary>`).
 
-PROGRESS 2026-12-01: commit=<pending> tests=21/21 mirror+storage, 90/90 documentation scope=OPEN-86-03+04+05 strict GPU gates, descendant quarantine, post-eval fences, canonical roles, trace quotas and mirror generation/RPO; generic DDP artifact/fullstate validation remains OPEN-86-10, so this canonical item is not closed.
+PROGRESS 2026-12-01: commit=42f8af0f5 tests=21/21 mirror+storage, 90/90 documentation scope=OPEN-86-03+04+05 strict GPU gates, descendant quarantine, post-eval fences, canonical roles, trace quotas and mirror generation/RPO; generic DDP artifact/fullstate validation remains OPEN-86-10, so this canonical item is not closed.
 
-RESULT 2026-12-01: tests=8/8 scope=resolved wrap launch identity, generic DDP manifests and atomic fullstate generations.
+RESULT 2026-12-01: commit=469177caf tests=8/8 scope=resolved wrap launch identity, generic DDP manifests and atomic fullstate generations.
