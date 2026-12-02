@@ -39,22 +39,26 @@ def _finite_number(value) -> bool:
 
 
 def _threshold(condition: dict, stats: dict) -> str:
+    direction = condition.get("direction", "max")
+    if direction not in ("max", "min"):
+        return "unknown"
+    threshold_key = "min_delta" if direction == "max" else "max_delta"
+    threshold = condition.get(threshold_key)
+    if not _finite_number(threshold):
+        return "unknown"
     if condition.get("require_ci"):
         low, high = stats.get("ci95_low"), stats.get("ci95_high")
         if not _finite_number(low) or not _finite_number(high):
             return "unknown"
-        estimate, direction = low if condition.get("direction", "max") == "max" else high, \
-            condition.get("direction", "max")
+        estimate = low if direction == "max" else high
     else:
-        estimate, direction = stats.get("estimate"), condition.get("direction", "max")
+        estimate = stats.get("estimate")
     if not _finite_number(estimate):
         return "unknown"
-    if direction == "max" and "min_delta" in condition and estimate < condition["min_delta"]:
+    if direction == "max" and estimate < threshold:
         return "fail"
-    if direction == "min" and "max_delta" in condition and estimate > condition["max_delta"]:
+    if direction == "min" and estimate > threshold:
         return "fail"
-    if direction not in ("max", "min"):
-        return "unknown"
     return "pass"
 
 
@@ -136,6 +140,8 @@ def evaluate_gate_contract(contract: dict, evidence: dict, *, contrast, holm,
             query_ids, clusters = cohort.get("query_ids"), cohort.get("clusters")
             if (not isinstance(query_ids, list) or not isinstance(clusters, list)
                     or len(query_ids) != len(clusters) or not query_ids
+                    or any(not isinstance(query, str) or not query for query in query_ids)
+                    or len(set(query_ids)) != len(query_ids)
                     or cohort.get("digest") != cohort_digest(cohort)
                     or not isinstance(actual, dict) or actual.get("digest") != cohort["digest"]):
                 return _unknown(f"cohort {name!r} is mismatched or incomplete",

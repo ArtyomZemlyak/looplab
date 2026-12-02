@@ -177,6 +177,29 @@ def test_missing_info_evidence_cannot_turn_a_partial_holm_family_into_pass():
     assert evaluate_composite_gate(contract, evidence)["gate_verdict"] == "UNKNOWN"
 
 
+def test_missing_threshold_and_duplicate_query_ids_refuse_promotion():
+    for direction, threshold_key in (("max", "min_delta"), ("min", "max_delta")):
+        condition = _condition("primary", direction=direction, min_delta=0.0)
+        if direction == "min":
+            condition["max_delta"] = condition.pop("min_delta")
+        contract, evidence = _contract_and_evidence([condition])
+        condition = contract["conditions"][0]
+        condition.pop(threshold_key)
+        verdict = evaluate_composite_gate(contract, evidence)
+        assert verdict["gate_verdict"] == "UNKNOWN" and verdict["promotion_allowed"] is False
+
+    contract, evidence = _contract_and_evidence([_condition("primary")])
+    cohort = contract["cohorts"]["dev"]
+    cohort["query_ids"][1] = cohort["query_ids"][0]
+    cohort["digest"] = cohort_digest(cohort)
+    contract["gt_digest"] = canonical_digest({
+        "cohorts": {"dev": cohort["digest"]}, "weights_digest": "weights-v1"})
+    evidence["gt_digest"] = contract["gt_digest"]
+    evidence["cohorts"]["dev"]["digest"] = cohort["digest"]
+    verdict = evaluate_composite_gate(contract, evidence)
+    assert verdict["gate_verdict"] == "UNKNOWN" and verdict["promotion_allowed"] is False
+
+
 def test_mismatched_factorial_cell_length_is_unknown():
     contract, evidence = _factorial_contract()
     evidence["cohorts"]["dev"]["conditions"]["axb"]["cells"]["00"]["control"].append(1.0)
