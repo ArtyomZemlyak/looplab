@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import os
+import shlex
 import subprocess
 import sys
 import time
@@ -283,9 +284,10 @@ def run_paired_sidecar_benchmark(
     recovery_driver.write_text(
         "import json, os, pathlib, subprocess, sys\n"
         "mode = sys.argv[1]\n"
-        "if mode == 'bash':\n"
-        "    cmd_str, cwd = sys.argv[2], sys.argv[3]\n"
-        "    subprocess.run(['bash', '-c', cmd_str], cwd=cwd,\n"
+        "if mode in ('bash', 'subprocess'):\n"
+        "    payload, cwd = sys.argv[2], sys.argv[3]\n"
+        "    cmd = ['bash', '-c', payload] if mode == 'bash' else json.loads(payload)\n"
+        "    subprocess.run(cmd, cwd=cwd,\n"
         "                   env={**os.environ, 'CUDA_VISIBLE_DEVICES': ''},\n"
         "                   capture_output=True, text=True, check=True)\n"
         "    print(json.dumps({'replayed': False, 'spawned': True}))\n"
@@ -309,10 +311,12 @@ def run_paired_sidecar_benchmark(
         "task-01": "lost_reply_sequential_retry",
         **({"task-02": "cold_subprocess_orchestrator_restart"} if task_count >= 3 else {}),
     }
+    baseline_mode = "subprocess" if os.name == "nt" else "bash"
     protocol_digest = canonical_digest({
         "suite": "paired-cpu-fault-v2",
         "task_count": task_count,
         "fault_schedule": fault_schedule,
+        **({"baseline_execution": baseline_mode} if baseline_mode != "bash" else {}),
     })
     build_info = runtime_build_info()
     repo_root = str(Path(__file__).resolve().parents[2])
@@ -334,11 +338,12 @@ def run_paired_sidecar_benchmark(
     for idx in range(task_count):
         tid = f"task-{idx:02d}"
         t0 = time.monotonic()
-        cmd_str = (
-            f'"{sys.executable}" "{worker_script}" "{bash_ledger}" '
-            f'"{bash_out_dir}" "{tid}" "{idx}" "{step_sleep_s}"'
-        )
-        cmd = ["bash", "-c", cmd_str]
+        baseline_argv = [
+            sys.executable, str(worker_script), str(bash_ledger), str(bash_out_dir),
+            tid, str(idx), str(step_sleep_s),
+        ]
+        cmd_payload = json.dumps(baseline_argv) if baseline_mode == "subprocess" else shlex.join(baseline_argv)
+        cmd = baseline_argv if baseline_mode == "subprocess" else ["bash", "-c", cmd_payload]
         if idx == 0:
             # Fault 1 (symmetric): two concurrent callers race under duplicate retry.
             with ThreadPoolExecutor(max_workers=2) as pool:
@@ -360,7 +365,7 @@ def run_paired_sidecar_benchmark(
             subprocess.run(cmd, cwd=str(inv_dir), env=clean_env,
                            capture_output=True, text=True, check=True)
             subprocess.run(
-                [sys.executable, str(recovery_driver), "bash", cmd_str, str(inv_dir)],
+                [sys.executable, str(recovery_driver), baseline_mode, cmd_payload, str(inv_dir)],
                 cwd=str(inv_dir),
                 env=clean_env,
                 capture_output=True,
@@ -486,7 +491,8 @@ def run_paired_sidecar_benchmark(
     wrap_score = _score_arm_outputs(effective_scorer, wrap_out_dir, task_count)
 
     current_summary = {
-        "revision_id": "direct-bash-v1",
+        "revision_id": f"direct-{baseline_mode}-v1",
+        "execution_mode": baseline_mode,
         "invocation_id": invocation_id,
         "protocol_digest": protocol_digest,
         "scorer_digest": scorer_digest,
@@ -541,6 +547,7 @@ def run_paired_sidecar_benchmark(
         "invocation_id": invocation_id,
         "fault_schedule": fault_schedule,
         "task_count": task_count,
+        "baseline_execution": baseline_mode,
         "current": current_summary,
         "candidate": candidate_summary,
         "verdict": verdict,

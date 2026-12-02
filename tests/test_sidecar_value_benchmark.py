@@ -16,8 +16,10 @@ def test_matched_cpu_workflow_attributes_dispatch_compute_storage_and_prevents_d
     cand = report["candidate"]
     verdict = report["verdict"]
 
-    # Direct bash repeats work under symmetric concurrent race + lost-reply retry + cold restart;
+    # Direct bash/subprocess repeats work under symmetric concurrent race + lost-reply retry + cold restart;
     # wrap executes 0 duplicates across all three faults.
+    assert report["baseline_execution"] == cur["execution_mode"]
+    assert cur["execution_mode"] in {"bash", "subprocess"}
     assert cur["duplicate_executions"] == 3
     assert cur["total_executions"] == 7
     assert cand["duplicate_executions"] == 0

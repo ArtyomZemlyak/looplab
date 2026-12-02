@@ -116,14 +116,14 @@ def gpu_gate(
             out.append({"run": _abs(path), "until": "node_evaluated",
                         **({"node_id": int(node)} if node else {})})
         for spec in after_stage:
-            parts = spec.split(":")
-            if len(parts) == 3 and parts[1].isdigit():
-                out.append({"run": _abs(parts[0]), "until": "stage_done", "node_id": int(parts[1]),
-                            "stage": parts[2]})
-            elif len(parts) == 2 and parts[1]:
-                out.append({"run": _abs(parts[0]), "until": "stage_done", "stage": parts[1]})
-            else:
+            path_spec, separator, stage = spec.rpartition(":")
+            path, node_separator, node = path_spec.rpartition(":")
+            has_node = bool(node_separator and node.isdigit())
+            run_path = path if has_node else path_spec
+            if not separator or not run_path or not stage or any(char in stage for char in "/\\"):
                 raise CliRefusal(f"--after-stage {spec!r} must be DIR:STAGE or DIR:NODE:STAGE")
+            out.append({"run": _abs(run_path), "until": "stage_done", "stage": stage,
+                        **({"node_id": int(node)} if has_node else {})})
         for path in after_release:
             out.append({"run": _abs(path), "until": "gpu_released"})
         return out
