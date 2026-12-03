@@ -200,7 +200,7 @@ def run_stage_dag(manifest: dict, workspace: Path, journal: Path, *, parallel: i
                     factors=(h_spec or {}).get("factors"),
                     new_factors=(h_spec or {}).get("new_factors"),
                     operator_override=(h_spec or {}).get("operator_override"),
-                    technical_retry=bool((h_spec or {}).get("technical_retry", False)),
+                    technical_retry=(h_spec or {}).get("technical_retry", False),
                     audit_log=audit_path,
                 )
             except AdmissionRefusal as exc:

@@ -173,3 +173,55 @@ def test_campaign_rejects_corrupt_principal_with_typed_refusal():
             {"version": 1, "principals": {"executor": None}}, action="launch_gpu", token="test"
         )
     assert failure.value.code == "policy_invalid"
+
+
+def test_emergency_midrun_decision_records_nonfinite_failure_evidence(tmp_path):
+    checkpoint = {"version": 1, "attempt_id": "a", "incarnation": "i", "arm_id": "x",
+                  "step": 1, "rank_metrics": {"0": {"loss": float("nan")}}}
+    request = {**checkpoint, "verdict": "emergency_abort"}
+    args = {"workspace": tmp_path, "emergency_rule": lambda ranks: True}
+    first = midrun_switch.decide_midrun(tmp_path, checkpoint, request, **args)
+    assert first["verdict"] == "emergency_abort"
+    assert midrun_switch.decide_midrun(tmp_path, checkpoint, request, **args) == first
+
+
+def test_dag_refuses_nonboolean_technical_retry_before_running(tmp_path):
+    manifest = {
+        "version": 1,
+        "stages": [{"id": "fit", "argv": ["fit"], "outputs": ["out"],
+                    "hypothesis": {"technical_retry": "false"}}],
+        "inputs": {"dataset_schema": "a", "dataset_cutoff": "b", "checkpoint": None},
+        "admission_registry": {"version": 1},
+    }
+    result = stage_dag.run_stage_dag(
+        manifest, tmp_path, tmp_path / "journal",
+        runner=lambda **kwargs: pytest.fail("a malformed technical retry reached the runner"),
+    )
+    assert result["fit"]["status"] == "blocked_by_admission"
+    assert result["fit"]["code"] == "invalid_technical_retry"
+
+
+def test_campaign_queue_rejects_integer_accounting_overflow(tmp_path):
+    policy = tmp_path / "campaign_policy.json"
+    campaign_rbac.create_campaign_policy(
+        policy, role_tokens={"director": {"role": "director", "token": "director-token"}},
+        budget_gpu_hours=1,
+    )
+    queue = campaign_rbac.CampaignNextStepQueue(tmp_path, policy_path=policy)
+    queue.state_path.write_text(json.dumps({
+        "version": 1, "committed_gpu_hours": 10 ** 400,
+        "quarantine_overrun_gpu_hours": 0, "items": [],
+    }), encoding="utf-8")
+    with pytest.raises(campaign_rbac.CampaignRbacRefusal) as failure:
+        queue.snapshot(token="director-token")
+    assert failure.value.code == "queue_corrupt"
+
+
+def test_telemetry_overflow_makes_mean_unavailable_instead_of_non_json():
+    collector = gpu_telemetry.AttemptGpuTelemetryCollector(attempt_id="a", devices=["fake"])
+    reading = {"fake": {"sm_pct": 1, "sec_per_step": 1e308}}
+    for timestamp in (0, 1):
+        collector.poll_once(lambda devices: reading, timestamp=timestamp)
+    summary = collector.summarize()
+    assert summary["per_device"]["fake"]["mean_sec_per_step"] is None
+    json.dumps(summary, allow_nan=False)

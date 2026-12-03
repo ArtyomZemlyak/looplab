@@ -52,7 +52,8 @@ def decide_midrun(
         if not finite:
             raise ValueError("nonfinite rank metrics block continuation")
     key = canonical_digest(subject)
-    evidence = canonical_digest({"checkpoint": checkpoint, "request": request})
+    evidence = canonical_digest({"checkpoint": checkpoint, "request": request},
+                                allow_nan=verdict == "emergency_abort")
     journal.mkdir(parents=True, exist_ok=True)
     path = journal / f"{key}.json"
     with interprocess_lock(path.with_suffix(".lock"), required=True):

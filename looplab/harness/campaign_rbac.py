@@ -480,9 +480,15 @@ class CampaignNextStepQueue:
         if not isinstance(raw, dict) or raw.get("version") != 1 or not isinstance(raw.get("items"), list):
             raise CampaignRbacRefusal("queue_corrupt", "invalid campaign queue state")
         raw.setdefault("quarantine_overrun_gpu_hours", 0.0)
-        if (any(type(raw.get(key)) not in (int, float) or not 0 <= raw[key] < math.inf
-                for key in ("committed_gpu_hours", "quarantine_overrun_gpu_hours"))
-                or any(not isinstance(item, dict) for item in raw["items"])):
+        for key in ("committed_gpu_hours", "quarantine_overrun_gpu_hours"):
+            value = raw.get(key)
+            try:
+                number = float(value) if type(value) in (int, float) else None
+            except OverflowError:
+                number = None
+            if number is None or not math.isfinite(number) or number < 0:
+                raise CampaignRbacRefusal("queue_corrupt", "invalid campaign queue accounting")
+        if any(not isinstance(item, dict) for item in raw["items"]):
             raise CampaignRbacRefusal("queue_corrupt", "invalid campaign queue accounting")
         return raw
 

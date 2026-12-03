@@ -274,7 +274,10 @@ class AttemptGpuTelemetryCollector:
         for uuid, stats in stats_snapshot.items():
             def mean(field, places=3):
                 count = stats["counts"].get(field, 0)
-                return round(stats["sums"][field] / count, places) if count else None
+                if not count:
+                    return None
+                value = stats["sums"][field] / count
+                return round(value, places) if math.isfinite(value) else None
 
             count = stats["count"]
             max_low_streak = stats["max_streak"]
