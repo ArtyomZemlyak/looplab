@@ -38,6 +38,19 @@ The default UI runs without owner login, so the coding agent connects with **no 
    `harness-mcp` starts `looplab ui` over `./runs`; that server stops with the MCP session, the
    engine does not. An operator can launch instead: `looplab ui --run-root runs`, then
    `looplab run task.json --out runs/my-run -s external_harness=true`.
+
+   **Naming and quiet native scorers (field finding, [doc 89](../89-rts-vox-looplab-followup-field-audit-2026-12-03.md)).**
+   `RunProposal.start_body()` currently normalizes the ID to lowercase kebab form and at most
+   40 characters. Until `OPEN-89-01` is closed, pass an already normalized explicit ID of at most
+   40 characters and compare the returned `run_id` before issuing any commands. A long
+   `host_scorer.timeout` does not by itself disable the separate 1800-second silence watchdog:
+   emit progress at least once per silence window, or deliberately set `eval_stall_timeout_s=0`
+   for a legitimately quiet native scorer. Per-host-scorer `stall_timeout` is tracked by
+   `OPEN-89-03`; CPU activity alone is not a heartbeat. On the integration base
+   `f10bc4ef4`, keyed GPU lease on Windows is also covered by `OPEN-89-04`: do not treat
+   the upstream CPU acceptance as proof of a working Windows GPU `wrap` until that regression
+   is closed and its driven Windows test passes.
+
 4. Open the coding client in a trusted project (Codex: inspect `/mcp`; Claude: review the
    project MCP approval prompt — **Pending approval** means the process has not connected).
    **Connected** only proves the stdio process, even when the UI/API is unreachable, so ask

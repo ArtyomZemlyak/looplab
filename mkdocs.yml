@@ -168,6 +168,7 @@ nav:
       - Tracing: 08-tracing-architecture.md
   - Design records:
       - Index: 00-INDEX.md
+      - "RTS Vox follow-up field audit and OPEN-89 (2026-12-03)": 89-rts-vox-looplab-followup-field-audit-2026-12-03.md
       - "MiniOneRec R&D stack vs LoopLab mega-analysis and OPEN-88 registry (2026-12-02)": 88-minionerec-stack-vs-looplab-mega-analysis-and-open-2026-12-02.md
       - "Field audit on rts-vox and universal LoopLab upgrades (2026-12-02)": 87-rts-vox-codex-field-audit-and-universal-looplab-2026-12-02.md
       - "LoopLab vs bash, OpenResearch, Skills, harnesses and OPEN backlog (2026-12-01)": 86-looplab-vs-bash-openresearch-skills-harnesses-and-open-2026-12-01.md
