@@ -124,7 +124,10 @@ def build_fact_manifest(cells: Iterable[FactCell], *, evidence: EvidenceEdges,
                 raw = read_artifact(*key)
                 if hashlib.sha256(raw).hexdigest() != cell.artifact_sha256:
                     raise ValueError(f"{cell.cell_id}: artifact digest differs")
-                documents[key] = strict_json_loads(raw)
+                try:
+                    documents[key] = strict_json_loads(raw)
+                except (ValueError, RecursionError) as exc:
+                    raise ValueError(f"{cell.cell_id}: artifact JSON is invalid") from exc
             try:
                 result = _resolve_pointer(documents[key], cell.json_pointer)
             except (KeyError, IndexError, ValueError) as exc:

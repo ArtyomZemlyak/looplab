@@ -98,6 +98,8 @@ def _verify_png_bytes(raw: bytes, *, required_dpi: int | None = None) -> bool:
         pos += length + 4
         if (zlib.crc32(ctype + cdata) & 0xFFFFFFFF) != expected_crc:
             return False
+        if not seen_ihdr and ctype != b"IHDR":
+            return False
         if ctype == b"IHDR":
             if seen_ihdr or length != 13:
                 return False
@@ -119,7 +121,7 @@ def _verify_png_bytes(raw: bytes, *, required_dpi: int | None = None) -> bool:
     if not (seen_ihdr and seen_iend and idat_parts):
         return False
     try:
-        max_raw_len = _MAX_PNG_PIXELS * 8 + _MAX_PNG_DIM * 4
+        max_raw_len = width * height * 8 + height * 4
         dobj = zlib.decompressobj()
         decompressed = dobj.decompress(b"".join(idat_parts), max_raw_len + 1)
         if (not decompressed or len(decompressed) > max_raw_len or not dobj.eof

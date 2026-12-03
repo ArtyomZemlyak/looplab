@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 
 from looplab.core.external_telemetry import compact_cli_telemetry
+from looplab.core.jsonutil import strict_json_loads
 from looplab.core.models import coerce_node_id
 from looplab.core.redact import redact_persisted_text
 from looplab.events.invalidation import node_evidence
@@ -193,7 +194,7 @@ def _scan_event_log(log_path: Path) -> dict:
                 if not line:
                     continue
                 try:
-                    event = json.loads(line)
+                    event = strict_json_loads(line)
                 except ValueError as exc:
                     raise ValueError("corrupt JSON row in events.jsonl") from exc
                 if not isinstance(event, dict):
@@ -246,7 +247,7 @@ def _read_source(path: Path) -> dict:
         raw = stream.read(_READ_BYTES + 1)
     if len(raw) > _READ_BYTES:
         raise ValueError("receipt exceeds read cap")
-    row = json.loads(raw)
+    row = strict_json_loads(raw)
     if not isinstance(row, dict):
         raise ValueError("receipt must be an object")
     if row.get("mode") != "imported":
@@ -289,9 +290,10 @@ def _projection(path: Path, row: dict, health: str) -> dict:
     out["science"] = out["gate_verdict"] or "unverified"
     out["publication"] = "published" if row.get("publication_verified") is True else "unverified"
     out["next_safe_action"] = (
-        "refresh_status" if health != "fresh" or status in ("claimed", "running")
+        "refresh_status" if health != "fresh" or status in ("claimed", "running", "node_eval_started")
         else "reconcile_process_tree" if status == "outcome_unknown"
-        else "review_failure" if status in ("failed", "aborted", "INVALIDATED")
+        else "review_failure" if status in ("failed", "aborted", "INVALIDATED", "node_failed")
+        else "inspect_status_source" if status in (None, "unknown")
         else "verify_evidence"
     )
     if row.get("mode") == "wrapped":
@@ -306,19 +308,29 @@ def _projection(path: Path, row: dict, health: str) -> dict:
             tail = tail_bytes(telemetry_path, 8192)
             for line in reversed(tail.split(b"\n")[:-1]):
                 try:
-                    tick = json.loads(line)
-                except ValueError:
+                    tick = strict_json_loads(line)
+                    if not isinstance(tick, dict) or len(encode_status(tick)) > 900:
+                        continue
+                except (ValueError, RecursionError):
                     continue
-                if isinstance(tick, dict) and len(encode_status(tick)) <= 900:
-                    if "live_telemetry" not in out:
-                        out["live_telemetry"] = tick
-                    if type(tick.get("step")) is int:
-                        out["step"] = tick["step"]
-                        break
-    for key in ("log_tail", "live_telemetry", "harness_telemetry"):
-        if len(encode_status(out)) <= MAX_STATUS_BYTES - 64:
+                out.setdefault("live_telemetry", tick)
+                if type(tick.get("step")) is int:
+                    out["step"] = tick["step"]
+                    break
+    for key in ("log_tail", "live_telemetry", "harness_telemetry", "step"):
+        if len(encode_status(out)) <= MAX_STATUS_BYTES:
             break
         out.pop(key, None)
+    if len(encode_status(out)) > MAX_STATUS_BYTES:
+        for key in ("source", "incarnation", "attempt_id", "trace_export_health",
+                    "trust", "mode", "gate_verdict", "status"):
+            out[key] = None
+            if key == "gate_verdict":
+                out["science"] = "unverified"
+            if key == "status":
+                out["execution"] = "unknown"
+            if len(encode_status(out)) <= MAX_STATUS_BYTES:
+                break
     return out
 
 
@@ -362,7 +374,7 @@ def attempt_status(path: Path, *, timeout: float = 0.25) -> dict:
                 if len(_CACHE) > 128:
                     _CACHE.popitem(last=False)
             inflight["row"] = row
-        except (ValueError, TypeError, AttributeError):
+        except (ValueError, TypeError, AttributeError, RecursionError):
             inflight["corrupt"] = True
             inflight["row"] = None
             with _GUARD:
@@ -386,13 +398,14 @@ def attempt_status(path: Path, *, timeout: float = 0.25) -> dict:
             threading.Thread(target=read, daemon=True).start()
     if inflight is not None and inflight["done"].wait(timeout=max(0.0, timeout)):
         if inflight["row"] is not None:
-            return inflight["row"]
+            return copy.deepcopy(inflight["row"])
         if inflight.get("corrupt"):
             return _projection(path, {}, "unavailable")
     with _GUARD:
         cached = _CACHE.get(path)
     if cached and time.monotonic() - cached[0] <= 60:
-        return {**cached[1], "source_health": "stale", "next_safe_action": "refresh_status"}
+        return {**copy.deepcopy(cached[1]), "source_health": "stale",
+                "next_safe_action": "refresh_status"}
     return _projection(path, {}, "unavailable")
 
 
@@ -403,8 +416,14 @@ def _contract_verdict_if_bound(path: Path) -> dict | None:
     if not sidecar.is_file() or sidecar.is_symlink():
         return None
     try:
-        binding = json.loads(sidecar.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        with sidecar.open("rb") as stream:
+            raw = stream.read(_READ_BYTES + 1)
+        if len(raw) > _READ_BYTES:
+            raise ValueError("contract exceeds read cap")
+        binding = strict_json_loads(raw)
+        if not isinstance(binding, dict):
+            raise ValueError("contract must be an object")
+    except (OSError, ValueError, RecursionError):
         return {"status": "unknown", "reason": "external contract sidecar unreadable"}
     return faithfulness.external_receipt_verdict(path, binding, observed_digests={})
 
@@ -446,4 +465,4 @@ def compare_attempts(paths: list[Path], *, timeout: float = 0.5) -> dict:
 
 
 def encode_status(row: dict) -> bytes:
-    return json.dumps(row, ensure_ascii=True, separators=(",", ":"), sort_keys=True).encode()
+    return json.dumps(row, ensure_ascii=True, separators=(",", ":"), sort_keys=True, allow_nan=False).encode()

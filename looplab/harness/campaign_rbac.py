@@ -23,6 +23,7 @@ import time
 import uuid
 from pathlib import Path
 
+from looplab.core.jsonutil import strict_json_loads
 from looplab.core.attempt_identity import redact_argv
 from looplab.core.atomicio import atomic_write_text
 from looplab.core.envsafe import is_secret_env
@@ -186,8 +187,8 @@ def authenticate_campaign_action(
         policy = policy_or_path
     else:
         try:
-            policy = json.loads(Path(policy_or_path).read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
+            policy = strict_json_loads(Path(policy_or_path).read_bytes())
+        except (OSError, ValueError, RecursionError) as exc:
             raise CampaignRbacRefusal("policy_unavailable", f"cannot read campaign policy: {exc}") from exc
     if not isinstance(policy, dict) or policy.get("version") != 1 or not isinstance(policy.get("principals"), dict):
         raise CampaignRbacRefusal("policy_invalid", "invalid campaign policy schema")
@@ -200,12 +201,14 @@ def authenticate_campaign_action(
     matched_id = None
     matched_role = None
     for pid, entry in policy["principals"].items():
+        if not isinstance(entry, dict):
+            raise CampaignRbacRefusal("policy_invalid", "invalid campaign principal")
         expected_sha = entry.get("token_sha256", "")
         if isinstance(expected_sha, str) and hmac.compare_digest(supplied_sha, expected_sha):
             matched_id = pid
             matched_role = entry.get("role")
             break
-    if matched_role not in CAMPAIGN_ROLES:
+    if not isinstance(matched_role, str) or matched_role not in CAMPAIGN_ROLES:
         raise CampaignRbacRefusal("credential_invalid", "supplied campaign token matches no principal")
     if declared_role_header is not None and declared_role_header != matched_role:
         raise CampaignRbacRefusal(
@@ -455,8 +458,8 @@ class CampaignNextStepQueue:
 
     def _load_policy(self) -> dict:
         try:
-            data = json.loads(self.policy_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
+            data = strict_json_loads(self.policy_path.read_bytes())
+        except (OSError, ValueError, RecursionError) as exc:
             raise CampaignRbacRefusal("policy_unavailable", f"campaign policy unavailable: {exc}") from exc
         if not isinstance(data, dict) or data.get("version") != 1:
             raise CampaignRbacRefusal("policy_invalid", "invalid campaign policy")
@@ -464,7 +467,7 @@ class CampaignNextStepQueue:
 
     def _read_state_locked(self) -> dict:
         try:
-            raw = json.loads(self.state_path.read_text(encoding="utf-8"))
+            raw = strict_json_loads(self.state_path.read_bytes())
         except FileNotFoundError:
             return {
                 "version": 1,
@@ -472,11 +475,15 @@ class CampaignNextStepQueue:
                 "quarantine_overrun_gpu_hours": 0.0,
                 "items": [],
             }
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, RecursionError) as exc:
             raise CampaignRbacRefusal("queue_corrupt", f"cannot read campaign queue: {exc}") from exc
         if not isinstance(raw, dict) or raw.get("version") != 1 or not isinstance(raw.get("items"), list):
             raise CampaignRbacRefusal("queue_corrupt", "invalid campaign queue state")
         raw.setdefault("quarantine_overrun_gpu_hours", 0.0)
+        if (any(type(raw.get(key)) not in (int, float) or not 0 <= raw[key] < math.inf
+                for key in ("committed_gpu_hours", "quarantine_overrun_gpu_hours"))
+                or any(not isinstance(item, dict) for item in raw["items"])):
+            raise CampaignRbacRefusal("queue_corrupt", "invalid campaign queue accounting")
         return raw
 
     def _write_state_locked(self, state: dict) -> None:

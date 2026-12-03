@@ -125,7 +125,8 @@ class ProtocolEpochLedger:
                 self._write(ledger)
 
     def attempt_epoch(self, upload: dict) -> int:
-        key = self._attempt_key(upload["node_id"], upload["node_generation"], upload["node_terminal_seq"])
+        key = self._attempt_key(upload.get("node_id"), upload.get("node_generation"),
+                                upload.get("node_terminal_seq"))
         with interprocess_lock(self._lock_path, required=True):
             ledger = self._read()
         epoch = ledger.attempts.get(key)

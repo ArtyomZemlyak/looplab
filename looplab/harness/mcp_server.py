@@ -21,6 +21,7 @@ import httpx
 from pydantic import StrictInt
 
 from looplab.core.errors import ConfigRefusal
+from looplab.core.jsonutil import strict_json_loads
 from looplab.events.eventstore import EventStoreLockError, InterprocessLockContended
 from looplab.harness.manifest import harness_manifest
 from looplab.harness.phases import phase_catalog, phase_detail
@@ -266,8 +267,9 @@ class HarnessAPI:
             return {**result, "code": "response_incomplete", "outcome": "unavailable",
                     "reason": "response_too_large", "message": "Use a narrower API query; do not act on a partial response."}
         try:
-            body = response.json()
-        except ValueError:
+            # Typed reads already classify malformed numeric evidence using their domain schema.
+            body = strict_json_loads(response.content) if write else response.json()
+        except (ValueError, RecursionError):
             if write and 200 <= response.status_code < 300 and not (
                     response.status_code in (204, 205) and not response.content):
                 return self._unknown_write({"status": response.status_code}, "invalid_json")
@@ -1741,8 +1743,14 @@ def run_stdio(url: str | None = None, token: str | None = None) -> None:
     credential = stdio_credential(token)
     explicit = url or os.environ.get("LOOPLAB_HARNESS_URL", "")
     # The default address is the one `looplab ui` and the autostart below bind (LOOPLAB_UI_PORT).
-    default = f"http://127.0.0.1:{int(os.environ.get('LOOPLAB_UI_PORT') or 8765)}"
-    api = HarnessAPI(explicit or default, credential)
+    if not explicit:
+        try:
+            port = int(os.environ.get("LOOPLAB_UI_PORT") or 8765)
+            if not 1 <= port <= 65535:
+                raise ValueError("port out of range")
+        except ValueError as exc:
+            raise ConfigRefusal("LOOPLAB_UI_PORT must be an integer in 1..65535.") from exc
+    api = HarnessAPI(explicit or f"http://127.0.0.1:{port}", credential)
     if not explicit and not credential:
         # The beginner's path (doc 82 П3): no URL, no token. `start_run` may start a private UI over
         # the agent's run root when none answers; a URL or a token means a server the operator runs.

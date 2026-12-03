@@ -12,11 +12,14 @@ from looplab.core.admission_registry import AdmissionRefusal, check_pre_lease_ad
 from looplab.core.artifact_manifest import verify_file
 from looplab.core.atomicio import atomic_write_text, file_identity
 from looplab.core.gate_contract import canonical_digest
+from looplab.core.jsonutil import strict_json_loads
 from looplab.events.eventstore import interprocess_lock
 from looplab.harness.external_attempts import ExternalAttemptRefusal, _gpu_request, wrap_command
 
 
 def _graph(manifest: dict) -> dict:
+    if not isinstance(manifest, dict):
+        raise ValueError("stage DAG manifest must be an object")
     stages = manifest.get("stages")
     if manifest.get("version") != 1 or not isinstance(stages, list) or not 1 <= len(stages) <= 512:
         raise ValueError("stage DAG requires a v1 manifest with 1 to 512 stages")
@@ -79,11 +82,11 @@ def _files(root: Path, outputs: list[str]) -> list[dict]:
     return rows
 
 
-def _read_receipt(path: Path) -> dict:
+def _read_receipt(path: Path) -> dict | None:
     try:
-        row = json.loads(path.read_text(encoding="utf-8"))
+        row = strict_json_loads(path.read_bytes())
     except FileNotFoundError:
-        return {}
+        return None
     if not isinstance(row, dict):
         raise ValueError("invalid producer receipt")
     return row
@@ -158,13 +161,32 @@ def run_stage_dag(manifest: dict, workspace: Path, journal: Path, *, parallel: i
         parents = {dep: completed[dep] for dep in stage["needs"]}
         for parent in parents.values():
             artifacts = parent["artifacts"]
-            if artifacts != _files(workspace, [entry["path"] for entry in artifacts]):
-                raise ValueError("parent outputs changed")
+            try:
+                current_artifacts = _files(workspace, [entry["path"] for entry in artifacts])
+            except (OSError, ValueError):
+                current_artifacts = None
+            if artifacts != current_artifacts:
+                return {"status": "blocked", "next_safe_action": "verify_parent_outputs"}
         signature = canonical_digest({"inputs": identity, "stage": stage,
                                       "parents": {k: v["producer_sha256"]
                                                   for k, v in parents.items()}})
         path = journal / f"{name}.json"
-        old = _read_receipt(path)
+        try:
+            old = _read_receipt(path)
+            if old is not None and old.get("status") not in (
+                "started", "succeeded", "failed", "blocked_by_admission"
+            ):
+                raise ValueError("invalid producer receipt status")
+        except (OSError, ValueError):
+            return {"status": "outcome_unknown", "next_safe_action": "inspect_producer_receipt"}
+        old = old or {}
+        if old.get("status") == "started" and (
+            old.get("input_sha256") != signature
+            or not isinstance(old.get("invocation_key"), str) or not old["invocation_key"]
+            or not isinstance(old.get("previous_outputs"), dict)
+            or old["previous_outputs"].keys() != set(stage["outputs"])
+        ):
+            return {"status": "outcome_unknown", "next_safe_action": "reconcile_producer_attempt"}
         if _receipt_valid(old, signature, stage["outputs"], workspace):
             return {**old, "reused": True}
         stage_role = str(stage.get("role") or name)
@@ -217,11 +239,14 @@ def run_stage_dag(manifest: dict, workspace: Path, journal: Path, *, parallel: i
                 runner_kwargs["admission_registry"] = effective_registry
                 runner_kwargs["admission_audit_log"] = audit_path
             receipt = runner(**runner_kwargs)
-            if (receipt.get("status") in {"claimed", "running", "outcome_unknown"}
+            if (not isinstance(receipt, dict) or not isinstance(receipt.get("status"), str)
+                    or not receipt["status"]
+                    or receipt.get("status") in {"claimed", "running", "outcome_unknown"}
                     or (receipt.get("devices") and receipt.get("lease_released") is not True)):
                 # Keep the started marker and the same key. Retrying an uncertain outcome as a
                 # new invocation could start another producer while the old one still owns it.
-                return {**current, "status": "outcome_unknown", "reused": False}
+                return {**current, "status": "outcome_unknown", "reused": False,
+                        "next_safe_action": "reconcile_producer_attempt"}
             if receipt.get("status") != "succeeded" or receipt.get("exit_code") != 0:
                 raise ValueError("stage command failed")
             actual = _output_identity(workspace, stage["outputs"])
@@ -236,7 +261,8 @@ def run_stage_dag(manifest: dict, workspace: Path, journal: Path, *, parallel: i
                    "reason": str(exc), "input_sha256": signature}
         except (OSError, ValueError) as exc:
             if isinstance(exc, ExternalAttemptRefusal) and exc.code == "spawn_failed":
-                return {**current, "status": "outcome_unknown", "reused": False}
+                return {**current, "status": "outcome_unknown", "reused": False,
+                        "next_safe_action": "reconcile_producer_attempt"}
             row = {**current, "status": "failed", "error_type": type(exc).__name__}
         atomic_write_text(path, json.dumps(row, sort_keys=True))
         return {**row, "reused": False}

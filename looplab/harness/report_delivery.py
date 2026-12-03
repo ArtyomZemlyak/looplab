@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Protocol
 
 from looplab.core.atomicio import strict_atomic_write_text
-from looplab.core.jsonutil import canonical_json_digest
+from looplab.core.jsonutil import canonical_json_digest, strict_json_loads
 from looplab.events.eventstore import interprocess_lock
 
 
@@ -100,8 +100,25 @@ class PublicationOutbox:
                 strict_atomic_write_text(path, json.dumps(row, sort_keys=True, allow_nan=False))
 
             if path.exists():
-                row = json.loads(path.read_bytes())
-                if row["intent"] != intent:
+                row = strict_json_loads(path.read_bytes())
+                if isinstance(row, dict) and "intent" in row and row["intent"] != intent:
+                    raise ValueError("publication intent changed for an existing key")
+                if (not isinstance(row, dict) or row.get("status") not in (
+                        "PENDING", "PARTIAL_RECOVERY_REQUIRED", "VERIFIED")
+                        or type(row.get("base_version")) is not int
+                        or not isinstance(row.get("attachments"), dict)
+                        or type(row.get("put_pending")) is not bool
+                        or not isinstance(row.get("rebases"), list)
+                        or "published_version" not in row
+                        or (row["status"] == "VERIFIED" and not (
+                            type(row.get("verified_at")) in (int, float)
+                            and -math.inf < row["verified_at"] < math.inf
+                            and type(row["published_version"]) is int
+                            and row.get("readback_sha256") == intent["body_sha256"]
+                            and row["attachments"] == intent["attachments"]
+                            and not row["put_pending"]))):
+                    raise ValueError("invalid publication outbox receipt")
+                if row.get("intent") != intent:
                     raise ValueError("publication intent changed for an existing key")
             else:
                 row = {"intent": intent, "status": "PENDING", "base_version": page.base_version,

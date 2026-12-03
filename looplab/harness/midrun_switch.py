@@ -10,6 +10,7 @@ from typing import Callable
 from looplab.core.artifact_manifest import verify_file
 from looplab.core.atomicio import atomic_write_text
 from looplab.core.gate_contract import canonical_digest
+from looplab.core.jsonutil import strict_json_loads
 from looplab.events.eventstore import interprocess_lock
 
 
@@ -23,11 +24,14 @@ def decide_midrun(
     prior_gpu_hours: float | None = None,
 ) -> dict:
     """Commit one verdict per barrier. The caller supplies trusted runtime evidence verifiers."""
+    if not isinstance(checkpoint, dict) or not isinstance(request, dict):
+        raise ValueError("midrun checkpoint and request must be objects")
     subject = {key: checkpoint.get(key) for key in ("attempt_id", "incarnation", "arm_id", "step")}
     if (any(not isinstance(subject[k], str) or not subject[k]
             for k in ("attempt_id", "incarnation", "arm_id"))
             or type(subject["step"]) is not int or subject["step"] < 0
-            or any(request.get(key) != value for key, value in subject.items())):
+            or any(type(request.get(key)) is not type(value) or request[key] != value
+                   for key, value in subject.items())):
         raise ValueError("midrun checkpoint subject mismatch")
     verdict = request.get("verdict")
     if verdict not in ("continue", "emergency_abort", "switch_runtime"):
@@ -39,18 +43,26 @@ def decide_midrun(
             or set(ranks) != {str(rank) for rank in range(expected_ranks)}
             or any(not isinstance(metrics, dict) or not metrics for metrics in ranks.values())):
         raise ValueError("midrun checkpoint lacks complete rank metrics")
-    finite = all(type(value) in (float, int) and math.isfinite(value)
-                 for metrics in ranks.values() for value in metrics.values())
-    if verdict != "emergency_abort" and not finite:
-        raise ValueError("nonfinite rank metrics block continuation")
+    if verdict != "emergency_abort":
+        try:
+            finite = all(type(value) in (float, int) and math.isfinite(value)
+                         for metrics in ranks.values() for value in metrics.values())
+        except OverflowError:
+            finite = False
+        if not finite:
+            raise ValueError("nonfinite rank metrics block continuation")
     key = canonical_digest(subject)
     evidence = canonical_digest({"checkpoint": checkpoint, "request": request})
     journal.mkdir(parents=True, exist_ok=True)
     path = journal / f"{key}.json"
     with interprocess_lock(path.with_suffix(".lock"), required=True):
         if path.exists():
-            saved = json.loads(path.read_text(encoding="utf-8"))
-            if saved["evidence_sha256"] != evidence:
+            saved = strict_json_loads(path.read_bytes())
+            if (not isinstance(saved, dict) or saved.get("version") != 1
+                    or saved.get("verdict") != verdict
+                    or any(saved.get(field) != value for field, value in subject.items())):
+                raise ValueError("invalid recorded midrun verdict")
+            if saved.get("evidence_sha256") != evidence:
                 raise ValueError("midrun verdict already recorded with different evidence")
             return saved
         row = {"version": 1, **subject, "verdict": verdict, "evidence_sha256": evidence}
@@ -89,10 +101,12 @@ def launch_continuation(journal: Path, verdict: dict, *, workspace: Path,
     """Launch a recorded switch under a deterministic key with trainer-specific restore argv."""
     from looplab.harness.external_attempts import wrap_command
 
+    if not isinstance(verdict, dict):
+        raise ValueError("runtime switch verdict must be an object")
     subject = {key: verdict.get(key) for key in ("attempt_id", "incarnation", "arm_id", "step")}
     key = canonical_digest(subject)
-    saved = json.loads((journal / f"{key}.json").read_text(encoding="utf-8"))
-    if saved != verdict or saved.get("verdict") != "switch_runtime":
+    saved = strict_json_loads((journal / f"{key}.json").read_bytes())
+    if not isinstance(saved, dict) or saved != verdict or saved.get("verdict") != "switch_runtime":
         raise ValueError("runtime switch verdict is not recorded")
     verify_file(workspace.resolve(strict=True), saved["fullstate"])
     argv = prepare_argv(saved)

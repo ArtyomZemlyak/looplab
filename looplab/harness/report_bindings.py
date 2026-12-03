@@ -86,10 +86,12 @@ def _claim_bindings(report, published, current, events, api_root, generation):
 def _measurement(node, key, objective_key) -> dict:
     if node is None or node.status != 'evaluated':
         return {'status': 'unknown', 'value': None, 'channel': None}
-    if key in node.extra_metrics:
+    if key == 'objective':
+        value, channel = node.metric, 'objective'
+    elif key in node.extra_metrics:
         value = node.extra_metrics[key]
         channel = (node.extra_metrics_provenance or {}).get(key, 'unknown')
-    elif key in ('metric', 'objective', objective_key):
+    elif key in ('metric', objective_key):
         value, channel = node.metric, 'objective'
     else:
         value, channel = None, None

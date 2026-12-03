@@ -31,16 +31,23 @@ def attempt_telemetry_path(receipt):
 _JSONL_EXTENSION = "jsonl"
 
 
-def _valid_pct(val) -> float | None:
-    if type(val) in (int, float) and not isinstance(val, bool) and math.isfinite(val) and 0.0 <= val <= 100.0:
-        return float(val)
-    return None
+def _finite_number(value) -> float | None:
+    if type(value) not in (int, float):
+        return None
+    try:
+        return float(value) if math.isfinite(value) else None
+    except OverflowError:
+        return None
 
 
-def _valid_nonneg(val) -> float | None:
-    if type(val) in (int, float) and not isinstance(val, bool) and math.isfinite(val) and val >= 0.0:
-        return float(val)
-    return None
+def _valid_pct(value) -> float | None:
+    number = _finite_number(value)
+    return number if number is not None and 0 <= number <= 100 else None
+
+
+def _valid_nonneg(value) -> float | None:
+    number = _finite_number(value)
+    return number if number is not None and number >= 0 else None
 
 
 def integrate_device_reservations(reservations: list[dict] | None) -> dict:
@@ -60,20 +67,19 @@ def integrate_device_reservations(reservations: list[dict] | None) -> dict:
         if not isinstance(row, dict):
             raise ValueError("reservation entry must be an object")
         devices = row.get("devices")
-        acquired = row.get("acquired_at")
-        released = row.get("released_at")
-        queued = row.get("queued_at", acquired)
+        acquired = _finite_number(row.get("acquired_at"))
+        released = _finite_number(row.get("released_at"))
+        queued = _finite_number(row.get("queued_at", acquired))
         if (not isinstance(devices, list)
                 or any(not isinstance(d, str) or not d.strip() for d in devices)
-                or type(acquired) not in (int, float) or isinstance(acquired, bool)
-                or type(released) not in (int, float) or isinstance(released, bool)
-                or type(queued) not in (int, float) or isinstance(queued, bool)
-                or not (math.isfinite(acquired) and math.isfinite(released) and math.isfinite(queued))
+                or any(value is None for value in (acquired, released, queued))
                 or released < acquired or acquired < queued):
             raise ValueError("invalid device reservation interval or timestamps")
         unique_devices = len(set(devices))
         total_device_seconds += (float(released) - float(acquired)) * unique_devices
         total_queue_wait += float(acquired) - float(queued)
+        if not math.isfinite(total_device_seconds) or not math.isfinite(total_queue_wait):
+            raise ValueError("device reservation accounting overflow")
     return {
         "gpu_hours": total_device_seconds / 3600.0,
         "device_seconds": total_device_seconds,
@@ -211,9 +217,9 @@ class AttemptGpuTelemetryCollector:
 
     def poll_once(self, sampler: Callable[[list[str]], dict[str, dict] | None], *, timestamp: float) -> dict:
         """Collect one sample tick from ``sampler(devices)``; probe failures count as misses, never 0%."""
-        ts = float(timestamp)
+        ts = _finite_number(timestamp)
         try:
-            reading = sampler(list(self.devices))
+            reading = sampler(list(self.devices)) if ts is not None else None
         except Exception:  # noqa: BLE001 — telemetry never aborts a fit
             reading = None
         with self._lock:

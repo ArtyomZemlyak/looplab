@@ -58,6 +58,8 @@ def _record_doctor_audit(run_root: Path | None, receipt: dict) -> None:
 
 
 def _extract_mcp_json(call_result) -> dict:
+    if getattr(call_result, "isError", False) is True:
+        raise ValueError("MCP tool reported an execution error")
     structured = getattr(call_result, "structuredContent", None)
     if isinstance(structured, dict):
         if "result" in structured and isinstance(structured["result"], dict):
@@ -66,7 +68,10 @@ def _extract_mcp_json(call_result) -> dict:
     for item in getattr(call_result, "content", None) or []:
         text = getattr(item, "text", None)
         if isinstance(text, str) and text.strip():
-            parsed = json.loads(text)
+            try:
+                parsed = json.loads(text)
+            except (ValueError, RecursionError):
+                continue
             if isinstance(parsed, dict):
                 return parsed
     raise ValueError("MCP tool call did not return a JSON object")

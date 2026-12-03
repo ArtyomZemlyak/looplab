@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import math
 import sys
 import types
 from typing import Any, Callable, Literal, Union, get_args, get_origin, get_type_hints
@@ -128,6 +129,14 @@ def _function_input_schema(fn: Callable[..., Any]) -> dict[str, Any]:
     return schema
 
 
+def _error(code: int, message: str, req_id: Any = None) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"Invalid JSON constant: {value}")
+
+
 class StdlibMcpServer:
     """Minimal MCP-compliant JSON-RPC 2.0 stdio server using only Python's standard library."""
 
@@ -206,15 +215,20 @@ class StdlibMcpServer:
         return self.call_tool_sync(name, arguments)
 
     def handle_message(self, msg: dict[str, Any]) -> dict[str, Any] | None:
-        if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
-            return {"jsonrpc": "2.0", "id": msg.get("id") if isinstance(msg, dict) else None,
-                    "error": {"code": -32600, "message": "Invalid JSON-RPC 2.0 request"}}
+        if not isinstance(msg, dict):
+            return _error(-32600, "Invalid JSON-RPC 2.0 request")
         method = msg.get("method")
         req_id = msg.get("id")
-        is_notification = "id" not in msg
-        if is_notification or (isinstance(method, str) and method.startswith("notifications/")):
+        if (msg.get("jsonrpc") != "2.0" or not isinstance(method, str)
+                or (req_id is not None and type(req_id) not in (str, int, float))
+                or (type(req_id) is float and not math.isfinite(req_id))):
+            return _error(-32600, "Invalid JSON-RPC 2.0 request")
+        if "id" not in msg:
             return None
-        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+        if method in ("initialize", "ping", "tools/list", "tools/call"):
+            if "params" in msg and not isinstance(msg["params"], dict):
+                return _error(-32602, "MCP params must be an object", req_id)
+        params = msg.get("params", {})
         if method == "initialize":
             client_proto = params.get("protocolVersion")
             negotiated = (client_proto if client_proto in ("2024-11-05", "2025-03-26", "2025-06-18")
@@ -267,7 +281,7 @@ class StdlibMcpServer:
         binary_out = isinstance(b"", bytes) and hasattr(out_stream, "write") and not hasattr(out_stream, "encoding")
 
         def _write_reply(reply: dict[str, Any], framed: bool) -> None:
-            encoded = json.dumps(reply, ensure_ascii=False).encode("utf-8")
+            encoded = json.dumps(reply, allow_nan=False).encode("utf-8")
             if framed:
                 header = f"Content-Length: {len(encoded)}\r\n\r\n".encode("ascii")
                 if binary_out:
@@ -281,37 +295,62 @@ class StdlibMcpServer:
                     out_stream.write(encoded.decode("utf-8") + "\n")
             out_stream.flush()
 
-        while True:
-            raw_line = in_stream.readline()
-            if not raw_line:
-                break
-            line_bytes = raw_line if binary_in else raw_line.encode("utf-8")
-            stripped = line_bytes.strip()
-            if not stripped:
-                continue
-            framed = False
-            if stripped.lower().startswith(b"content-length:"):
-                framed = True
-                try:
-                    length = int(stripped.split(b":", 1)[1].strip())
-                except ValueError:
+        # MCP uses newline-delimited UTF-8. Retain the legacy byte-framed
+        # input, with a bound on lengths before asking the stream to allocate.
+        max_frame = 16 * 1024 * 1024
+        try:
+            while True:
+                raw_line = in_stream.readline()
+                if not raw_line:
+                    return
+                stripped = raw_line.strip()
+                if not stripped:
                     continue
-                while True:
-                    hdr = in_stream.readline()
-                    if not hdr or hdr in (b"\r\n", b"\n", "\r\n", "\n"):
-                        break
-                body_raw = in_stream.read(length)
-                if not body_raw:
-                    break
-                payload_bytes = body_raw if isinstance(body_raw, bytes) else body_raw.encode("utf-8")
-            else:
-                payload_bytes = stripped
-            try:
-                msg = json.loads(payload_bytes.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                _write_reply({"jsonrpc": "2.0", "id": None,
-                              "error": {"code": -32700, "message": "Parse error"}}, framed)
-                continue
-            reply = self.handle_message(msg)
-            if reply is not None:
-                _write_reply(reply, framed)
+                prefix = b"content-length:" if binary_in else "content-length:"
+                framed = stripped.lower().startswith(prefix)
+                payload = stripped
+                if framed:
+                    try:
+                        length = int(stripped[len(prefix):])
+                    except ValueError:
+                        length = -1
+                    if not 0 <= length <= max_frame:
+                        _write_reply(_error(-32700, "Invalid Content-Length"), True)
+                        continue
+                    while True:
+                        header = in_stream.readline()
+                        if not header:
+                            _write_reply(_error(-32700, "Incomplete frame"), True)
+                            return
+                        if not header.strip():
+                            break
+                    if binary_in:
+                        payload = in_stream.read(length)
+                    else:
+                        # Text readers count characters. Content-Length counts UTF-8 bytes.
+                        parts = []
+                        remaining = length
+                        while remaining > 0 and (char := in_stream.read(1)):
+                            parts.append(char)
+                            remaining -= len(char.encode("utf-8", "surrogatepass"))
+                        payload = "".join(parts)
+                    size = len(payload) if binary_in else len(payload.encode("utf-8", "surrogatepass"))
+                    if size != length:
+                        _write_reply(_error(-32700, "Incomplete frame"), True)
+                        if size < length:
+                            return
+                        continue
+                try:
+                    decoded = payload.decode("utf-8") if binary_in else payload
+                    msg = json.loads(decoded, parse_constant=_reject_json_constant)
+                except (ValueError, RecursionError):
+                    _write_reply(_error(-32700, "Parse error"), framed)
+                    continue
+                reply = self.handle_message(msg)
+                if reply is not None:
+                    try:
+                        _write_reply(reply, framed)
+                    except (ValueError, TypeError, RecursionError):
+                        _write_reply(_error(-32603, "Response is not JSON serializable", reply["id"]), framed)
+        except (BrokenPipeError, ConnectionResetError):
+            return

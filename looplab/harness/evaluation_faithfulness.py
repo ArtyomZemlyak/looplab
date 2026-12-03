@@ -313,7 +313,8 @@ def vector_verdict(result: dict, upload: dict, metric: str) -> dict:
     receipt = (result.get("independent_review") or {}).get("payload") or {}
     current = (not upload.get("stale") and binding["node_id"] == result.get("node_id")
                and type(binding["attempt"]) is int and binding["attempt"] == result.get("attempt")
-               and upload.get("node_terminal_seq") == result.get("terminal_seq"))
+               and type(upload.get("node_terminal_seq")) is int
+               and upload["node_terminal_seq"] == result.get("terminal_seq"))
     if not current:
         status, reason = "unknown", "saved-vector attempt binding unavailable"
     elif ((check := upload.get("consistency") or {}).get("metric") == metric
@@ -408,7 +409,7 @@ def external_receipt_verdict(path: Path, binding: dict, *, observed_digests: dic
         return {"status": "unknown", "reason": "external attempt receipt unavailable"}
     try:
         row = strict_json_loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):
         return {"status": "unknown", "reason": "external attempt receipt unreadable"}
     if not isinstance(row, dict):
         return {"status": "unknown", "reason": "invalid external attempt receipt"}
@@ -418,6 +419,8 @@ def external_receipt_verdict(path: Path, binding: dict, *, observed_digests: dic
         origin, attempt_id = "ingest", f"import:{row.get('attempt_id')}"
     else:
         return {"status": "unknown", "reason": "external attempt receipt origin unavailable"}
+    if not isinstance(binding, dict):
+        return {"status": "rejected", "reason": "external contract binding is malformed"}
     if binding.get("origin") != origin:
         return {"status": "rejected", "reason": "external attempt origin differs"}
     if row.get("status") != "succeeded" or type(row.get("exit_code")) is not int or row["exit_code"] != 0:
