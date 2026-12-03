@@ -18,7 +18,7 @@ import sys
 from typing import Optional
 
 from looplab.core.models import Node, RunState
-from looplab.core.numeric import knn_idw
+from looplab.core.numeric import euclidean, knn_idw
 from looplab.events.fidelity_agreement import FidelityPolicy
 
 
@@ -86,7 +86,7 @@ class ProxyScorer:
             keys = set(target) & set(p)
             if not keys:
                 continue
-            dist = math.hypot(*(target[key] - p[key] for key in sorted(keys)))
+            dist = euclidean(target, p, sorted(keys))
             if math.isfinite(dist):
                 neighbours.append((dist, n.metric))
         # Shared IDW core (exact param match -> its metric via the zero-distance short-circuit;
@@ -114,7 +114,7 @@ class ProxyScorer:
                 keys = set(a) & set(b)
                 if not keys:
                     continue
-                d = math.hypot(*(a[key] - b[key] for key in sorted(keys)))
+                d = euclidean(a, b, sorted(keys))
                 if math.isfinite(d) and (best is None or d < best):
                     best = d
             if best is not None:

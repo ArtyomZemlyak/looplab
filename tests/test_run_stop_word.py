@@ -48,6 +48,9 @@ READERS = {
     # `_reentry_repin`'s "is this run already finalized?" (review 2026-09-22, ENG1-04 step 2 moved it
     # out of `engine/orchestrator.py`, which still asks the question in `_run_with_llm_broker`).
     "engine/reentry.py",
+    # `serve/agent_events.py` (terminal run notification classification) and
+    # `serve/run_projections.py` (`guarded_abort` UI projection flag) both ask through the one helper.
+    "serve/agent_events.py", "serve/run_projections.py",
 }
 
 

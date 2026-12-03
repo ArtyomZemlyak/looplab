@@ -90,7 +90,7 @@ def euclidean(a: dict, b: dict, keys) -> float:
     proxy, its own string-tolerant variant) into the same param space, and normalizing here would
     silently change what `knn_idw` weights.
     """
-    return math.sqrt(sum((a[key] - b[key]) ** 2 for key in keys))
+    return math.hypot(*(a[key] - b[key] for key in keys))
 
 
 # THE HUMAN SIZE GRAMMAR ("8g", "512m", "1073741824", 4096), in core since review 2026-09-22 (CORE-05)

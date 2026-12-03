@@ -279,7 +279,8 @@ def _copy_seed_inode(source, target, source_dir, dest_dir):
                             or file_identity(source.lstat()) != file_identity(expected)):
                         raise EnvironmentRefusal(f"seed source changed while copying: {source}")
                 os.chmod(temporary, _stat.S_IMODE(opened.st_mode))
-                os.utime(temporary, ns=(opened.st_atime_ns, opened.st_mtime_ns))
+                atime_ns, mtime_ns = opened.st_atime_ns, opened.st_mtime_ns
+                os.utime(temporary, ns=(atime_ns, mtime_ns))
                 if (same_file_entry(target.parent.stat()) != same_file_entry(parent)
                         or target.parent.resolve(strict=True) != target.parent):
                     raise EnvironmentRefusal(f"seed destination changed while copying: {target}")

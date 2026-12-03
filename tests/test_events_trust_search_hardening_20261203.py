@@ -79,8 +79,10 @@ def test_bootstrap_seed_and_nonpositive_denominator():
 
 def test_rankers_ignore_nonfinite_evidence():
     from looplab.core.models import Idea, Node, NodeStatus, RunState
+    from looplab.core.numeric import euclidean
     from looplab.search.proxy import pairwise_accuracy
 
+    assert euclidean({"a": -1e200}, {"a": 1e200}, ["a"]) == 2e200
     assert ProxyScorer._numeric({"x": "nan", "y": "2", "z": math.inf}) == {"y": 2.0}
     assert ProxyScorer(math.nan).kill_fraction == 0
     assert spearman_rho([0, math.nan, 2], [0, 1, 2]) is None
