@@ -282,6 +282,7 @@ def _scan_config_path(path: Path, shown: str, values: dict, sources_read: list,
 def local_launch_config_paths(argv: list[str], cwd: Path) -> list[Path]:
     """Resolve existing in-tree files from the supported command config flags."""
     paths = []
+    cwd = cwd.resolve()
     for index, arg in enumerate(argv):
         flag, equals, value = arg.partition("=")
         if flag not in _CONFIG_FLAGS:
@@ -370,8 +371,9 @@ def _capture(workdir, *, env, overlay_files, stage_names, declared,
     root = Path(workdir)
     values: dict = {}
     sources_read: list = []
-    for key, raw in sorted((env or {}).items()):
-        if not isinstance(key, str) or is_secret_env(key, str(raw)):
+    for key in sorted(key for key in (env or {}) if isinstance(key, str)):
+        raw = env[key]
+        if is_secret_env(key, str(raw)):
             continue
         if key == "CUDA_VISIBLE_DEVICES":
             cnt = _cuda_visible_count(str(raw))
@@ -384,8 +386,7 @@ def _capture(workdir, *, env, overlay_files, stage_names, declared,
             stage, _ = split_stage(key)
             _offer(values, canon, parse_value(raw), source="env", where=f"env:{key}", raw=key,
                    stage=stage)
-    for name in sorted(set(overlay_files or ())):
-        sname = str(name)
+    for sname in sorted({str(name) for name in overlay_files or ()}):
         if not sname.lower().endswith((".env", ".cfg", ".ini", ".sh", ".json", ".yaml", ".yml", ".toml")):
             continue
         target = contained_member(root, sname)
@@ -399,8 +400,8 @@ def _capture(workdir, *, env, overlay_files, stage_names, declared,
             _scan_command_argv(st_cmd, root, values, sources_read, stage=str(st_name) if st_name else None)
     stages = [s for s in dict.fromkeys(str(s) for s in (stage_names or ()) if s)]
     for stage in stages:
-        log = root / f"{stage}.log"
-        text = _read_head(log, LOG_HEAD_BYTES)
+        log = contained_member(root, f"{stage}.log")
+        text = _read_head(log, LOG_HEAD_BYTES) if log is not None else None
         if text is None:
             continue
         sources_read.append(f"log:{stage}.log")
@@ -450,9 +451,7 @@ def _capture(workdir, *, env, overlay_files, stage_names, declared,
         if canon is None:
             continue
         stage, _ = split_stage(name)
-        rows = [r for r in values.get(canon, ()) if stage is None or r["stage"] in (stage, None)]
-        if stage is not None and not any(r["stage"] == stage for r in rows):
-            rows = []                            # a stage-scoped declaration needs that stage's value
+        rows = [r for r in values.get(canon, ()) if stage is None or r["stage"] == stage]
         if not rows:
             unknown.append(name)
             continue

@@ -9,7 +9,6 @@ import stat
 import sys
 from contextlib import contextmanager
 from pathlib import Path
-from tempfile import mkdtemp
 
 from looplab.core.atomicio import (
     durable_no_replace_rename,
@@ -37,15 +36,30 @@ def _staged_blob(parent: Path):
     try:
         yield temp
     finally:
-        if temp.exists():
-            try:
-                os.chmod(temp, 0o600)
-            except OSError:
-                pass
-            try:
-                temp.unlink()
-            except FileNotFoundError:
-                pass
+        try:
+            if os.name == "nt":
+                info = temp.lstat()
+                if stat.S_ISREG(info.st_mode) and not is_reparse(info) and info.st_nlink == 1:
+                    temp.chmod(0o600)
+            temp.unlink()
+        except FileNotFoundError:
+            pass
+
+
+@contextmanager
+def _open_artifact(path: Path):
+    before = path.lstat()
+    if not stat.S_ISREG(before.st_mode) or is_reparse(before):
+        raise BinaryCasIntegrityError(f"Binary artifact is not a regular file: {path}")
+
+    def open_regular(name, flags):
+        return os.open(name, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+
+    with open(path, "rb", opener=open_regular) as source:
+        opened = os.fstat(source.fileno())
+        if not stat.S_ISREG(opened.st_mode) or same_file_entry(opened) != same_file_entry(before):
+            raise BinaryCasIntegrityError(f"Binary artifact changed before reading: {path}")
+        yield source, before
 
 
 def _read_artifact(path: Path, *, copy_to: Path | None = None,
@@ -53,15 +67,9 @@ def _read_artifact(path: Path, *, copy_to: Path | None = None,
     """Stream bytes with bounded memory and verify the source stayed stable during the read."""
     digest = hashlib.sha256() if hash_bytes else None
     try:
-        before = path.lstat()
-        if not stat.S_ISREG(before.st_mode) or is_reparse(before):
-            raise BinaryCasIntegrityError(f"Binary artifact is not a regular file: {path}")
-        if expected is not None and before.st_mode & _WRITE_BITS:
-            raise BinaryCasIntegrityError(f"CAS blob {expected} is writable: {path}")
-        with path.open("rb") as source:
-            # Windows reports executable mode bits differently by descriptor and by path.
-            if same_file_entry(os.fstat(source.fileno())) != same_file_entry(before):
-                raise BinaryCasIntegrityError(f"Binary artifact changed before reading: {path}")
+        with _open_artifact(path) as (source, before):
+            if expected is not None and before.st_mode & _WRITE_BITS:
+                raise BinaryCasIntegrityError(f"CAS blob {expected} is writable: {path}")
             if copy_to is not None:
                 with copy_to.open("xb") as target:
                     for chunk in iter(lambda: source.read(_CHUNK_SIZE), b""):
@@ -104,13 +112,33 @@ class BinaryCAS:
             raise BinaryCasIntegrityError("Expected a lowercase 64-hex CAS SHA256")
         return self.path / sha256[:2] / sha256
 
+    def _check_storage(self, shard: Path | None = None, *, create: bool = False) -> None:
+        # The supplied root is caller-owned. Never follow links in the CAS-managed subtree.
+        directories = (self.path.parent, self.path)
+        if shard is not None:
+            directories += (shard,)
+        for directory in directories:
+            try:
+                info = directory.lstat()
+            except FileNotFoundError as exc:
+                if not create:
+                    raise BinaryCasIntegrityError(f"CAS directory is missing or unreadable: {directory}") from exc
+                try:
+                    directory.mkdir()
+                except FileExistsError:
+                    pass  # A concurrent ingest created the entry. Validate the winner below.
+                info = directory.lstat()
+            if not stat.S_ISDIR(info.st_mode) or is_reparse(info):
+                raise BinaryCasIntegrityError(f"CAS directory must be a real directory: {directory}")
+
     def put_file(self, source: str | os.PathLike) -> tuple[str, Path, bool]:
         """Ingest a private snapshot and publish it atomically, retaining any concurrent winner."""
-        self.path.mkdir(parents=True, exist_ok=True)
+        self.path.parent.parent.mkdir(parents=True, exist_ok=True)
+        self._check_storage(create=True)
         with _staged_blob(self.path) as temp:
             sha256 = _read_artifact(Path(source), copy_to=temp)
             blob = self._blob(sha256)
-            blob.parent.mkdir(exist_ok=True)
+            self._check_storage(blob.parent, create=True)
             with _staged_blob(blob.parent) as local_temp:
                 os.replace(temp, local_temp)
                 # The digest identifies bytes alone. Executable projections get private inodes.
@@ -135,30 +163,47 @@ class BinaryCAS:
         Set `verify=False` only when the trusted caller can establish integrity separately.
         """
         blob = self._blob(sha256)
+        self._check_storage(blob.parent)
         dest = Path(dest_path)
+        _read_artifact(blob, expected=sha256, hash_bytes=False)
         if private or executable:
             # Candidate code may chmod its own files. Give it a distinct inode, even on POSIX.
             dest.parent.mkdir(parents=True, exist_ok=True)
             return self._copy_projection(blob, dest, sha256, verify=True, clone=True,
                                          mode=0o555 if executable else 0o444)
-        _read_artifact(blob, expected=sha256, hash_bytes=verify)
         dest.parent.mkdir(parents=True, exist_ok=True)
         mode = stat.S_IMODE(blob.lstat().st_mode)
         if mode != 0o444 or not verify:
             # Preserve native executability for previously ingested 0555 blobs.
             return self._copy_projection(blob, dest, sha256, verify=verify,
                                          mode=0o555 if mode & 0o111 else 0o444)
-        try:
-            os.link(blob, dest)
-        except FileNotFoundError:
-            # A vanished blob must produce the same integrity error as a missing initial blob.
-            _read_artifact(blob, expected=sha256, hash_bytes=False)
-            raise
-        except OSError as exc:
-            # Windows may report INVALID_FUNCTION, NOT_SAME_DEVICE or NOT_SUPPORTED.
-            if exc.errno not in _LINK_UNAVAILABLE and getattr(exc, "winerror", None) not in (1, 17, 50):
+        if os.name == "nt":
+            # The CRT read handle denies deletion while held. Keep the verified name pinned
+            # while linking, since cleaning up a staged read-only hardlink would require chmod
+            # on the shared CAS inode.
+            with _open_artifact(blob):
+                _read_artifact(blob, expected=sha256)
+                try:
+                    os.link(blob, dest)
+                except OSError as exc:
+                    if (exc.errno not in _LINK_UNAVAILABLE
+                            and getattr(exc, "winerror", None) not in (1, 17, 50)):
+                        raise
+                    return self._copy_projection(blob, dest, sha256, verify=verify)
+            return dest
+        with _staged_blob(dest.parent) as temp:
+            try:
+                os.link(blob, temp)
+            except FileNotFoundError:
+                _read_artifact(blob, expected=sha256, hash_bytes=False)
                 raise
-            return self._copy_projection(blob, dest, sha256, verify=verify)
+            except OSError as exc:
+                if exc.errno not in _LINK_UNAVAILABLE:
+                    raise
+                return self._copy_projection(blob, dest, sha256, verify=verify)
+            # Verify the linked inode itself before exposing it at the destination name.
+            _read_artifact(temp, expected=sha256)
+            durable_no_replace_rename(temp, dest, label="CAS projection")
         return dest
 
     @staticmethod
@@ -168,8 +213,9 @@ class BinaryCAS:
             if clone and sys.platform == "linux":
                 import fcntl
 
-                _read_artifact(blob, expected=sha256, hash_bytes=False)
-                with blob.open("rb") as source, temp.open("xb") as target:
+                with _open_artifact(blob) as (source, before), temp.open("xb") as target:
+                    if before.st_mode & _WRITE_BITS:
+                        raise BinaryCasIntegrityError(f"CAS blob {sha256} is writable: {blob}")
                     try:
                         fcntl.ioctl(target, _FICLONE, source.fileno())
                     except OSError as exc:

@@ -14,9 +14,9 @@ import math
 from looplab.core.binary_cas import SHA256_RE
 
 
-def canonical_digest(value) -> str:
+def canonical_digest(value, *, allow_nan: bool = False) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
-                                     ensure_ascii=False).encode("utf-8")).hexdigest()
+                                     ensure_ascii=False, allow_nan=allow_nan).encode("utf-8")).hexdigest()
 
 
 def cohort_digest(cohort: dict) -> str:
@@ -27,13 +27,22 @@ def cohort_digest(cohort: dict) -> str:
 
 
 def _unknown(reason: str, *, contract=None, evidence=None) -> dict:
+    def digest_or_none(value):
+        try:
+            return canonical_digest(value or {})
+        except (ValueError, TypeError, RecursionError):
+            return None
+
+    contract_digest = digest_or_none(contract)
+    evidence_digest = digest_or_none(evidence)
+    verdict_payload = {"reason": reason[:500], "contract": contract or {}, "evidence": evidence or {}}
     return {"version": 1, "gate_verdict": "UNKNOWN", "promotion_allowed": False,
             "reason": reason[:500], "conditions": [],
-            "contract_digest": canonical_digest(contract or {}),
-            "evidence_digest": canonical_digest(evidence or {}),
-            "verdict_digest": canonical_digest({"reason": reason[:500],
-                                                "contract": contract or {},
-                                                "evidence": evidence or {}}),
+            "contract_digest": contract_digest,
+            "evidence_digest": evidence_digest,
+            "verdict_digest": (digest_or_none(verdict_payload) or canonical_digest(
+                {"reason": reason[:500], "contract_digest": contract_digest,
+                 "evidence_digest": evidence_digest})),
             "champion_selection": "separate_scalar_incumbent"}
 
 
@@ -79,7 +88,7 @@ def _condition_status(condition: dict, stats: dict, alpha: float) -> str:
     if status != "pass" or not condition.get("require_significant"):
         return status
     adjusted = stats.get("p_adjusted")
-    if not _finite_number(adjusted):
+    if not _finite_number(adjusted) or not 0 <= adjusted <= 1:
         return "unknown"
     return "fail" if adjusted >= alpha else "pass"
 
@@ -130,7 +139,7 @@ def _receipt_status(contract: dict, evidence: dict, validator_keys, rows,
                                         ensure_ascii=False).encode("utf-8"),
                         hashlib.sha256).hexdigest()
     supplied = signature.removeprefix("sha256=")
-    if not hmac.compare_digest(expected, supplied):
+    if not SHA256_RE.fullmatch(supplied) or not hmac.compare_digest(expected, supplied):
         return "unknown", {"reason": "validator receipt signature is invalid"}
     status = payload.get("status")
     if status not in ("PASS", "FAIL", "UNKNOWN") or receipt.get("status") != status:
@@ -182,7 +191,8 @@ def evaluate_gate_contract(contract: dict, evidence: dict, *, contrast, holm,
         return contrast(kind, vectors, clusters)
 
     try:
-        if (not isinstance(contract, dict) or contract.get("version") != 1
+        if (not isinstance(contract, dict) or type(contract.get("version")) is not int
+                or contract["version"] != 1
                 or not isinstance(contract.get("contract_id"), str) or not contract["contract_id"]):
             return _unknown("contract version or contract_id is invalid", contract=contract,
                             evidence=evidence)
@@ -232,7 +242,7 @@ def evaluate_gate_contract(contract: dict, evidence: dict, *, contrast, holm,
                     stats = reduce(condition.get("kind", "mean"), vectors, clusters, condition)
                     row.update(stats)
                     row["status"] = "computed"
-                except (ValueError, TypeError, KeyError, ArithmeticError, AttributeError) as exc:
+                except (ValueError, TypeError, KeyError, ArithmeticError, AttributeError, RecursionError) as exc:
                     row.update({"status": "unknown", "reason": f"{type(exc).__name__}: {exc}"[:300]})
             rows.append(row)
         for factorial in contract.get("factorials") or []:
@@ -259,7 +269,7 @@ def evaluate_gate_contract(contract: dict, evidence: dict, *, contrast, holm,
                 row.update(stats)
                 row["status"] = "computed"
                 row["contrast"] = "interaction=(Y11-Y10)-(Y01-Y00)"
-            except (ValueError, TypeError, KeyError, ArithmeticError, AttributeError) as exc:
+            except (ValueError, TypeError, KeyError, ArithmeticError, AttributeError, RecursionError) as exc:
                 row.update({"status": "unknown", "reason": f"{type(exc).__name__}: {exc}"[:300]})
             rows.append(row)
 
@@ -293,7 +303,7 @@ def evaluate_gate_contract(contract: dict, evidence: dict, *, contrast, holm,
                     by_id[cid]["holm_status"] = "unknown_family"
                 continue
             adjusted = holm([row.get("p_two_sided") for row in computed])
-            for row, p in zip(computed, adjusted):
+            for row, p in zip(computed, adjusted, strict=True):
                 row["p_adjusted"] = p
                 row["family_size"] = len(ids)
                 row["holm_status"] = "complete"
@@ -310,8 +320,9 @@ def evaluate_gate_contract(contract: dict, evidence: dict, *, contrast, holm,
         receipt_status, receipt = _receipt_status(contract, evidence, validator_keys, rows, verify_npz)
         declared_receipt = contract.get("validator_receipt")
         project = contract.get("project_validator")
-        receipt_mode = (declared_receipt.get("mode", "BLOCKING") if isinstance(declared_receipt, dict)
-                        else project.get("mode", "BLOCKING") if isinstance(project, dict) else "BLOCKING")
+        receipt_mode = (project.get("mode", "BLOCKING") if isinstance(project, dict)
+                        else declared_receipt.get("mode", "BLOCKING")
+                        if isinstance(declared_receipt, dict) else "BLOCKING")
         signed_payload = declared_receipt.get("signed_payload") if isinstance(declared_receipt, dict) else None
         signed_mode = signed_payload.get("mode") if isinstance(signed_payload, dict) else None
         if receipt_mode not in ("BLOCKING", "INFO") or (
@@ -337,7 +348,7 @@ def evaluate_gate_contract(contract: dict, evidence: dict, *, contrast, holm,
             {"contract": contract, "evidence": evidence, "conditions": rows,
              "validator": result["validator_receipt"], "verdict": verdict})
         return result
-    except (ValueError, TypeError, KeyError, ArithmeticError, AttributeError) as exc:
+    except (ValueError, TypeError, KeyError, ArithmeticError, AttributeError, RecursionError) as exc:
         return _unknown(f"invalid composite gate contract: {type(exc).__name__}: {exc}",
                         contract=contract, evidence=evidence)
 

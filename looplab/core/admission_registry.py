@@ -60,6 +60,8 @@ def _canonicalize_factor_value(value):
             key = str(k).strip().lower()
             if key in _COSMETIC_FACTOR_KEYS:
                 continue
+            if key in out:
+                raise ValueError(f"duplicate normalized hypothesis factor {key!r}")
             out[key] = _canonicalize_factor_value(v)
         return out
     if isinstance(value, (list, tuple)):
@@ -79,13 +81,17 @@ def hypothesis_factor_fingerprint(factors: dict, *, factor_schema_version: int =
         raise AdmissionRefusal("factor_schema_unsupported", "unsupported factor schema")
     if not isinstance(factors, dict):
         raise AdmissionRefusal("invalid_hypothesis_factors", "hypothesis factors must be an object")
-    cleaned = _canonicalize_factor_value(factors)
+    try:
+        cleaned = _canonicalize_factor_value(factors)
+        digest = canonical_digest(cleaned)
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise AdmissionRefusal("invalid_hypothesis_factors", str(exc)) from exc
     if not cleaned:
         raise AdmissionRefusal(
             "invalid_hypothesis_factors",
             "hypothesis factors must contain at least one non-cosmetic coordinate",
         )
-    return canonical_digest(cleaned)
+    return digest
 
 
 def _validate_bug(raw: dict) -> dict:
@@ -202,9 +208,15 @@ class ProvenProblem:
 _GATE_DIGEST_FIELDS = ("validator_sha256", "source_sha256", "config_sha256", "batch_sha256")
 
 
-def sign_receipt(payload: dict, key: bytes) -> str:
+def _receipt_signature(payload: dict, key: bytes, *, allow_nan: bool) -> str:
     unsigned = {name: value for name, value in payload.items() if name != "signature"}
-    return hmac.new(key, canonical_digest(unsigned).encode("ascii"), hashlib.sha256).hexdigest()
+    digest = canonical_digest(unsigned, allow_nan=allow_nan)
+    return hmac.new(key, digest.encode("ascii"), hashlib.sha256).hexdigest()
+
+
+def sign_receipt(payload: dict, key: bytes) -> str:
+    # Old producers can sign a failed measurement. Validation still refuses it as evidence.
+    return _receipt_signature(payload, key, allow_nan=True)
 
 
 def verify_cpu_receipt(payload: dict, key: bytes) -> None:
@@ -214,7 +226,7 @@ def verify_cpu_receipt(payload: dict, key: bytes) -> None:
         raise ValueError("a successful CPU receipt is required")
     signature = payload.get("signature")
     if (not isinstance(signature, str) or not re.fullmatch(r"[a-f0-9]{64}", signature)
-            or not hmac.compare_digest(signature, sign_receipt(payload, key))):
+            or not hmac.compare_digest(signature, _receipt_signature(payload, key, allow_nan=False))):
         raise ValueError("invalid CPU receipt signature")
 
 
@@ -367,10 +379,10 @@ def load_admission_registry(source: dict | Path | str) -> dict:
     """Load and validate an admission registry from a dict or JSON file."""
     if isinstance(source, dict):
         return validate_admission_registry(source)
-    path = Path(source)
     try:
+        path = Path(source)
         raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+    except (OSError, TypeError, ValueError) as exc:
         raise AdmissionRefusal("registry_unavailable",
                                f"cannot load admission registry: {exc}") from exc
     return validate_admission_registry(raw)
@@ -385,7 +397,12 @@ def bind_bug_fix(registry: dict, bug_id: str, *, fix_commit: str, verification_t
             or not isinstance(verification_test, str) or not verification_test.strip()):
         raise AdmissionRefusal("bug_fix_unverified",
                                "binding a bug fix requires non-empty fix_commit and verification_test")
-    ts = time.time() if fixed_at is None else float(fixed_at)
+    try:
+        ts = time.time() if fixed_at is None else float(fixed_at)
+        if isinstance(fixed_at, bool) or not math.isfinite(ts):
+            raise ValueError("fixed_at must be a finite timestamp")
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise AdmissionRefusal("bug_fix_unverified", "invalid fixed_at timestamp") from exc
     matched = False
     updated_bugs = []
     for bug in validated["bugs"]:
@@ -494,6 +511,8 @@ def check_pre_lease_admission(
             _verify_fix(bug)
     _verify_stage_gates(validated, target_stage)
 
+    if type(technical_retry) is not bool:
+        raise AdmissionRefusal("invalid_technical_retry", "technical_retry must be a boolean")
     if technical_retry or target_stage == "recovery":
         receipt = {
             "admitted": True,

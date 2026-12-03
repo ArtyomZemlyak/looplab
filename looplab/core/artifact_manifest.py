@@ -5,21 +5,30 @@ import hashlib
 import json
 import math
 import os
+import stat
 import threading
 from concurrent.futures import Future
 from dataclasses import dataclass
 import re
 import shutil
 import tempfile
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
-from looplab.core.atomicio import strict_atomic_write_text, strict_fsync, strict_fsync_parent
+from looplab.core.atomicio import (
+    durable_no_replace_rename, file_identity, strict_atomic_write_text, strict_fsync,
+    strict_fsync_parent,
+)
 from looplab.core.gate_contract import canonical_digest
+from looplab.core.pathsafe import is_reparse
 
 
 def verify_file(root: Path, row: dict) -> Path:
+    if not isinstance(row, dict):
+        raise ValueError("artifact entry must be an object")
     name, expected = row.get("path"), row.get("sha256")
-    if (not isinstance(name, str) or Path(name).is_absolute() or ".." in Path(name).parts
+    if (not isinstance(name, str) or not name or Path(name).is_absolute()
+            or ":" in name or PureWindowsPath(name).anchor
+            or ".." in PureWindowsPath(name).parts
             or not isinstance(expected, str) or not re.fullmatch(r"[a-f0-9]{64}", expected)):
         raise ValueError("invalid artifact path or digest")
     root = root.resolve(strict=True)
@@ -41,9 +50,12 @@ def _ranks(rows, expected: set[int], field: str):
 
 
 def validate_ddp_manifest(root: Path, manifest: dict, *, fullstate: bool = False, inspector=None) -> dict:
+    if not isinstance(manifest, dict):
+        raise ValueError("artifact manifest must be an object")
     world = manifest.get("world_size")
     layout = manifest.get("layout")
-    if manifest.get("version") != 1 or type(world) is not int or not 1 <= world <= 65536:
+    if (type(manifest.get("version")) is not int or manifest["version"] != 1
+            or type(world) is not int or not 1 <= world <= 65536):
         raise ValueError("invalid artifact manifest version or world size")
     if layout == "consolidated_fullstate":
         return _validate_consolidated(root, manifest, inspector)
@@ -62,8 +74,8 @@ def validate_ddp_manifest(root: Path, manifest: dict, *, fullstate: bool = False
         state = manifest.get("fullstate")
         if not isinstance(state, dict):
             raise ValueError("fullstate is missing")
-        verify_file(root, state["optimizer"])
-        verify_file(root, state["scheduler"])
+        verify_file(root, state.get("optimizer"))
+        verify_file(root, state.get("scheduler"))
         rng = _ranks(state.get("rng"), ranks, "RNG")
         if len({verify_file(root, row) for row in rng}) != len(rng):
             raise ValueError("RNG ranks must have distinct files")
@@ -81,24 +93,31 @@ def publish_fullstate(source: Path, store: Path, manifest: dict, *, inspector=No
             [*manifest["weights"], state["optimizer"], state["scheduler"], *state["rng"]])
     if not generation.exists():
         with tempfile.TemporaryDirectory(prefix=".publishing-", dir=store) as tmp:
-            stage = Path(tmp) / "generation"
-            stage.mkdir()
+            stage = Path(tmp)  # Sibling of the final name, with one publication parent.
             for row in rows:
-                if Path(row["path"]) == Path("manifest.json"):
+                if Path(row["path"]).parts[0].casefold() == "manifest.json":
                     raise ValueError("manifest.json is reserved in the checkpoint store")
                 output = stage / row["path"]
                 output.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(verify_file(source, row), output)
                 with output.open("r+b") as stream:
                     strict_fsync(stream.fileno())
-                strict_fsync_parent(output)
             validate_ddp_manifest(stage, manifest, fullstate=True, inspector=inspector)
             strict_atomic_write_text(stage / "manifest.json", json.dumps(manifest, sort_keys=True))
+            for directory, _, _ in os.walk(stage, topdown=False, onerror=_raise_walk_error):
+                strict_fsync_parent(Path(directory) / "manifest.json")
             try:
-                stage.rename(generation)
-            except OSError:
-                if not generation.is_dir():
-                    raise
+                durable_no_replace_rename(stage, generation, label="fullstate generation",
+                                          unique_destination=True)
+            except FileExistsError:
+                pass
+    generation_info = generation.lstat()
+    if not stat.S_ISDIR(generation_info.st_mode) or is_reparse(generation_info):
+        raise ValueError("checkpoint generation must be a real directory")
+    published_manifest = generation / "manifest.json"
+    if (published_manifest.is_symlink() or not published_manifest.is_file()
+            or canonical_digest(json.loads(published_manifest.read_text(encoding="utf-8"))) != digest):
+        raise ValueError("published checkpoint manifest SHA256 mismatch")
     strict_fsync_parent(generation)
     validate_ddp_manifest(generation, manifest, fullstate=True, inspector=inspector)
     pointer = {"version": 1, "manifest_sha256": digest, "generation": digest}
@@ -107,8 +126,25 @@ def publish_fullstate(source: Path, store: Path, manifest: dict, *, inspector=No
 
 
 def file_sha256(path: Path) -> str:
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+    before = path.lstat()
+    if not stat.S_ISREG(before.st_mode) or is_reparse(before):
+        raise ValueError("artifact must be a regular file")
+
+    def open_regular(name, flags):
+        return os.open(name, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+
+    with open(path, "rb", opener=open_regular) as stream:
+        opened = os.fstat(stream.fileno())
+        # Windows path and descriptor stat can expose different time/attribute fields.
+        identity = file_identity(before)
+        if file_identity(opened)[:4] != identity[:4] or not stat.S_ISREG(opened.st_mode):
+            raise ValueError("artifact changed before hashing")
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if file_identity(os.fstat(stream.fileno())) != file_identity(opened):
+            raise ValueError("artifact changed while hashing")
+    if file_identity(path.lstat()) != identity:
+        raise ValueError("artifact changed while hashing")
+    return digest
 
 
 
@@ -131,6 +167,10 @@ def _validate_consolidated(root, manifest, inspector):
     return manifest
 
 
+def _raise_walk_error(exc):
+    raise exc
+
+
 _DIRECTORY_READ_SLOTS = threading.BoundedSemaphore(4)
 
 
@@ -138,6 +178,7 @@ _DIRECTORY_READ_SLOTS = threading.BoundedSemaphore(4)
 class DirectoryManifest:
     files: tuple[tuple[str, str], ...]
     root_sha256: str
+    empty_directories: tuple[str, ...] = ()
 
     @property
     def shard_count(self) -> int:
@@ -174,26 +215,38 @@ class DirectoryManifest:
 
     @classmethod
     def _scan(cls, root, cancelled):
-        def fail(exc):
-            raise exc
-
-        if root.is_symlink() or not root.is_dir():
+        info = root.lstat()
+        if not stat.S_ISDIR(info.st_mode) or is_reparse(info):
             raise ValueError("directory manifest requires a real directory")
         rows = []
-        for directory, dirs, names in os.walk(root, onerror=fail):
-            if any((Path(directory) / name).is_symlink() for name in dirs):
-                raise ValueError("directory manifest does not follow symlinks")
+        empty = []
+        for directory, dirs, names in os.walk(root, onerror=_raise_walk_error):
+            if cancelled.is_set():
+                raise TimeoutError("directory scan cancelled")
+            path = Path(directory)
+            info = path.lstat()
+            if not stat.S_ISDIR(info.st_mode) or is_reparse(info):
+                raise ValueError("directory manifest requires real directories")
+            for name in dirs:
+                child = (path / name).lstat()
+                if not stat.S_ISDIR(child.st_mode) or is_reparse(child):
+                    raise ValueError("directory manifest does not follow symlinks")
+            if not dirs and not names:
+                empty.append(path.relative_to(root).as_posix())
             for name in names:
                 if cancelled.is_set():
                     raise TimeoutError("directory scan cancelled")
                 path = Path(directory) / name
-                if path.is_symlink() or not path.is_file():
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode) or is_reparse(info):
                     raise ValueError("directory manifest requires regular files")
                 rows.append((path.relative_to(root).as_posix(), file_sha256(path)))
         if not rows:
             raise ValueError("directory manifest must contain at least one file")
         files = tuple(sorted(rows))
-        return cls(files, canonical_digest(files))
+        directories = tuple(sorted(empty))
+        payload = {"files": files, "empty_directories": directories} if directories else files
+        return cls(files, canonical_digest(payload), directories)
 
     def verify(self, root: Path, *, timeout: float = 30) -> None:
         if self != self.capture(root, timeout=timeout):

@@ -32,6 +32,7 @@ import hmac
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -73,14 +74,15 @@ def external_split_evidence(split_mode: str, *, receipt: dict | None = None) -> 
     """Project split provenance without certifying a reusable or uncertain disclosure."""
     if split_mode not in ("exploratory_reusable", "final_one_shot"):
         raise LockboxAccessDenied("split_mode_invalid", "declare the external score split mode")
-    outcome = receipt or {}
+    outcome = receipt if isinstance(receipt, dict) else {}
+    triple = outcome.get("triple")
     return {
         "split_mode": split_mode,
         "untouched_holdout": (
             split_mode == "final_one_shot"
-            and (outcome.get("triple") or {}).get("split_mode") == split_mode
+            and isinstance(triple, dict) and triple.get("split_mode") == split_mode
             and outcome.get("status") == "disclosed"
-            and outcome.get("epoch") == 1
+            and type(outcome.get("epoch")) is int and outcome["epoch"] == 1
             and outcome.get("override_id") is None
         ),
     }
@@ -90,27 +92,74 @@ def external_split_evidence(split_mode: str, *, receipt: dict | None = None) -> 
 def _vault_interprocess_lock(lock_path: Path):
     lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with _PROCESS_LOCK:
-        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
         try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        except OSError as exc:
+            raise LockboxAccessDenied("vault_unavailable", "cannot open vault lock") from exc
+        try:
+            info = lock_path.lstat()
+            if (not stat.S_ISREG(info.st_mode) or is_reparse(info)
+                    or not os.path.samestat(info, os.fstat(fd))):
+                raise LockboxAccessDenied("vault_unavailable", "vault lock is not a stable regular file")
             try:
                 import fcntl
-                fcntl.flock(fd, fcntl.LOCK_EX)
             except ImportError:
                 import msvcrt
                 msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
-            yield
-        finally:
-            try:
-                import fcntl
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except ImportError:
-                import msvcrt
                 try:
+                    yield
+                finally:
                     os.lseek(fd, 0, os.SEEK_SET)
                     msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-                except OSError:
-                    pass
+            else:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    # An inherited descriptor can outlive the parent in a forked scorer.
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
             os.close(fd)
+
+
+def _read_vault_record(path: Path, *, state: bool = False) -> dict:
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(record, dict):
+            raise ValueError("expected an object")
+        version = record.get("seal_version", 1)
+        if type(version) is not int or version < 1:
+            raise ValueError("invalid seal_version")
+        if state:
+            if type(record.get("disclosed")) is not bool:
+                raise ValueError("disclosed must be a boolean")
+            for field in ("claims", "consumed_overrides"):
+                rows = record.get(field, {})
+                if not isinstance(rows, dict) or any(not isinstance(row, dict) for row in rows.values()):
+                    raise ValueError(f"{field} must be an object of records")
+            counters = ("epoch", "disclosures_consumed", "confirmed_reads", "physical_read_count")
+            if any(type(record.get(field, 0)) is not int or record.get(field, 0) < 0
+                   for field in counters):
+                raise ValueError("invalid disclosure counter")
+            active = record.get("active_receipt")
+            if active is not None and not isinstance(active, dict):
+                raise ValueError("active_receipt must be an object")
+            if not record["disclosed"] and (
+                    active or record.get("claims")
+                    or (version == 1 and any(record.get(field, 0) for field in counters))):
+                raise ValueError("unspent lockbox state contains disclosure history")
+        return record
+    except (OSError, ValueError, RecursionError) as exc:
+        raise LockboxAccessDenied("vault_unavailable", f"corrupt lockbox {path.name}: {exc}") from exc
+
+
+def _matches_payload_digest(payload, expected) -> bool:
+    if not isinstance(payload, dict) or not isinstance(expected, str) or not _HEX64.fullmatch(expected):
+        return False
+    try:
+        return canonical_digest(payload) == expected
+    except (ValueError, TypeError, RecursionError):
+        return False
 
 
 def _stream_xor(data: bytes, key: bytes, nonce: bytes) -> bytes:
@@ -585,22 +634,8 @@ class LockboxDisclosureGuard:
 
         with _vault_interprocess_lock(self.lock_path):
             self.sealed_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            existing_meta = None
-            existing_state = None
-            if self.meta_path.exists():
-                try:
-                    existing_meta = json.loads(self.meta_path.read_text(encoding="utf-8"))
-                except (OSError, ValueError) as exc:
-                    raise LockboxAccessDenied(
-                        "vault_unavailable", f"corrupt lockbox metadata: {exc}"
-                    ) from exc
-            if self.state_path.exists():
-                try:
-                    existing_state = json.loads(self.state_path.read_text(encoding="utf-8"))
-                except (OSError, ValueError) as exc:
-                    raise LockboxAccessDenied(
-                        "vault_unavailable", f"corrupt lockbox state: {exc}"
-                    ) from exc
+            existing_meta = _read_vault_record(self.meta_path) if self.meta_path.exists() else None
+            existing_state = _read_vault_record(self.state_path, state=True) if self.state_path.exists() else None
 
             if existing_meta is not None:
                 if (existing_meta.get("holdout_id") == holdout_id
@@ -788,9 +823,7 @@ class LockboxDisclosureGuard:
         payload = gate_receipt.get("signed_payload")
         payload_sha = gate_receipt.get("signed_payload_sha256")
         signature = gate_receipt.get("signature")
-        if (not isinstance(payload, dict)
-                or not isinstance(payload_sha, str) or not _HEX64.fullmatch(payload_sha)
-                or canonical_digest(payload) != payload_sha
+        if (not _matches_payload_digest(payload, payload_sha)
                 or not isinstance(signature, str) or not _HEX64.fullmatch(signature)):
             raise LockboxAccessDenied("gate_receipt_invalid", "malformed Dev Gate receipt")
         expected_sig = hmac.new(
@@ -858,9 +891,7 @@ class LockboxDisclosureGuard:
         payload = override.get("payload")
         payload_sha = override.get("payload_sha256")
         sig = override.get("signature")
-        if (not isinstance(payload, dict)
-                or not isinstance(payload_sha, str) or not _HEX64.fullmatch(payload_sha)
-                or canonical_digest(payload) != payload_sha
+        if (not _matches_payload_digest(payload, payload_sha)
                 or not isinstance(sig, str) or not _HEX64.fullmatch(sig)):
             raise LockboxAccessDenied("override_invalid", "malformed operator_override")
         expected = hmac.new(self._override_key, payload_sha.encode("utf-8"), hashlib.sha256).hexdigest()
@@ -954,7 +985,8 @@ class LockboxDisclosureGuard:
                 "principal_forbidden",
                 f"principal {principal!r} is forbidden from accessing the sealed lockbox",
             )
-        token_sha = hashlib.sha256((evaluator_token or "").encode("utf-8")).hexdigest()
+        token_sha = (hashlib.sha256(evaluator_token.encode("utf-8", errors="surrogatepass")).hexdigest()
+                     if isinstance(evaluator_token, str) else "")
         if not evaluator_token or not hmac.compare_digest(token_sha, self._evaluator_token_sha):
             self._audit("access_denied", {"claim_key": claim_key, "principal": principal,
                                           "code": "evaluator_credential_invalid"})
@@ -974,11 +1006,8 @@ class LockboxDisclosureGuard:
             )
 
         with _vault_interprocess_lock(self.lock_path):
-            try:
-                meta = json.loads(self.meta_path.read_text(encoding="utf-8"))
-                state = json.loads(self.state_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError) as exc:
-                raise LockboxAccessDenied("vault_unavailable", f"lockbox vault unavailable: {exc}") from exc
+            meta = _read_vault_record(self.meta_path)
+            state = _read_vault_record(self.state_path, state=True)
             if int(state.get("seal_version", 1)) != int(meta.get("seal_version", 1)):
                 raise LockboxAccessDenied(
                     "vault_commit_mismatch",

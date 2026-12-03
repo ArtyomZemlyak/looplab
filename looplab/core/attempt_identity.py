@@ -76,23 +76,30 @@ def resolved_launch(*, argv: list[str], cwd: Path, env: dict, config_files: list
     cwd = cwd.resolve(strict=True)
     configs = {}
     for row in config_files:
-        verify_file(cwd, row)
-        configs[row["path"]] = row["sha256"]
-    for path in local_launch_config_paths(argv, cwd):
+        path = verify_file(cwd, row)
         name = path.relative_to(cwd).as_posix()
+        if name in configs and configs[name] != row["sha256"]:
+            raise ValueError("conflicting digests for a launch config file")
+        configs[name] = row["sha256"]
+    for path in local_launch_config_paths(argv, cwd):
+        target = path.resolve(strict=True)
+        name = target.relative_to(cwd).as_posix()
         if name not in configs:
-            configs[name] = file_sha256(path)
+            configs[name] = file_sha256(target)
     redaction_env = {**os.environ, **env}
     safe_env = {key: env.get(key, os.environ.get(key)) for key in env_allowlist
                 if isinstance(key, str) and re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", key)}
 
     files = []
     for path in _source_files(cwd, argv, source_roots, evaluator_files):
-        if not path.resolve(strict=True).is_relative_to(cwd) or not path.is_file():
+        target = path.resolve(strict=True)
+        if not target.is_relative_to(cwd) or not target.is_file():
             raise ValueError("launch source must be a regular file beneath cwd")
-        files.append({"path": redact_output_tail(str(path.relative_to(cwd)), entropy=True,
+        files.append({"path": redact_output_tail(path.relative_to(cwd).as_posix(), entropy=True,
                                                  env=redaction_env),
-                      "sha256": file_sha256(path)})
+                      "sha256": file_sha256(target)})
+    canonical_digest(data_slice)  # Reject non-JSON values before projection can disguise them.
+    truncated_slice = [False]
     public = {"version": 1,
               "argv": ["<withheld>"] if withhold_argv else redact_argv(argv, redaction_env),
               "cwd": redact_output_tail(str(cwd), entropy=True, env=redaction_env),
@@ -101,12 +108,16 @@ def resolved_launch(*, argv: list[str], cwd: Path, env: dict, config_files: list
                       if isinstance(value, str) and not is_secret_env(key, value)},
               "config_files": [{"path": redact_output_tail(name, entropy=True, env=redaction_env),
                                 "sha256": digest} for name, digest in sorted(configs.items())],
-              "data_slice": bounded_redacted_tree(data_slice, [65536], [4096], env=redaction_env)}
+              "data_slice": bounded_redacted_tree(data_slice, [65536], [4096], env=redaction_env,
+                                                  truncated=truncated_slice)}
+    if truncated_slice[0]:
+        raise ValueError("data slice exceeds the launch identity bounds")
     if withhold_argv:
         public["argv_sha256"] = canonical_digest(argv)
     if files:
         public["source_files"] = files
     if resolved_config is not None:
+        canonical_digest(resolved_config)
         truncated = [False]
         public["resolved_config"] = bounded_redacted_tree(
             resolved_config, [65536], [4096], max_items=4096, max_depth=32,

@@ -20,6 +20,8 @@ import threading
 import time
 from pathlib import Path
 
+from looplab.core.pathsafe import is_reparse
+
 
 def file_size_mtime(info: os.stat_result) -> tuple[int, int]:
     """Return size and nanosecond mtime for composition with an entry and mutation check."""
@@ -641,13 +643,26 @@ def atomic_write_bytes(path: str | os.PathLike, data: bytes, *, mode: int | None
     # a window that's tiny on local disk but wide on a slow-rename S3/FUSE mount. mkstemp in the
     # destination dir gives each writer its own temp (and 0600) and keeps the rename on one filesystem.
     fd, tmpname = tempfile.mkstemp(dir=str(p.parent), prefix=f".{p.name}.", suffix=".tmp")
+    raw_fd: int | None = fd
+    identity = None
     try:
-        with os.fdopen(fd, "wb") as f:
+        stream = os.fdopen(fd, "wb")
+        raw_fd = None
+        with stream as f:
+            identity = same_file_entry(os.fstat(f.fileno()))
             if mode is not None:
-                os.chmod(tmpname, mode)
+                if hasattr(os, "fchmod"):
+                    os.fchmod(f.fileno(), mode)
+                else:
+                    os.chmod(tmpname, mode)
             f.write(data)
+            payload_size = f.tell()
             f.flush()
             best_effort_fsync(f.fileno())
+        staged = os.lstat(tmpname)
+        if (not stat.S_ISREG(staged.st_mode) or is_reparse(staged)
+                or same_file_entry(staged) != identity or staged.st_size != payload_size):
+            raise OSError(errno.EIO, "atomic write staging file was replaced or truncated", tmpname)
         os.replace(tmpname, p)  # atomic on Win + POSIX local FS; best-effort on FUSE
         # PUBLISH THE NAME, not only the bytes. The `fsync` above puts the temp file's CONTENT on
         # stable storage; the rename that gives it the destination's name lives in the parent
@@ -664,7 +679,18 @@ def atomic_write_bytes(path: str | os.PathLike, data: bytes, *, mode: int | None
         best_effort_fsync_parent(p)
     except BaseException:
         try:
-            os.unlink(tmpname)   # don't leave a stray temp behind on failure
+            if raw_fd is not None:
+                os.close(raw_fd)
+        except OSError:
+            pass
+        try:
+            if os.name == "nt" and mode is not None:
+                staged = os.lstat(tmpname)
+                if (raw_fd is None and stat.S_ISREG(staged.st_mode)
+                        and not is_reparse(staged) and same_file_entry(staged) == identity
+                        and staged.st_nlink == 1):
+                    os.chmod(tmpname, stat.S_IWRITE)
+            os.unlink(tmpname)
         except OSError:
             pass
         raise
@@ -725,9 +751,15 @@ def strict_atomic_write_bytes(path: str | os.PathLike, data: bytes) -> None:
         stream = os.fdopen(fd, "wb")
         raw_fd = None  # stream owns the descriptor now; never close a possibly-reused fd number.
         with stream as f:
+            identity = same_file_entry(os.fstat(f.fileno()))
             f.write(data)
+            payload_size = f.tell()
             f.flush()
             strict_fsync(f.fileno())
+        staged = os.lstat(tmpname)
+        if (not stat.S_ISREG(staged.st_mode) or is_reparse(staged)
+                or same_file_entry(staged) != identity or staged.st_size != payload_size):
+            raise OSError(errno.EIO, "atomic write staging file was replaced or truncated", tmpname)
         _strict_replace(tmpname, p)
         strict_fsync_parent(p)
     except BaseException:
