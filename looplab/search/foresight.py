@@ -30,9 +30,10 @@ from __future__ import annotations
 
 import functools
 import json
+import math
 from typing import Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from looplab.agents.roles import (
     BOARD_SEED_CHARS_MAX, WrapsResearcher, bind_idea_to_board_card, forward_hints,
@@ -65,6 +66,15 @@ class _Ranking(BaseModel):
     order: list[int] = Field(default_factory=list)
     confidence: float = 0.0
     reason: str = ""
+
+
+    @field_validator("order", mode="before")
+    @classmethod
+    def _drop_booleans(cls, order):
+        # Pydantic otherwise coerces JSON true/false to indices 1/0.
+        if isinstance(order, (list, tuple)):
+            return [index for index in order if not isinstance(index, bool)]
+        return order
 
 
 _SYSTEM = (
@@ -146,8 +156,11 @@ def _sanitize_ranking(out, n: int) -> Optional[tuple[list[int], float, str]]:
         return None
     seen: set[int] = set()
     order: list[int] = []
-    for idx in getattr(out, "order", None) or []:
-        if isinstance(idx, int) and 0 <= idx < n and idx not in seen:
+    raw_order = getattr(out, "order", None)
+    if not isinstance(raw_order, (list, tuple)):
+        return None
+    for idx in raw_order:
+        if type(idx) is int and 0 <= idx < n and idx not in seen:
             seen.add(idx)
             order.append(idx)
     if not order:
@@ -162,10 +175,10 @@ def _sanitize_ranking(out, n: int) -> Optional[tuple[list[int], float, str]]:
     # is coerced to 0.0/1.0 at the pydantic `_Ranking` boundary before it reaches here, so rejecting it
     # would need strict schema fields — a deeper change that raises the abstention rate — and is deferred.
     conf = getattr(out, "confidence", None)
-    conf = float(conf) if isinstance(conf, (int, float)) and not isinstance(conf, bool) else 0.0
-    if conf != conf or conf in (float("inf"), float("-inf")):
+    if type(conf) not in (int, float) or (type(conf) is float and not math.isfinite(conf)):
         conf = 0.0
-    return order, max(0.0, min(1.0, conf)), (getattr(out, "reason", "") or "").strip()[:600]
+    reason = getattr(out, "reason", "")
+    return order, max(0.0, min(1.0, conf)), reason.strip()[:600] if isinstance(reason, str) else ""
 
 
 def _rank_user_msg(
@@ -286,7 +299,7 @@ def foresight_scoreboard(state, last_n: int = 12) -> str:
     with equal weight. Pure projection of the folded `foresight_selected` list + node outcomes — no
     events, replay-safe. Empty until a few picks have outcomes."""
     picks = getattr(state, "foresight_selected", None) or []
-    if not picks:
+    if not picks or last_n <= 0:
         return ""
     # De-dup by node_id BEFORE scoring: one node can fold TWO foresight_selected entries — the
     # researcher's idea-pick AND the developer's best-of-N solution-pick (foresight_panel>1 +
@@ -313,10 +326,12 @@ def foresight_scoreboard(state, last_n: int = 12) -> str:
         # a FAILED pick (terminal, metric None) is NOT skipped: a crash is the strongest possible miss,
         # and the old `n.metric is None: continue` dropped every crashed pick from the DENOMINATOR too,
         # inflating the hit rate toward over-confidence — the opposite of this L4 close-the-loop signal.
-        if n is None or n.status is NodeStatus.pending:
+        if (n is None or n.status is NodeStatus.pending
+                or (n.metric is not None and not math.isfinite(n.metric))):
             continue
         pm = [state.nodes[pi].metric for pi in n.parent_ids
-              if pi in state.nodes and state.nodes[pi].metric is not None]
+              if pi in state.nodes and state.nodes[pi].metric is not None
+              and math.isfinite(state.nodes[pi].metric)]
         if not pm:                               # a draft pick has no parent baseline to score against
             continue
         base = max(pm) if state.direction == "max" else min(pm)
@@ -324,7 +339,7 @@ def foresight_scoreboard(state, last_n: int = 12) -> str:
         graded += 1
         beat += 1 if improved else 0
         c = p.get("confidence")
-        if isinstance(c, (int, float)):
+        if type(c) in (int, float) and 0.0 <= c <= 1.0:
             confs.append(float(c))
     if graded == 0:
         return ""

@@ -1410,10 +1410,30 @@ def hydrate_inputs(spans: list[dict], *, _normalized: bool = False) -> list[dict
     if not _normalized:
         spans = _normalize_spans(spans)
     by_sid = {s.get("span_id"): s for s in spans if s.get("span_id")}
+    # Each stored message owns one link to its prefix. Branches share the links, including
+    # when a later delta shortens the prefix. Memoizing full lists made a linear trace quadratic.
+    links: list[tuple[int, int, dict]] = []
     memo: dict = {}
-    partial: dict = {}                    # sid -> True when its chain bottomed out at a missing ref/cycle
+    partial: dict = {}
 
-    def _full(sid) -> list:
+    def extend(prefix: int, messages: list[dict]) -> int:
+        for message in messages:
+            length = links[prefix][0] if prefix >= 0 else 0
+            links.append((length + 1, prefix, message))
+            prefix = len(links) - 1
+        return prefix
+
+    def tail_messages(prefix: int) -> list[dict]:
+        tail = []
+        # The durable projection retains at most 64 messages. The shared window below
+        # still applies its character budget to this suffix.
+        while prefix >= 0 and len(tail) < 64:
+            _, prefix, message = links[prefix]
+            tail.append(message)
+        tail.reverse()
+        return tail
+
+    def _full(sid) -> int:
         # Reconstruct iteratively (NOT recursively): a tool-loop can chain thousands of generations in
         # one sub-loop, and recursion would blow the stack (RecursionError past ~1000) on a deep chain
         # walked in non-file order. Walk UP the linear input_from chain collecting each delta, stopping
@@ -1430,7 +1450,7 @@ def hydrate_inputs(spans: list[dict], *, _normalized: bool = False) -> list[dict
         chain: list[tuple] = []
         seen: set = set()
         cur_sid = sid
-        base: list = []
+        base = -1
         broke = False                     # partialness of the BASE the walk bottoms out at
         while True:
             if cur_sid in memo:
@@ -1438,13 +1458,13 @@ def hydrate_inputs(spans: list[dict], *, _normalized: bool = False) -> list[dict
                 broke = partial.get(cur_sid, False)
                 break
             if cur_sid is None or cur_sid in seen:    # missing ref / cycle → empty base, INCOMPLETE
-                base = []
+                base = -1
                 broke = True
                 break
             seen.add(cur_sid)
             s = by_sid.get(cur_sid)
             if s is None:                             # referenced ancestor absent from the span set
-                base = []
+                base = -1
                 broke = True
                 break
             a = s.get("attributes") or {}
@@ -1454,7 +1474,9 @@ def hydrate_inputs(spans: list[dict], *, _normalized: bool = False) -> list[dict
             own_partial = a.get("input_partial") is True
             cur = a.get("input")
             if "input_carry" not in a or not isinstance(cur, list):
-                base = cur if isinstance(cur, list) else []
+                base = extend(-1, cur) if isinstance(cur, list) else -1
+                memo[cur_sid] = base
+                partial[cur_sid] = own_partial
                 # …unless the row says its own input was DROPPED. The durable exporter's
                 # oversized-generation fallback emits exactly this shape — no `input_carry`, and
                 # `input_partial: True` — so treating the branch as "input IS full" silently made
@@ -1463,7 +1485,7 @@ def hydrate_inputs(spans: list[dict], *, _normalized: bool = False) -> list[dict
                 break   # old log / non-list → input IS full
             frm = a.get("input_from")
             if frm is None:                            # self-contained base: its `input` is the full ctx
-                memo[cur_sid] = list(cur)
+                memo[cur_sid] = extend(-1, cur)
                 partial[cur_sid] = own_partial         # an explicit exporter/projection loss survives
                 base = memo[cur_sid]
                 broke = own_partial
@@ -1484,7 +1506,9 @@ def hydrate_inputs(spans: list[dict], *, _normalized: bool = False) -> list[dict
             # base→leaf, memoizing every level. `running` accumulates DOWNWARD only: once a level
             # declares its own loss, it and everything chained onto it are partial; levels already
             # passed stay exact.
-            full = list(full[:carry]) + list(delta)
+            while full >= 0 and links[full][0] > carry:
+                full = links[full][1]
+            full = extend(full, delta)
             running = running or own_partial
             memo[csid] = full
             partial[csid] = running
@@ -1505,7 +1529,7 @@ def hydrate_inputs(spans: list[dict], *, _normalized: bool = False) -> list[dict
             # 64 000-char window the writer used to apply before encoding (one arithmetic,
             # `core/tracing.py::retained_input_window`), and the identity on every older trace,
             # whose writer had windowed each stored list already.
-            na["input"] = retained_input_window(_full(s.get("span_id")))
+            na["input"] = retained_input_window(tail_messages(_full(s.get("span_id"))))
             if partial.get(s.get("span_id")):
                 na["input_partial"] = True             # an ancestor was missing → `input` is truncated
             out.append({**s, "attributes": na})

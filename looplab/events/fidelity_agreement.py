@@ -56,7 +56,10 @@ CAVEAT = ("each pair crosses seed sets as well as levels, so a disagreement is f
 def _finite(value) -> Optional[float]:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    value = float(value)
+    try:
+        value = float(value)
+    except OverflowError:
+        return None
     return value if math.isfinite(value) else None
 
 
@@ -76,7 +79,8 @@ def _average_ranks(values: list[float]) -> list[float]:
 
 def spearman_rho(left: list[float], right: list[float]) -> Optional[float]:
     """Spearman's rho over average ranks, or None below three points or with no variance."""
-    if len(left) != len(right) or len(left) < 3:
+    if (len(left) != len(right) or len(left) < 3
+            or any(_finite(v) is None for side in (left, right) for v in side)):
         return None
     rl, rr = _average_ranks(left), _average_ranks(right)
     ml, mr = sum(rl) / len(rl), sum(rr) / len(rr)
@@ -150,23 +154,18 @@ def fidelity_rank_agreement(state) -> dict:
 def fidelity_agreement_report(rows: Iterable[dict]) -> dict:
     """The corpus reading: pairs POOLED across runs — each pair lies inside one run, since two runs'
     numbers are not on one scale — and how many runs contributed any."""
-    rows = list(rows)
-    concordant = sum(r["concordant"] for r in rows)
-    discordant = sum(r["discordant"] for r in rows)
-    pairs = concordant + discordant
-    return {
-        "runs": len(rows),
-        "runs_with_pairs": sum(1 for r in rows if r["pairs"]),
-        "nodes_with_both": sum(len(r["nodes"]) for r in rows),
-        "same_level": sum(r["same_level"] for r in rows),
-        "unknown": sum(r["unknown"] for r in rows),
-        "pairs": pairs,
-        "concordant": concordant,
-        "discordant": discordant,
-        "ties": sum(r["ties"] for r in rows),
-        "agreement": (concordant / pairs) if pairs else None,
-        "caveat": CAVEAT,
-    }
+    report = dict.fromkeys(("runs", "runs_with_pairs", "nodes_with_both", "same_level",
+                            "unknown", "concordant", "discordant", "ties"), 0)
+    for row in rows:
+        report["runs"] += 1
+        report["runs_with_pairs"] += bool(row["pairs"])
+        report["nodes_with_both"] += len(row["nodes"])
+        for key in ("same_level", "unknown", "concordant", "discordant", "ties"):
+            report[key] += row[key]
+    pairs = report["concordant"] + report["discordant"]
+    return {**report, "pairs": pairs, "agreement": report["concordant"] / pairs if pairs else None,
+            "caveat": CAVEAT}
+
 
 
 class FidelityPolicy:

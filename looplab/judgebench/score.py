@@ -193,7 +193,7 @@ class ScoreReport:
 
 
 def _stop(status) -> Optional[bool]:
-    if status not in VERDICTS:
+    if not isinstance(status, str) or status not in VERDICTS:
         return None
     return status in STOP_VERDICTS
 
@@ -206,8 +206,11 @@ def _stop_of(row, answer, gate: Optional[Gate]):
     nothing, which is the same defect the `unanswered` branch below exists to stop one field over.
     """
     status, confidence = answer_of(answer)
-    if gate is None or status not in VERDICTS:
-        return status, _stop(status)
+    stopped = _stop(status)
+    if stopped is None:
+        return None, None
+    if gate is None:
+        return status, stopped
     if status in STOP_VERDICTS and confidence is None:
         raise ValueError(
             "case %r answered %r with no confidence, and a Gate cannot weigh it — a candidate "

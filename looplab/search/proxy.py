@@ -17,7 +17,7 @@ import math
 from typing import Optional
 
 from looplab.core.models import Node, RunState
-from looplab.core.numeric import euclidean, knn_idw
+from looplab.core.numeric import knn_idw
 from looplab.events.fidelity_agreement import FidelityPolicy
 
 
@@ -27,7 +27,8 @@ def _neighbours(state: RunState, node: Node) -> list:
     `score_with_uncertainty` and `support_radius` read (see the former for why substitutions leave)."""
     from looplab.core.idea_report import idea_not_tested
     return [n for n in state.breedable_nodes()
-            if n.id != node.id and n.metric is not None and not idea_not_tested(n, state.nodes)]
+            if n.id != node.id and n.metric is not None and math.isfinite(n.metric)
+            and not idea_not_tested(n, state.nodes)]
 
 class ProxyScorer:
     """Predict a candidate's metric from the nearest evaluated neighbours in parameter space and
@@ -37,7 +38,7 @@ class ProxyScorer:
     def __init__(self, kill_fraction: float = 0.0, warmup: int = 4, k: int = 3, *,
                  fidelity_policy: FidelityPolicy | None = None, proxy_steps: int | None = None,
                  calibration: dict | None = None):
-        self.kill_fraction = max(0.0, min(0.9, kill_fraction))
+        self.kill_fraction = max(0.0, min(0.9, kill_fraction)) if math.isfinite(kill_fraction) else 0.0
         self.warmup = max(1, warmup)
         self.k = max(1, k)
         self.fidelity_policy = fidelity_policy
@@ -52,9 +53,11 @@ class ProxyScorer:
         out = {}
         for key, v in (params or {}).items():
             try:
-                out[key] = float(v)
-            except (TypeError, ValueError):
+                value = float(v)
+            except (TypeError, ValueError, OverflowError):
                 continue
+            if math.isfinite(value):
+                out[key] = value
         return out
 
     def score(self, state: RunState, node: Node) -> Optional[float]:
@@ -82,12 +85,13 @@ class ProxyScorer:
             keys = set(target) & set(p)
             if not keys:
                 continue
-            dist = euclidean(target, p, keys)
-            neighbours.append((dist, n.metric))
+            dist = math.hypot(*(target[key] - p[key] for key in sorted(keys)))
+            if math.isfinite(dist):
+                neighbours.append((dist, n.metric))
         # Shared IDW core (exact param match -> its metric via the zero-distance short-circuit;
         # the pre-extraction `any(d==0)` + first-zero pick is the same sample after the sort).
         res = knn_idw(neighbours, self.k)
-        return None if res is None else (res[0], res[1])
+        return res if res is not None and math.isfinite(res[0]) else None
 
     def support_radius(self, state: RunState, node: Node) -> Optional[float]:
         """How far apart the evaluated points themselves are: the LARGEST leave-one-out
@@ -109,8 +113,8 @@ class ProxyScorer:
                 keys = set(a) & set(b)
                 if not keys:
                     continue
-                d = euclidean(a, b, keys)
-                if best is None or d < best:
+                d = math.hypot(*(a[key] - b[key] for key in sorted(keys)))
+                if math.isfinite(d) and (best is None or d < best):
                     best = d
             if best is not None:
                 radii.append(best)
@@ -125,8 +129,8 @@ class ProxyScorer:
         it cannot place). Also abstains when there is no radius to compare against."""
         if nearest is None:
             return False                   # no distance handed in: the historical decision stands
-        if nearest != nearest:
-            return True                    # a NaN distance is no evidence at all
+        if not math.isfinite(nearest):
+            return True
         if nearest <= 0.0:
             return False                   # an exact match is the best-seen case
         radius = self.support_radius(state, node)
@@ -142,7 +146,7 @@ class ProxyScorer:
         if self.fidelity_policy is not None and not self.fidelity_policy.allows(
                 "prune", steps=self.proxy_steps, calibration=self.calibration):
             return False
-        if self.kill_fraction <= 0.0:
+        if self.kill_fraction <= 0.0 or not math.isfinite(predicted):
             return False
         if self.abstains(state, node, nearest):
             return False
@@ -150,7 +154,7 @@ class ProxyScorer:
         # threshold and get honest candidates skipped as "doomed bottom fraction" (doc 14 §2.2); no-op
         # on audit.
         metrics = sorted(
-            (n.metric for n in state.breedable_nodes() if n.metric is not None),
+            (n.metric for n in state.breedable_nodes() if n.metric is not None and math.isfinite(n.metric)),
             reverse=(state.direction == "max"))   # best-first
         if len(metrics) < self.warmup:
             return False
@@ -192,14 +196,15 @@ def pairwise_accuracy(state: RunState) -> dict:
     None below one ordered pair, which is a different answer from 0.0 and must not render the same.
     """
     scored = {nid: value for nid, value in (state.proxy_scores or {}).items()
-              if isinstance(value, (int, float))}
+              if isinstance(value, (int, float)) and math.isfinite(value)}
     killed = list(state.proxy_skipped or ())
     # The realized side: the same pool every other measurement in this repo counts — a tombstoned,
     # aborted or gate-flagged node's metric is not evidence about anything.
     realized = {}
     for nid in scored:
         node = (state.nodes or {}).get(nid)
-        if node is None or node.metric is None or not node.feasible or node.tombstoned:
+        if (node is None or node.metric is None or not math.isfinite(node.metric)
+                or not node.feasible or node.tombstoned):
             continue
         if nid in state.aborted_nodes or nid in state.breed_excluded:
             continue
@@ -220,7 +225,7 @@ def pairwise_accuracy(state: RunState) -> dict:
                 continue
             pairs += 1
             observed = realized[left] - realized[right]
-            if predicted * observed > 0:
+            if (predicted > 0) == (observed > 0):
                 concordant += 1
     return {
         "scored": len(scored),

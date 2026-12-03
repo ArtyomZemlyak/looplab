@@ -24,7 +24,7 @@ from collections.abc import Collection, Iterable, Mapping
 # block with `for field in (...)`, and a bare `field` import would be shadowed by that loop.
 import dataclasses
 from dataclasses import dataclass
-from typing import Literal
+from typing import Iterator, Literal
 
 from looplab.core.concepts import (
     CONCEPT_INVALID_ID_REASON,
@@ -1604,7 +1604,7 @@ def _card_node_concept_projection(st: RunState, node: Node) -> tuple[list[str], 
     return tags, source
 
 
-def _native_first(native: list, shadow: list) -> list[tuple[bool, dict]]:
+def _native_first(native: list, shadow: list) -> Iterator[tuple[bool, dict]]:
     """Pair every Card-family row with whether it is NATIVE, native rows FIRST (doc 25 EV-13).
 
     `st.cards` subsumes the removed hypothesis board, so each card event has a frozen hypothesis twin
@@ -1623,7 +1623,10 @@ def _native_first(native: list, shadow: list) -> list[tuple[bool, dict]]:
     have to carry a "not really native" bit anyway — the same flag, one layer further from the branch
     that reads it. So what is shared is the ORDERING, and that is what this owns.
     """
-    return [(True, row) for row in native] + [(False, row) for row in shadow]
+    for row in native:
+        yield True, row
+    for row in shadow:
+        yield False, row
 
 
 @dataclass(frozen=True)

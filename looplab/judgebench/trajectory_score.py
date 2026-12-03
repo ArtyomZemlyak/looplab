@@ -161,6 +161,8 @@ def _p95(values: list) -> float:
     that was actually observed rather than one between two of them."""
     if not values:
         return 0.0
+    if any(not math.isfinite(value) or value < 0 for value in values):
+        return math.inf
     ordered = sorted(values)
     rank = max(1, math.ceil(0.95 * len(ordered)))
     return ordered[rank - 1]
@@ -182,7 +184,7 @@ def run_trials(case: dict, root, *, trials: int = DEFAULT_TRIALS, seed: int = 0,
     latencies: list[float] = []
     costs: list[float] = []
     seeds: list[int] = []
-    for trial in range(max(1, int(trials))):
+    for trial in range(max(0, int(trials))):
         trial_seed = seed + trial
         seeds.append(trial_seed)
         rng = random.Random(trial_seed)
@@ -226,7 +228,8 @@ def check_band(report: TrialReport, band: RegressionBand) -> tuple[GateVerdict, 
     """
     gates = [GateVerdict(
         "pass_rate",
-        "pass" if report.pass_rate >= band.min_pass_rate else "fail",
+        "pass" if (report.trials and 0 <= band.min_pass_rate <= report.pass_rate <= 1)
+        else "fail",
         "%d/%d = %.3f (95%% CI %.3f-%.3f), floor %.3f"
         % (report.passes, report.trials, report.pass_rate, report.interval[0],
            report.interval[1], band.min_pass_rate))]
@@ -236,7 +239,8 @@ def check_band(report: TrialReport, band: RegressionBand) -> tuple[GateVerdict, 
                                  else "no cost ceiling pinned"))
     else:
         gates.append(GateVerdict(
-            "cost", "pass" if report.cost_usd <= band.max_cost_usd else "fail",
+            "cost", "pass" if (math.isfinite(report.cost_usd) and math.isfinite(band.max_cost_usd)
+                       and 0 <= report.cost_usd <= band.max_cost_usd) else "fail",
             "$%.4f over %d trials, ceiling $%.4f" % (report.cost_usd, report.trials,
                                                      band.max_cost_usd)))
     if band.max_p95_latency_s is None:
@@ -245,7 +249,9 @@ def check_band(report: TrialReport, band: RegressionBand) -> tuple[GateVerdict, 
                                  "of the box, not of the code)" % report.latency_p95_s))
     else:
         gates.append(GateVerdict(
-            "latency", "pass" if report.latency_p95_s <= band.max_p95_latency_s else "fail",
+            "latency", "pass" if (report.trials and math.isfinite(report.latency_p95_s)
+                       and math.isfinite(band.max_p95_latency_s)
+                       and 0 <= report.latency_p95_s <= band.max_p95_latency_s) else "fail",
             "p95 %.3fs, ceiling %.3fs" % (report.latency_p95_s, band.max_p95_latency_s)))
     return tuple(gates)
 
@@ -274,6 +280,10 @@ def validate_band(case: dict) -> list[str]:
                         "works sometimes" % band.min_pass_rate)
     if not 0.0 <= band.min_pass_rate <= 1.0:
         problems.append("min_pass_rate %r is not a rate" % band.min_pass_rate)
+    for name in ("max_cost_usd", "max_p95_latency_s"):
+        limit = getattr(band, name)
+        if limit is not None and (not math.isfinite(limit) or limit < 0):
+            problems.append(f"{name} must be finite and nonnegative")
     return problems
 
 

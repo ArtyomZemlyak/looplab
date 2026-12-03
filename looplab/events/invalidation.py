@@ -39,21 +39,21 @@ def validate_publication(subject: str, *, dependencies: dict, evidence: set, eve
     """Refuse publication if any transitive dependency is missing or withdrawn."""
     status = invalidated(events, dependencies)
     pending = deque([subject])
-    seen = set()
+    seen = {subject}
     graph = {}
     while pending:
         current = pending.popleft()
-        if current in seen:
-            continue
-        seen.add(current)
         if current in status:
             raise ValueError(f"{current}: {status[current]}")
         if current in dependencies and dependencies[current]:
             graph[current] = dependencies[current]
-            pending.extend(dependencies[current])
+            for producer in graph[current]:
+                if producer not in seen:
+                    seen.add(producer)
+                    pending.append(producer)
         elif current not in evidence:
             raise ValueError(f"{current}: unsynchronized evidence")
-    tuple(TopologicalSorter(graph).static_order())
+    TopologicalSorter(graph).prepare()
 
 
 def bind_report_nodes(state, key_metrics: dict) -> None:

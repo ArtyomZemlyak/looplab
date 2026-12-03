@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import math
 import random
+from statistics import mean
 from typing import Iterable, Optional, Sequence
 
 Z95 = 1.959963984540054
@@ -52,11 +53,32 @@ def _cluster_index(clusters: Sequence) -> tuple[list[int], int]:
 def _finite(values: Iterable[float], what: str) -> list[float]:
     out = []
     for value in values:
-        number = float(value)
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise PairedInputError(f"{what} holds an invalid numeric value") from exc
         if not math.isfinite(number):
             raise PairedInputError(f"{what} holds a non-finite value")
         out.append(number)
     return out
+
+
+def _mean(values: Sequence[float]) -> float:
+    first = values[0]
+    if all(value == first for value in values):
+        return first
+    try:
+        return math.fsum(values) / len(values)
+    except OverflowError:
+        # A finite mean may exist even when the intermediate unscaled sum cannot fit.
+        return mean(values)
+
+
+def _sum(values: Sequence[float]) -> float:
+    try:
+        return math.fsum(values)
+    except (OverflowError, ValueError) as exc:
+        raise PairedInputError("metric total is not representable") from exc
 
 
 def _cluster_se(influence: Sequence[float], index: Sequence[int], groups: int, scale: float) -> float:
@@ -65,17 +87,23 @@ def _cluster_se(influence: Sequence[float], index: Sequence[int], groups: int, s
         return float("nan")
     sums = [0.0] * groups
     for z, g in zip(influence, index):
-        sums[g] += z
-    return math.sqrt(groups / (groups - 1) * math.fsum(s * s for s in sums)) / scale
+        sums[g] += z / scale
+    if any(not math.isfinite(total) for total in sums):
+        raise PairedInputError("cluster influence is not representable")
+    return math.hypot(*sums) * math.sqrt(groups / (groups - 1))
 
 
 def normal_p_two_sided(estimate: float, se: float) -> float:
-    if not (math.isfinite(se) and se > 0):
-        return 1.0 if estimate == 0 else (0.0 if math.isfinite(se) else float("nan"))
+    if not math.isfinite(estimate) or not math.isfinite(se) or se < 0:
+        return float("nan")
+    if se == 0:
+        return 1.0 if estimate == 0 else 0.0
     return math.erfc(abs(estimate / se) / math.sqrt(2.0))
 
 
 def _interval(estimate: float, se: float) -> dict:
+    if not math.isfinite(estimate) or math.isinf(se):
+        raise PairedInputError("estimate or standard error is not representable")
     p = normal_p_two_sided(estimate, se)
     if math.isfinite(se):
         low, high = estimate - Z95 * se, estimate + Z95 * se
@@ -90,7 +118,7 @@ def mean_with_ci(values: Sequence[float], clusters: Sequence) -> dict:
     if len(x) != len(clusters) or not x:
         raise PairedInputError("values and clusters must be non-empty and the same length")
     index, groups = _cluster_index(clusters)
-    m = math.fsum(x) / len(x)
+    m = _mean(x)
     se = _cluster_se([v - m for v in x], index, groups, len(x))
     out = _interval(m, se)
     out.update({"n": len(x), "clusters": groups})
@@ -102,11 +130,11 @@ def ratio_with_ci(num: Sequence[float], den: Sequence[float], clusters: Sequence
     a, d = _finite(num, "numerator"), _finite(den, "denominator")
     if not (len(a) == len(d) == len(clusters)) or not a:
         raise PairedInputError("numerator, denominator and clusters must be the same length")
-    total = math.fsum(d)
+    total = _sum(d)
     if total <= 0:
         raise PairedInputError("denominator total must be positive")
     index, groups = _cluster_index(clusters)
-    r = math.fsum(a) / total
+    r = _sum(a) / total
     se = _cluster_se([ai - r * di for ai, di in zip(a, d)], index, groups, total)
     out = _interval(r, se)
     out.update({"n": len(a), "clusters": groups, "denominator_total": total})
@@ -120,9 +148,9 @@ def paired_mean_delta(treatment: Sequence[float], control: Sequence[float],
     if not (len(t) == len(c) == len(clusters)) or not t:
         raise PairedInputError("treatment, control and clusters must be non-empty and aligned")
     index, groups = _cluster_index(clusters)
-    diff = [a - b for a, b in zip(t, c)]
-    delta = math.fsum(diff) / len(diff)
-    rt, rc = math.fsum(t) / len(t), math.fsum(c) / len(c)
+    diff = _finite((a - b for a, b in zip(t, c)), "paired difference")
+    delta = _mean(diff)
+    rt, rc = _mean(t), _mean(c)
     if relative:
         if rc <= 0:
             raise PairedInputError("relative contrast requires a positive control")
@@ -148,10 +176,10 @@ def paired_ratio_delta(num_t: Sequence[float], den_t: Sequence[float],
     n = len(nt)
     if not (n and len(dt) == len(nc) == len(dc) == len(clusters) == n):
         raise PairedInputError("numerators, denominators and clusters must be non-empty and aligned")
-    total_t, total_c = math.fsum(dt), math.fsum(dc)
+    total_t, total_c = _sum(dt), _sum(dc)
     if total_t <= 0 or total_c <= 0:
         raise PairedInputError("denominator totals must be positive")
-    rt, rc = math.fsum(nt) / total_t, math.fsum(nc) / total_c
+    rt, rc = _sum(nt) / total_t, _sum(nc) / total_c
     index, groups = _cluster_index(clusters)
     if relative and rc <= 0:
         raise PairedInputError("relative contrast requires a positive control")
@@ -199,9 +227,6 @@ def cluster_bootstrap(kind: str, vectors: dict, clusters: Sequence, *, replicate
         raise PairedInputError("replicates must be between 100 and 100000")
     if type(seed) is not int or seed < 0:
         raise PairedInputError("seed must be a nonnegative integer")
-    index, groups = _cluster_index(clusters)
-    if groups < 2:
-        return {"unavailable": "fewer than two clusters"}
     if kind == "mean":
         cols = [vectors["t"], vectors["c"], [1.0] * len(clusters)]
     elif kind == "ratio":
@@ -210,7 +235,11 @@ def cluster_bootstrap(kind: str, vectors: dict, clusters: Sequence, *, replicate
         raise PairedInputError(f"unknown metric kind {kind!r}")
     if any(len(col) != len(clusters) for col in cols):
         raise PairedInputError("bootstrap vectors must match cluster labels")
-    sums = _cluster_sums([_finite(col, "bootstrap vector") for col in cols], index, groups)
+    columns = [_finite(col, "bootstrap vector") for col in cols]
+    index, groups = _cluster_index(clusters)
+    if groups < 2:
+        return {"unavailable": "fewer than two clusters"}
+    sums = _cluster_sums(columns, index, groups)
     draws = replicates * groups
     try:
         import numpy as np  # optional: only the speed of this one instrument depends on it
@@ -234,6 +263,8 @@ def cluster_bootstrap(kind: str, vectors: dict, clusters: Sequence, *, replicate
                 control = totals[:, 1 if kind == "mean" else 2] / totals[:, -1]
                 delta = ((totals[:, 0] - totals[:, 1]) / totals[:, 2]
                          if kind == "mean" else treatment - control)
+                if kind == "ratio":
+                    delta = np.where((totals[:, 1] > 0) & (totals[:, 3] > 0), delta, np.nan)
                 stats[start:stop] = np.where(control > 0, delta / control, np.nan) if relative else delta
         stats = stats[np.isfinite(stats)]
         if not stats.size or (relative and stats.size != replicates):
@@ -259,6 +290,8 @@ def cluster_bootstrap(kind: str, vectors: dict, clusters: Sequence, *, replicate
             control = totals[1] / totals[2]
         else:
             if totals[1] <= 0 or totals[3] <= 0:
+                if relative:
+                    return {"unavailable": "bootstrap control or denominator is undefined"}
                 continue
             control = totals[2] / totals[3]
             stat = totals[0] / totals[1] - control
