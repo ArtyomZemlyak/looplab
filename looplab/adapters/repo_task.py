@@ -1006,6 +1006,10 @@ class HostScorerSpec(BaseModel):
 
     command: list[str]                      # argv, no shell; must name the program by absolute path
     timeout: float = 1800.0
+    stall_timeout: float | None = Field(
+        default=None, ge=0, allow_inf_nan=False,
+        description="Seconds of output silence allowed. Null inherits the watchdog; zero disables it.",
+    )
     env: dict[str, str] = Field(default_factory=dict)
     metric: Optional[dict] = None           # reader for the host stage's stdout; None = eval.metric
     # The operator's REFUSAL CONTRACT on the host stage: `{"numeric": [{key, op, value}, ...]}`,
@@ -1031,6 +1035,14 @@ class HostScorerSpec(BaseModel):
     #     warning in 5 of 5 refusals measured.
     would_be_key: Optional[str] = None
     diagnosis_key: Optional[str] = None
+
+    @model_serializer(mode="wrap")
+    def _omit_default_stall_timeout(self, handler):
+        # Preserve the snapshot shape and task fingerprint of existing declarations.
+        payload = handler(self)
+        if self.stall_timeout is None:
+            payload.pop("stall_timeout", None)
+        return payload
 
     @field_validator("would_be_key", "diagnosis_key")
     @classmethod
@@ -1214,7 +1226,7 @@ def scorer_outside_editables(task, which: str = "host_scorer") -> Optional[str]:
     path = Path(os.path.expanduser(os.path.expandvars(program)))
     try:
         resolved = path.resolve()
-    except OSError as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
         return f"{which} program {program!r} cannot be resolved: {exc}"
     if not resolved.is_file():
         return f"{which} program {program!r} is not an existing file"
@@ -1224,8 +1236,9 @@ def scorer_outside_editables(task, which: str = "host_scorer") -> Optional[str]:
             continue
         try:
             src = Path(os.path.expanduser(os.path.expandvars(root))).resolve()
-            resolved.relative_to(src)
-        except (ValueError, OSError):
+        except (OSError, ValueError, RuntimeError) as exc:
+            return f"{which} editable root {root!r} cannot be resolved: {exc}"
+        if not resolved.is_relative_to(src):
             continue
         return (f"{which} program {program!r} lives INSIDE the editable tree {root!r} — a "
                 "scorer the candidate can edit or import from is the candidate's own scorer; put "

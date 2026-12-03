@@ -1180,12 +1180,17 @@ def host_scorer_receipt(argv, workdir) -> dict:
     if program is None:
         return receipt
     receipt["program"] = program
+    digest = hashlib.sha256()
+    size = 0
     try:
-        data = Path(program).read_bytes()
-    except OSError:
+        with open_untrusted_regular(Path(program).resolve(strict=True)) as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+                size += len(chunk)
+    except (OSError, ValueError, RuntimeError):
         return receipt
-    receipt["program_sha256"] = hashlib.sha256(data).hexdigest()
-    receipt["program_size"] = len(data)
+    receipt["program_sha256"] = digest.hexdigest()
+    receipt["program_size"] = size
     return receipt
 
 
@@ -1375,9 +1380,8 @@ def validate_stages(stages, *, reserved: tuple = (), allow_env: bool = False,
         if "timeout" in s:
             try:
                 _t = float(s["timeout"])
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return None, f"stage {nm!r} `timeout` must be a number of seconds."
-            import math
             if not math.isfinite(_t) or _t <= 0:
                 # A NaN/inf/negative/zero stage timeout would disable (or trivially trip) the wall-clock
                 # deadline — reject at authoring time rather than coerce silently (arch-review §4 P1-5).
@@ -3391,12 +3395,14 @@ def _run_stages(stages: list, ex: _EvalExec, *, timeout: float, start_stage: Opt
             # the log is appended across attempts, and the numeric contract below must read only what
             # this attempt printed (`_attempt_log_tail`).
             _log_cursor = _stage_log_cursor(ex.log(f"{_sname}.log"))
+            _stall = _stg.get("stall_timeout") if _stg.get(HOST_STAGE_KEY) else None
             run.rc, run.out, run.err, run.timed_out = run_argv(
                 _swrap_argv_dl(ex.bound(_scmd, _sto), str(ex.wd)), ex.wd, _sto + ex.grace,
                 merge_env(_senv, _senv_dl) if _senv_dl else _senv,
                 ex.max_output_bytes, ex.cancel,
                 log_path=ex.log(f"{_sname}.log"), health_check=True,
-                stall_timeout=_stall_window_for(ex.stall_timeout, _sto, ex.stall_cap),
+                stall_timeout=_stall_window_for(
+                    ex.stall_timeout if _stall is None else _stall, _sto, ex.stall_cap),
                 signals=run.signals, on_deadline=ex.on_deadline,
                 deadline_grace_max_s=ex.deadline_grace_max_s,
                 process_ownership=run.process_ownership)

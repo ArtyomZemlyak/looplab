@@ -212,12 +212,15 @@ class MLEBenchRealTask(BaseModel):
             if not path.is_file():
                 return "(missing)"
             out = []
-            with open(path, newline="", encoding="utf-8", errors="replace") as f:
-                for i, row in enumerate(_csv.reader(f)):
-                    if i > rows:
-                        break
-                    out.append(",".join((c[:max_field] + "…") if len(c) > max_field else c
-                                        for c in row))
+            try:
+                with open(path, newline="", encoding="utf-8", errors="replace") as f:
+                    for i, row in enumerate(_csv.reader(f)):
+                        if i > rows:
+                            break
+                        out.append(",".join((c[:max_field] + "…") if len(c) > max_field else c
+                                            for c in row))
+            except (_csv.Error, OSError):
+                out.append("(preview unavailable)")
             return "\n".join(out)
 
         return (f"\n\nSCHEMA PREVIEW (real columns + first rows; text truncated):\n"
