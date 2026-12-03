@@ -168,6 +168,8 @@ nav:
       - Tracing: 08-tracing-architecture.md
   - Design records:
       - Index: 00-INDEX.md
+      - "Opus adversarial review, import-graph audit and Q1-Q3 strategy (2026-12-03)": 91-opus-adversarial-review-and-strategy-2026-12-03.md
+      - "Master Blueprint v2: Authority Kernel and Ideal LoopLab 2.0 (2026-12-03)": 90-authority-kernel-and-ideal-looplab-v2-blueprint-2026-12-03.md
       - "RTS Vox follow-up field audit and OPEN-89 (2026-12-03)": 89-rts-vox-looplab-followup-field-audit-2026-12-03.md
       - "MiniOneRec R&D stack vs LoopLab mega-analysis and OPEN-88 registry (2026-12-02)": 88-minionerec-stack-vs-looplab-mega-analysis-and-open-2026-12-02.md
       - "Field audit on rts-vox and universal LoopLab upgrades (2026-12-02)": 87-rts-vox-codex-field-audit-and-universal-looplab-2026-12-02.md
