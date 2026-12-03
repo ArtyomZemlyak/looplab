@@ -11,10 +11,27 @@ from looplab.cli import CliRefusal, app
 from looplab.harness.external_attempts import wrap_command
 
 
+def _json_float(value: str) -> float:
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError("nonfinite JSON number")
+    return result
+
+
 def _read_json_object(value: str, option: str, *, file: bool = True) -> dict:
     try:
         raw = Path(value).read_text(encoding="utf-8") if file else value
-        result = json.loads(raw)
+        result = json.loads(raw, parse_float=_json_float, parse_constant=_json_float)
+        pending = [result]
+        while pending:
+            item = pending.pop()
+            if isinstance(item, str):
+                item.encode("utf-8")
+            elif isinstance(item, dict):
+                pending.extend(item)
+                pending.extend(item.values())
+            elif isinstance(item, list):
+                pending.extend(item)
     except OSError as exc:
         raise CliRefusal(f"{option}: could not read {value}: {exc.strerror}") from None
     except (ValueError, RecursionError):

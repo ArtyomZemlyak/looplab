@@ -145,10 +145,12 @@ def test_notify_spawn_failure_is_typed():
 
 def test_finish_notification_distinguishes_guarded_abort_and_stale_cas():
     from types import SimpleNamespace
+    from looplab.events.finalize_scope import adjacent_claim
 
     events = [SimpleNamespace(seq=7, type="run_finished", data={"after_seq": 5}),
               SimpleNamespace(seq=8, type="run_finished", data={"reason": "error"}),
               SimpleNamespace(seq=9, type="run_finished", data={"reason": "finalized"})]
+    assert [adjacent_claim(event) for event in events] == [False, True, True]
     rows = agent_events.derive_log_events("r", "uid-r", events)
     assert [row["seq"] for row in rows] == [8, 9]
     assert [row["details"]["guarded_abort"] for row in rows] == [True, False]
@@ -177,6 +179,49 @@ def test_background_append_preserves_corrupt_handoff_ledger(tmp_path):
     assert error.value.status_code == 503
     assert path.read_bytes() == b'{"handoff_actions":'
     assert not (directory / agent_events.OUTBOX).exists()
+
+
+def test_outbox_recovers_idempotency_after_state_write_crash(tmp_path, monkeypatch):
+    candidate = {"key": "run:seq:1", "kind": "node_evaluated", "run_id": "run"}
+    original = agent_events._write_json
+
+    def crash_after_outbox(path, data):
+        if path.name == agent_events.STATE:
+            raise RuntimeError("simulated crash after outbox append")
+        original(path, data)
+
+    monkeypatch.setattr(agent_events, "_write_json", crash_after_outbox)
+    with pytest.raises(RuntimeError, match="simulated crash"):
+        agent_events.append_events(tmp_path, [candidate], run_state={"run": {"seq": 1}})
+    monkeypatch.setattr(agent_events, "_write_json", original)
+
+    assert agent_events.append_events(
+        tmp_path, [candidate], run_state={"run": {"seq": 1}}
+    ) == []
+    page = agent_events.read_outbox(tmp_path)
+    assert [(row["id"], row["key"]) for row in page["events"]] == [(0, "run:seq:1")]
+    state = json.loads((agent_events.events_dir(tmp_path) / agent_events.STATE).read_text())
+    assert state["next_id"] == 1
+    assert state["keys"]["run"] == ["run:seq:1"]
+    assert state["runs"]["run"]["seq"] == 1
+
+
+@pytest.mark.parametrize("damaged", [
+    {"keys": []}, {"keys": {"run": {}}}, {"keys": {"run": [1]}}, {"runs": []},
+    {"runs": {"run": []}},
+])
+def test_outbox_refuses_malformed_state_before_appending(tmp_path, damaged):
+    directory = agent_events.events_dir(tmp_path)
+    directory.mkdir()
+    (directory / agent_events.STATE).write_text(json.dumps(damaged))
+    with pytest.raises(HTTPException) as error:
+        agent_events.append_events(
+            tmp_path, [{"key": "event", "kind": "node_evaluated", "run_id": "run"}],
+            run_state={"run": {"seq": 1}},
+        )
+    assert error.value.status_code == 503
+    assert not (directory / agent_events.OUTBOX).exists()
+    assert json.loads((directory / agent_events.STATE).read_text()) == damaged
 
 
 def test_cli_timeout_reuses_cumulative_drain_with_invalid_utf8(tmp_path):

@@ -14,6 +14,7 @@ from looplab.cli import app
         (["wrap"], "non-empty executable"),
         (["wrap", "--", ""], "non-empty executable"),
         (["wrap", "--credential-refs", "{", "--", "unused"], "--credential-refs"),
+        (["wrap", "--credential-refs", '{"token":NaN}', "--", "unused"], "--credential-refs"),
         (["wrap", "--descendant-settle-timeout", "-1", "--", "unused"],
          "--descendant-settle-timeout"),
         (["wait", "unused", "--poll-interval", "nan"], "--poll-interval"),
@@ -28,7 +29,10 @@ def test_invalid_arguments_are_refused_before_execution(args, diagnostic):
     assert "Traceback" not in result.stderr
 
 
-@pytest.mark.parametrize("contents", [b"{", b"[]", b"\xff", None])
+@pytest.mark.parametrize("contents", [
+    b"{", b"[]", b"\xff", None, b'{"value":NaN}', b'{"value":1e500}',
+    b'{"value":"\\ud800"}',
+])
 @pytest.mark.parametrize("command", ["wrap", "run-stage-dag"])
 def test_json_object_file_diagnostics(tmp_path, contents, command):
     source = tmp_path / "input.json"

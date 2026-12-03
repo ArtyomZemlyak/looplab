@@ -60,7 +60,7 @@ from fastapi import HTTPException
 
 from looplab.core.atomicio import append_jsonl_bytes_locked, file_identity
 from looplab.events.eventstore import interprocess_lock
-from looplab.events.finalize_scope import _adjacent_claim, is_guarded_abort
+from looplab.events.finalize_scope import adjacent_claim, is_guarded_abort
 from looplab.serve.http import decode_json
 
 _log = logging.getLogger("looplab.server")
@@ -273,9 +273,41 @@ def append_events(root, candidates: list[dict], *, run_state: Optional[dict] = N
     appended = []
     with _lock(root):
         state = _read_outbox_state(d / STATE)
+        seen = state.setdefault("keys", {})
+        if (not isinstance(seen, dict) or any(
+                not isinstance(keys, list) or any(not isinstance(key, str) for key in keys)
+                for keys in seen.values())):
+            raise HTTPException(503, "outbox idempotency ledger malformed; operator recovery required")
+        runs = state.setdefault("runs", {}) if run_state else None
+        if runs is not None and (not isinstance(runs, dict)
+                                 or any(not isinstance(mark, dict) for mark in runs.values())):
+            raise HTTPException(503, "outbox watermarks malformed; operator recovery required")
+
+        # The outbox append is deliberately before the state replacement. After a crash in that
+        # window, retained rows are the only surviving idempotency evidence. A lagging state needs
+        # the full key index rebuilt; the normal path keeps the existing bounded-tail ID check.
         retained_max = max(_last_outbox_id(d / f"{OUTBOX}.1"), _last_outbox_id(d / OUTBOX))
         next_id = max(state.get("next_id", 0), retained_max + 1)
-        seen = state.setdefault("keys", {})
+        if retained_max >= state.get("next_id", 0):
+            from looplab.harness.journals import read_source
+
+            retained = []
+            for path in (d / f"{OUTBOX}.1", d / OUTBOX):
+                source, health = read_source(path)
+                if not health.get("read_complete"):
+                    raise HTTPException(503, "outbox incomplete; operator recovery required")
+                retained.extend(source)
+            for row in retained:
+                key = row.get("key")
+                if not isinstance(key, str):
+                    continue
+                scope = str(row.get("run_id") or "_host")
+                keys = seen.setdefault(scope, [])
+                if key not in keys:
+                    keys.append(key)
+                if len(keys) > _KEYS_PER_RUN:
+                    del keys[:len(keys) - _KEYS_PER_RUN]
+
         for cand in candidates:
             scope = str(cand.get("run_id") or "_host")
             keys = seen.setdefault(scope, [])
@@ -294,7 +326,6 @@ def append_events(root, candidates: list[dict], *, run_state: Optional[dict] = N
             append_jsonl_bytes_locked(d / OUTBOX, payload)
         state["next_id"] = next_id
         if run_state:
-            runs = state.setdefault("runs", {})
             for name, mark in run_state.items():
                 runs[name] = {**runs.get(name, {}), **mark}
         _write_json(d / STATE, state)
@@ -368,7 +399,7 @@ def derive_log_events(run_id: str, run_uid: str, events) -> list[dict]:
                         "summary": _clip(f"run paused: {data.get('reason') or 'operator'}"),
                         "details": {"reason": data.get("reason")}})
         elif ev.type == EV_RUN_FINISHED:
-            if not _adjacent_claim(ev):
+            if not adjacent_claim(ev):
                 continue
             reason = data.get("reason")
             guarded = is_guarded_abort(reason)

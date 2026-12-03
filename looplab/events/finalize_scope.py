@@ -35,7 +35,7 @@ from looplab.events.types import (
 )
 
 
-def _adjacent_claim(event) -> bool:
+def adjacent_claim(event) -> bool:
     """Validate an optional physical tail claim carried by a lifecycle event."""
     data = event.data or {}
     if "after_seq" not in data:
@@ -48,6 +48,10 @@ def _adjacent_claim(event) -> bool:
     except (TypeError, ValueError, OverflowError):
         return False
     return event.seq is not None and event.seq == after_seq + 1
+
+
+# Keep the engine's declared pre-public import seam resolvable.
+_adjacent_claim = adjacent_claim
 
 
 def _finalize_begun(events, scope: str):
