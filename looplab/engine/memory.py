@@ -1604,15 +1604,19 @@ def project_layered_memory(*, index: str, current: str, decisions: list[dict]) -
         raise ValueError("memory index and current must be text")
     if len(current.encode("utf-8")) > 12_000:
         raise ValueError("current exceeds 12000 UTF-8 bytes")
+    if not isinstance(decisions, (list, tuple)):
+        raise ValueError("memory decisions must be a sequence of records")
     records = {}
     dates = {}
     for record in decisions:
+        if not isinstance(record, dict) or any(
+            not isinstance(record.get(field), str) or not record[field].strip()
+            for field in ("id", "topic", "text", "date")
+        ):
+            raise ValueError("invalid memory decision")
         decision_id = record["id"]
-        if (not isinstance(decision_id, str) or not decision_id.strip()
-                or decision_id in records
-                or any(not isinstance(record[field], str) or not record[field].strip()
-                       for field in ("topic", "text"))):
-            raise ValueError("invalid or duplicate memory decision")
+        if decision_id in records:
+            raise ValueError("duplicate memory decision")
         dates[decision_id] = date.fromisoformat(record["date"])
         records[decision_id] = dict(record)
 
@@ -1621,7 +1625,7 @@ def project_layered_memory(*, index: str, current: str, decisions: list[dict]) -
         previous = record.get("supersedes")
         if previous is None:
             continue
-        if (previous not in records or records[previous]["topic"] != record["topic"]
+        if (not isinstance(previous, str) or previous not in records or records[previous]["topic"] != record["topic"]
                 or dates[previous] >= dates[decision_id] or previous in superseded):
             raise ValueError("invalid memory supersedes reference")
         superseded.add(previous)
@@ -1640,14 +1644,40 @@ def project_layered_memory(*, index: str, current: str, decisions: list[dict]) -
 
 def publish_layered_memory(directory: Path, *, index: str, current: str,
                            decisions: list[dict]) -> dict:
-    """Validate 4-layer memory invariants first, then atomically materialize the projection."""
+    """Serialize cooperating publishers and restore existing files on a write failure."""
+    from looplab.core.atomicio import atomic_write_bytes
+    from looplab.events.eventstore import interprocess_lock
+
     projected = project_layered_memory(index=index, current=current, decisions=decisions)
     root = Path(directory)
     journal_dir = root / "journal"
+    # Serialize every layer before opening the transaction. Bad metadata must not leave new text.
+    payloads = {
+        root / "INDEX.md": projected["index"].encode("utf-8"),
+        root / "current.md": projected["current"].encode("utf-8"),
+        root / "POLICY.json": json.dumps(projected["policy"], sort_keys=True, allow_nan=False).encode("utf-8"),
+        journal_dir / "superseded_decisions.json": json.dumps(
+            projected["journal"], sort_keys=True, allow_nan=False).encode("utf-8"),
+    }
     journal_dir.mkdir(parents=True, exist_ok=True)
-    atomic_write_text(root / "INDEX.md", projected["index"])
-    atomic_write_text(root / "current.md", projected["current"])
-    atomic_write_text(root / "POLICY.json", json.dumps(projected["policy"], sort_keys=True))
-    atomic_write_text(journal_dir / "superseded_decisions.json",
-                      json.dumps(projected["journal"], sort_keys=True))
+    with interprocess_lock(root / ".layered-memory.lock", required=True):
+        prior = {}
+        for path in payloads:
+            try:
+                prior[path] = path.read_bytes()
+            except FileNotFoundError:
+                prior[path] = None
+        written = []
+        try:
+            for path, data in payloads.items():
+                if data != prior[path]:
+                    atomic_write_bytes(path, data)
+                    written.append(path)
+        except OSError:
+            for path in reversed(written):
+                if prior[path] is None:
+                    path.unlink()
+                else:
+                    atomic_write_bytes(path, prior[path])
+            raise
     return projected

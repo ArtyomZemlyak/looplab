@@ -49,14 +49,18 @@ def _candidate_output(workdir, name: str, default: str) -> Optional[Path]:
     rel = Path(str(name or default))
     if rel.is_absolute() or ".." in rel.parts:
         return None
-    wd = Path(workdir).resolve()
-    raw = Path(workdir) / rel
-    if raw.is_symlink():                       # lstat — does NOT follow, unlike is_file() below
-        return None
-    resolved = raw.resolve()
-    if wd != resolved and wd not in resolved.parents:
-        return None
-    if not resolved.is_file():
+    try:
+        workspace = Path(workdir)
+        if workspace.is_symlink():
+            return None
+        wd = workspace.resolve(strict=True)
+        raw = wd / rel
+        if raw.is_symlink():
+            return None
+        resolved = raw.resolve(strict=True)
+        if not resolved.is_relative_to(wd) or not resolved.is_file():
+            return None
+    except (OSError, RuntimeError, ValueError):
         return None
     return resolved
 
@@ -679,7 +683,33 @@ class HoldoutGrader:
                     "program_sha256": program_digest,
                     "lockbox_status": "denied:producer_artifact_missing",
                 }
-            weights_sha = hashlib.sha256(art_path.read_bytes()).hexdigest()
+            try:
+                import stat
+                from looplab.core.atomicio import file_identity, file_size_mtime, same_file_entry
+                from looplab.core.pathsafe import is_reparse
+
+                entry = art_path.lstat()
+                if is_reparse(entry):
+                    raise ValueError("linked producer artifact")
+                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                flags |= getattr(os, "O_BINARY", 0)
+                with os.fdopen(os.open(art_path, flags), "rb") as artifact:
+                    before = os.fstat(artifact.fileno())
+                    if (not stat.S_ISREG(before.st_mode) or not before.st_size
+                            or same_file_entry(entry) != same_file_entry(before)
+                            or file_size_mtime(entry) != file_size_mtime(before)
+                            or art_path.resolve(strict=True) != art_path):
+                        raise ValueError("producer artifact must be a stable, non-empty regular file")
+                    weights_sha = hashlib.file_digest(artifact, "sha256").hexdigest()
+                    if (file_identity(os.fstat(artifact.fileno())) != file_identity(before)
+                            or file_identity(art_path.lstat()) != file_identity(entry)):
+                        raise ValueError("producer artifact changed during hashing")
+            except (OSError, ValueError):
+                return {
+                    "metric": None,
+                    "program_sha256": program_digest,
+                    "lockbox_status": "denied:producer_artifact_unreadable",
+                }
         else:
             canonical_node = _json.dumps(
                 {"code": getattr(n, "code", "") or "", "files": getattr(n, "files", {}) or {}},

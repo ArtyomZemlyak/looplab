@@ -569,6 +569,7 @@ def research_memo_sig(memo) -> str:
     returns the same conclusions — recording those again would bloat the log/hypothesis board without
     adding signal. Accepts a ResearchMemo (attr access) or a plain dict (the sanitized payload)."""
     import hashlib
+    import json
 
     def _get(key):
         if isinstance(memo, dict):
@@ -590,21 +591,14 @@ def research_memo_sig(memo) -> str:
     # signature. So this is a latent hole in a population that is about to grow, fixed while it is
     # still cheap, and not a rescue.
     #
-    # FIELD-DELIMITED with `\x1e` (ASCII record separator) rather than concatenated: a newline join
-    # over three lists lets content MOVE between them without changing the hash — a question that
-    # becomes a direction is a different memo and must read as one. The character cannot appear in a
-    # model's text field, so no value can forge a boundary.
-    #
-    # IN-PROCESS ONLY and therefore free to change: the signature is `_research_attempt_step`'s
-    # return and the overlap loop's `last_sig`, and it is written to no event, no snapshot and no
-    # sidecar (grep `research_memo_sig`). Widening it cannot move a fold, a replay or a receipt.
-    blob = "\x1e".join([
+    # Encode both the field and list-item boundaries, even for multiline model output.
+    blob = json.dumps([
         str(_get("summary") or "").strip(),
-        "\n".join(_list("recommended_directions")),
-        "\n".join(_list("open_questions")),
-        "\n".join(_list("next_experiments")),
-    ])
-    return hashlib.sha256(blob.encode("utf-8", "replace")).hexdigest()[:16]
+        _list("recommended_directions"),
+        _list("open_questions"),
+        _list("next_experiments"),
+    ], ensure_ascii=True)
+    return hashlib.sha256(blob.encode("ascii")).hexdigest()[:16]
 
 
 class ResearchCadenceMixin:

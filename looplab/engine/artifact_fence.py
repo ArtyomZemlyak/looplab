@@ -77,9 +77,11 @@ def uses_receipt(state, node) -> dict:
     from looplab.engine.evaluate import workdir_manifest_digest
     out: dict = {}
     nodes = getattr(state, "nodes", None) or {}
+    aborted = getattr(state, "aborted_nodes", None) or ()
     for pid in getattr(node, "uses", None) or []:
         producer = nodes.get(pid) if type(pid) is int else None
-        if producer is None or getattr(producer, "tombstoned", False) or _status(producer) != "evaluated":
+        if (producer is None or pid in aborted or getattr(producer, "tombstoned", False)
+                or _status(producer) != "evaluated"):
             continue
         out[str(pid)] = {"generation": int(getattr(producer, "attempt", 0) or 0),
                          "code": workdir_manifest_digest(producer)[:16]}
@@ -95,6 +97,7 @@ def stale_uses(state, node) -> list[int]:
     if not isinstance(receipt, dict) or not receipt:
         return []
     nodes = getattr(state, "nodes", None) or {}
+    aborted = getattr(state, "aborted_nodes", None) or ()
     out = []
     for key, row in receipt.items():
         try:
@@ -103,7 +106,8 @@ def stale_uses(state, node) -> list[int]:
             continue
         producer = nodes.get(pid)
         generation = row.get("generation") if isinstance(row, dict) else None
-        if (producer is None or getattr(producer, "tombstoned", False)
+        if (producer is None or pid in aborted or type(generation) is not int
+                or getattr(producer, "tombstoned", False)
                 or _status(producer) != "evaluated"
                 or getattr(producer, "attempt", None) != generation):
             out.append(pid)

@@ -159,6 +159,8 @@ def declared_mounts(engine) -> dict:
     spec = getattr(engine, "_repo_spec", None) or {}
     out: dict = {}
     for name, entry in (spec.get("data") or {}).items():
+        if isinstance(entry, dict) and not entry.get("mount", True):
+            continue
         path = entry.get("path") if isinstance(entry, dict) else entry
         if isinstance(name, str) and name and isinstance(path, str) and path:
             out[name] = path
@@ -181,33 +183,35 @@ def links_outside(workdir, mounts=None) -> tuple[list, bool]:
     host. A HARD link is not checked: one cannot be made across the container boundary, and a
     host-tier candidate reads such a file directly anyway. Never follows a link while walking."""
     workdir = str(workdir)
-    root = os.path.realpath(workdir)
-    allowed = {os.path.normpath(n): os.path.realpath(p) for n, p in (mounts or {}).items()}
     found: list = []
     seen = 0
     stack = [workdir]
-    while stack:
-        try:
-            listing = os.scandir(stack.pop())
-        except OSError:
-            continue
-        with listing:
-            for entry in listing:
-                seen += 1
-                if seen > LINK_SCAN_ENTRIES:
-                    return found, False
-                try:
+    try:
+        if os.path.islink(workdir) or not os.path.isdir(workdir):
+            return found, False
+        root = os.path.realpath(workdir, strict=True)
+        allowed = {os.path.normpath(n): os.path.realpath(p) for n, p in (mounts or {}).items()}
+        while stack:
+            with os.scandir(stack.pop()) as listing:
+                for entry in listing:
+                    seen += 1
+                    if seen > LINK_SCAN_ENTRIES:
+                        return found, False
                     if entry.is_symlink():
                         rel = os.path.relpath(entry.path, workdir)
-                        target = os.path.realpath(entry.path)
+                        try:
+                            target = os.path.realpath(entry.path, strict=True)
+                        except FileNotFoundError:
+                            # A dangling link may still point outside the workspace.
+                            target = os.path.realpath(entry.path)
                         if allowed.get(os.path.normpath(rel)) == target:
                             continue
                         if target != root and not target.startswith(root.rstrip(os.sep) + os.sep):
                             found.append(rel)
                     elif entry.is_dir(follow_symlinks=False):
                         stack.append(entry.path)
-                except OSError:
-                    continue
+    except OSError:
+        return found, False
     return found, True
 
 
@@ -546,8 +550,7 @@ def _run(engine, node_id, generation, argv, workdir, run_dir, timeout, env=None,
             err = ("not run: the workdir links outside itself: "
                    + ", ".join(outside[:_LINKS_NAMED]) + (" …" if len(outside) > _LINKS_NAMED else "")
                    if outside else
-                   f"not run: the workdir holds more than {LINK_SCAN_ENTRIES} entries, and a link "
-                   "past them could not be checked")
+                   f"not run: workdir link scan incomplete (I/O error or {LINK_SCAN_ENTRIES} entry limit)")
     if not refused and not linked:
         try:
             rc, out, err, timed = _run_argv(argv, cwd or str(workdir), timeout,
@@ -599,16 +602,23 @@ def verify_directory_durability(source, manifest, *, mount=None, verify_remote=N
     """Check independent readbacks. The operator supplies a provider-side verifier."""
     result = {"local_verified": "unknown", "mount_verified": "unknown",
               "remote_verified": "unknown"}
+    if not manifest.files:
+        return result
     try:
         manifest.verify(source, timeout=timeout)
-        result["local_verified"] = True
-        if mount is not None:
+    except (OSError, ValueError):
+        return result
+    result["local_verified"] = True
+    if mount is not None:
+        try:
             manifest.verify(mount, timeout=timeout)
             result["mount_verified"] = True
-        if verify_remote is not None:
+        except (OSError, ValueError):
+            pass
+    if verify_remote is not None:
+        try:
             if verify_remote(manifest.root_sha256, timeout=timeout) is True:
                 result["remote_verified"] = True
-    except (OSError, ValueError):
-        # A partial readback never promotes a tier.
-        pass
+        except (OSError, ValueError):
+            pass
     return result

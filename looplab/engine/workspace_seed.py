@@ -17,7 +17,9 @@ that whole sequence by hand until 2026-08-19, so the next fix to it would have l
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
+import errno
 import logging
 import os
 from pathlib import Path
@@ -25,6 +27,7 @@ import shutil
 import stat as _stat
 import subprocess
 import sys
+import tempfile
 from typing import Callable, Optional
 
 from looplab.core.errors import EnvironmentRefusal
@@ -204,7 +207,11 @@ def _match_seed_glob(rel_posix: str, pattern: str) -> bool:
         return True
     if pat.endswith("/**"):
         prefix = pat[:-3]
-        return rel_posix == prefix or rel_posix.startswith(prefix + "/")
+        path = PurePosixPath(rel_posix)
+        return any(
+            parent != PurePosixPath(".") and fnmatch.fnmatchcase(parent.as_posix(), prefix)
+            for parent in (path, *path.parents)
+        ) or ("**/" in prefix and _match_seed_glob(rel_posix, pat.replace("**/", "", 1)))
     p = PurePosixPath(rel_posix)
     if p.match(pat) or fnmatch.fnmatchcase(rel_posix, pat):
         return True
@@ -221,17 +228,78 @@ def _seed_rel_allowed(rel_posix: str, include=(), exclude=()) -> bool:
     return True
 
 
-def _copy_editable_file(source, destination):
-    target = Path(destination)
+@contextmanager
+def _seed_directory(path: Path):
+    """Anchor Linux file operations to a directory opened without following aliases."""
+    if not sys.platform.startswith("linux") or not Path("/proc/self/fd").is_dir():
+        yield path
+        return
+    flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW
+    descriptor = os.open(path.anchor, flags)
     try:
-        info = target.lstat()
-    except FileNotFoundError:
-        pass
-    else:
-        # Legacy workdirs can still contain shared inodes from an earlier seeder.
-        if _stat.S_ISLNK(info.st_mode) or (_stat.S_ISREG(info.st_mode) and info.st_nlink > 1):
-            target.unlink()
-    return shutil.copy2(source, target, follow_symlinks=True)
+        for part in path.parts[1:]:
+            child = os.open(part, flags, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = child
+        yield Path("/proc/self/fd") / str(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _copy_editable_file(source, destination):
+    """Publish a private inode only after copying a stable regular source."""
+    source, target = Path(source), Path(destination)
+    with _seed_directory(source.parent) as source_dir, _seed_directory(target.parent) as dest_dir:
+        _copy_seed_inode(source, target, source_dir, dest_dir)
+    return target
+
+
+def _copy_seed_inode(source, target, source_dir, dest_dir):
+    from looplab.core.atomicio import file_identity, file_size_mtime, same_file_entry
+    from looplab.core.pathsafe import is_reparse
+
+    opened_source, opened_target = source_dir / source.name, dest_dir / target.name
+    expected = opened_source.lstat()
+    if not _stat.S_ISREG(expected.st_mode) or is_reparse(expected):
+        raise EnvironmentRefusal(f"seed source is not a regular file: {source}")
+    parent = dest_dir.stat()
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    flags |= getattr(os, "O_BINARY", 0)
+    with os.fdopen(os.open(opened_source, flags), "rb") as reader:
+        opened = os.fstat(reader.fileno())
+        if (same_file_entry(opened) != same_file_entry(expected)
+                or file_size_mtime(opened) != file_size_mtime(expected)):
+            raise EnvironmentRefusal(f"seed source changed before copying: {source}")
+        with tempfile.NamedTemporaryFile(dir=dest_dir, delete=False) as writer:
+            temporary = Path(writer.name)
+            try:
+                with writer:
+                    shutil.copyfileobj(reader, writer)
+                    if (file_identity(os.fstat(reader.fileno())) != file_identity(opened)
+                            or file_identity(source.lstat()) != file_identity(expected)):
+                        raise EnvironmentRefusal(f"seed source changed while copying: {source}")
+                os.chmod(temporary, _stat.S_IMODE(opened.st_mode))
+                os.utime(temporary, ns=(opened.st_atime_ns, opened.st_mtime_ns))
+                if (same_file_entry(target.parent.stat()) != same_file_entry(parent)
+                        or target.parent.resolve(strict=True) != target.parent):
+                    raise EnvironmentRefusal(f"seed destination changed while copying: {target}")
+                os.replace(temporary, opened_target)
+            finally:
+                temporary.unlink(missing_ok=True)
+
+
+def _seed_source(root: Path, source: Path) -> Optional[Path]:
+    try:
+        resolved = source.resolve(strict=True)
+    except (FileNotFoundError, NotADirectoryError, RuntimeError):
+        return None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return None
+        raise
+    if not resolved.is_relative_to(root):
+        return None
+    return resolved
 
 
 def seed_repo_tree(src, dst, ignore, mode: str = "auto", *,
@@ -290,61 +358,64 @@ def seed_repo_tree(src, dst, ignore, mode: str = "auto", *,
                 exc.timeout, src, mode, GIT_TIMEOUT_FALLBACK)
         except Exception:  # noqa: BLE001 - git missing / not a repo -> copytree fallback
             tracked = None
+    src = src.resolve(strict=True)
+    dst = Path(os.path.abspath(dst))
+    if dst.resolve() != dst:
+        raise EnvironmentRefusal(f"seed destination traverses a symlink: {dst}")
     if tracked is None:
-        if include or exclude:
-            base_ignore = ignore
+        def _filtered_ignore(directory, names):
+            skipped = set(ignore(directory, names)) if callable(ignore) else set()
+            relative = Path(directory).relative_to(src)
+            target_dir = dst / relative
+            if target_dir.resolve() != target_dir:
+                raise EnvironmentRefusal(f"seed destination traverses a symlink: {target_dir}")
+            for name in set(names) - skipped:
+                rel = (relative / name).as_posix()
+                entry = Path(directory) / name
+                real = _seed_source(src, entry)
+                if real is None or any(_match_seed_glob(rel, pat) for pat in exclude):
+                    skipped.add(name)
+                elif real.is_dir():
+                    # Directory aliases can recurse back into the tree or bypass path filters.
+                    if real != entry:
+                        skipped.add(name)
+                elif not _seed_rel_allowed(rel, include=include):
+                    skipped.add(name)
+            return skipped
 
-            def _filtered_ignore(directory, names):
-                skipped = set(base_ignore(directory, names)) if callable(base_ignore) else set()
-                rel_dir = Path(directory).relative_to(src).as_posix()
-                for entry_name in names:
-                    if entry_name in skipped:
-                        continue
-                    rel_item = entry_name if rel_dir == "." else f"{rel_dir}/{entry_name}"
-                    candidate = Path(directory) / entry_name
-                    if candidate.is_dir():
-                        if exclude and any(_match_seed_glob(rel_item, pat) for pat in exclude):
-                            skipped.add(entry_name)
-                        continue
-                    if not _seed_rel_allowed(rel_item, include=include, exclude=exclude):
-                        skipped.add(entry_name)
-                return skipped
+        def _copy_contained(source, target):
+            real = _seed_source(src, Path(source))
+            if real is None:
+                raise EnvironmentRefusal(f"seed source changed while walking: {source}")
+            return _copy_editable_file(real, target)
 
-            shutil.copytree(src, dst, dirs_exist_ok=True, ignore=_filtered_ignore,
-                            copy_function=_copy_editable_file)
-        else:
-            shutil.copytree(src, dst, dirs_exist_ok=True, ignore=ignore,
-                            copy_function=_copy_editable_file)
+        shutil.copytree(src, dst, dirs_exist_ok=True, ignore=_filtered_ignore,
+                        copy_function=_copy_contained)
         return SeedCount(-1, nbytes=_tree_bytes(dst), fallback=fallback)
     dst.mkdir(parents=True, exist_ok=True)
     copied = 0
     nbytes = 0
     for rel in tracked:
-        rel_posix = rel.replace("\\", "/")
-        if (include or exclude) and not _seed_rel_allowed(rel_posix, include=include, exclude=exclude):
+        path = Path(rel)
+        if path.is_absolute() or ".." in path.parts:
+            raise EnvironmentRefusal(f"invalid tracked seed path: {rel}")
+        rel_posix = path.as_posix()
+        if not _seed_rel_allowed(rel_posix, include=include, exclude=exclude):
             continue
-        source = src / rel
-        # ONE `stat` answers both questions the loop asks — is it a directory (a submodule), and how
-        # many bytes will the copy write — where `is_dir()` + `exists()` took two, so the byte total
-        # costs the walk nothing and saves it a syscall per file. Only on the ERROR path does
-        # pathlib decide, exactly as those two predicates did on this interpreter: an absent path
-        # (a deleted-but-tracked file, a dangling link) is skipped, and anything `exists()` itself
-        # raises on still raises.
-        try:
-            st = source.stat()
-        except (OSError, ValueError):
-            if not source.exists():
-                continue
-            st = source.stat()
-        if _stat.S_ISDIR(st.st_mode):
+        if any(_match_seed_glob(parent.as_posix(), pat)
+               for parent in path.parents if parent != Path(".") for pat in exclude):
             continue
-        target = dst / rel
+        source = _seed_source(src, src / path)
+        if source is None or source.is_dir():
+            continue
+        target = dst / path
+        if target.parent.resolve() != target.parent:
+            raise EnvironmentRefusal(f"seed destination traverses a symlink: {target}")
         target.parent.mkdir(parents=True, exist_ok=True)
-        # Editable sources always get their own inode, including legacy hardlink_readonly calls.
-        # Follow a tracked symlink into the candidate instead of preserving an escape from scratch.
+        # hardlink_readonly remains accepted for old snapshots. Editable inodes are always private.
         _copy_editable_file(source, target)
         copied += 1
-        nbytes += st.st_size
+        nbytes += target.stat().st_size
     return SeedCount(copied, nbytes=nbytes)
 
 
@@ -362,7 +433,9 @@ def seed_protected_files(src, dst, protect, *, reserved_top=()) -> list[str]:
     try:
         root = src.resolve()
         base = dst.resolve()
-    except OSError:                              # unreadable source/destination -> nothing to seed
+    except (OSError, RuntimeError):              # unreadable source/destination -> nothing to seed
+        return []
+    if base != Path(os.path.abspath(dst)):
         return []
     out: list[str] = []
     seen: set[str] = set()
@@ -380,7 +453,7 @@ def seed_protected_files(src, dst, protect, *, reserved_top=()) -> list[str]:
             try:
                 real = match.resolve()
                 relpath = real.relative_to(root)    # never copy from OUTSIDE the editable source
-            except (OSError, ValueError):
+            except (OSError, ValueError, RuntimeError):
                 continue
             if not real.is_file():                  # missing entry / directory has nothing to copy
                 continue
@@ -393,7 +466,10 @@ def seed_protected_files(src, dst, protect, *, reserved_top=()) -> list[str]:
             except (OSError, ValueError):
                 continue
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(real, target)
+            parent = target.parent.resolve(strict=True)
+            if parent != base / relpath.parent:
+                continue
+            _copy_editable_file(real, parent / target.name)
             seen.add(key)
             out.append(key)
     return out
