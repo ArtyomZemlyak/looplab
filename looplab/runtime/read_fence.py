@@ -1689,8 +1689,8 @@ def reassert(fence_dir) -> Optional[str]:
     try:
         found = target.read_text(encoding="utf-8")
         mode_ok = not (os.stat(target).st_mode & 0o222)
-    except OSError:
-        found, mode_ok = "", False          # deleted or renamed away — rewrite it
+    except (OSError, UnicodeError):
+        found, mode_ok = "", False          # missing or damaged — rewrite it
     if found == src and mode_ok:
         return None
     what = "content" if found != src else "mode"
@@ -1728,7 +1728,7 @@ def install(run_dir, *, roots, allow, policy: str, record: bool = True) -> Optio
             _harden(target)
             _INSTALLED[str(d)] = src
             return str(d)
-    except OSError:
+    except (OSError, UnicodeError):
         pass
     # `atomic_write_text`, not a hand-rolled temp+replace: it already owns the per-CALL unique
     # scratch name this needs (the eval workers are THREADS, so a shared `<name>.tmp` would let two

@@ -56,7 +56,7 @@ def read_record(path):
         return {"status": "unknown", "reason": "lease_record_unreadable"}
     if status == "exited":
         return row
-    if status == "running":
+    if status == "running" and sys.platform == "linux":
         try:
             start, state = process_identity(row["pid"])
             if start == row["starttime"] and state not in (b"Z", b"X"):
@@ -73,17 +73,33 @@ def quarantined(path):
         name = marker.read_text(encoding="utf-8")
     except FileNotFoundError:
         return False
-    except OSError:
+    except (OSError, UnicodeError):
         return True
     if not name.startswith("attempt-") or Path(name).name != name:
         return True
     return read_record(marker.parent / name)["status"] != "exited"
 
 
+def launch_local(lease, argv, kwargs, env, popen):
+    """Fence replay while the native subprocess backend owns the process tree."""
+    from looplab.core.atomicio import atomic_write_text
+
+    with lease._spawn_lock:
+        if (lease.adopted or not lease._handles or lease._started
+                or lease._record_path.exists()):
+            raise ValueError("GPU lease has no spawn authority or already started a command")
+        # A local claim proves only that launch was attempted. It carries no Linux PID evidence
+        # and cannot authorize a replay, even after the host releases the lock handles.
+        atomic_write_text(lease._record_path, json.dumps({"status": "starting", **lease._identity}),
+                          mode=0o600)
+        return popen(argv, **kwargs, env=env)
+
+
 def launch(lease, argv, kwargs, env, popen):
     """Publish UNKNOWN before spawn. Only the subreaper may certify tree exit."""
     with lease._spawn_lock:
-        if lease.adopted or not lease._handles or lease._started:
+        if (lease.adopted or not lease._handles or lease._started
+                or lease._record_path.exists()):
             raise ValueError("GPU lease has no spawn authority or already started a command")
         paths = lease._resource_paths
         record = lease._record_path

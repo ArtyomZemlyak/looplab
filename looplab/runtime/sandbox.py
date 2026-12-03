@@ -1645,7 +1645,9 @@ def run_argv(argv: list[str], workdir: str, timeout: float,
         popen = _popen_windows if os.name == "nt" else subprocess.Popen
         spawn_kwargs = dict(cwd=str(wd), stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kwargs)
         if gpu_lease is not None and gpu_lease._record_path is not None:
-            proc = lease_supervisor.launch(gpu_lease, argv, spawn_kwargs, full_env, popen)
+            launch = (lease_supervisor.launch if sys.platform == "linux"
+                      else lease_supervisor.launch_local)
+            proc = launch(gpu_lease, argv, spawn_kwargs, full_env, popen)
         else:
             proc = popen(argv, env=full_env, **spawn_kwargs)
     except (OSError, ValueError, IndexError) as e:

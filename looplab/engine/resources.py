@@ -577,6 +577,62 @@ class PerDeviceGpuLease:
         self.release()
 
 
+def platform_aware_attempt_lease(record, identity, inventory):
+    """Recover an existing attempt as observation only, on any platform."""
+    from looplab.core.pathsafe import is_reparse
+
+    try:
+        entry = record.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise GpuPinUnenforceable("attempt lease evidence is unreadable") from exc
+    if not stat.S_ISREG(entry.st_mode) or is_reparse(entry):
+        raise GpuPinUnenforceable("attempt lease evidence must be a plain file")
+    observation = lease_supervisor.read_record(record)
+    if "request" not in observation:
+        raise GpuPinUnenforceable("attempt lease evidence is UNKNOWN")
+    incarnation = observation.get("incarnation")
+    if (observation.get("attempt_id") != identity["attempt_id"]
+            or type(incarnation) is not type(identity["incarnation"])
+            or incarnation != identity["incarnation"]):
+        raise GpuPinUnenforceable("attempt lease identity conflicts with its incarnation")
+    if observation["request"] != identity["request"]:
+        raise GpuPinUnenforceable("attempt lease request conflicts with its incarnation")
+    requested, wanted, groups, ports, _host = identity["request"]
+    devices = observation.get("devices")
+    if (not isinstance(devices, list) or len(devices) != wanted
+            or any(row not in inventory for row in devices)):
+        raise GpuPinUnenforceable("attempt device evidence is UNKNOWN")
+    uuids = [row["uuid"] for row in devices]
+    if len(set(uuids)) != wanted or (requested and uuids != requested):
+        raise GpuPinUnenforceable("attempt device evidence conflicts with its request")
+    group_env = observation.get("group_env")
+    if not isinstance(group_env, dict):
+        raise GpuPinUnenforceable("attempt group evidence is UNKNOWN")
+    expected = {}
+    chosen = set()
+    offset = 0
+    for (name, count, ranks), port in zip(groups, ports):
+        prefix = f"LOOPLAB_GROUP_{name}_"
+        actual = group_env.get(prefix + "MASTER_PORT")
+        if (not isinstance(actual, str) or not actual.isascii() or not actual.isdecimal()
+                or len(actual) > 5 or not 1 <= int(actual) <= 65535
+                or (port and int(actual) != port) or int(actual) in chosen):
+            raise GpuPinUnenforceable("attempt rendezvous evidence conflicts with its request")
+        chosen.add(int(actual))
+        expected.update({prefix + "GPU_UUIDS": ",".join(uuids[offset:offset + count]),
+                         prefix + "MASTER_PORT": actual, prefix + "RANKS": str(ranks)})
+        offset += count
+    if group_env != expected:
+        raise GpuPinUnenforceable("attempt group evidence conflicts with its request")
+    lease = PerDeviceGpuLease(devices, [], None)
+    lease.adopted = True
+    lease.observation = observation
+    lease.group_env = group_env
+    return lease
+
+
 class PerDeviceGpuAllocator:
     """Fair all-or-nothing cross-process reservation by canonical physical UUID.
 
@@ -668,10 +724,9 @@ class PerDeviceGpuAllocator:
             if not requested or mask != requested:
                 raise GpuPinUnenforceable("legacy GPU mask differs from explicit selectors")
         keyed = attempt_id is not None or incarnation is not None
-        linux = sys.platform == "linux"
-        if keyed and (not linux or not isinstance(attempt_id, str) or not attempt_id
-                      or not (type(incarnation) in (str, int)) or incarnation == ""):
-            raise GpuPinUnenforceable("attempt adoption requires Linux and an attempt/incarnation")
+        if keyed and (not isinstance(attempt_id, str) or not attempt_id
+                      or type(incarnation) not in (str, int) or incarnation == ""):
+            raise GpuPinUnenforceable("keyed GPU lease requires an attempt ID and incarnation")
         directory = self._device_path(self.inventory[0]["uuid"]).parent
         _st, dfd = _ensure_private_devices_dir(directory)
         if dfd is not None:
@@ -682,34 +737,29 @@ class PerDeviceGpuAllocator:
         token = hashlib.sha256(repr((attempt_id, incarnation)).encode()).hexdigest() if keyed else (
             uuidlib.uuid4().hex)
         record = directory / f"attempt-{token}.json"
-        if keyed and record.exists():
-            observation = lease_supervisor.read_record(record)
-            if "request" not in observation:
-                raise GpuPinUnenforceable("attempt lease evidence is UNKNOWN")
-            if observation["request"] != identity["request"]:
-                raise GpuPinUnenforceable("attempt lease request conflicts with its incarnation")
-            known_devices = observation.get("devices")
-            if not isinstance(known_devices, list) or len(known_devices) != wanted:
-                raise GpuPinUnenforceable("attempt device evidence is UNKNOWN")
-            lease = PerDeviceGpuLease(known_devices, [], None)
-            lease.adopted = True
-            lease.observation = observation
-            lease.group_env = observation.get("group_env", {})
-            self.cancel_pending()
-            return lease
+        if keyed:
+            try:
+                existing = platform_aware_attempt_lease(record, identity, self.inventory)
+            except GpuPinUnenforceable:
+                self.cancel_pending()
+                raise
+            if existing is not None:
+                self.cancel_pending()
+                return existing
         from looplab.engine.gpu_queue import GpuQueueTicket
 
         if fair and self._ticket is None:
             self._ticket = GpuQueueTicket(self.lease_path)
         ticket = self._ticket if fair else None
-        if ticket is not None and ticket.ensure() and not ticket.is_head():
-            return None
-        global_handle = _try_acquire_gpu_host_lease(self.lease_path, shared=True)
-        if global_handle is None:
-            return None
+        global_handle = None
         handles, acquired = [], []
         committed = False
         try:
+            if ticket is not None and ticket.ensure() and not ticket.is_head():
+                return None
+            global_handle = _try_acquire_gpu_host_lease(self.lease_path, shared=True)
+            if global_handle is None:
+                return None
             candidates = requested
             if not candidates:
                 candidates = []
@@ -750,7 +800,7 @@ class PerDeviceGpuAllocator:
                     prefix + "RANKS": str(ranks),
                 })
                 offset += count
-            if linux and keyed:
+            if keyed:
                 lease._record_path = record
                 lease._resource_paths = paths
                 lease._identity = {**identity, "devices": acquired, "group_env": lease.group_env}
@@ -764,7 +814,8 @@ class PerDeviceGpuAllocator:
             if not committed:
                 for owned in reversed(handles):
                     _release_gpu_host_lease(owned)
-                _release_gpu_host_lease(global_handle)
+                if global_handle is not None:
+                    _release_gpu_host_lease(global_handle)
         if ticket is not None:
             ticket.release()
             self._ticket = None
