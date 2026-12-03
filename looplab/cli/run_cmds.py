@@ -1168,7 +1168,7 @@ def run(
             file_task = appconfig.resolve_task_paths(file_task, task_file.parent)
         except FileNotFoundError:
             raise CliRefusal(f"config file not found: {task_file}") from None
-        except ValueError as e:
+        except (OSError, ValueError) as e:
             raise CliRefusal(f"could not read {task_file}: {e}")
     # 2. Overlay the task-building flags onto the (possibly empty) file task.
     try:
@@ -2509,7 +2509,6 @@ def reap_service_files_cmd(
     """
     from looplab.serve.service_reaper import apply_service_file_reap, plan_service_file_reap
 
-    plan = plan_service_file_reap(runs_root, grace_s=max(0.0, grace_hours) * 3600.0)
     # A ROOT THAT ISN'T THERE IS NOT AN EMPTY ROOT. `plan_service_file_reap` catches the `iterdir`
     # OSError and reports "0 service files" with exit 0, so a mistyped `runs_root` read exactly like
     # a clean one — in both modes, and to a scripted caller keyed on the exit code most of all.
@@ -2517,9 +2516,15 @@ def reap_service_files_cmd(
     # where a partially-readable root is a legitimate (and separately reported) state.
     if not Path(runs_root).is_dir():
         message = f"{runs_root}: no such runs root"
-        typer.echo(json.dumps({"root": str(runs_root), "error": message}, indent=2)
-                   if as_json else message)
+        if as_json:
+            typer.echo(json.dumps({"root": str(runs_root), "error": message}, indent=2))
+        else:
+            typer.echo(message, err=True)
         raise typer.Exit(1)
+    grace_seconds = grace_hours * 3600.0
+    if not math.isfinite(grace_seconds):
+        raise CliRefusal("--grace-hours must be finite when expressed in seconds")
+    plan = plan_service_file_reap(runs_root, grace_s=max(0.0, grace_seconds))
     if as_json and not apply:
         typer.echo(json.dumps(plan, indent=2, default=str))
         raise typer.Exit(0)

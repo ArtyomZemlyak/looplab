@@ -40,7 +40,7 @@ from looplab.events.replay import fold, unfinished_sync_lines
 from looplab.events.types import EV_BUDGET
 from looplab.trust.scan_receipt import trust_scan_summary
 from looplab.events.stop_account import last_record_line
-from looplab.cli import _RUN_DIR_HINT, _echo_log_integrity, _print_result, _require_run_dir, app
+from looplab.cli import CliRefusal, _RUN_DIR_HINT, _echo_log_integrity, _print_result, _require_run_dir, app
 # The rendering half of `timings` and `tokens` (doc 25 CT-01's line cap, doc 52 row 31):
 # printing and the shared span vocabulary, extracted so a new diagnostic does not have to buy
 # its room by deleting why-comments.
@@ -475,25 +475,26 @@ def inspect(
     """
     if run_dir is None:       # doc 75 UX-35: no CLI command listed runs
         # The run root `ui` and `tui` use (code review: a fixed `runs` ignored LOOPLAB_RUN_ROOT).
-        raise typer.Exit(echo_run_list(Path(os.environ.get("LOOPLAB_RUN_ROOT", "runs"))))
+        root = Path(os.environ.get("LOOPLAB_RUN_ROOT", "runs"))
+        if not root.is_dir():
+            typer.echo(f"no runs under {root}/ — no such runs root. Pass one with `looplab inspect RUN_DIR`.", err=True)
+            raise typer.Exit(2)
+        raise typer.Exit(echo_run_list(root))
     # THE RESULT FIRST (doc 74 EB-10): the 10.8 KB snapshot used to scroll the result off-screen.
     snap = run_dir / "config.snapshot.json"
     events = run_dir / "events.jsonl"
     # Tolerate a run that crashed after writing config.snapshot.json but before its first event: still
     # show the config. Only error when the dir is neither — a typo'd path, not a real (if partial) run.
     if not snap.exists() and not events.exists():
-        typer.echo(f"no run found at {run_dir} (no config.snapshot.json or events.jsonl).")
+        typer.echo(f"no run found at {run_dir} (no config.snapshot.json or events.jsonl).", err=True)
         raise typer.Exit(2)
     if snap.exists() and (config or not events.exists()):   # no log yet: the snapshot is all there is
-        typer.echo(snap.read_text(encoding="utf-8"))
+        try:
+            typer.echo(snap.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError) as exc:
+            raise CliRefusal(f"could not read {snap}: {exc}") from exc
     if events.exists():
-        # This command cannot route through `_require_run_dir` (its input may be a config snapshot
-        # with no event log at all), so it states the SAME receipt from the store it opens anyway —
-        # `EventStore.__init__` has already scanned, so this costs nothing. Without it `inspect`
-        # printed a folded "current best result" derived from a 20-record prefix of a 1,624-record
-        # log and called it the run's result.
-        store = EventStore(events)
-        _echo_log_integrity(store, run_dir)
+        store = _require_run_dir(run_dir)
         all_events = store.read_all()
         state = fold(all_events)
         _print_result(state, run_dir=run_dir)
@@ -983,7 +984,10 @@ def parser_stats(run_dir: Path = typer.Argument(..., help="A run directory (hold
     spans = Path(run_dir) / "spans.jsonl"
     if not spans.is_file():
         message = f"{spans}: no spans.jsonl — nothing to tally"
-        typer.echo(_json.dumps({"error": message}) if as_json else message)
+        if as_json:
+            typer.echo(_json.dumps({"error": message}))
+        else:
+            typer.echo(message, err=True)
         raise typer.Exit(2)
 
     tally: dict = defaultdict(lambda: {"asks": 0, "first_try": 0, "repaired": 0, "failed": 0,

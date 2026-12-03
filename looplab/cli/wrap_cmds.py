@@ -2,11 +2,32 @@
 from __future__ import annotations
 
 import json
+import math
+from pathlib import Path
 
 import typer
 
-from looplab.cli import app
+from looplab.cli import CliRefusal, app
 from looplab.harness.external_attempts import wrap_command
+
+
+def _read_json_object(value: str, option: str, *, file: bool = True) -> dict:
+    try:
+        raw = Path(value).read_text(encoding="utf-8") if file else value
+        result = json.loads(raw)
+    except OSError as exc:
+        raise CliRefusal(f"{option}: could not read {value}: {exc.strerror}") from None
+    except (ValueError, RecursionError):
+        raise CliRefusal(f"{option}: expected a valid UTF-8 JSON object") from None
+    if not isinstance(result, dict):
+        raise CliRefusal(f"{option}: expected a JSON object")
+    return result
+
+
+def _seconds(value: float, option: str, *, allow_zero: bool = False) -> None:
+    if not math.isfinite(value) or value < 0 or (value == 0 and not allow_zero):
+        bound = "non-negative" if allow_zero else "positive"
+        raise CliRefusal(f"{option} must be finite and {bound}")
 
 
 @app.command(context_settings={"allow_interspersed_args": False})
@@ -79,17 +100,23 @@ def wrap(
     `reconcile`, `snapshot`).
     """
     import os
-    from pathlib import Path
 
     argv_list = list(argv or [])
-    inputs = json.loads(Path(launch_inputs).read_text(encoding="utf-8")) if launch_inputs else {}
+    mode = campaign_mode.strip().lower()
+    if (not campaign_dir or mode in ("direct", "enqueue")) and (
+        not argv_list or not argv_list[0].strip()
+    ):
+        raise CliRefusal("provide a non-empty executable after --")
+    _seconds(telemetry_interval_s, "--telemetry-interval", allow_zero=True)
+    _seconds(descendant_settle_timeout, "--descendant-settle-timeout", allow_zero=True)
+    inputs = _read_json_object(launch_inputs, "--launch-inputs") if launch_inputs else {}
     launch_fields = {"config_files", "data_slice", "hypothesis", "source_roots", "evaluator_files",
                      "resolved_config", "env_allowlist", "gpu_groups", "rendezvous_ports",
                      "rendezvous_host", "legacy_mask", "external_score", "evaluation_contract"}
     if not isinstance(inputs, dict) or set(inputs) - launch_fields:
-        from looplab.cli import CliRefusal
         raise CliRefusal(f"launch inputs must contain only {sorted(launch_fields)}")
-    cred_map = json.loads(credential_refs) if credential_refs else None
+    cred_map = (_read_json_object(credential_refs, "--credential-refs", file=False)
+                if credential_refs else None)
     telemetry_inputs = {}
     if harness_meta:
         telemetry_inputs["harness_meta"] = harness_meta
@@ -129,9 +156,7 @@ def wrap(
     token = os.environ.get(role_token_env, "")
     role_hdr = declared_role or None
     effective_run_root = Path(run_root) if run_root != "runs" else (cdir / "runs")
-    mode = campaign_mode.strip().lower()
     if telemetry_inputs and mode not in ("direct", "dispatch"):
-        from looplab.cli import CliRefusal
         raise CliRefusal("wrap telemetry files apply to direct or dispatch launches")
 
     if mode == "snapshot":
@@ -181,7 +206,6 @@ def wrap(
         rc = (disp.get("receipt") or {}).get("exit_code")
         raise typer.Exit(rc if type(rc) is int and rc >= 0 else 1)
     if mode != "direct":
-        from looplab.cli import CliRefusal
         raise CliRefusal(f"unknown --campaign-mode {campaign_mode!r}")
 
     from looplab.harness.gpu_telemetry import nvidia_smi_gpu_sampler
@@ -218,7 +242,6 @@ def ingest(
     apply: bool = typer.Option(False, "--apply", help="Register the verified receipt."),
 ) -> None:
     """Validate a completed external attempt and optionally register its evidence."""
-    from pathlib import Path
 
     from looplab.harness.attempt_import import ingest_attempt
 
@@ -234,9 +257,7 @@ def status(
     idempotency_key: str = typer.Option("", "--idempotency-key"),
 ):
     """Read a compact attempt status."""
-    from pathlib import Path
 
-    from looplab.cli import CliRefusal
     from looplab.harness.status_projection import compare_attempts, discover_attempts, encode_status
 
     if source and (run_root or name or idempotency_key):
@@ -255,7 +276,6 @@ def abort_external_attempt(
     expected_incarnation: str = typer.Option(..., "--expected-incarnation"),
 ):
     """Request abort of the exact running external attempt."""
-    from pathlib import Path
 
     from looplab.harness.external_attempts import attempt_abort
 
@@ -266,7 +286,6 @@ def abort_external_attempt(
 @app.command()
 def compare(sources: list[str] = typer.Argument(..., help="Run directories or attempt receipts.")):
     """Compare compact status for native, wrapped or imported attempts."""
-    from pathlib import Path
 
     from looplab.harness.status_projection import compare_attempts, encode_status
 
@@ -276,7 +295,6 @@ def compare(sources: list[str] = typer.Argument(..., help="Run directories or at
 @app.command("invalidate-evidence")
 def invalidate_evidence(run_dir: str, subject: str, reason: str):
     """Withdraw a recorded evidence identity while the run is offline."""
-    from pathlib import Path
 
     from looplab.events.eventstore import EventStore
     from looplab.events.invalidation import revoke_evidence
@@ -295,14 +313,16 @@ def invalidate_evidence(run_dir: str, subject: str, reason: str):
 
 @app.command("run-stage-dag")
 def run_stage_dag_command(manifest: str, workspace: str, journal: str,
-                          parallel: int = typer.Option(4, "--parallel")):
+                          parallel: int = typer.Option(4, "--parallel", min=1, max=32, help="Maximum concurrent stages.")):
     """Run or resume an operator-authored fork/join stage manifest."""
-    from pathlib import Path
 
     from looplab.harness.stage_dag import run_stage_dag
 
-    row = run_stage_dag(json.loads(Path(manifest).read_text(encoding="utf-8")),
-                        Path(workspace), Path(journal), parallel=parallel)
+    declaration = _read_json_object(manifest, "MANIFEST")
+    try:
+        row = run_stage_dag(declaration, Path(workspace), Path(journal), parallel=parallel)
+    except (OSError, ValueError) as exc:
+        raise CliRefusal(f"could not run stage DAG: {exc}") from exc
     typer.echo(json.dumps(row, sort_keys=True))
     if any(stage["status"] != "succeeded" for stage in row.values()):
         raise typer.Exit(1)
@@ -318,12 +338,14 @@ def config_ssot(
                                         help="Require comparability with this 64-hex protocol digest."),
 ) -> None:
     """Query the unified native + imported Experiment Config & Lineage SSOT Index."""
-    from pathlib import Path
 
     from looplab.harness.config_ssot import query_config_ssot
 
+    root = Path(run_root)
+    if not root.is_dir():
+        raise CliRefusal(f"no such runs root: {root}")
     result = query_config_ssot(
-        Path(run_root),
+        root,
         architecture=architecture or None,
         dataset=dataset or None,
         feature=feature or None,
@@ -345,6 +367,8 @@ def wait(
     """Block until a run, experiment or external attempt settles and print a compact JSON receipt."""
     from looplab.harness.external_attempts import wait_for_target
 
+    _seconds(timeout, "--timeout", allow_zero=True)
+    _seconds(poll_interval, "--poll-interval")
     summary = wait_for_target(
         source,
         node_id=node,

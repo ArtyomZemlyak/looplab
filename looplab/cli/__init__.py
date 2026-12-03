@@ -360,7 +360,7 @@ def _load_task(task_file: Path, *, existing_run: bool = False,
         return load_task(task_file, existing_run=existing_run)
     except FileNotFoundError:
         raise CliRefusal(f"task file not found: {task_file}") from None
-    except (ValueError, KeyError, TypeError) as e:
+    except (OSError, ValueError, KeyError, TypeError) as e:
         raise CliRefusal(f"could not load task {task_file}: {task_refusal_text(e)}") from None
 
 
@@ -406,13 +406,16 @@ def _require_run_dir(run_dir: Path, *, hint: str = _RUN_DIR_HINT,
     answer to "what can be replayed", and `repair-log`/inspection must stay reachable on a log that
     is itself the evidence), while a MUTATING command keeps failing closed exactly as before.
     """
-    if not (run_dir / "events.jsonl").exists():
+    if not (run_dir / "events.jsonl").is_file():
         # On STDERR, as the exit-code table says of every refusal (`2`: "one message … on stderr";
         # review 2026-09-22, SCJ-07): on stdout it landed in whatever a caller was piping the
         # command's output into, `looplab replay … | jq` included.
         typer.echo(f"no run found at {run_dir} (no events.jsonl). {hint}", err=True)
         raise typer.Exit(2)
-    store = EventStore(run_dir / "events.jsonl")
+    try:
+        store = EventStore(run_dir / "events.jsonl")
+    except OSError as exc:
+        raise CliRefusal(f"could not open events.jsonl in {run_dir}: {exc}") from exc
     if healthy:
         _require_healthy_log(store, run_dir)
     else:
