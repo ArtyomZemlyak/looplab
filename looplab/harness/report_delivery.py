@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import re
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -112,7 +113,7 @@ class PublicationOutbox:
                         or "published_version" not in row
                         or (row["status"] == "VERIFIED" and not (
                             type(row.get("verified_at")) in (int, float)
-                            and -math.inf < row["verified_at"] < math.inf
+                            and -sys.float_info.max <= row["verified_at"] <= sys.float_info.max
                             and type(row["published_version"]) is int
                             and row.get("readback_sha256") == intent["body_sha256"]
                             and row["attachments"] == intent["attachments"]

@@ -21,7 +21,7 @@ const better = (dir) => (a, b) => (dir === 'min' ? a < b : a > b)
 
 export function reportRunStatus(state) {
   const phase = state.phase || (state.finished ? 'finished' : 'running')
-  return uiText(phase === 'finished' && state.stop_reason ? runEndText(state.stop_reason) : phase)
+  return phase === 'finished' && state.stop_reason ? runEndText(state.stop_reason) : phase
 }
 
 // The parameters that changed between a node and its first parent (the "what changed" of a step).
@@ -498,7 +498,7 @@ export function toMarkdown(state, _best, context = {}) {
   L.push('')
   L.push(uiMessage("- **Run:** {0}", [state.run_id]))
   L.push(uiMessage("- **Optimization orientation:** {0}", [uiText(optimizationLabel(state.direction))]))
-  L.push(uiMessage("- **Status:** {0}{1}", [reportRunStatus(state), '']))
+  L.push(uiMessage("- **Status:** {0}{1}", [uiText(reportRunStatus(state)), '']))
   L.push(uiMessage("- **Nodes:** {0} — {1} evaluated, {2} failed", [nodeCount, a.nEval, Object.values(a.failures || {}).reduce((s, x) => s + x.length, 0)]))
   if (champion) L.push(uiMessage("- **Best:** node #{0} · metric {1}{2} · params {3}", [champion.id, fmt(champion.confirmed_mean ?? champion.metric), champion.confirmed_mean != null ? ` ±${fmt(champion.confirmed_std)} (${champion.confirmed_seeds}×)` : '', JSON.stringify(champion.idea?.params)]))
   // The exported Markdown is what gets pasted into a report or a ticket, so it is the LAST place a

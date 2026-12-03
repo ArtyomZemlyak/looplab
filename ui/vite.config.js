@@ -188,7 +188,7 @@ export default defineConfig({
               // Keep main.jsx and its styles outside this group: capturing the bootstrap removes
               // the manifest entry facade and makes the security/route proofs unavailable.
               // Optional owner, graph, result, settings and panel entrances remain separate.
-              test: /[/\\]node_modules[/\\](?:react|react-dom|scheduler)[/\\]|[/\\]src[/\\](?:App|OwnerAuth|OwnerWorkspace|LazyBoundary|DensityToggle|globalNav|resourceModel|useScopedResource|reviewRouteApi|api|apiClient|commandStorage|commandProtocol|commandModel|scopeReportActions|runStartOverRecovery|runRouteState|runMode|controlActions|conceptLensApi|crossRunLedger|eventStream|requestDeadline|EnergyToggle|PanelShell|ThemeSwitcher|accessibility|fx|icons|runMapModel|useDialogFocus|uiLanguage|useAssistantLanguage|LanguageControl)\.(?:js|jsx)$|[/\\]src[/\\]looplab-icons-v1\.svg/,
+              test: /[/\\]node_modules[/\\](?:react|react-dom|scheduler)[/\\]|[/\\]src[/\\](?:App|OwnerAuth|OwnerWorkspace|LazyBoundary|DensityToggle|globalNav|resourceModel|useScopedResource|reviewRouteApi|api|apiClient|commandStorage|commandProtocol|commandModel|scopeReportActions|reportReviewApi|runStartOverRecovery|runRouteState|runMode|controlActions|conceptLensApi|crossRunLedger|eventStream|requestDeadline|EnergyToggle|PanelShell|ThemeSwitcher|accessibility|fx|icons|runMapModel|useDialogFocus|uiLanguage|useAssistantLanguage|LanguageControl)\.(?:js|jsx)$|[/\\]src[/\\]looplab-icons-v1\.svg/,
               includeDependenciesRecursively: false,
             },
           ],

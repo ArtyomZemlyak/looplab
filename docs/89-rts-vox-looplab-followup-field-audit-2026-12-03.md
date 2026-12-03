@@ -149,7 +149,7 @@
 
 ### `OPEN-89-03` · `P1` · Native host scorer не принимает собственный `stall_timeout`
 
-*Реализовано (`f010e51c9`, `tests/test_host_scorer_stall_timeout.py`):* в `HostScorerSpec` (`looplab/adapters/repo_task.py`) добавлен опциональный `stall_timeout`, сохранённый в snapshot/resume и проведённый через `looplab/runtime/command_eval.py::_stall_window_for` (`None` сохраняет прежний расчёт, `0` отключает watchdog только для этого scorer'а, зависший процесс умирает с `STALLED`).
+*Реализовано (`f010e51c9`, `tests/test_host_scorer_stall_timeout.py`):* в `HostScorerSpec` (`looplab/adapters/repo_task.py`) добавлен опциональный `stall_timeout`, сохранённый в snapshot/resume и проведённый через `looplab/engine/eval_stages.py::_host_scorer_stage` и `looplab/runtime/command_eval.py::_stall_window_for` (`None` сохраняет прежний расчёт, `0` отключает watchdog только для этого scorer'а, зависший процесс умирает с `STALLED`).
 
 **Решение:** добавить опциональный `stall_timeout` в host-scorer declaration и провести его через существующий `runtime/command_eval.py::_stall_window_for`; `None` сохраняет текущий global/per-stage расчёт. Периодический stdout heartbeat остаётся рекомендуемым способом доказать прогресс; CPU activity не сбрасывает watchdog автоматически.
 

@@ -3395,7 +3395,11 @@ def _run_stages(stages: list, ex: _EvalExec, *, timeout: float, start_stage: Opt
             # the log is appended across attempts, and the numeric contract below must read only what
             # this attempt printed (`_attempt_log_tail`).
             _log_cursor = _stage_log_cursor(ex.log(f"{_sname}.log"))
-            _stall = _stg.get("stall_timeout") if _stg.get(HOST_STAGE_KEY) else None
+            _raw_stall = _stg.get("stall_timeout") if _stg.get(HOST_STAGE_KEY) else None
+            _stall = (float(_raw_stall)
+                      if (type(_raw_stall) in (int, float)
+                          and 0 <= _raw_stall <= sys.float_info.max)
+                      else None)
             run.rc, run.out, run.err, run.timed_out = run_argv(
                 _swrap_argv_dl(ex.bound(_scmd, _sto), str(ex.wd)), ex.wd, _sto + ex.grace,
                 merge_env(_senv, _senv_dl) if _senv_dl else _senv,

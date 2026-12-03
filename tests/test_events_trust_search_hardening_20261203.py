@@ -78,13 +78,29 @@ def test_bootstrap_seed_and_nonpositive_denominator():
 
 
 def test_rankers_ignore_nonfinite_evidence():
+    from looplab.core.models import Idea, Node, NodeStatus, RunState
+    from looplab.search.proxy import pairwise_accuracy
+
     assert ProxyScorer._numeric({"x": "nan", "y": "2", "z": math.inf}) == {"y": 2.0}
     assert ProxyScorer(math.nan).kill_fraction == 0
     assert spearman_rho([0, math.nan, 2], [0, 1, 2]) is None
     ranking = SimpleNamespace(order=[True, 0, 0], confidence=math.inf, reason=14)
     assert _sanitize_ranking(ranking, 2) == ([0, 1], 0.0, "")
+    huge_conf = SimpleNamespace(order=[1, 0], confidence=10**400, reason="ok")
+    assert _sanitize_ranking(huge_conf, 2) == ([1, 0], 0.0, "ok")
     assert _sanitize_ranking(_Ranking(order=[True]), 2) is None
     assert foresight_scoreboard(SimpleNamespace(foresight_selected=[{"node_id": 1}]), 0) == ""
+    state = RunState(
+        run_id="r", task_id="t", goal="g", direction="max",
+        nodes={
+            0: Node(id=0, operator="draft", idea=Idea(operator="draft"),
+                    status=NodeStatus.evaluated, metric=0.2),
+            1: Node(id=1, operator="draft", idea=Idea(operator="draft"),
+                    status=NodeStatus.evaluated, metric=0.8),
+        },
+    )
+    state.proxy_scores = {0: True, 1: 10**400}
+    assert pairwise_accuracy(state)["scored"] == 0
 
 
 def test_judgebench_invalid_answer_is_unanswered():

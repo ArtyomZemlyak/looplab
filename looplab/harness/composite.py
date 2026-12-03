@@ -889,6 +889,8 @@ def start_run(api, *, task: dict, key: str, run_id: Optional[str] = None,
     if (not isinstance(key, str) or not key or len(key) > 190
             or any(ord(c) < 32 or ord(c) > 126 for c in key)):
         raise ConfigRefusal("key must be printable ASCII of 1-190 characters")
+    if run_id is not None and not isinstance(run_id, str):
+        raise ConfigRefusal("run_id must be a string")
     if settings is not None and not isinstance(settings, dict):
         raise ConfigRefusal("settings must be an object of Settings fields")
 
@@ -926,11 +928,15 @@ def start_run(api, *, task: dict, key: str, run_id: Optional[str] = None,
 
     try:
         body = store.saved(start_key) if store is not None else None
+        if body is not None and (not isinstance(body.get("run_id"), str) or not body["run_id"]):
+            raise ValueError("saved launch body lacks a valid run_id")
         name = body["run_id"] if body is not None and run_id is None else name
         # A separate key namespace binds each normalized name to its original spelling.
         # ClientStarts.save serializes competing claims and refuses unequal records.
         identity_key = f"run-id:{name}"
         claim = store.saved(identity_key) if store is not None else None
+        if claim is not None and not isinstance(claim.get("requested_run_id"), str):
+            raise ValueError("saved launch identity claim is malformed")
         original = claim["requested_run_id"] if claim is not None else name
         requested = run_id if run_id is not None else (original if body is not None else name)
         if ((body is not None and body["run_id"] != name)
@@ -970,10 +976,14 @@ def start_run(api, *, task: dict, key: str, run_id: Optional[str] = None,
                             "message": "the local start request store is busy; retry the same key"})
         return done(message="", code=code, outcome="not_sent", retryable=True)
     except (OSError, ValueError) as exc:
-        steps.steps.append({"step": "save_request", "ok": False, "outcome": "not_sent",
-                            "message": getattr(exc, "message", None) or
-                            "the launch body could not be saved on this machine; nothing was sent"})
-        return done(message="")
+        code = getattr(exc, "code", None)
+        step = {"step": "save_request", "ok": False, "outcome": "not_sent",
+                "message": getattr(exc, "message", None) or
+                "the launch body could not be saved on this machine; nothing was sent"}
+        if isinstance(code, str) and code:
+            step["code"] = code
+        steps.steps.append(step)
+        return done(message="", **({"code": code} if isinstance(code, str) and code else {}))
     run = body["run_id"]
     started = api.request("POST", "/api/start", body)
     if started.get("outcome") != "unknown" and not steps.add("start", started):

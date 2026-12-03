@@ -1037,7 +1037,7 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
             factors=h_spec.get("factors"),
             new_factors=h_spec.get("new_factors"),
             operator_override=h_spec.get("operator_override"),
-            technical_retry=bool(h_spec.get("technical_retry", False)),
+            technical_retry=h_spec.get("technical_retry", False),
             audit_log=admission_audit_log,
         )
     request = {"name": name, "argv": list(argv), "cwd": str(working),
@@ -1165,7 +1165,7 @@ def wrap_command(*, name: str, argv: list[str], run_root="runs", gpus: str = "au
                     factors=h_spec.get("factors"),
                     new_factors=h_spec.get("new_factors"),
                     operator_override=h_spec.get("operator_override"),
-                    technical_retry=bool(h_spec.get("technical_retry", False)),
+                    technical_retry=h_spec.get("technical_retry", False),
                     audit_log=admission_audit_log,
                 )
 

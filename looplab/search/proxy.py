@@ -14,6 +14,7 @@ OFF by default (`proxy_kill_fraction=0.0` -> never skips): no behavior change.
 from __future__ import annotations
 
 import math
+import sys
 from typing import Optional
 
 from looplab.core.models import Node, RunState
@@ -195,8 +196,9 @@ def pairwise_accuracy(state: RunState) -> dict:
       "accuracy": float | None, "killed": n, "killed_evaluated": n, "unscored": n}` — `accuracy` is
     None below one ordered pair, which is a different answer from 0.0 and must not render the same.
     """
-    scored = {nid: value for nid, value in (state.proxy_scores or {}).items()
-              if isinstance(value, (int, float)) and math.isfinite(value)}
+    scored = {nid: float(value) for nid, value in (state.proxy_scores or {}).items()
+              if type(value) in (int, float)
+              and -sys.float_info.max <= value <= sys.float_info.max}
     killed = list(state.proxy_skipped or ())
     # The realized side: the same pool every other measurement in this repo counts — a tombstoned,
     # aborted or gate-flagged node's metric is not evidence about anything.

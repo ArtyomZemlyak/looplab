@@ -175,7 +175,11 @@ def _sanitize_ranking(out, n: int) -> Optional[tuple[list[int], float, str]]:
     # is coerced to 0.0/1.0 at the pydantic `_Ranking` boundary before it reaches here, so rejecting it
     # would need strict schema fields — a deeper change that raises the abstention rate — and is deferred.
     conf = getattr(out, "confidence", None)
-    if type(conf) not in (int, float) or (type(conf) is float and not math.isfinite(conf)):
+    try:
+        conf = float(conf) if type(conf) in (int, float) else 0.0
+    except OverflowError:
+        conf = 0.0
+    if not math.isfinite(conf):
         conf = 0.0
     reason = getattr(out, "reason", "")
     return order, max(0.0, min(1.0, conf)), reason.strip()[:600] if isinstance(reason, str) else ""

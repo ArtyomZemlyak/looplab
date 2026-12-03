@@ -42,12 +42,30 @@ def make_pipeline(tmp_path):
         assert resumed.eval.host_scorer.stall_timeout == window
         spec = resumed.eval_spec()
         stages = _Stages()._resolve_stages(str(work), spec, params={})
-        # Exercise the runtime's engine-owned stage input. The stage builder
-        # currently copies only the original HostScorerSpec fields.
-        if "stall_timeout" in spec["host_scorer"]:
-            stages[-1]["stall_timeout"] = spec["host_scorer"]["stall_timeout"]
+        if window is None:
+            assert "stall_timeout" not in stages[-1]
+        else:
+            assert stages[-1]["stall_timeout"] == window
         return run_command_eval([], work, 3, spec["metric"], stages=stages, stall_cap=0.1)
     return make
+
+
+@pytest.mark.parametrize("bad", [True, False, -1, float("nan"), float("inf"), 10**400, "0"])
+def test_engine_and_runtime_ignore_corrupt_snapshot_stall_timeout(tmp_path, bad):
+    scorer = tmp_path / "scorer.py"
+    scorer.write_text("while True: pass", encoding="utf-8")
+    work = tmp_path / "workspace"
+    work.mkdir()
+    spec = {
+        "host_scorer": {"command": [sys.executable, str(scorer)], "timeout": 3,
+                        "stall_timeout": bad},
+        "metric": {"kind": "stdout_json", "key": "metric"},
+    }
+    stages = _Stages()._resolve_stages(str(work), spec, params={})
+    assert "stall_timeout" not in stages[-1]
+    stages[-1]["stall_timeout"] = bad
+    result = run_command_eval([], work, 3, spec["metric"], stages=stages, stall_cap=0.1)
+    assert result.failed_stage == "score" and result.stalled and not result.timed_out
 
 
 @pytest.mark.parametrize("window", [-1, float("inf"), float("-inf"), float("nan")])

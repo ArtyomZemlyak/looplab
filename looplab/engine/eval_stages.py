@@ -564,6 +564,7 @@ class EvalStagesMixin:
         refuses it as an unknown key), so only a stage built HERE can be a host stage. `%params%`
         expands as for every stage; `%subject%` is left for the runtime, which expands it at the
         score stage's start from the subject it has just bound."""
+        import sys
         from looplab.runtime import command_eval
         hs = es.get("host_scorer") if isinstance(es, dict) else None
         if not isinstance(hs, dict) or not hs.get("command"):
@@ -572,6 +573,10 @@ class EvalStagesMixin:
                  "command": command_eval.expand_params(list(hs["command"]), params),
                  "timeout": float(hs.get("timeout") or 1800.0),
                  command_eval.HOST_STAGE_KEY: True}
+        raw_stall = hs.get("stall_timeout")
+        if (type(raw_stall) in (int, float)
+                and 0 <= raw_stall <= sys.float_info.max):
+            stage["stall_timeout"] = float(raw_stall)
         if isinstance(hs.get("env"), dict) and hs["env"]:
             stage["env"] = dict(hs["env"])
         if isinstance(hs.get("expect"), dict) and hs["expect"].get("numeric"):

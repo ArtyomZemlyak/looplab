@@ -1041,9 +1041,10 @@ def build_server(api: HarnessAPI):
         "harness-mcp starts one over ./runs (stopped when this MCP session ends; the engine "
         "keeps running).\n" + COMPOSABLE_TASK_GUIDE))
     def start_run(task: dict, key: str, run_id: str | None = None, settings: dict | None = None,
-                  dry_run: bool = False) -> dict:
+                  dry_run: bool = False, allow_run_id_normalization: bool = False) -> dict:
         return composite.start_run(api, task=task, key=key, run_id=run_id, settings=settings,
-                                   dry_run=dry_run)
+                                   dry_run=dry_run,
+                                   allow_run_id_normalization=allow_run_id_normalization)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, idempotentHint=True,
                                          destructiveHint=False, openWorldHint=True))

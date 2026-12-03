@@ -225,3 +225,40 @@ def test_telemetry_overflow_makes_mean_unavailable_instead_of_non_json():
     summary = collector.summarize()
     assert summary["per_device"]["fake"]["mean_sec_per_step"] is None
     json.dumps(summary, allow_nan=False)
+
+
+def test_wrap_command_refuses_nonboolean_technical_retry_before_spawn(tmp_path):
+    import sys
+    from looplab.core.admission_registry import AdmissionRefusal
+    from looplab.harness.external_attempts import wrap_command
+
+    marker = tmp_path / "spawned"
+    with pytest.raises(AdmissionRefusal) as exc_info:
+        wrap_command(
+            argv=[sys.executable, "-c", f"from pathlib import Path; Path({str(marker)!r}).touch()"],
+            name="fit-arm",
+            run_root=tmp_path / "runs",
+            cwd=tmp_path,
+            stage="fit",
+            hypothesis={"factors": {"arch": "ut1"}, "technical_retry": "false"},
+            admission_registry={"version": 1, "bugs": [], "kill_list": []},
+        )
+    assert exc_info.value.code == "invalid_technical_retry"
+    assert not marker.exists()
+
+
+def test_publication_outbox_rejects_overflowing_verified_timestamp(tmp_path):
+    outbox = report_delivery.PublicationOutbox(tmp_path, clock=lambda: 10.0)
+    page = report_delivery.Page("report", "42", 1, b"<p>ok</p>")
+    digest = "b" * 64
+    key = report_delivery.canonical_json_digest([page.slot, page.destination_id, digest])
+    intent = {"key": [page.slot, page.destination_id, digest],
+              "body_sha256": report_delivery._digest(page.body),
+              "attachments": {}, "original_base_version": 1, "gate_ready_at": 1.0}
+    (tmp_path / f"{key}.json").write_text(json.dumps({
+        "intent": intent, "status": "VERIFIED", "base_version": 1,
+        "published_version": 2, "readback_sha256": intent["body_sha256"],
+        "attachments": {}, "put_pending": False, "verified_at": 10 ** 400, "rebases": [],
+    }), encoding="utf-8")
+    with pytest.raises(ValueError, match="invalid publication outbox receipt"):
+        outbox.deliver([page], fact_manifest_sha256=digest, gate_ready_at=1.0, adapter=None)

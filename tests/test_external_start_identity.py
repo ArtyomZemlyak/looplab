@@ -94,3 +94,70 @@ def test_truncation_at_separator_uses_the_same_canonical_id_everywhere(tmp_path)
     second = composite.start_run(api, **args, key="second", run_id=canonical + "-two")
     assert second["code"] == "requested_run_id_conflict"
     assert server.starts == 1
+
+
+@pytest.mark.parametrize("bad_id", [123, ["run"], {"run": "x"}])
+def test_non_string_run_id_is_refused_before_any_io(tmp_path, bad_id):
+    server = _Server()
+    api = _api(server, tmp_path)
+    with pytest.raises(ValueError, match="run_id must be a string"):
+        composite.start_run(api, task=TASK, key="bad", run_id=bad_id,
+                            allow_run_id_normalization=True)
+    assert server.seen == []
+
+
+def test_interrupted_body_save_after_identity_claim_resumes_cleanly(tmp_path, monkeypatch):
+    from looplab.events.eventstore import InterprocessLockContended
+
+    server = _Server()
+    api = _api(server, tmp_path)
+    real_save = api.starts.save
+    calls = 0
+
+    def fail_on_launch_body(key, body):
+        nonlocal calls
+        calls += 1
+        if key.endswith(":start") and calls == 2:
+            raise InterprocessLockContended("simulated lock contention after identity claim")
+        return real_save(key, body)
+
+    monkeypatch.setattr(api.starts, "save", fail_on_launch_body)
+    args = {"task": TASK, "key": "interrupted", "run_id": "Mixed_ID",
+            "allow_run_id_normalization": True}
+    contended = composite.start_run(api, **args)
+    assert not contended["ok"] and contended["code"] == "start_request_lock_contended"
+    assert server.starts == 0
+    assert api.starts.saved("run-id:mixed-id") == {"requested_run_id": "Mixed_ID"}
+    assert api.starts.saved("interrupted:start") is None
+
+    monkeypatch.setattr(api.starts, "save", real_save)
+    resumed = composite.start_run(api, **args)
+    assert resumed["ok"] and resumed["run_id"] == "mixed-id"
+    assert resumed["requested_run_id"] == "Mixed_ID"
+    assert server.starts == 1
+
+
+def test_mcp_start_run_tool_exposes_normalization_opt_in(tmp_path):
+    pytest.importorskip("mcp")
+    import anyio
+    from looplab.harness.mcp_server import build_server
+
+    server = _Server()
+    mcp = build_server(_api(server, tmp_path))
+    refused = anyio.run(mcp.call_tool, "start_run",
+                        {"task": TASK, "key": "mcp-norm", "run_id": "Mixed_MCP"})
+    refused_payload = json.loads(
+        refused.content[0].text if hasattr(refused, "content") else refused[0].text)
+    assert not refused_payload["ok"]
+    assert refused_payload["code"] == "requested_run_id_mismatch"
+    assert server.starts == 0
+
+    accepted = anyio.run(mcp.call_tool, "start_run",
+                         {"task": TASK, "key": "mcp-norm", "run_id": "Mixed_MCP",
+                          "allow_run_id_normalization": True})
+    accepted_payload = json.loads(
+        accepted.content[0].text if hasattr(accepted, "content") else accepted[0].text)
+    assert accepted_payload["ok"]
+    assert accepted_payload["run_id"] == "mixed-mcp"
+    assert accepted_payload["requested_run_id"] == "Mixed_MCP"
+    assert server.starts == 1

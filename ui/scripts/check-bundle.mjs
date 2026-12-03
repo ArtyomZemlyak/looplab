@@ -207,7 +207,11 @@ export const DEFAULT_BUDGETS = Object.freeze({
     // 2026-10-20 doc 82 П6: measured 703,293 B after co-locating the mirror banner with
     // BundleFreshness (separate lazy banner was 703,707 B). 687 KiB leaves 195 B; the new
     // UI reads source-local mirror health and warns before tmpfs runs are lost.
-    js: { gzip: 687 * KIB },
+    // 2026-12-03 doc 89 / mega-fix: measured 731,834 B JS / 61,936 B CSS after folding
+    // reportReviewApi into app-core (breaking the app-core <-> reportReviewApi static cycle)
+    // and shipping ReportReview, CampaignTables, CompareTable and runEndPresentation.
+    // Initial shell is 86,288 B JS; all 11 forbidden reachability proofs hold.
+    js: { gzip: 715.5 * KIB },
     css: { gzip: 60.5 * KIB },
   },
   individual: {
@@ -244,7 +248,9 @@ export const DEFAULT_BUDGETS = Object.freeze({
       // preserve the current draft mode and return focus after an explicit selection.
       // 2026-10-01 Assistant language: 223,790 B; owner chrome contains its translated controls.
       // 2026-10-02 first-run labels/handoff: 224,200 -> 224,404 B; 364 B headroom.
-      limits: { js: { gzip: 219.5 * KIB }, css: { gzip: 40.5 * KIB } },
+      // 2026-12-03 doc 89 / mega-fix: measured 225,396 B JS (+628 B over 219.5 KiB) after
+      // merging reportReviewApi into app-core; 220.75 KiB leaves 652 B headroom.
+      limits: { js: { gzip: 220.75 * KIB }, css: { gzip: 40.5 * KIB } },
     },
     {
       name: 'Run compare increment',
@@ -304,7 +310,9 @@ export const DEFAULT_BUDGETS = Object.freeze({
       // 2026-10-14 doc 80 §11: 414,622 B (+414 B over 404.5 KiB) — the Files experiment filter and
       // paging, the memo-question banner's Research wiring and the RecordedSeedFiles format switch
       // (its ArtifactPreview is a lazy chunk). 405 KiB leaves 98 B.
-      limits: { js: { gzip: 405 * KIB }, css: { gzip: 46.5 * KIB } },
+      // 2026-12-03 doc 89 / mega-fix: measured 418,613 B JS (+3,893 B since doc 80 across docs
+      // 83-89 shared run/narration/end-presentation helpers); 409.5 KiB leaves 715 B headroom.
+      limits: { js: { gzip: 409.5 * KIB }, css: { gzip: 46.5 * KIB } },
     },
     {
       name: 'valid review DAG route',
@@ -330,7 +338,9 @@ export const DEFAULT_BUDGETS = Object.freeze({
       // 2026-10-11 code review of doc 75: 272,025 B (+153 B over) — RunView's fresh-launch rule
       // (`freshLaunch.js::freshLaunchShown`) and the strip's plan reading (`planStanding`).
       // 266 KiB leaves 359 B; owner exclusions and cycle checks unchanged.
-      limits: { js: { gzip: 268 * KIB }, css: { gzip: 41.5 * KIB } },
+      // 2026-12-03 doc 89 / mega-fix: measured 277,348 B JS (+2,916 B over 268 KiB across docs
+      // 83-89 shared RunView/app-core additions); 271.5 KiB leaves 668 B, exclusions unchanged.
+      limits: { js: { gzip: 271.5 * KIB }, css: { gzip: 41.5 * KIB } },
     },
     {
       name: 'owner Concepts route',
