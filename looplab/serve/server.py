@@ -501,6 +501,23 @@ def make_app(run_root: str | os.PathLike, *, bind_host: Optional[str] = None) ->
     # runs one on an app that was given `lifespan=`, and says nothing about it.
     lifecycle = ServerLifecycle()
     app = FastAPI(title="LoopLab UI", version="0.1.0", lifespan=lifecycle.lifespan)
+    from fastapi.exception_handlers import request_validation_exception_handler
+    from fastapi.exceptions import RequestValidationError
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request: Request, exc: RequestValidationError):
+        try:
+            return await request_validation_exception_handler(request, exc)
+        except (ValueError, RecursionError):
+            # The invalid input echoed by FastAPI can itself be unencodable (NaN,
+            # lone surrogates, etc.). Keep the field locations and error types.
+            errors = []
+            for error in exc.errors():
+                location = [part.encode("utf-8", "backslashreplace").decode("utf-8")
+                            if isinstance(part, str) else part for part in error["loc"]]
+                errors.append({"loc": location, "type": error["type"], "msg": "Invalid input"})
+            return JSONResponse(status_code=422, content={"detail": errors})
+
     app.state.lifecycle = lifecycle
     # CORS governs browser response reads, independently of the opt-in mutation Origin guard.
     # Production UI is same-origin; localhost defaults support the Vite dev server.

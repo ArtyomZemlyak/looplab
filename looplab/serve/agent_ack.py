@@ -69,8 +69,12 @@ def acknowledge(root: Path, run_id: str, generation: str, event_id: int,
             raise HTTPException(400, 'a working or effect observation requires an evidence reference')
         from looplab.core.redact import redact_persisted_text
 
+        try:
+            evidence_bytes = evidence_ref.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise HTTPException(400, 'evidence reference must be valid UTF-8') from exc
         body.update(phase=phase, evidence_ref=redact_persisted_text(evidence_ref, max_chars=240),
-                    evidence_ref_sha256=hashlib.sha256(evidence_ref.encode()).hexdigest())
+                    evidence_ref_sha256=hashlib.sha256(evidence_bytes).hexdigest())
     request_sha = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
     with _lock(root):
         path = events_dir(root) / ACKS

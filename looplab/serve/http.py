@@ -26,6 +26,7 @@ different response contract, not another copy of this one.
 from __future__ import annotations
 
 import json
+import math
 import re
 
 
@@ -82,6 +83,30 @@ def _bad_request(message: str):
     return HTTPException(400, message)
 
 
+def _finite_json_float(value: str) -> float:
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError("nonfinite JSON number")
+    return result
+
+
+def decode_json(raw: bytes | str):
+    """Decode JSON without values that a JSON response cannot serialize."""
+    value = json.loads(raw, parse_float=_finite_json_float, parse_constant=_finite_json_float)
+    # Python's parser accepts escaped lone surrogates, which fail UTF-8 output.
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, str):
+            item.encode("utf-8")
+        elif isinstance(item, dict):
+            pending.extend(item)
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+    return value
+
+
 def json_object_bytes(raw: bytes, subject: str = "request body", *,
                       absent_is_empty: bool = False) -> dict:
     """Decode already-read bytes as a JSON object, or raise the shared 400.
@@ -93,7 +118,9 @@ def json_object_bytes(raw: bytes, subject: str = "request body", *,
     if absent_is_empty and not raw:
         return {}
     try:
-        body = json.loads(raw)
+        body = decode_json(raw)
+    except UnicodeEncodeError as exc:
+        raise _bad_request(f"{subject} must be valid UTF-8 (surrogates not allowed)") from exc
     except Exception as exc:  # noqa: BLE001 - see module docstring: never a 500 for client bytes
         raise _bad_request(f"{subject} must be valid JSON") from exc
     if not isinstance(body, dict):

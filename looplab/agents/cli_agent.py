@@ -573,11 +573,12 @@ class CliAgentDeveloper:
                                 drained = p.communicate(timeout=10)
                             except Exception:  # noqa: BLE001 — SIGKILL'd tree; __exit__ still closes the fds
                                 drained = (None, None)
+                            out, err = drained
                             self.last_run = AgentRun(
                                 launched=True, cancelled=True,
-                                stdout_tail=_tails(cancelled.stdout, drained[0]),
-                                stderr_tail=_tails(cancelled.stderr, drained[1], "\n",
-                                                   "cancelled by the caller"))
+                                stdout_tail=_tails(out if out is not None else cancelled.stdout),
+                                stderr_tail=_tails(err if err is not None else cancelled.stderr,
+                                                   "\n", "cancelled by the caller"))
                         except subprocess.TimeoutExpired as e:
                             _kill_tree(p)              # the WHOLE tree, not just the direct child
                             try:
@@ -585,16 +586,13 @@ class CliAgentDeveloper:
                             except Exception:  # noqa: BLE001 — SIGKILL'd tree; __exit__ still closes the fds
                                 drained = (None, None)
                             # KEEP what the agent printed before it hung. `TimeoutExpired` carries the
-                            # output captured up to the deadline, and the reap above drains whatever
-                            # landed after it; recording only `str(e)` threw both away, so the operator
-                            # and the repair loop saw a bare "timed out" for a run that may have said
-                            # exactly where it got stuck. The timeout notice stays, appended to stderr.
-                            # (`_tails` was this branch's own nested `_tail`; it moved to module scope
-                            # unchanged when the cancel branch above needed the same joining rule.)
+                            # captured prefix. A successful second communicate returns the entire
+                            # stream including that prefix. Fall back to the prefix if drain failed.
+                            out, err = drained
                             self.last_run = AgentRun(
                                 launched=True, timed_out=True,
-                                stdout_tail=_tails(e.stdout, drained[0]),
-                                stderr_tail=_tails(e.stderr, drained[1], "\n", str(e)))
+                                stdout_tail=_tails(out if out is not None else e.stdout),
+                                stderr_tail=_tails(err if err is not None else e.stderr, "\n", str(e)))
                         except BaseException:
                             # ANY other error (KeyboardInterrupt / MemoryError / an OSError raised mid-
                             # communicate) must NOT leave a detached tree: with start_new_session the child is

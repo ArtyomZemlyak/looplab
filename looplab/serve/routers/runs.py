@@ -38,7 +38,7 @@ from looplab.core.run_reset import (
     RunResetFenceError, RunResetStorageError, assert_run_reset_write_allowed,
     load_run_reset_marker)
 from looplab.serve.http import (
-    generation_conflict, if_none_match, json_object, request_body_contract, refusal)
+    decode_json, generation_conflict, if_none_match, json_object, request_body_contract, refusal)
 from looplab.events.eval_occupancy import withheld_lifecycles
 from looplab.events.eventstore import (
     EventStore, EventStoreLockError, JsonlRecordInvalid,
@@ -1220,10 +1220,9 @@ def build_router(srv) -> APIRouter:
         if _RUN_GENERATION_RE.fullmatch(expected_generation) is None:
             raise HTTPException(400, "expected_generation must be a SHA-256 token")
         response.headers["Cache-Control"] = "no-store"
-        import json
         try:
-            decoded = json.loads(cursors) if cursors is not None else None
-        except (ValueError, TypeError) as exc:
+            decoded = decode_json(cursors) if cursors is not None else None
+        except (ValueError, RecursionError) as exc:
             raise HTTPException(400, {"code": "invalid_research_map_cursor"}) from exc
         return snapshot(_run_dir(run_id), expected_generation, offset, limit, root=srv.root,
                         collections=collections or None, cursors=decoded,

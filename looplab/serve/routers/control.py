@@ -374,12 +374,14 @@ def build_router(srv) -> APIRouter:
                 "field_errors": {"settings.external_harness": "must be true for an agent launch"},
             })
 
+    from looplab.serve.http import decode_json
+
     @router.post("/api/start/preflight")
     async def start_preflight(request: Request):
         """Validate and resolve a launch without writing, reserving a name, or starting an engine."""
         try:
-            body = await request.json()
-        except (ValueError, UnicodeDecodeError) as exc:
+            body = decode_json(await request.body())
+        except (ValueError, RecursionError) as exc:
             raise HTTPException(400, {
                 "code": "invalid_launch_request",
                 "message": "start body must be valid JSON",
@@ -397,8 +399,8 @@ def build_router(srv) -> APIRouter:
         what let its own `spec_ready` copy of the rules be deleted (doc 52 row 8). A body that is not
         JSON is not a proposal at all and gets the siblings' 400."""
         try:
-            body = await request.json()
-        except (ValueError, UnicodeDecodeError) as exc:
+            body = decode_json(await request.body())
+        except (ValueError, RecursionError) as exc:
             raise HTTPException(400, {
                 "code": "invalid_launch_request",
                 "message": "validate body must be valid JSON",
@@ -414,8 +416,8 @@ def build_router(srv) -> APIRouter:
     @router.post("/api/start")
     async def start_run(request: Request):
         try:
-            body = await request.json()
-        except (ValueError, UnicodeDecodeError) as exc:
+            body = decode_json(await request.body())
+        except (ValueError, RecursionError) as exc:
             raise HTTPException(400, {
                 "code": "invalid_launch_request", "message": "start body must be valid JSON",
                 "field_errors": {},

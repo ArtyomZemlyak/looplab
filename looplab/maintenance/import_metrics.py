@@ -22,7 +22,7 @@ WHAT IT WILL NOT DO.
 from __future__ import annotations
 
 import json
-import math
+import sys
 import time
 from pathlib import Path
 from typing import Optional
@@ -42,7 +42,7 @@ def read_metrics_file(path: Path) -> dict[int, dict[str, float]]:
     """`{node_id: {key: value}}` from FILE. Raises MetricsInputRefusal naming the first bad entry."""
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         raise MetricsInputRefusal(f"cannot read {path}: {exc}") from None
     if isinstance(data, dict) and isinstance(data.get("nodes"), dict):
         data = data["nodes"]
@@ -54,14 +54,20 @@ def read_metrics_file(path: Path) -> dict[int, dict[str, float]]:
             node_id = int(raw_id)
         except (TypeError, ValueError):
             raise MetricsInputRefusal(f"node id {raw_id!r} is not an integer") from None
+        if node_id in out:
+            raise MetricsInputRefusal(f"node {node_id}: duplicate node id")
         if not isinstance(metrics, dict) or not metrics:
             raise MetricsInputRefusal(f"node {node_id}: expected a non-empty {{metric: value}} object")
         clean: dict[str, float] = {}
         for key, value in metrics.items():
             if (not isinstance(key, str) or not key.strip() or isinstance(value, bool)
-                    or not isinstance(value, (int, float)) or not math.isfinite(value)):
+                    or not isinstance(value, (int, float))
+                    or not -sys.float_info.max <= value <= sys.float_info.max):
                 raise MetricsInputRefusal(f"node {node_id}: {key!r}={value!r} is not a finite number")
-            clean[key.strip()] = float(value)
+            normalized_key = key.strip()
+            if normalized_key in clean:
+                raise MetricsInputRefusal(f"node {node_id}: duplicate metric {normalized_key!r}")
+            clean[normalized_key] = float(value)
         out[node_id] = clean
     return out
 

@@ -60,6 +60,8 @@ from fastapi import HTTPException
 
 from looplab.core.atomicio import append_jsonl_bytes_locked, file_identity
 from looplab.events.eventstore import interprocess_lock
+from looplab.events.finalize_scope import _adjacent_claim, is_guarded_abort
+from looplab.serve.http import decode_json
 
 _log = logging.getLogger("looplab.server")
 
@@ -126,9 +128,25 @@ def _read_json(path: Path, default):
         return default
     try:
         data = json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):
         return default
     return data if isinstance(data, type(default)) else default
+
+
+def _read_outbox_state(path: Path) -> dict:
+    """Read shared writer state without replacing a damaged idempotency ledger."""
+    try:
+        state = decode_json(path.read_bytes())
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, RecursionError) as exc:
+        raise HTTPException(503, "outbox state unreadable; operator recovery required") from exc
+    if not isinstance(state, dict):
+        raise HTTPException(503, "outbox state malformed; operator recovery required")
+    next_id = state.get("next_id", 0)
+    if type(next_id) is not int or next_id < 0:
+        raise HTTPException(503, "outbox sequence malformed; operator recovery required")
+    return state
 
 
 def _write_json(path: Path, data) -> None:
@@ -151,7 +169,7 @@ def _read_pending(root) -> tuple[dict, bool]:
         return {}, False
     try:
         data = json.loads(raw)
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, RecursionError):
         return {}, False
     def valid(item):
         return (isinstance(item, dict) and isinstance(item.get("event_ids"), list) and bool(item["event_ids"])
@@ -178,8 +196,8 @@ def _read_jsonl(path: Path) -> list[dict]:
                 if not line:
                     continue
                 try:
-                    row = json.loads(line)
-                except ValueError:
+                    row = decode_json(line)
+                except (ValueError, RecursionError):
                     continue      # a torn tail line from a crash is skipped, never fatal
                 if isinstance(row, dict):
                     rows.append(row)
@@ -201,10 +219,11 @@ def read_outbox(root, *, after: int = -1, run_id: Optional[str] = None,
     """Rows with `id > after`, oldest first; the newest id; and whether `after` fell off the tail."""
     d = events_dir(root)
     rows = _read_jsonl(d / f"{OUTBOX}.1") + _read_jsonl(d / OUTBOX)
-    wanted = set(kinds) if kinds else None
-    newest = max((int(r.get("id", -1)) for r in rows if isinstance(r.get("id"), int)), default=-1)
-    oldest = min((int(r.get("id", -1)) for r in rows if isinstance(r.get("id"), int)), default=-1)
-    out = [r for r in rows if isinstance(r.get("id"), int) and r["id"] > after
+    wanted = tuple(kinds) if kinds else None
+    rows = [r for r in rows if type(r.get("id")) is int and r["id"] >= 0]
+    newest = max((r["id"] for r in rows), default=-1)
+    oldest = min((r["id"] for r in rows), default=-1)
+    out = [r for r in rows if r["id"] > after
            and (run_id is None or r.get("run_id") in (run_id, None))
            and (wanted is None or r.get("kind") in wanted)]
     out.sort(key=lambda r: r["id"])
@@ -235,8 +254,8 @@ def _last_outbox_id(path: Path) -> int:
         lines = lines[1:]
     for line in reversed(lines):
         try:
-            row = json.loads(line)
-        except ValueError:
+            row = decode_json(line)
+        except (ValueError, RecursionError):
             continue
         if isinstance(row, dict) and type(row.get('id')) is int:
             return row['id']
@@ -253,9 +272,9 @@ def append_events(root, candidates: list[dict], *, run_state: Optional[dict] = N
     d = events_dir(root)
     appended = []
     with _lock(root):
-        state = _read_json(d / STATE, {})
+        state = _read_outbox_state(d / STATE)
         retained_max = max(_last_outbox_id(d / f"{OUTBOX}.1"), _last_outbox_id(d / OUTBOX))
-        next_id = max(int(state.get("next_id", 0) or 0), retained_max + 1)
+        next_id = max(state.get("next_id", 0), retained_max + 1)
         seen = state.setdefault("keys", {})
         for cand in candidates:
             scope = str(cand.get("run_id") or "_host")
@@ -349,9 +368,14 @@ def derive_log_events(run_id: str, run_uid: str, events) -> list[dict]:
                         "summary": _clip(f"run paused: {data.get('reason') or 'operator'}"),
                         "details": {"reason": data.get("reason")}})
         elif ev.type == EV_RUN_FINISHED:
+            if not _adjacent_claim(ev):
+                continue
+            reason = data.get("reason")
+            guarded = is_guarded_abort(reason)
+            label = "run stopped during finalization" if guarded else "run finished"
             out.append({**base, "kind": "run_finished",
-                        "summary": _clip(f"run finished: {data.get('reason') or ''}"),
-                        "details": {"reason": data.get("reason")}})
+                        "summary": _clip(f"{label}: {reason or ''}"),
+                        "details": {"reason": reason, "guarded_abort": guarded}})
     for row in out:
         row['owner'] = 'external_agent'
         row['urgency'] = 'high' if row['kind'] in ('node_failed', 'stage_failed') else 'normal'
@@ -418,7 +442,7 @@ def check_hook_name(hook: Optional[str]) -> str:
     """The hook's name, `default` for None; raises ValueError for anything else unsafe."""
     if hook is None or hook == "" or hook == DEFAULT_HOOK:
         return DEFAULT_HOOK
-    if not isinstance(hook, str) or not _HOOK_NAME.match(hook):
+    if not isinstance(hook, str) or not _HOOK_NAME.fullmatch(hook):
         raise ValueError("hook names are 1-32 characters of [A-Za-z0-9_.-], starting alphanumeric")
     return hook
 
@@ -581,10 +605,10 @@ def _write_notify_config_locked(root, config: dict, hook: Optional[str]) -> dict
     path = _hook_path(root, hook)
     name = check_hook_name(hook)
     previous = _read_json(path, {})
+    state_path = events_dir(root) / STATE
+    state = _read_outbox_state(state_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     _write_json(path, config)
-    state_path = events_dir(root) / STATE
-    state = _read_json(state_path, {})
     hooks = state.get("delivery_hooks") if isinstance(state.get("delivery_hooks"), dict) else {}
     # Historical incident details omitted.
     was_delivering = bool(previous) and previous.get("enabled", True) is not False
@@ -638,17 +662,16 @@ def clear_notify_config(root, hook: Optional[str] = None) -> None:
     path = _hook_path(root, hook)
     name = check_hook_name(hook)
     with _lock(root):
+        state_path = events_dir(root) / STATE
+        state = _read_outbox_state(state_path) if name != DEFAULT_HOOK else {}
         try:
             path.unlink()
         except FileNotFoundError:
             pass
-        if name != DEFAULT_HOOK:
-            state_path = events_dir(root) / STATE
-            state = _read_json(state_path, {})
-            hooks = state.get("delivery_hooks")
-            if isinstance(hooks, dict) and name in hooks:
-                del hooks[name]
-                _write_json(state_path, state)
+        hooks = state.get("delivery_hooks")
+        if isinstance(hooks, dict) and name in hooks:
+            del hooks[name]
+            _write_json(state_path, state)
 
 
 def _run_entry(data: dict) -> dict:
@@ -1332,7 +1355,7 @@ Historical incident details omitted."""
             return None  # A damaged pending ledger is unknown, not an empty queue.
         self._check_reactions(hook, config)
         d = events_dir(self.root)
-        state = _read_json(d / STATE, {})
+        state = _read_outbox_state(d / STATE)
         delivery = _hook_delivery(state, hook)
         through = int(delivery.get("through", -1))
         now = self.clock()
@@ -1467,7 +1490,7 @@ Historical incident details omitted."""
         if delivered:
             row["delivered"] = sorted(delivered)
         with _lock(self.root):
-            state = _read_json(d / STATE, {})
+            state = _read_outbox_state(d / STATE)
             if hook == DEFAULT_HOOK:
                 state["delivery"] = row
             else:
@@ -1524,9 +1547,9 @@ Historical incident details omitted."""
                     env=_child_env(),
                     start_new_session=True,
                 )
-            except OSError as exc:
+            except (OSError, ValueError) as exc:
                 return {"ok": False, "exit_code": None, "code": "notify_spawn_failed",
-                        "error": f"could not start: {exc.strerror}"}
+                        "error": f"could not start: {getattr(exc, 'strerror', None) or 'invalid argument'}"}
             try:
                 proc.wait(timeout=timeout)
             except subprocess.TimeoutExpired:

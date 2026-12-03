@@ -56,8 +56,9 @@ class GitTools:
                     return self._mut(["git", "branch", nm], f"git branch {nm}", "git_branch")
                 return self._ro(["git", "branch", "--list"], "git branch")
             if name == "git_add":
-                paths = [str(p) for p in (args.get("paths") or []) if p]
-                if not paths:
+                paths = args.get("paths")
+                if (not isinstance(paths, list) or not paths
+                        or any(not isinstance(path, str) or not path or "\0" in path for path in paths)):
                     return "(git_add needs a non-empty list of paths)"
                 # `--` stops git from parsing a path that starts with '-' as an option (git option
                 # injection from a model-supplied path).

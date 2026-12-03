@@ -827,6 +827,7 @@ Historical incident details omitted.
         finalize_incomplete = (
             incomplete_finalize_scope(evs) is not None or st.finalization_pending())
         d["finalization_incomplete"] = finalize_incomplete
+        d["guarded_abort"] = st.finished and is_guarded_abort(st.stop_reason)
         d["phase"] = self.phase(st, finalize_incomplete=finalize_incomplete)
         # Historical incident details omitted.
         d["card_authoring"] = card_authoring(evs, st)

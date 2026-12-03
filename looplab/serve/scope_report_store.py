@@ -843,7 +843,9 @@ def _read_json_record(
     except UnicodeError as exc:
         raise _ScopeReportStorageConflict("scope report could not be read") from exc
     try:
-        rec = json.loads(raw)
+        from looplab.serve.http import decode_json
+
+        rec = decode_json(raw)
     except (ValueError, RecursionError) as exc:
         raise _ScopeReportStorageConflict("scope report is not valid JSON") from exc
     if not isinstance(rec, dict):

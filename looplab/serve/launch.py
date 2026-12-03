@@ -137,7 +137,8 @@ def validate_idempotency_key(value: Any) -> str | None:
     if value is None:
         return None
     if (not isinstance(value, str) or not value or len(value) > 200
-            or any(ord(ch) < 32 or ord(ch) == 127 for ch in value)):
+            or any(ord(ch) < 32 or ord(ch) == 127 or 0xD800 <= ord(ch) <= 0xDFFF
+                   for ch in value)):
         _reject(400, "invalid_idempotency_key",
                 "idempotency_key must be a nonempty string of at most 200 printable characters",
                 "idempotency_key")

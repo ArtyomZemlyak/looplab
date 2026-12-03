@@ -34,6 +34,7 @@ from looplab.events.trajectory import running_best
 from looplab.engine.finalize import incomplete_finalize_scope
 from looplab.events.digest import theme_rollup as _theme_rollup
 from looplab.events.eventstore import integrity_wire
+from looplab.events.finalize_scope import is_guarded_abort
 from looplab.events.replay import fold
 from looplab.serve.deletion_transaction import (
     DELETE_IDENTITY_PREFIX, DELETE_QUARANTINE_PREFIX, DELETE_RECEIPT_PREFIX)
@@ -86,7 +87,7 @@ def _unreadable_log_row(rd, stt) -> dict:
         "run_id": rd.name, "task_id": None, "goal": None, "run_uid": None,
         "generation": None, "deletion_generation": None, "seq": -1,
         "direction": None, "finished": False, "phase": None, "external_harness": None,
-        "finalization_incomplete": False, "nodes": 0,
+        "finalization_incomplete": False, "guarded_abort": None, "nodes": 0,
         "source_integrity": integrity_wire({"complete": False, "unreadable": True}),
         "best_metric": None, "best_confirmed": None, "best_metric_caveats": [],
         "mislead_gap": None, "trajectory": None, "best_metric_comparability": None,
@@ -226,7 +227,9 @@ def _run_row(srv, rd, fence_names: set, *, cache_key: str):
             "direction": st.direction, "finished": st.finished,
             "external_harness": external_mode(rd),
             "phase": srv.phase(st, finalize_incomplete=finalize_incomplete),
-            "finalization_incomplete": finalize_incomplete, "nodes": len(st.nodes),
+            "finalization_incomplete": finalize_incomplete,
+            "guarded_abort": st.finished and is_guarded_abort(st.stop_reason),
+            "nodes": len(st.nodes),
             # Whether the fold above saw the WHOLE log. Every other field in this row is derived
             # from `events` and none of them can express "this is 1.2 % of the run": the shipped
             # corpus has a row reading `phase: search, finished: false, nodes: 2,

@@ -148,7 +148,7 @@ class HookNotices:
 
     def _write_notices(self, notices: list) -> None:
         tmp = self.root / "notices.json.tmp"
-        tmp.write_text(json.dumps(notices, ensure_ascii=False), encoding="utf-8")
+        tmp.write_text(json.dumps(notices), encoding="utf-8")
         os.replace(tmp, self.root / "notices.json")
 
     def pump(self) -> None:
@@ -179,8 +179,8 @@ class HookNotices:
         try:
             for mark in sorted((self.root / "delivered").iterdir()):
                 if mark.name not in self.acked and any(n["hint_id"] == mark.name for n in self.offered):
-                    self.acked.add(mark.name)
                     self.channel.acknowledge(mark.name, channel="cli_hook")
+                    self.acked.add(mark.name)
         except Exception:  # noqa: BLE001 — a notice channel fault must never stop the agent it informs
             return
 
