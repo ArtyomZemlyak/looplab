@@ -133,7 +133,7 @@
 
 ### `OPEN-89-01` · `P1` · Явный `run_id` меняется до запуска без отказа
 
-**OPEN[external-run-id-normalization-is-silent]** `composite.start_run()` принимает явный `run_id`, но `RunProposal.start_body()` нормализует и усекает его; preflight проходит, engine стартует, и только ответ показывает другой ID. Доказано на 6 запусках. До исправления клиент обязан передавать уже нормализованный ID длиной <= 40 и проверять receipt. proof:`absent:requested_run_id_mismatch@looplab/harness/composite.py`
+*Реализовано (`900069ee3`, `tests/test_external_start_identity.py`):* `composite.start_run()` проверяет явно переданный `run_id` до preflight и сохранения start-body; при отличии от нормализованного значения (<= 40 символов, lowercase kebab) возвращает typed refusal `requested_run_id_mismatch` без `/api/start`, а при явном opt-in `allow_run_id_normalization=True` возвращает `requested_run_id` с предупреждением и отклоняет коллизии двух разных запросов после усечения.
 
 **Решение:** для явно переданного ID до preflight и до сохранения start-body либо отклонять любое отличие нормализованного значения с typed `requested_run_id_mismatch`, либо требовать явного opt-in на нормализацию с возвратом `requested_run_id` и предупреждения. Автоматически сгенерированные ID могут нормализоваться как прежде. Коллизии двух разных requested ID после усечения должны отклоняться до побочных эффектов.
 
@@ -141,7 +141,7 @@
 
 ### `OPEN-89-02` · `P1` · Гонка за lock запуска выходит как traceback
 
-**OPEN[external-start-lock-contention-escapes-receipt]** `ClientActions.save()` бросает `InterprocessLockContended` (`RuntimeError`), а `composite.start_run()` его не классифицирует. Наблюдалось на `run-contact-phase-split-v1.py`; двойной запуск не доказан, но вместо квитанции клиент получил traceback. proof:`absent:InterprocessLockContended@looplab/harness/composite.py`
+*Реализовано (`900069ee3`, `tests/test_external_start_lock_contention.py`):* `composite.start_run()` перехватывает `InterprocessLockContended` на save boundary и возвращает управляемый `save_request` с `outcome="not_sent"`, стабильным кодом и `retryable=True` в пределах конечного deadline без traceback и без слепого повторного POST.
 
 **Решение:** поймать конкретный тип на save boundary и вернуть `save_request` с `outcome=not_sent`, стабильным кодом и `retryable=True`, либо ограниченно подождать lock с честным deadline. Нельзя маскировать это под успех или повторять POST вслепую.
 
@@ -149,7 +149,7 @@
 
 ### `OPEN-89-03` · `P1` · Native host scorer не принимает собственный `stall_timeout`
 
-**OPEN[host-scorer-stall-timeout-not-declarable]** `HostScorerSpec` имеет `timeout`, но не `stall_timeout`; два CPU-active scorer’а убиты после 1 800 с тишины при большем общем deadline. Глобальный `eval_stall_timeout_s=0` — слишком широкий workaround, а CPU-time сам по себе не должен доказывать живость. proof:`absent:stall_timeout@looplab/adapters/repo_task.py`
+*Реализовано (`f010e51c9`, `tests/test_host_scorer_stall_timeout.py`):* в `HostScorerSpec` (`looplab/adapters/repo_task.py`) добавлен опциональный `stall_timeout`, сохранённый в snapshot/resume и проведённый через `looplab/runtime/command_eval.py::_stall_window_for` (`None` сохраняет прежний расчёт, `0` отключает watchdog только для этого scorer'а, зависший процесс умирает с `STALLED`).
 
 **Решение:** добавить опциональный `stall_timeout` в host-scorer declaration и провести его через существующий `runtime/command_eval.py::_stall_window_for`; `None` сохраняет текущий global/per-stage расчёт. Периодический stdout heartbeat остаётся рекомендуемым способом доказать прогресс; CPU activity не сбрасывает watchdog автоматически.
 
@@ -157,7 +157,7 @@
 
 ### `OPEN-89-04` · `P0` · Keyed GPU lease на Windows требует Linux
 
-**OPEN[windows-gpu-lease-requires-linux]** `wrap_command` всегда передаёт `attempt_id` и `incarnation` в `PerDeviceGpuAllocator.acquire`, а новый `OPEN-88` keyed-путь отклоняет любую такую попытку вне Linux (`attempt adoption requires Linux and an attempt/incarnation`). На Windows GPU wrap отклоняется до spawn как `gpu_spec_invalid`, поэтому R1 race-test не доходит до проверки `executor_authority_stale`. Воспроизведено и в полном наборе, и отдельно на `f10bc4ef4`. proof:`absent:platform_aware_attempt_lease@looplab/engine/resources.py`
+*Реализовано (`3ebf2a011`, `tests/test_platform_aware_attempt_lease.py`):* в `looplab/engine/resources.py` добавлен seam `platform_aware_attempt_lease`, отделяющий валидацию `attempt_id`/`incarnation` от требования Linux; POSIX adoption живого дерева остаётся Linux-only через `lease_supervisor`, свежий keyed GPU attempt на Windows не падает как `gpu_spec_invalid` и доходит до проверки `executor_authority_stale` без spawn, а несовпадающая инкарнация отклоняется.
 
 **Решение:** отделить валидацию attempt/incarnation от права на FRESH lease. Требовать Linux только для POSIX adoption живого дерева через `lease_supervisor`; на Windows fresh keyed attempt должен использовать свой platform-aware lease/Job Object путь, а восстановление существующего record должно явно сверять evidence и инкарнацию. Нельзя возвращать `gpu_spec_invalid` лишь за `sys.platform != "linux"`. Предлагаемый новый seam называется `platform_aware_attempt_lease`; POSIX supervisor и его тесты сохраняются.
 
