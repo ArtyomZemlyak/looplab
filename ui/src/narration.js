@@ -1,4 +1,5 @@
 import { uiText, uiMessage, uiPlural } from './uiLanguage.js'
+import { runEndText } from './runEndPresentation.js'
 import { durationLabel, fmt, fmtCost, NODE_ACTIVITY, nodeActivityStatus,
   recordedNodeActivity } from './util.js'
 import { stripMd } from './markdown.jsx'
@@ -201,7 +202,7 @@ export const NARR = {
     render: (d) => uiMessage("foresight picked {0} {1} of {2}{3}{4}", [d.kind === 'solution' ? 'implementation' : 'idea', (d.chosen ?? 0) + 1, d.n || (d.order || []).length, d.confidence != null ? ` (${Math.round(d.confidence * 100)}% conf)` : '', note(d.reason, 70)]),
   },
   run_finished: {
-    render: (d) => (d?.reason === 'aborted' || d?.reason === 'finalized' ? uiText('run finalized (wrapped up)') : uiMessage("run finished{0}", [d.reason ? ' (' + d.reason + ')' : ''])),
+    render: (d) => uiText(runEndText(d?.reason)),
   },
   llm_cost: {
     validate: d => ownValue(d, 'total_tokens') && ownValue(d, 'cost'),

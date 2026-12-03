@@ -12,8 +12,16 @@
 export const COMPARE_TABLE_MAX_ROWS = 200
 export const COMPARE_TABLE_MAX_COLUMNS = 120
 
-const scalar = value => value === null || ['string', 'number', 'boolean'].includes(typeof value)
+const scalar = value => value === null || ['string', 'boolean'].includes(typeof value) || Number.isFinite(value)
 const key = value => (value === undefined ? '\u0000absent' : JSON.stringify(value))
+const missing = value => value == null || typeof value === 'number' && !Number.isFinite(value)
+
+export function compareCell(row, { group, name }) {
+  if (group === 'metric') return row.metric
+  if (group === 'id') return row.id
+  const values = row[group]
+  return values && Object.hasOwn(values, name) ? values[name] : undefined
+}
 
 export function compareRows(state, { nodeIds = null, effectiveConfigs = null } = {}) {
   const nodes = state?.nodes && typeof state.nodes === 'object' ? state.nodes : {}
@@ -49,7 +57,7 @@ export function compareColumns(rows, { onlyDiffering = false, metricFilter = '' 
   for (const [group, names] of Object.entries(groups)) {
     for (const name of [...names].sort()) {
       if (group === 'metrics' && needle && !name.toLowerCase().includes(needle)) continue
-      if (onlyDiffering && new Set(rows.map(row => key(row[group][name]))).size <= 1) continue
+      if (onlyDiffering && new Set(rows.map(row => key(compareCell(row, { group, name })))).size <= 1) continue
       columns.push({ group, name })
     }
   }
@@ -59,20 +67,21 @@ export function compareColumns(rows, { onlyDiffering = false, metricFilter = '' 
 
 export function sortRows(rows, column, descending = false) {
   if (!column) return rows
-  const value = row => column.group === 'metric' ? row.metric
-    : column.group === 'id' ? row.id : row[column.group]?.[column.name]
   return [...rows].sort((a, b) => {
-    const x = value(a), y = value(b)
-    if (x === undefined && y === undefined) return a.id - b.id
-    if (x === undefined) return 1                   // absent sorts last, in either direction
-    if (y === undefined) return -1
-    const order = typeof x === 'number' && typeof y === 'number' ? x - y : String(x).localeCompare(String(y))
+    const x = compareCell(a, column), y = compareCell(b, column)
+    if (missing(x) && missing(y)) return a.id - b.id
+    if (missing(x)) return 1
+    if (missing(y)) return -1
+    // Keep numbers together: switching between numeric and text order pairwise is not transitive.
+    const numericX = typeof x === 'number', numericY = typeof y === 'number'
+    const order = numericX !== numericY ? Number(numericY) - Number(numericX)
+      : numericX ? x - y : String(x).localeCompare(String(y))
     return (descending ? -order : order) || a.id - b.id
   })
 }
 
 const csvCell = value => {
-  if (value === undefined || value === null) return ''
+  if (missing(value)) return ''
   const text = String(value)
   return /[",\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text
 }
@@ -83,7 +92,7 @@ export function compareCsv(rows, columns) {
   const lines = [header.map(csvCell).join(',')]
   for (const row of rows) {
     lines.push([row.id, row.attempt, row.status, row.metric,
-      ...columns.map(column => row[column.group][column.name])].map(csvCell).join(','))
+      ...columns.map(column => compareCell(row, column))].map(csvCell).join(','))
   }
   return lines.join('\n') + '\n'
 }

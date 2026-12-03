@@ -1,4 +1,5 @@
 import { repeatChecksNotApplicable, resultMeasurement, resultSpreadText } from './resultMeasurement.js'
+import { runEndText } from './runEndPresentation.js'
 
 const token = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)
 const metric = value => value === null || typeof value === 'number' && Number.isFinite(value)
@@ -110,7 +111,7 @@ export function resultNoticeText(row, language = 'en') {
   const label = measurement.label
   const direction = row.direction === 'min' ? ru ? 'меньше лучше' : 'lower is better' : ru ? 'больше лучше' : 'higher is better'
   let title, outcome, next, comparison = ''
-  const stateLabel = row.kind === 'run' ? ru ? 'Завершён' : 'Finished'
+  const stateLabel = row.kind === 'run' ? runEndText(row.reason, language)
     : row.status === 'failed' ? ru ? 'Ошибка' : 'Failed'
     : row.status === 'aborted' ? ru ? 'Остановлен' : 'Stopped'
     : score === null ? ru ? 'Нет метрики' : 'No metric'
@@ -119,7 +120,7 @@ export function resultNoticeText(row, language = 'en') {
     : ['failed', 'aborted'].includes(row.status) ? ru ? 'Открыть логи' : 'Open logs'
     : ru ? 'Открыть метрики' : 'Open metrics'
   if (row.kind === 'run') {
-    title = ru ? 'Запуск завершён' : 'Run finished'
+    title = stateLabel
     outcome = ru ? `Оценено: ${row.evaluated}; ошибок: ${row.failed}.`
       : `${row.evaluated} evaluated; ${row.failed} failed.`
     if (row.selected_node !== null && score !== null) outcome += ru
@@ -128,7 +129,6 @@ export function resultNoticeText(row, language = 'en') {
     else outcome += ru ? ' Допустимый результат не выбран.' : ' No eligible result selected.'
     if (row.selected_node !== null && row.confirmed_mean !== null && row.score !== null) outcome += ru
       ? ` Основная оценка: ${number(row.score)}.` : ` Evaluation score: ${number(row.score)}.`
-    if (row.reason) outcome += ru ? ` Причина остановки: ${{ aborted: 'завершено вручную', done: 'задача завершена', error: 'ошибка', budget: 'лимит ресурсов' }[row.reason] || row.reason}.` : ` Stop reason: ${row.reason}.`
     if (row.trust_advisory) outcome += ` ${resultTrustAdvisoryText(language)}`
     next = ru ? 'Откройте отчёт: итог, ограничения и файлы решения.' : 'Open Report for the result, caveats and solution files.'
   } else {
@@ -198,8 +198,9 @@ export function resultNoticeBrief(row, language = 'en') {
   const value = score === null ? ru ? 'пригодной метрики нет' : 'no usable metric'
     : `${measurement.label} ${new Intl.NumberFormat(ru ? 'ru' : 'en', { maximumSignificantDigits: 6 }).format(score)}`
   const head = row.kind === 'run'
-    ? ru ? `Запуск завершён. ${row.selected_node === null ? 'Допустимый результат не выбран' : `Выбран эксперимент #${row.selected_node}: ${value}`}.`
-      : `The run finished. ${row.selected_node === null ? 'No eligible result was selected' : `Experiment #${row.selected_node} was selected: ${value}`}.`
+    ? `${text.title}. ${ru
+      ? row.selected_node === null ? 'Допустимый результат не выбран' : `Выбран эксперимент #${row.selected_node}: ${value}`
+      : row.selected_node === null ? 'No eligible result was selected' : `Experiment #${row.selected_node} was selected: ${value}`}.`
     : ru ? `Эксперимент #${row.node_id} завершён: ${value}.` : `Experiment #${row.node_id} finished: ${value}.`
   const comparison = row.kind === 'node' && score !== null
     ? row.score_comparison?.status === 'same' ? text.comparison

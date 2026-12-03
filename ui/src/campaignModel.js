@@ -10,16 +10,17 @@
 // owner) or `LoopLab` (a computation) — because a reader must be able to tell prose an agent wrote
 // from a number LoopLab measured.
 
-const text = (value, max = 4000) => (typeof value === 'string' ? value.slice(0, max) : '')
+const text = (value, max = 4000) => (typeof value === 'string' && value.trim() ? value.slice(0, max) : '')
 const finite = value => (typeof value === 'number' && Number.isFinite(value) ? value : null)
 const list = value => (Array.isArray(value) ? value : [])
+const records = value => list(value).filter(value => value && typeof value === 'object' && !Array.isArray(value))
 const record = value => (value && typeof value === 'object' && !Array.isArray(value) ? value : {})
 
 export const AUTHOR_LABELS = { agent: 'agent', operator: 'operator', rule: 'rule', looplab: 'LoopLab' }
 
 export function authorLabel(author) {
   const kind = typeof author === 'string' ? author : record(author).kind
-  return AUTHOR_LABELS[kind] || 'unknown'
+  return Object.hasOwn(AUTHOR_LABELS, kind) ? AUTHOR_LABELS[kind] : 'unknown'
 }
 
 // Significant digits that keep a small paired delta readable (0.000475, not 0.0005) without
@@ -35,14 +36,14 @@ export function fmtStat(value, digits = 4) {
 
 export function fmtP(value) {
   const v = finite(value)
-  if (v === null) return '—'
+  if (v === null || v < 0 || v > 1) return '—'
   if (v < 1e-4) return v.toExponential(1)
   return v.toFixed(4)
 }
 
 export function fmtCI(low, high) {
   const lo = finite(low), hi = finite(high)
-  return lo === null || hi === null ? '—' : `[${fmtStat(lo)}; ${fmtStat(hi)}]`
+  return lo === null || hi === null || lo > hi ? '—' : `[${fmtStat(lo)}; ${fmtStat(hi)}]`
 }
 
 export function fmtWhen(ts) {
@@ -133,14 +134,16 @@ export function contrastRow(raw) {
     if (src.consistency === 'differs_from_measured') flags.push({ tone: 'warn',
       label: `${side} ≠ measured`, title: 'the upload does not reproduce the metric LoopLab measured' })
   }
-  const where = src => (src.run_id ? `${src.run_id}#${src.node_id ?? '?'}` : '—')
+  const where = src => runNodeLabel(text(src.run_id, 255), src.node_id)
   return {
     id: text(c.id, 200), status: text(c.status, 32), family: text(c.family, 64),
     metric: text(c.metric, 64), test: text(c.test, 64),
     treatment: text(c.treatment, 64), control: text(c.control, 64),
     delta: finite(c.delta), low: finite(c.ci95_low), high: finite(c.ci95_high),
     p: finite(c.p_two_sided), pAdj: finite(c.p_adjusted),
-    significant: c.significant === true && (!science.status || science.status === 'attested'),
+    significant: c.status === 'computed' && finite(c.p_adjusted) !== null
+      && c.p_adjusted >= 0 && c.p_adjusted <= 1
+      && c.significant === true && (!science.status || science.status === 'attested'),
     familySize: Number.isInteger(c.family_size) ? c.family_size : null,
     clusters: Number.isInteger(c.clusters) ? c.clusters : null,
     treatmentWhere: where(t), controlWhere: where(k),
@@ -149,11 +152,16 @@ export function contrastRow(raw) {
   }
 }
 
+export function runNodeLabel(runId, nodeId) {
+  const node = Number.isSafeInteger(nodeId) && nodeId >= 0 ? `#${nodeId}` : ''
+  return (node && runId ? `${runId}${node}` : runId || node) || '—'
+}
+
 export function comparisonView(payload) {
   const body = record(payload)
   const by = record(body.computed_by)
   return {
-    rows: list(body.contrasts).map(contrastRow),
+    rows: records(body.contrasts).map(contrastRow),
     caveats: list(body.caveats).map(x => text(x, 500)).filter(Boolean),
     method: text(by.method, 64), ci: text(by.ci, 200), correction: text(by.correction, 16),
     computedAt: finite(by.computed_at),
@@ -164,7 +172,7 @@ export function leaderboardView(board) {
   const b = record(board)
   return {
     testId: text(b.test_id, 64), label: text(b.test_label, 64), metric: text(b.metric, 64),
-    rows: list(b.entries).map(raw => {
+    rows: records(b.entries).map(raw => {
       const e = record(raw)
       return {
         runId: text(e.run_id, 255), nodeId: Number.isInteger(e.node_id) ? e.node_id : null,
@@ -185,20 +193,23 @@ export function campaignView(payload) {
   const narrative = record(body.narrative)
   return {
     name: text(record(body.supertask).name, 300),
-    runs: list(body.runs).map(raw => {
+    runs: records(body.runs).map(raw => {
       const r = record(raw)
       return {
         runId: text(r.run_id, 255),
         amendments: list(r.amendments).length,
-        experiments: list(r.experiments).map(e => ({
-          ...experimentView(e) || { id: '?', title: '?' },
-          rows: list(record(e).contrasts).map(contrastRow),
-          caveats: list(record(e).caveats).map(x => text(x, 500)).filter(Boolean),
-        })),
+        experiments: records(r.experiments).flatMap(e => {
+          const experiment = experimentView(e)
+          return experiment ? [{
+            ...experiment,
+            rows: records(e.contrasts).map(contrastRow),
+            caveats: list(e.caveats).map(x => text(x, 500)).filter(Boolean),
+          }] : []
+        }),
       }
     }),
-    leaderboards: list(body.leaderboards).map(leaderboardView),
-    narrative: body.narrative ? {
+    leaderboards: records(body.leaderboards).map(leaderboardView),
+    narrative: Object.keys(narrative).length ? {
       title: text(narrative.title, 300), markdown: text(narrative.body_markdown, 65536),
       findings: list(narrative.key_findings).map(x => text(x, 500)).filter(Boolean),
       revision: Number.isInteger(narrative.revision) ? narrative.revision : null,

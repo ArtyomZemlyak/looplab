@@ -30,6 +30,7 @@ function ResultPages({ runId, generation, onOpen, onReady, onAsk, askDisabled, a
     classifyFailure: ({ error }) => ({ error: error?.code === 'result_notice_cursor_changed' ? 'cursor_changed' : '' }),
   })
   const rows = resource.status === 'ready' ? resource.data.items : []
+  const visibleRows = cursor ? rows : rows.slice(-3)
   const identity = rows.map(r => r.id + ':' + r.evidence_token + ':' + (r.commentary || '') + ':' + (r.commentary_status || '')).join('|')
   // Reading older pages must not trigger the transcript's new-result autoscroll.
   useEffect(() => { if (identity && !cursor) onReady?.() }, [identity, onReady, cursor])
@@ -87,9 +88,9 @@ function ResultPages({ runId, generation, onOpen, onReady, onAsk, askDisabled, a
     </article>
   }
   return <section className="asst-result-feed" aria-label={((ru ? 'Итоги экспериментов в чате' : uiText('Experiment results in chat')))}>
-    {messages && renderMessage ? resultConversation(messages, rows.length > 3 && !cursor ? rows.slice(-3) : rows)
+    {messages && renderMessage ? resultConversation(messages, visibleRows)
       .map(item => item.result ? render(item.result) : renderMessage(item.message, item.index))
-      : rows.slice(-3).map(render)}
+      : visibleRows.map(render)}
     <details className="asst-result-history" open={!!cursor || ['error', 'stale'].includes(resource.status)}><summary>{((ru ? 'История итогов' : uiText('Result history')))}</summary>
     <div className="asst-run-result-actions" aria-busy={resource.status === 'loading'}>
       {cursor && <>
@@ -106,12 +107,12 @@ function ResultPages({ runId, generation, onOpen, onReady, onAsk, askDisabled, a
         {' · '}{rows.length} / {resource.data.total}</span>}
     </div>
     {['error', 'stale'].includes(resource.status) && <p role="status">
-      {((resource.error === 'cursor_changed' ? (ru ? 'Записи изменились. Вернитесь к последним итогам.' : uiText('Results changed. Return to latest results.')) : (ru ? 'Не удалось обновить итоги. Проверьте состояние run.' : uiText('Could not refresh results. Check run state.'))))}{' '}
+      {((resource.error === 'cursor_changed' ? (ru ? 'Записи изменились. Вернитесь к последним итогам.' : uiText('Results changed. Return to latest results.')) : (ru ? 'Не удалось обновить итоги. Проверьте состояние запуска.' : uiText('Could not refresh results. Check run state.'))))}{' '}
       <button className="btn sm ghost" onClick={() => resource.retry()} disabled={!!resource.pending}>
         {((ru ? 'Повторить' : uiText('Retry')))}</button></p>}
     {rows.length === 0 && resource.status === 'ready' && <p className="muted">
       {((cursor ? (ru ? 'Более ранних текущих итогов нет.' : uiText('No earlier current results.')) : (ru ? 'Итог появится после завершения оценки эксперимента.' : uiText('A brief appears after an experiment finishes evaluation.'))))}</p>}
-    {rows.length > 3 && (!messages || !cursor) && <details open={!!cursor}><summary>{((ru ? 'Предыдущие итоги' : uiText('Earlier results')))} · {rows.length - 3}</summary>
+    {!cursor && rows.length > 3 && <details><summary>{((ru ? 'Предыдущие итоги' : uiText('Earlier results')))} · {rows.length - 3}</summary>
       {rows.slice(0, -3).map(render)}</details>}
     </details>
   </section>

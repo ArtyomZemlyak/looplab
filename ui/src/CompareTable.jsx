@@ -7,19 +7,19 @@ import React, { useMemo, useState } from 'react'
 import { get, runApiPath } from './api.js'
 import { downloadBlob } from './accessibility.jsx'
 import { useScopedResource } from './hooks.js'
-import { compareColumns, compareCsv, compareRows, sortRows } from './compareTableModel.js'
+import { compareCell, compareColumns, compareCsv, compareRows, sortRows } from './compareTableModel.js'
 import './compare-table.css'
 
 const GROUP_LABEL = { params: 'idea', config: 'ran with', metrics: 'metric' }
-const show = value => (value === undefined ? '' : typeof value === 'number'
+const show = value => (value == null || value === '' ? '—' : typeof value === 'number'
   ? (Number.isInteger(value) ? String(value) : value.toPrecision(4)) : String(value))
 
 export default function CompareTable({ state, runId, reviewMode = false }) {
   useUILanguage()
   const nodes = state?.nodes || {}
-  const allIds = useMemo(() => Object.keys(nodes).map(Number).filter(Number.isSafeInteger)
+  const allIds = useMemo(() => Object.keys(nodes).map(Number).filter(id => Number.isSafeInteger(id) && nodes[id])
     .sort((a, b) => a - b), [nodes])
-  const evaluated = allIds.filter(id => typeof nodes[id]?.metric === 'number')
+  const evaluated = allIds.filter(id => Number.isFinite(nodes[id]?.metric))
   const [picked, setPicked] = useState(() => new Set(evaluated.length ? evaluated : allIds))
   const [onlyDiffering, setOnlyDiffering] = useState(true)
   const [metricFilter, setMetricFilter] = useState('')
@@ -27,7 +27,7 @@ export default function CompareTable({ state, runId, reviewMode = false }) {
   // The effective config of each CURRENT attempt (doc 79 §6) — owner reads only.
   const code = useScopedResource(signal => get(runApiPath(runId, '/code'), { signal }),
     { scope: reviewMode || !runId ? '' : `${runId}:compare-table`, gate: reviewMode || !runId ? 'idle' : null })
-  const configs = useMemo(() => new Map((code.data?.attempts || [])
+  const configs = useMemo(() => new Map((Array.isArray(code.data?.attempts) ? code.data.attempts : [])
     .filter(row => row?.current && row.effective_config)
     .map(row => [`${row.node_id}:${row.generation}`, row.effective_config])), [code.data])
   const rows = useMemo(() => compareRows(state, { nodeIds: [...picked], effectiveConfigs: configs }),
@@ -80,15 +80,18 @@ export default function CompareTable({ state, runId, reviewMode = false }) {
           </tr></thead>
           <tbody>{ordered.map(row => <tr key={row.id}>
             <th scope="row">#{row.id}{row.attempt ? <span className="muted"> · {uiMessage('gen {0}', [row.attempt])}</span> : null}</th>
-            <td>{row.status ? uiText(row.status) : ''}</td>
+            <td>{row.status ? uiText(row.status) : '—'}</td>
             <td className="num">{show(row.metric)}</td>
-            {columns.map(column => <td key={`${column.group}:${column.name}`}
-              className={typeof row[column.group][column.name] === 'number' ? 'num' : ''}>{show(row[column.group][column.name])}</td>)}
+            {columns.map(column => {
+              const value = compareCell(row, column)
+              return <td key={`${column.group}:${column.name}`}
+                className={typeof value === 'number' ? 'num' : ''}>{show(value)}</td>
+            })}
           </tr>)}</tbody>
         </table>
       </div>}
     <p className="muted">
-      {uiText('Empty cell: the experiment does not have that value (never zero). "idea" is what the experiment asked for; "ran with" is the effective config its attempt recorded.')}
+      {uiText('A dash indicates a missing value. "idea" shows the requested settings; "ran with" shows the settings recorded for that attempt.')}
       {hidden > 0 && <> {uiPlural(hidden, '{0} more column is not shown; narrow the metric filter.', '{0} more columns are not shown; narrow the metric filter.')}</>}
       {!reviewMode && code.status === 'error' && <> {uiText('The effective configs could not be read; the "ran with" columns are missing.')}</>}
     </p>
