@@ -130,3 +130,53 @@ def test_unsettled_descendants_have_bounded_wait(tmp_path):
             return
         time.sleep(0.05)
     pytest.fail("quarantined lease was not reconciled after the child exited")
+
+
+@pytest.mark.parametrize(("status", "attached", "clean"), [
+    ("succeeded", False, True),
+    ("succeeded", True, False),
+    ("noop", False, False),
+    ("rejected", False, False),
+    ("failed", False, False),
+    ("timed_out", False, False),
+])
+def test_finish_result_marks_only_settled_clean_finalization(status, attached, clean):
+    from looplab.harness import composite
+
+    class API:
+        def run_progress(self, run_id, generation):
+            assert (run_id, generation) == ("run", "generation")
+            return {"status": 200, "body": {"finish_pending_nodes": 0}}
+
+        def request(self, method, path, body, key):
+            assert (method, path, key) == ("POST", "/api/runs/run/commands", "done:finalize")
+            assert body == {"type": "run_abort", "expected_generation": "generation",
+                            "data": {"reason": "all comparisons recorded"}}
+            return {"status": 200, "body": {"id": "command", "status": status, "event_seq": 10,
+                                            "attached": attached}}
+
+    result = composite.finish_run(API(), "run", "generation", key="done",
+                                  reason="all comparisons recorded")
+
+    assert result["steps"][-1]["status"] == status
+    assert result["completed_clean"] is clean
+    if clean:
+        assert result["finalized_reason"] == "all comparisons recorded"
+        assert result["message"] == "run finalized cleanly"
+    else:
+        assert "finalized_reason" not in result
+
+
+def test_pending_finalize_is_never_presented_as_clean(monkeypatch):
+    from looplab.harness import composite
+
+    class API:
+        def run_progress(self, run_id, generation):
+            return {"status": 200, "body": {}}
+
+    monkeypatch.setattr(composite, "_command", lambda *args, **kwargs: {
+        "status": 200, "body": {"status": "accepted"},
+    })
+    result = composite.finish_run(API(), "run", "generation", key="pending")
+    assert result["ok"] and result["completed_clean"] is False
+    assert "finalized_reason" not in result

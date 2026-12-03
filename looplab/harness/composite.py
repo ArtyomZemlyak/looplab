@@ -114,6 +114,8 @@ def _command(api, run_id: str, generation: str, event_type: str, data: dict, key
     out = {"status": 200, "body": {"id": record.get("id"), "status": status,
                                    "event_type": event_type, "event_seq": record.get("event_seq"),
                                    "error": record.get("error") or record.get("error_code")}}
+    if event_type == "run_abort" and record.get("attached") is True:
+        out["body"]["attached"] = True
     if status in ("failed", "rejected", "timed_out"):
         out["code"] = f"command_{status}"
     return out
@@ -407,8 +409,15 @@ def finish_run(api, run_id: str, expected_generation: str, *, key: str,
     result = _command(api, run_id, expected_generation, "run_abort", {"reason": reason},
                       f"{key}:finalize", settle_seconds=5.0)
     steps.add("finalize", result)
-    return steps.done(message="finalize submitted; the run is finished when its command settles",
-                      gates=gates)
+    receipt = result.get("body") or {}
+    if _ok(result) and receipt.get("status") == "succeeded":
+        if receipt.get("attached"):
+            return steps.done(message="a prior finalization settled", gates=gates,
+                              completed_clean=False)
+        return steps.done(message="run finalized cleanly", gates=gates,
+                          completed_clean=True, finalized_reason=reason)
+    return steps.done(message="finalize submitted; see the command receipt for its outcome",
+                      gates=gates, completed_clean=False)
 
 
 def stop_node(api, run_id: str, expected_generation: str, *, node_id: int, key: str,
@@ -860,15 +869,18 @@ def _refusal_fields(result: dict) -> dict:
 
 def start_run(api, *, task: dict, key: str, run_id: Optional[str] = None,
               settings: Optional[dict] = None, dry_run: bool = False,
-              wait_seconds: float = 60.0) -> dict:
+              wait_seconds: float = 60.0, allow_run_id_normalization: bool = False) -> dict:
     """Create an EXTERNAL run from a composable task and wait until its engine has started.
 
     `external_harness=true` is always set; the launch point then fills `backend=toy` and the
     `agent-minimal` profile when `settings` names neither (`core/config.py::external_launch_defaults`).
     A refused task comes back with the funnel's `field_errors`: fix them and call again with the same
     key — nothing was started. After a lost response, the same key resends the SAVED body; a new
-    task needs a new key."""
-    from looplab.core.run_proposal import RunProposal
+    task needs a new key. Explicit IDs must already be canonical unless
+    `allow_run_id_normalization=True` is set; the receipt then reports both spellings."""
+    from looplab.core.run_proposal import RunProposal, slug_run_id
+    from looplab.events.eventstore import InterprocessLockContended
+    from looplab.harness.client_requests import ClientRequestRefused
 
     steps = _Steps()
     if not isinstance(task, dict) or not task:
@@ -879,44 +891,93 @@ def start_run(api, *, task: dict, key: str, run_id: Optional[str] = None,
         raise ConfigRefusal("key must be printable ASCII of 1-190 characters")
     if settings is not None and not isinstance(settings, dict):
         raise ConfigRefusal("settings must be an object of Settings fields")
+
+    def identity_refusal(code, requested, normalized):
+        message = ("pass the normalized run_id or explicitly allow normalization"
+                   if code == "requested_run_id_mismatch" else
+                   "the saved launch identity differs; use the original run ID and key "
+                   "or choose a different normalized run ID")
+        steps.steps.append({"step": "validate_run_id", "ok": False, "code": code,
+                            "outcome": "not_sent", "message": message})
+        return steps.done(message=message, code=code, requested_run_id=requested,
+                          run_id=normalized, outcome="not_sent")
+
+    name = _start_run_id(task, key) if run_id is None else slug_run_id(run_id).rstrip("-")
+    if run_id is not None and (not name or (
+            name != run_id and allow_run_id_normalization is not True)):
+        return identity_refusal("requested_run_id_mismatch", run_id, name)
+
     start_key = f"{key}:start"
     reach = api.ensure_reachable() if callable(getattr(api, "ensure_reachable", None)) else None
     if reach is not None and not reach.get("ok"):
         steps.steps.append({"step": "server", "ok": False, **reach})
         return steps.done(message="")
     store = getattr(api, "starts", None)
-    body = store.saved(start_key) if store is not None else None
-    if body is None:
-        merged = {**(settings or {}), "external_harness": True}
-        name = run_id or _start_run_id(task, key)
-        body = RunProposal.from_card({"run_id": name, "task": task, "settings": merged},
-                                     planner="mcp").start_body()
-        pre = api.request("POST", "/api/start/preflight", body, read_only=True)
-        if not steps.add("preflight", pre):
-            return steps.done(**_refusal_fields(pre))
-        preview = pre["body"].get("preview") if isinstance(pre.get("body"), dict) else None
-        if dry_run:
-            return steps.done(message="dry run: validated, nothing was started", dry_run=True,
-                              run_id=body["run_id"], preview=preview,
-                              warnings=pre["body"].get("warnings", []))
-        body = {**body, "validation_token": pre["body"].get("validation_token"),
-                "idempotency_key": start_key}
-        if store is not None:
-            try:
-                store.save(start_key, body)
-            except (OSError, ValueError) as exc:
-                steps.steps.append({"step": "save_request", "ok": False, "outcome": "not_sent",
-                                    "message": getattr(exc, "message", None) or
-                                    "the launch body could not be saved on this machine; "
-                                    "nothing was sent"})
-                return steps.done(message="")
-    elif dry_run:
-        return steps.done(message="dry run: this key's launch is already saved; nothing was sent",
-                          dry_run=True, run_id=body.get("run_id"))
+    identity = {}
+
+    def done(*, message, **extra):
+        warnings = extra.pop("warnings", None) or []
+        if identity:
+            warnings = [*warnings, "the requested run_id was normalized"]
+            extra.update(identity)
+        if warnings or extra.get("dry_run"):
+            extra["warnings"] = warnings
+        return steps.done(message=message, **extra)
+
+    try:
+        body = store.saved(start_key) if store is not None else None
+        name = body["run_id"] if body is not None and run_id is None else name
+        # A separate key namespace binds each normalized name to its original spelling.
+        # ClientStarts.save serializes competing claims and refuses unequal records.
+        identity_key = f"run-id:{name}"
+        claim = store.saved(identity_key) if store is not None else None
+        original = claim["requested_run_id"] if claim is not None else name
+        requested = run_id if run_id is not None else (original if body is not None else name)
+        if ((body is not None and body["run_id"] != name)
+                or (requested != original and (claim is not None or body is not None))):
+            return identity_refusal("requested_run_id_conflict", requested, name)
+        if requested != name:
+            identity = {"requested_run_id": requested, "run_id": name}
+            if store is None:
+                raise ValueError("normalization requires a durable start store")
+        if body is None:
+            merged = {**(settings or {}), "external_harness": True}
+            body = RunProposal.from_card({"run_id": name, "task": task, "settings": merged},
+                                         planner="mcp").start_body()
+            pre = api.request("POST", "/api/start/preflight", body, read_only=True)
+            if not steps.add("preflight", pre):
+                return done(**_refusal_fields(pre))
+            if dry_run:
+                return done(message="dry run: validated, nothing was started", dry_run=True,
+                            run_id=body["run_id"], preview=pre["body"].get("preview"),
+                            warnings=pre["body"].get("warnings", []))
+            body = {**body, "validation_token": pre["body"].get("validation_token"),
+                    "idempotency_key": start_key}
+            if store is not None:
+                if claim is None:
+                    try:
+                        store.save(identity_key, {"requested_run_id": requested})
+                    except ClientRequestRefused:
+                        return identity_refusal("requested_run_id_conflict", requested, name)
+                body = store.save(start_key, body)["request"]["body"]
+        elif dry_run:
+            return done(message="dry run: this key's launch is already saved; nothing was sent",
+                        dry_run=True, run_id=body.get("run_id"))
+    except InterprocessLockContended:
+        code = "start_request_lock_contended"
+        steps.steps.append({"step": "save_request", "ok": False, "outcome": "not_sent",
+                            "code": code, "retryable": True,
+                            "message": "the local start request store is busy; retry the same key"})
+        return done(message="", code=code, outcome="not_sent", retryable=True)
+    except (OSError, ValueError) as exc:
+        steps.steps.append({"step": "save_request", "ok": False, "outcome": "not_sent",
+                            "message": getattr(exc, "message", None) or
+                            "the launch body could not be saved on this machine; nothing was sent"})
+        return done(message="")
     run = body["run_id"]
     started = api.request("POST", "/api/start", body)
     if started.get("outcome") != "unknown" and not steps.add("start", started):
-        return steps.done(**_refusal_fields(started))
+        return done(**_refusal_fields(started))
     if started.get("outcome") == "unknown":
         # A lost acknowledgement: observe the durable startup record instead of guessing.
         steps.steps.append({"step": "start", "ok": True, "outcome": "unknown",
@@ -941,11 +1002,11 @@ def start_run(api, *, task: dict, key: str, run_id: Optional[str] = None,
         if record.get("status") in _START_PENDING:
             steps.steps[-1]["message"] = ("the engine has not reported run_started yet; repeat "
                                           "start_run with the same key to keep observing")
-        return steps.done(message="", run_id=run)
+        return done(message="", run_id=run)
     state = api.request("GET", _run_path(run, "/state?observe_only=true"))
     generation = (state.get("body") or {}).get("generation") if isinstance(state.get("body"), dict) else None
     if not steps.add("read_state", state, ok=_ok(state) and isinstance(generation, str)):
-        return steps.done(message="", run_id=run)
+        return done(message="", run_id=run)
     progress = api.run_progress(run, generation)
     next_step = (progress.get("body") or {}).get("next_step") if _ok(progress) else None
     steps.add("read_progress", progress)
@@ -955,7 +1016,7 @@ def start_run(api, *, task: dict, key: str, run_id: Optional[str] = None,
         # lease (`serve/start_record.py::reconcile_start`), so the first command is not refused.
         api.request("GET", status_path, idempotency_key=start_key)
     base = str(api.client.base_url).rstrip("/")
-    return steps.done(message="run started; drive it with run_progress, submit_experiment and "
-                              "wait_for_next. Give the user ui_url.",
-                      run_id=run, generation=generation, ui_url=f"{base}/#/run/{quote(run, safe='')}",
-                      next_step=next_step)
+    return done(message="run started; drive it with run_progress, submit_experiment and "
+                        "wait_for_next. Give the user ui_url.",
+                run_id=run, generation=generation, ui_url=f"{base}/#/run/{quote(run, safe='')}",
+                next_step=next_step)
