@@ -115,7 +115,8 @@ class PostgresAuthorityStore(_SQLAuthorityStore):
         return row[0].astimezone(timezone.utc)
 
     def capabilities(self) -> dict[str, bool]:
-        return {**super().capabilities(), "restore_fencing": True}
+        return {**super().capabilities(), "restore_fencing": True,
+                "physical_release_confirmation": self._reservation_lookup is not None}
 
     def fence_restored_snapshot(self, expected_incarnation: str) -> d.StoreHealth:
         """Rotate an offline PostgreSQL restore before serving clients.

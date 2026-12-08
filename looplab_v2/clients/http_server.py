@@ -10,7 +10,6 @@ import errno
 import fcntl
 import os
 import stat
-import struct
 from pathlib import Path
 import socket
 from typing import TYPE_CHECKING, Any
@@ -21,6 +20,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 from starlette.responses import Response
 
+from looplab_v2.adapters.isolation.owner_auth import _peer_uid
 from looplab_v2.clients.sdk import (
     MAX_COMMAND_BYTES, OWNER_HEADER, WORKER_HEADER, Reply, dispatch, json_object,
 )
@@ -38,19 +38,30 @@ class HeaderAuth:
 
     def __init__(
         self, *, owners: Mapping[str, AccessContext] | None = None, workers: Mapping[str, AccessContext] | None = None,
+        unix_owners: Mapping[int, AccessContext] | None = None,
     ) -> None:
         self.owners = tuple((token.encode(), access) for token, access in (owners or {}).items())
         self.workers = tuple((token.encode(), access) for token, access in (workers or {}).items())
+        self.unix_owners = dict(unix_owners or {})
         if set(owners or {}) & set(workers or {}) or any(
             not token or not access.principal_id or not access.namespace_id or not access.session_id
             or ((access.role == "owner") != owner)
             for owner, grants in ((True, self.owners), (False, self.workers)) for token, access in grants
+        ) or any(
+            type(uid) is not int or uid < 0
+            or not access.principal_id or not access.namespace_id or not access.session_id
+            or access.role != "owner"
+            for uid, access in self.unix_owners.items()
         ):
             raise ValueError("Credentials require distinct tokens and authenticated role-bound sessions")
 
     def __call__(self, request: Request) -> AccessContext:
         owner = request.headers.getlist(OWNER_HEADER)
         worker = request.headers.getlist(WORKER_HEADER)
+        if not owner and not worker:
+            peer_uid = request.scope.get("looplab.peer_uid")
+            if type(peer_uid) is int and peer_uid in self.unix_owners:
+                return self.unix_owners[peer_uid]
         if len(owner) + len(worker) == 1:
             token = (owner or worker)[0].encode()
             matched = None
@@ -140,18 +151,33 @@ def serve(
     if not hasattr(socket, "SO_PEERCRED"):
         raise ValueError("This host does not support Unix peer credentials")
 
+    server_uid = os.getuid()
+
     class OwnerPeerProtocol(H11Protocol):
+        _peer_authorized = False
+
         def connection_made(self, transport) -> None:
-            super().connection_made(transport)
             peer = transport.get_extra_info("socket")
             try:
-                credentials = peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
-                _, uid, _ = struct.unpack("3i", credentials)
-            except (OSError, AttributeError, struct.error):
+                uid = _peer_uid(peer) if peer is not None else -1
+            except OSError:
                 transport.close()
-            else:
-                if uid != os.getuid():
-                    transport.close()
+                return
+            if uid != server_uid:
+                transport.close()
+                return
+            self._peer_authorized = True
+            super().connection_made(transport)
+
+        def data_received(self, data: bytes) -> None:
+            if not self._peer_authorized:
+                return
+            super().data_received(data)
+
+    async def peer_authenticated_app(scope, receive, send) -> None:
+        if scope.get("type") in {"http", "websocket"}:
+            scope = {**scope, "looplab.peer_uid": server_uid}
+        await app(scope, receive, send)
 
     path = Path(unix_socket)
     with _socket_lock(path), socket.socket(socket.AF_UNIX) as listener:
@@ -164,7 +190,9 @@ def serve(
         identity = path.lstat()
         try:
             listener.listen(128)
-            config = uvicorn.Config(app, host=host, port=port, loop="asyncio", http=OwnerPeerProtocol)
+            config = uvicorn.Config(
+                peer_authenticated_app, host=host, port=port, loop="asyncio", http=OwnerPeerProtocol,
+            )
             uvicorn.Server(config).run(sockets=[listener])
         finally:
             _unlink_socket(path, identity)

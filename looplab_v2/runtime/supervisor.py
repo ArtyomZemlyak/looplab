@@ -902,21 +902,41 @@ class RuntimeSupervisor:
         return self._accept_observation(stage, compute.reconcile(self._lookup(stage)))
 
     def recover_local_execution(self, invocation_key: str, *, cancel: bool = False) -> d.StageRun:
-        """Reconcile one invocation while the local listener is stopped."""
+        """Reconcile one invocation and drain its physical release while the listener is stopped."""
         snapshot = self._snapshot()
         stage = next((row for row in snapshot.stages if row.invocation_key == invocation_key), None)
         if (snapshot.reconciliation_required or stage is None or stage.execution_fence is None
                 or stage.execution_fence.store_incarnation_id != snapshot.store_incarnation_id):
             raise _unknown("No recovery target in the current authority incarnation")
-        if stage.state in TERMINAL_STAGES:
-            return stage
-        compute = self.service.compute
-        if not isinstance(compute, LocalProcessBackend):
-            raise _unknown("Recovery needs the local process custody journal")
-        lookup = self._lookup(stage)
-        if cancel and lookup.native_ref is not None:
-            compute.cancel(lookup.native_ref, lookup.fence)
-        recovered, _ = self._reconcile(stage)
+        recovered = stage
+        if recovered.state not in TERMINAL_STAGES:
+            compute = self.service.compute
+            if not isinstance(compute, LocalProcessBackend):
+                raise _unknown("Recovery needs the local process custody journal")
+            lookup = self._lookup(recovered)
+            if cancel and lookup.native_ref is not None:
+                receipt = compute.cancel(lookup.native_ref, lookup.fence)
+                if recovered.cancel_requested and receipt.requested and receipt.delivered:
+                    _require_receipt(self.service.record_stage_custody(d.StageCustodyUpdate(
+                        recovered.invocation_key, lookup.fence, "supervisor:cancel:" + recovered.invocation_key,
+                        cancellation=replace(receipt, termination_confirmed=False),
+                    ), self.access))
+            recovered, _ = self._reconcile(recovered)
+        if recovered.state in TERMINAL_STAGES:
+            latest = self._snapshot()
+            for item in self.authority.pending_outbox(
+                self.access, expected_incarnation=latest.store_incarnation_id, limit=self._outbox_limit,
+            ):
+                if item.kind != "release_stage" or item.subject_id != invocation_key or item.study_id is None:
+                    continue
+                scoped = self._snapshot(item.study_id)
+                current = next((row for row in scoped.stages if row.invocation_key == invocation_key), recovered)
+                if self._release(item, scoped, current) and not self.authority.acknowledge_outbox(
+                    self.access, item.key, expected_incarnation=scoped.store_incarnation_id,
+                ):
+                    raise _unknown("Authority did not acknowledge the recovered release action")
+            refreshed = self._snapshot()
+            recovered = next((row for row in refreshed.stages if row.invocation_key == invocation_key), recovered)
         return recovered
 
     def _observe_active(self, incarnation: str, errors: list[str]) -> int:

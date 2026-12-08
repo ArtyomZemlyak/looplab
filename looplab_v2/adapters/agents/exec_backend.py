@@ -251,8 +251,11 @@ class ExecBackend:
 
     def capabilities(self) -> d.AgentCapabilities:
         providers = self.registry.backends
-        unavailable = tuple(sorted(name for name, spec in providers.items()
-                                   if not shutil.which(spec.command[0], path=os.defpath)))
+        default_path = os.environ.get("PATH", os.defpath)
+        unavailable = tuple(sorted(
+            name for name, spec in providers.items()
+            if not shutil.which(spec.command[0], path=spec.env.get("PATH", default_path))
+        ))
         return d.AgentCapabilities(
             tuple(sorted(providers)),
             tuple(sorted({model for spec in providers.values() for model in spec.models})),

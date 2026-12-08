@@ -551,3 +551,227 @@ def test_builtin_enforcement_is_frozen_per_revision(runtime):
     new_active = runtime.blades.active(owner.namespace_id, d.PolicySnapshot(updated))
     assert "temporal-leakage" in {row.blade_id for row in old_active}
     assert "temporal-leakage" not in {row.blade_id for row in new_active}
+
+
+def test_persistent_allocator_respects_state_dir_and_filesystem_guard(tmp_path, monkeypatch):
+    from looplab_v2 import bootstrap
+
+    checked_paths = []
+    monkeypatch.setattr(
+        bootstrap, "check_local_filesystem",
+        lambda path, *, volatile_demo=False: checked_paths.append((Path(path), volatile_demo)),
+    )
+    def stop_init(self, *_args, **_kwargs):
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(SQLiteAuthorityStore, "__init__", stop_init)
+    monkeypatch.delenv("LOOPLAB_ALLOCATOR_PATH", raising=False)
+    state_dir = tmp_path / "durable-state"
+    with pytest.raises(RuntimeError, match="stop"):
+        build_local_runtime(state_dir, volatile_demo=False)
+    assert all(not str(path).startswith("/tmp/looplab-v2-allocator-") for path, _ in checked_paths)
+    assert (state_dir.resolve(), False) in checked_paths
+
+
+def test_nvidia_occupancy_ignores_blank_lines_and_filters_mig(monkeypatch):
+    from looplab_v2.adapters.compute import accelerators
+
+    def query(argv, **_kwargs):
+        if argv[1].startswith("--query-gpu"):
+            return "0,GPU-a,fixture,1024\n1,GPU-b,fixture,1024\n"
+        return "\n\nGPU-a\nMIG-other\n"
+
+    monkeypatch.setattr(accelerators, "_query", query)
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.delenv("NVIDIA_VISIBLE_DEVICES", raising=False)
+    assert [row.binding_id for row in accelerators.NvidiaGPUProvider().devices()] == ["GPU-b"]
+
+
+def test_exec_backend_capabilities_searches_configured_and_env_path(tmp_path):
+    from looplab_v2.adapters.agents.exec_backend import BackendRegistry, BackendSpec, ExecBackend
+
+    bin_dir = tmp_path / "custom-bin"
+    bin_dir.mkdir()
+    launcher = bin_dir / "custom-agent-cli"
+    launcher.write_text(f"#!{sys.executable}\nimport sys\nprint('ok-from-custom-path')\n")
+    launcher.chmod(0o755)
+    registry = BackendRegistry({
+        "custom": BackendSpec(("custom-agent-cli",), "custom", env={"PATH": str(bin_dir)}),
+    })
+    backend = ExecBackend(registry, state_path=tmp_path / "agents.sqlite")
+    caps = backend.capabilities()
+    assert caps.providers == ("custom",)
+    assert caps.unavailable_providers == ()
+
+
+def test_unix_socket_peercred_authenticates_owner_and_preserves_worker_token_scope(runtime, monkeypatch):
+    from tempfile import TemporaryDirectory
+    from threading import Thread
+    from time import sleep
+    import uvicorn
+
+    worker = d.AccessContext("worker-1", OWNER.namespace_id, "sess-worker", "worker", capabilities=("read",))
+    auth = http_server.HeaderAuth(
+        owners={"tok-owner": OWNER},
+        workers={"tok-worker": worker},
+        unix_owners={os.getuid(): OWNER},
+    )
+    app = http_server.create_app(runtime.service, auth=auth)
+    servers = []
+    orig_run = uvicorn.Server.run
+
+    def tracked_run(self, sockets=None):
+        servers.append(self)
+        return orig_run(self, sockets=sockets)
+
+    monkeypatch.setattr(uvicorn.Server, "run", tracked_run)
+    with TemporaryDirectory(dir="/tmp", prefix="ll-s-") as short_dir:
+        sock_path = Path(short_dir) / "c.sock"
+        thread = Thread(
+            target=http_server.serve, args=(app,), kwargs={"unix_socket": str(sock_path)}, daemon=True,
+        )
+        thread.start()
+        try:
+            deadline = monotonic() + 5.0
+            while not (servers and servers[0].started):
+                assert monotonic() < deadline, "Unix socket server did not start in time"
+                sleep(0.02)
+            peer_owner = LoopLabClient(url="http://localhost", unix_socket=str(sock_path), retries=0)
+            started = peer_owner.invoke("start", {
+                "domain": "demo", "create_spec": {"study_id": "peer-study", "task_key": "toy"},
+            })
+            assert started.status == 200, started.body
+            scoped_worker = LoopLabClient(
+                url="http://localhost", unix_socket=str(sock_path), worker_token="tok-worker", retries=0,
+            )
+            assert scoped_worker.invoke("status", {"study_id": "peer-study"}).status == 200
+            forbidden = scoped_worker.invoke("start", {
+                "domain": "demo", "create_spec": {"study_id": "worker-study", "task_key": "toy"},
+            })
+            assert forbidden.status == 403 and forbidden.error().code == ErrorCode.FORBIDDEN_CAPABILITY
+            bad_token = LoopLabClient(
+                url="http://localhost", unix_socket=str(sock_path), owner_token="wrong-token", retries=0,
+            )
+            rejected = bad_token.invoke("status", {"study_id": "peer-study"})
+            assert rejected.status == 401 and rejected.error().code == ErrorCode.UNAUTHENTICATED
+        finally:
+            if servers:
+                servers[0].should_exit = True
+            thread.join(timeout=5)
+        assert not sock_path.exists()
+
+
+def test_ack_paired_comparison_fact_settles_draining_study_and_postgres_capability(runtime, tmp_path):
+    from looplab_v2.adapters.artifacts.parquet_store import ParquetStore
+    from looplab_v2.adapters.authority.postgres_store import PostgresAuthorityStore
+    from tests_v2.test_authority_store import TIME, _PostgresHarness
+
+    harness = _PostgresHarness(tmp_path / "pg.sqlite")
+    pg_plain = PostgresAuthorityStore(harness.connect, retry_delay_s=0, clock=lambda: TIME)
+    assert pg_plain.capabilities()["physical_release_confirmation"] is False
+    pg_bound = PostgresAuthorityStore(
+        harness.connect, retry_delay_s=0, clock=lambda: TIME, reservation_lookup=lambda _ref: None,
+    )
+    assert pg_bound.capabilities()["physical_release_confirmation"] is True
+
+    scorer = "b" * 64
+    contract = d.EvalContract("eval", scorer, "release", "score")
+    parquet = ParquetStore(runtime.artifacts)
+    evidence = {}
+    runtime.supervisor._evidence = lambda observed: evidence[observed.invocation_key]
+    opened = runtime.service.start(c.StartCommand(
+        create_spec=c.CreateStudySpec("study", "task"), domain="domain",
+        protocol=c.ProtocolSpec(eval_contracts=(contract,), prefetch_depth=2, usd_cap=5.0),
+    ), OWNER)
+    assert opened.error is None, opened.error
+    for arm, value in (("control", 0.4), ("treatment", 0.7)):
+        stage = d.StageSpec("eval", "postprocess", ("true",), cwd=str(tmp_path))
+        submitted = runtime.service.submit(c.SubmitExperiment("study", c.ExperimentPayload(
+            arm, arm, arm, "eval", "src", "cfg", (stage,),
+            control_exp_id="control" if arm == "treatment" else None,
+            estimated_usd=5.0 if arm == "control" else 0.0,
+        )), OWNER)
+        assert submitted.error is None, submitted.error
+        binding = parquet.write_per_query(
+            [{"query_id": row, "cluster_id": row, "cohort": "head", "weight": 1.0,
+              "eligible": True, "metric_name": "score", "value": value} for row in ("a", "b")],
+            expected_row_ids=["a", "b"], release_id="release", scorer_closure_sha256=scorer,
+            attempt_id=arm, access=OWNER,
+        )
+        invocation = submitted.response["stages"][0].invocation_key
+        evidence[invocation] = d.StageEvidence(
+            d.MeasurementValidity.VALID_OBSERVED, {"score": value}, (binding,), binding.sha256,
+        )
+        if arm == "control":
+            # While control is live and reserves the full $5 cap, prefetch must not mint paid prepare_card work.
+            runtime.supervisor._drain(
+                _snapshot(runtime).store_incarnation_id, _snapshot(runtime), d.ProjectionWatermark("ns"), [],
+            )
+            assert not [row for row in _snapshot(runtime).obligations if row.kind == "prepare_card"]
+            _until(lambda: _snapshot(runtime).attempts[0].state == d.AttemptState.SUCCEEDED, tick=runtime.tick)
+            runtime.authority.transact(d.LockScope(OWNER.namespace_id, ("namespace",)), lambda view, _now: d.CommitPlan(
+                changes=d.AuthorityChanges(attempts=(replace(view.get_snapshot(
+                    d.AuthorityQuery(OWNER.namespace_id),
+                ).attempts[0], usd_spent=0.0, estimated_usd=0.0),)),
+            ))
+
+    # Settle stages without running _compare yet so we can require the comparison's evidence_ref on finish.
+    orig_compare = runtime.supervisor._compare
+    runtime.supervisor._compare = lambda _ob: False
+    _until(lambda: all(row.state == d.AttemptState.SUCCEEDED and not any(
+        s.release_pending for s in _snapshot(runtime).stages
+    ) for row in _snapshot(runtime).attempts), tick=runtime.tick)
+    pair = next(row for row in _snapshot(runtime).obligations if row.kind == "paired_comparison")
+    expected_ref = runtime.service._accept[d.AcceptanceMode.KERNEL_RECOMPUTE](pair, pair.envelope).evidence_ref
+    runtime.authority.transact(d.LockScope(OWNER.namespace_id, ("namespace",)), lambda view, _now: d.CommitPlan(
+        changes=d.AuthorityChanges(studies=(replace(
+            view.get_snapshot(d.AuthorityQuery(OWNER.namespace_id, "study")).studies[0],
+            required_evidence=(expected_ref,),
+        ),)),
+    ))
+    halted = runtime.service.finish(c.FinishCommand("study", "complete", "", ()), OWNER)
+    assert halted.response["study"].state == d.StudyState.DRAINING
+    runtime.supervisor._compare = orig_compare
+    _until(lambda: _snapshot(runtime).studies[0].state == d.StudyState.COMPLETED, tick=runtime.tick)
+
+
+def test_recover_local_drains_physical_release_and_failed_checkpoint_cleans_run_dir(runtime, tmp_path):
+    _start(runtime)
+    stage = d.StageSpec("train", "fit", ("true",), cwd=str(tmp_path), resources=d.ResourceSpec(accelerator_count=1))
+    submitted = runtime.service.submit(c.SubmitExperiment(
+        "study", c.ExperimentPayload("exp", "att", "arm", "eval", "src", "cfg", (stage,)),
+    ), OWNER)
+    assert submitted.error is None, submitted.error
+    invocation = submitted.response["stages"][0].invocation_key
+    # Place and launch the stage, then recover while supervisor loop is stopped.
+    incarnation = _snapshot(runtime).store_incarnation_id
+    runtime.supervisor._drain(incarnation, _snapshot(runtime), d.ProjectionWatermark(OWNER.namespace_id), [])
+    runtime.supervisor._drain(incarnation, _snapshot(runtime), d.ProjectionWatermark(OWNER.namespace_id), [])
+    _until(lambda: runtime.service.compute.reconcile(
+        runtime.supervisor._lookup(_snapshot(runtime).stages[0]),
+    ).state == d.StageState.SUCCEEDED)
+    recovered = runtime.supervisor.recover_local_execution(invocation)
+    assert recovered.state == d.StageState.SUCCEEDED
+    assert recovered.release_pending is False
+    plan = runtime.allocator.plan(
+        d.ResourceSpec(accelerator_count=2, gang=True), runtime.allocator.inventory(d.PoolRef("local")),
+    )
+    assert not isinstance(plan, d.NoPlacement)
+
+    # Also verify StageDAG cleans up requested_root on failed checkpoint validation so retry succeeds.
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "code.txt").write_text("v1")
+    manifest = tmp_path / "stages.yaml"
+    manifest.write_text(
+        'api_version: looplab.stages/v1\nstages:\n  - id: fit\n    role: fit\n    run: {argv: ["true"]}\n',
+    )
+    dag = StageDAG.from_yaml(manifest, cache_dir=tmp_path / "dag-cache")
+    run_dir = tmp_path / "attempt-retry"
+    bad_ckpt = tmp_path / "bad-ckpt.json"
+    bad_ckpt.write_text("{}")
+    with pytest.raises(ProtocolError):
+        dag.run(workspace, run_dir, resume_from="fit", resume_from_checkpoint=bad_ckpt)
+    assert not run_dir.exists()
+    results = dag.run(workspace, run_dir)
+    assert results["fit"].state == d.StageState.SUCCEEDED

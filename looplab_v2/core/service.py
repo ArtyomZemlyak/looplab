@@ -837,7 +837,14 @@ class KernelService:
                 changes, findings = self._accept_comparison(snapshot, study, ob, changes, key, access, time)
                 events += findings
             if study is not None:
-                changes, terminal = self._settle_study(snapshot, changes, study, key, access, time)
+                emitted_facts = tuple(
+                    fact for item in events if isinstance(fact := item.payload.get("fact_ref"), str) and fact
+                )
+                scoped_facts = (*snapshot.study_fact_refs.get(study.study_id, ()), *emitted_facts)
+                scoped_snapshot = replace(
+                    snapshot, study_fact_refs={**snapshot.study_fact_refs, study.study_id: scoped_facts},
+                )
+                changes, terminal = self._settle_study(scoped_snapshot, changes, study, key, access, time)
                 events += terminal
                 if receipt.accepted and ob.kind == "publish":
                     outbox = (self._outbox(key, study, "deliver_publication", ob.obligation_id),)
@@ -1084,10 +1091,11 @@ class KernelService:
         cancelled = tuple(
             self._rules.state_machine.transition_attempt(
                 self._rules.state_machine.transition_attempt(row, d.AttemptState.EXITED)
-                if row.state in {d.AttemptState.STARTING, d.AttemptState.RUNNING, d.AttemptState.UNKNOWN} else row,
+                if row.state in {d.AttemptState.STARTING, d.AttemptState.RUNNING} else row,
                 d.AttemptState.CANCELLED,
             ) for row in attempts.values()
             if row.attempt_id not in held and row.state not in self._rules.state_machine.TERMINAL_ATTEMPTS
+            and row.state != d.AttemptState.UNKNOWN
         )
         return cancelled, tuple(updates), tuple(outbox)
 
@@ -1351,9 +1359,18 @@ class KernelService:
         self, snapshot: d.AuthoritySnapshot, study: d.Study, revision: d.ProtocolRevision, stage: d.StageRun,
     ) -> tuple[d.Obligation, ...]:
         attempts = [row for row in snapshot.attempts if row.study_id == study.study_id]
-        if any(cap is not None and spent >= cap for cap, spent in (
-            (revision.budget.device_hours_cap, sum(row.device_hours_spent for row in attempts)),
-            (revision.budget.usd_cap, sum(row.usd_spent for row in attempts)),
+        live = [row for row in attempts if row.state not in self._rules.state_machine.TERMINAL_ATTEMPTS]
+        if any(cap is not None and spent + reserved >= cap for cap, spent, reserved in (
+            (
+                revision.budget.device_hours_cap,
+                sum(row.device_hours_spent for row in attempts),
+                sum(max(0, row.estimated_device_hours - row.device_hours_spent) for row in live),
+            ),
+            (
+                revision.budget.usd_cap,
+                sum(row.usd_spent for row in attempts),
+                sum(max(0, row.estimated_usd - row.usd_spent) for row in live),
+            ),
         )):
             return ()
         prepared = sum(row.study_id == study.study_id and row.state in {d.CardState.PREPARING, d.CardState.PREPARED}

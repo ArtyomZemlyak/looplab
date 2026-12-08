@@ -102,8 +102,8 @@ class NvidiaGPUProvider:
                           missing=None)
         if occupied is None:
             return ()  # Absence of occupancy evidence is not evidence of availability.
-        busy = {line.strip() for line in occupied.splitlines()}
-        if any(not uid.startswith("GPU-") for uid in busy):
+        busy = {line.strip() for line in occupied.splitlines() if line.strip()}
+        if any(not uid.startswith(("GPU-", "MIG-")) for uid in busy):
             return ()
         masks = [set(item.split(",")) for item in (mask, container_mask) if item not in (None, "all")]
         devices = []

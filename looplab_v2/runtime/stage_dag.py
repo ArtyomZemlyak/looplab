@@ -577,20 +577,24 @@ class StageDAG:
         commands = self._bind_commands(run | reuse, evaluator)
 
         requested_root.mkdir(parents=True, exist_ok=False)
-        root = requested_root.resolve()
-        snapshot_digest = snapshot_tree(source, root / "source", excluded=frozenset({root, self.cache_dir}))
-        attempt = _Attempt(
-            root, attempt_name, snapshot_digest, commands, command_env, input_artifacts or {},
-            code_digest, runtime_digest, measurement_digest, executor if executor is not None else run_command,
-        )
+        try:
+            root = requested_root.resolve()
+            snapshot_digest = snapshot_tree(source, root / "source", excluded=frozenset({root, self.cache_dir}))
+            attempt = _Attempt(
+                root, attempt_name, snapshot_digest, commands, command_env, input_artifacts or {},
+                code_digest, runtime_digest, measurement_digest, executor if executor is not None else run_command,
+            )
 
-        reused = self._verify_prerequisites(attempt, reuse, previous, resume_from)
-        checkpoint_plan, checkpoint = None, None
-        if resume_from_checkpoint is not None and resume_from is not None:
-            checkpoint_plan = self._stage_plan(self._by_id[resume_from], attempt)
-            checkpoint = _load_checkpoint(Path(resume_from_checkpoint), resume_from, checkpoint_plan.key)
+            reused = self._verify_prerequisites(attempt, reuse, previous, resume_from)
+            checkpoint_plan, checkpoint = None, None
+            if resume_from_checkpoint is not None and resume_from is not None:
+                checkpoint_plan = self._stage_plan(self._by_id[resume_from], attempt)
+                checkpoint = _load_checkpoint(Path(resume_from_checkpoint), resume_from, checkpoint_plan.key)
 
-        self.index.joinpath("attempts", attempt_name).mkdir(parents=True, exist_ok=False)
+            self.index.joinpath("attempts", attempt_name).mkdir(parents=True, exist_ok=False)
+        except (OSError, ValueError, ProtocolError):
+            shutil.rmtree(requested_root, ignore_errors=True)
+            raise
         results: dict[str, StageResult] = {}
         for name in self.order:
             if name in run:

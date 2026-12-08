@@ -7,7 +7,6 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 import os
-import stat
 from typing import TYPE_CHECKING
 
 from looplab_v2 import create_kernel
@@ -198,15 +197,17 @@ def build_local_runtime(
         knowledge, knowledge_sync = _build_knowledge(root, default_owner, wiki_dir, cleanup, incarnation())
         artifacts = LocalCASArtifactStore(root / "artifacts")
         if allocator_path is None:
-            if inventory_provider is not None or volatile_demo:
-                allocator_path = root / "allocator.sqlite"
-            else:
-                host_state = Path("/tmp") / f"looplab-v2-allocator-{os.getuid()}"
-                host_state.mkdir(mode=0o700, exist_ok=True)
-                info = host_state.lstat()
-                if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-                    raise PermissionError("The host allocator directory must be private and owner-controlled")
-                allocator_path = host_state / "allocator.sqlite"
+            configured_allocator = os.getenv("LOOPLAB_ALLOCATOR_PATH")
+            allocator_path = (
+                Path(configured_allocator).resolve()
+                if configured_allocator and inventory_provider is None and not volatile_demo
+                else root / "allocator.sqlite"
+            )
+        if str(allocator_path) != ":memory:":
+            allocator_file = Path(allocator_path).resolve()
+            check_local_filesystem(allocator_file.parent, volatile_demo=volatile_demo)
+            allocator_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            allocator_path = allocator_file
         inventory = inventory_provider
         if inventory is None:
             inventory = LocalInventoryProvider(accelerators=() if volatile_demo else None)

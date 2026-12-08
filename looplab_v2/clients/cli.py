@@ -714,18 +714,22 @@ def _serve(options: argparse.Namespace) -> int:
         )
         service = runtime.service
     try:
+        unix_socket = options.socket or (str(options.state_dir / "control.sock") if not options.cert else None)
         if isinstance(service, FastAPI):
             app = service
         else:
-            owners, workers = {}, {}
+            owners, workers, unix_owners = {}, {}, {}
             if owner := os.getenv("LOOPLAB_OWNER_TOKEN"):
                 owners[owner] = AccessContext("local-owner", options.namespace, "local-owner", "owner")
             if worker := os.getenv("LOOPLAB_WORKER_TOKEN"):
                 workers[worker] = AccessContext("local-worker", options.namespace, "local-worker",
                                                capabilities=("read", "claim", "ack", "read_events"))
-            if not (owners or workers):
+            if unix_socket:
+                uid = os.getuid()
+                unix_owners[uid] = AccessContext("local-owner", options.namespace, f"unix:{uid}", "owner")
+            if not (owners or workers or unix_owners):
                 raise ProtocolError(ErrorCode.UNAUTHENTICATED, "Configure an owner or worker token before serving")
-            auth = HeaderAuth(owners=owners, workers=workers)
+            auth = HeaderAuth(owners=owners, workers=workers, unix_owners=unix_owners)
             if options.verb == "ui":
                 app = create_web_app(
                     service, auth=auth, publications=runtime.publications if runtime is not None else None,
@@ -734,7 +738,6 @@ def _serve(options: argparse.Namespace) -> int:
                 app = create_app(service, auth=auth)
         if runtime is not None:
             runtime.supervisor.start()
-        unix_socket = options.socket or (str(options.state_dir / "control.sock") if not options.cert else None)
         serve(app, host=options.host, port=options.port, unix_socket=unix_socket,
               certificate=options.cert, private_key=options.key)
         return 0

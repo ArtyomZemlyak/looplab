@@ -135,8 +135,9 @@ MIT — see [LICENSE](LICENSE).
 ## LoopLab 2.0 local CPU quickstart
 
 Install the wheel or run `python -m pip install -e .` from the source checkout. The
-`ll` command uses its own v2 API and state directory. Set an owner credential in
-`LOOPLAB_OWNER_TOKEN` before starting the service.
+`ll` command uses its own v2 API and state directory. Over the default local Unix
+socket, same-UID connections authenticate via OS peer credentials (`SO_PEERCRED`);
+set `LOOPLAB_OWNER_TOKEN` when serving loopback HTTPS (`ll ui --cert ... --key ...`).
 
 ```bash
 export CUDA_VISIBLE_DEVICES=""
@@ -144,7 +145,7 @@ export LOOPLAB_STATE_DIR="$PWD/.looplab"
 ll serve --volatile-demo
 ```
 
-In a second terminal, use the same environment and owner credential.
+In a second terminal, use the same environment.
 
 ```bash
 ll start --request '{"create_spec":{"study_id":"cpu-demo","task_key":"demo"},"domain":"demo","protocol":{"eval_contracts":[{"eval_contract_id":"open","closure_sha256":"demo","release_id":"open","endpoint":"value"}]}}'
