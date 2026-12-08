@@ -12,7 +12,7 @@ CORE = tuple(sorted((PACKAGE / "core").rglob("*.py")))
 PROTOCOL = tuple(sorted((PACKAGE / "protocol").rglob("*.py")))
 
 
-def _forbidden_imports(source, package):
+def _forbidden_imports(source: str, package: str) -> list[tuple[int, str]]:
     blocked = []
     for node in ast.walk(ast.parse(source)):
         if isinstance(node, ast.Import):
@@ -34,7 +34,7 @@ def _forbidden_imports(source, package):
     return blocked
 
 
-def test_all_kernel_imports_use_only_stdlib_or_protocol():
+def test_all_kernel_imports_use_only_stdlib_or_protocol() -> None:
     assert CORE and PROTOCOL
     failures = {}
     for path in (*CORE, *PROTOCOL):
@@ -45,21 +45,21 @@ def test_all_kernel_imports_use_only_stdlib_or_protocol():
     assert not failures
 
 
-def test_import_check_sees_local_and_relative_adapter_imports():
+def test_import_check_sees_local_and_relative_adapter_imports() -> None:
     code = "def broken():\n    import openai\n    from .. import adapters\n    from ..protocol import dto\n"
     assert _forbidden_imports(code, "looplab_v2.core") == [
         (2, "openai"), (3, "looplab_v2.adapters"),
     ]
 
 
-def test_kernel_uses_portable_resources_and_public_revision_names():
+def test_kernel_uses_portable_resources_and_public_revision_names() -> None:
     for path in (*CORE, *PROTOCOL):
         assert "CUDA_VISIBLE_DEVICES" not in path.read_text(encoding="utf-8"), path
     for path in (*PROTOCOL, PACKAGE / "core" / "meter.py"):
         assert "epoch" not in path.read_text(encoding="utf-8").lower(), path
 
 
-def test_kernel_imports_without_site_packages():
+def test_kernel_imports_without_site_packages() -> None:
     modules = ["looplab_v2"] + [
         ".".join(path.relative_to(ROOT).with_suffix("").parts)
         for path in (*CORE, *PROTOCOL) if path.name != "__init__.py"

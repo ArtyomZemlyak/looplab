@@ -4,7 +4,10 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import timedelta
 import json
+from pathlib import Path
 from threading import Event
+from types import SimpleNamespace
+from typing import Literal
 
 import pytest
 
@@ -17,19 +20,26 @@ CONTRACT = d.EvalContract("eval", "scorer-closure", "release", "score")
 PROTOCOL = c.ProtocolSpec(eval_contracts=(CONTRACT,))
 
 
-def _start(lab, *, study="study", protocol=PROTOCOL, mode="interactive"):
+def _start(
+    lab: SimpleNamespace, *, study: str = "study", protocol: c.ProtocolSpec = PROTOCOL,
+    mode: Literal["interactive", "isolated"] = "interactive",
+) -> d.Study:
     receipt = lab.service.start(c.StartCommand(create_spec=c.CreateStudySpec(study, "task"),
                                               domain="recsys", protocol=protocol, mode=mode), lab.owner)
     assert receipt.error is None, receipt.error
     return receipt.response["study"]
 
 
-def _snapshot(lab, study="study"):
+def _snapshot(lab: SimpleNamespace, study: str = "study") -> d.AuthoritySnapshot:
     return lab.service.status(c.StatusCommand(study, "full"), lab.owner)
 
 
-def _experiment(lab, attempt_id, *, study="study", experiment_id=None, control=None, config="config",
-                intervention="", stages=None, card=None, cost=0, key=None):
+def _experiment(
+    lab: SimpleNamespace, attempt_id: str, *, study: str = "study", experiment_id: str | None = None,
+    control: str | None = None, config: str = "config", intervention: str = "",
+    stages: tuple[d.StageSpec, ...] | None = None, card: str | None = None,
+    cost: float = 0, key: str | None = None,
+) -> d.CommandReceipt:
     if stages is None:
         stages = (d.StageSpec("score", "score", evaluator_ref="contract:eval"),)
     payload = c.ExperimentPayload(experiment_id or f"exp-{attempt_id}", attempt_id, "arm", "eval",
@@ -38,7 +48,7 @@ def _experiment(lab, attempt_id, *, study="study", experiment_id=None, control=N
     return lab.service.submit(c.SubmitExperiment(study, payload, idempotency_key=key), lab.owner)
 
 
-def _place(lab, stage):
+def _place(lab: SimpleNamespace, stage: d.StageRun) -> tuple[d.ExecutionGrant, d.LaunchReceipt]:
     key = d.ActionKey(stage.invocation_key)
     pool = d.PoolRef("local")
     allocation = lab.allocator.plan(stage.spec.resources, lab.allocator.inventory(pool))
@@ -62,7 +72,12 @@ def _place(lab, stage):
     return grant, launch
 
 
-def _observe(lab, grant, launch, state, *, proof=None, evidence=d.StageEvidence()):
+def _observe(
+    lab: SimpleNamespace, grant: d.ExecutionGrant, launch: d.LaunchReceipt, state: d.StageState, *,
+    proof: d.ReleaseProof | None = None, evidence: d.StageEvidence | None = None,
+) -> d.CommandReceipt:
+    if evidence is None:
+        evidence = d.StageEvidence()
     receipt = lab.service.observe_stage(d.StageUpdate(d.ExecutionObservation(
         grant.invocation_key, grant.fence, state, launch.ref,
         exit_code=0 if state == d.StageState.SUCCEEDED else None,
@@ -72,32 +87,39 @@ def _observe(lab, grant, launch, state, *, proof=None, evidence=d.StageEvidence(
     return receipt
 
 
-def _settle(lab, stage, value):
+def _settle(lab: SimpleNamespace, stage: d.StageRun, value: float) -> d.Attempt:
     grant, launch = _place(lab, stage)
     observed = _observe(lab, grant, launch, d.StageState.RUNNING)
     assert observed.error is None, observed.error
     proof = d.ReleaseProof(grant.invocation_key, grant.fence, "fake-process-tree-exit", tree_terminated=True)
     artifact = lab.artifacts.put(d.BlobPut(), [b"predictions"], lab.runner).ref
-    evidence = d.StageEvidence(d.MeasurementValidity.VALID_PROTECTED, {"score": value}, (artifact,), f"fact:{stage.attempt_id}")
+    evidence = d.StageEvidence(
+        d.MeasurementValidity.VALID_PROTECTED, {"score": value}, (artifact,), f"fact:{stage.attempt_id}",
+    )
     settled = _observe(lab, grant, launch, d.StageState.SUCCEEDED, proof=proof, evidence=evidence)
     assert settled.error is None, settled.error
     return settled.response["attempt"]
 
 
-def _obligation(lab, *, name="required", kind="verify", priority=d.PriorityClass.MUST):
+def _obligation(
+    lab: SimpleNamespace, *, name: str = "required", kind: str = "verify",
+    priority: d.PriorityClass = d.PriorityClass.MUST,
+) -> d.Obligation:
     envelope = d.TaskEnvelope(name, "frozen", 1, "output-schema")
     obligation = d.Obligation(name, "ns", "study", kind, envelope, priority)
     lab.authority.add_obligation(obligation)
     return obligation
 
 
-def _claim(lab, *, actor=None, kind="verify", key=None):
+def _claim(
+    lab: SimpleNamespace, *, actor: d.AccessContext | None = None, kind: str = "verify", key: str | None = None,
+) -> d.ClaimToken:
     result = lab.service.next(c.NextCommand("study", (kind,), claim=True, idempotency_key=key), actor or lab.worker)
     assert result.error is None, result.error
     return result.response["claim"]
 
 
-def test_spi_annotations_resolve():
+def test_spi_annotations_resolve() -> None:
     from typing import get_type_hints
     from looplab_v2.core import ports
 
@@ -110,7 +132,7 @@ def test_spi_annotations_resolve():
                 assert "return" in get_type_hints(method)
 
 
-def test_same_command_shapes_for_every_transport():
+def test_same_command_shapes_for_every_transport() -> None:
     schemas = json_schema()["oneOf"]
     tools = mcp_tools()
     paths = openapi_schema()["paths"]
@@ -145,13 +167,13 @@ def test_same_command_shapes_for_every_transport():
     ("wait", {"targets": []}),
     ("status", {"actor": {"role": "owner"}}),
 ])
-def test_bad_command_shapes_refuse(verb, arguments):
+def test_bad_command_shapes_refuse(verb: str, arguments: d.JSONMap) -> None:
     with pytest.raises(ProtocolError) as error:
         c.parse_command(verb, arguments)
     assert error.value.code == E.INVALID_REQUEST
 
 
-def test_immutable_wire_payloads_detach_from_inputs():
+def test_immutable_wire_payloads_detach_from_inputs() -> None:
     payload = {"results": [{"id": "test"}]}
     record = d.AcceptanceReceipt(True, "proof", payload=payload)
     payload["results"][0]["id"] = "mutated"
@@ -165,13 +187,13 @@ def test_immutable_wire_payloads_detach_from_inputs():
     "lambda: 1", "[x for x in []]", "import os", "unknown", "1 + 1", "a =", "1 < accelerator_count < 4",
     "1 is 1", "[domain]", "1e9999", "False and (lambda: 1)", "domain == None",
 ])
-def test_blocking_if_rejects_unapproved_syntax(expr):
+def test_blocking_if_rejects_unapproved_syntax(expr: str) -> None:
     with pytest.raises(ProtocolError) as error:
         policy.compile_blocking_if(expr)
     assert error.value.code == E.INVALID_REQUEST
 
 
-def test_blocking_if_uses_only_allowed_scalars_and_closed_context():
+def test_blocking_if_uses_only_allowed_scalars_and_closed_context() -> None:
     expr = 'estimated_device_hours >= 2.0 and isolation_tier not in ["L0", "L1"] or is_lockbox'
     test = policy.compile_blocking_if(expr)
     data = {"estimated_device_hours": 3.2, "isolation_tier": "L2-Host", "is_lockbox": False}
@@ -184,7 +206,7 @@ def test_blocking_if_uses_only_allowed_scalars_and_closed_context():
             test(malformed)
 
 
-def test_start_receipt_replay_and_commit_failure_are_atomic(lab):
+def test_start_receipt_replay_and_commit_failure_are_atomic(lab: SimpleNamespace) -> None:
     args = {"create_spec": {"study_id": "study", "task_key": "task"}, "domain": "recsys", "idempotency_key": "start"}
     lab.authority.fail_commit = True
     with pytest.raises(RuntimeError, match="Injected"):
@@ -201,7 +223,7 @@ def test_start_receipt_replay_and_commit_failure_are_atomic(lab):
     assert mismatch.value.code == E.IDEMPOTENCY_PAYLOAD_MISMATCH
 
 
-def test_owner_amends_while_driver_and_worker_are_active(lab):
+def test_owner_amends_while_driver_and_worker_are_active(lab: SimpleNamespace) -> None:
     _start(lab)
     continued = lab.service.start(c.StartCommand(study_id="study", takeover=True), lab.driver)
     term = continued.response["driver"].driver_term
@@ -221,7 +243,9 @@ def test_owner_amends_while_driver_and_worker_are_active(lab):
     assert snapshot.attempts[0].protocol_rev == 1
     assert snapshot.revisions[0].measurement_digest == snapshot.revisions[1].measurement_digest
     assert snapshot.revisions[0].admission_digest != snapshot.revisions[1].admission_digest
-    ack = lab.service.ack(c.AckCommand(ob.obligation_id, claim.claim_rev, "ok", ob.envelope, {"verified": True}), lab.worker)
+    ack = lab.service.ack(
+        c.AckCommand(ob.obligation_id, claim.claim_rev, "ok", ob.envelope, {"verified": True}), lab.worker,
+    )
     assert ack.response["obligation"].state == d.ObligationState.SATISFIED
     refused = lab.service.submit(c.SubmitAmend("study", c.AmendPayload("spoofed edit")), lab.owner)
     assert refused.error is None
@@ -233,7 +257,7 @@ def test_owner_amends_while_driver_and_worker_are_active(lab):
     assert stale.error.code == E.PROTOCOL_REV_CONFLICT
 
 
-def test_driver_handoff_fences_previous_session(lab):
+def test_driver_handoff_fences_previous_session(lab: SimpleNamespace) -> None:
     _start(lab)
     old = lab.service.start(c.StartCommand(study_id="study", takeover=True), lab.driver).response["driver"]
     other = replace(lab.driver, session_id="replacement")
@@ -244,7 +268,7 @@ def test_driver_handoff_fences_previous_session(lab):
     assert receipt.error.code == E.STALE_DRIVER_TERM
 
 
-def test_claim_reclaims_from_authority_clock_and_ack_binds_envelope(lab):
+def test_claim_reclaims_from_authority_clock_and_ack_binds_envelope(lab: SimpleNamespace) -> None:
     _start(lab)
     ob = _obligation(lab)
     before = len(lab.authority.journal)
@@ -267,7 +291,9 @@ def test_claim_reclaims_from_authority_clock_and_ack_binds_envelope(lab):
     assert approved.response["obligation"].state == d.ObligationState.SATISFIED
 
 
-def test_finish_drains_must_obligations_and_wait_wakes_after_commit(lab, monkeypatch):
+def test_finish_drains_must_obligations_and_wait_wakes_after_commit(
+    lab: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     _start(lab, protocol=replace(PROTOCOL, publishers=("summary",)))
     ob = _obligation(lab)
     token = _claim(lab)
@@ -277,7 +303,7 @@ def test_finish_drains_must_obligations_and_wait_wakes_after_commit(lab, monkeyp
     waiting = Event()
     original_wait = lab.service._wait_change
 
-    def signalled_wait(cursor, remaining, access):
+    def signalled_wait(cursor: d.Cursor, remaining: float, access: d.AccessContext) -> None:
         waiting.set()
         original_wait(cursor, remaining, access)
 
@@ -285,7 +311,9 @@ def test_finish_drains_must_obligations_and_wait_wakes_after_commit(lab, monkeyp
     with ThreadPoolExecutor(1) as pool:
         after = pool.submit(lab.service.wait, c.WaitCommand(("study",), timeout_s=5), lab.owner)
         assert waiting.wait(5)
-        lab.service.ack(c.AckCommand(ob.obligation_id, token.claim_rev, "ok", ob.envelope, {"verified": True}), lab.worker)
+        lab.service.ack(
+            c.AckCommand(ob.obligation_id, token.claim_rev, "ok", ob.envelope, {"verified": True}), lab.worker,
+        )
         result = after.result(5)
     assert result["settled"] == ["study"]
     assert result["meter"]["state"] == "COMPLETED"
@@ -295,7 +323,7 @@ def test_finish_drains_must_obligations_and_wait_wakes_after_commit(lab, monkeyp
     ]
 
 
-def test_publication_barrier_needs_owner_and_completion_can_abort(lab):
+def test_publication_barrier_needs_owner_and_completion_can_abort(lab: SimpleNamespace) -> None:
     _start(lab, protocol=replace(PROTOCOL, publishers=("summary",), publication_barrier=True))
     first = lab.service.finish(c.FinishCommand("study", "complete", "Results", ()), lab.owner)
     assert first.response["study"].state == d.StudyState.DRAINING
@@ -305,7 +333,7 @@ def test_publication_barrier_needs_owner_and_completion_can_abort(lab):
     assert lab.authority.journal[-1].payload["outcome"] == "ABORTED"
 
 
-def test_abort_retains_unknown_execution_until_release_proof(lab):
+def test_abort_retains_unknown_execution_until_release_proof(lab: SimpleNamespace) -> None:
     _start(lab)
     stage, = _experiment(lab, "a").response["stages"]
     grant, launch = _place(lab, stage)
@@ -324,7 +352,7 @@ def test_abort_retains_unknown_execution_until_release_proof(lab):
     assert any(item.kind == "release_stage" for item in lab.authority.outbox.values())
 
 
-def test_restore_fences_prior_grant_and_claim(lab):
+def test_restore_fences_prior_grant_and_claim(lab: SimpleNamespace) -> None:
     _start(lab)
     ob = _obligation(lab)
     token = _claim(lab)
@@ -343,7 +371,7 @@ def test_restore_fences_prior_grant_and_claim(lab):
     assert error.value.code == E.EXECUTION_UNKNOWN
 
 
-def test_isolation_is_independent_and_fails_closed(lab):
+def test_isolation_is_independent_and_fails_closed(lab: SimpleNamespace) -> None:
     spec = replace(PROTOCOL, isolation_minimum=d.IsolationContour.L2_HOST,
                    required_capabilities=("scorer_integrity", "credential_isolation"))
     refused = lab.service.start(c.StartCommand(create_spec=c.CreateStudySpec("study", "task"),
@@ -361,7 +389,7 @@ def test_isolation_is_independent_and_fails_closed(lab):
     assert grant.fence.store_incarnation_id == lab.authority.incarnation
 
 
-def test_blade_gate_and_cost_are_transactional(lab):
+def test_blade_gate_and_cost_are_transactional(lab: SimpleNamespace) -> None:
     _start(lab, protocol=replace(PROTOCOL, usd_cap=2.0))
     manifest = d.FrozenManifest("preflight", "1", "validator", "manifest", "code",
                                 'blocking_if("estimated_usd >= 1.0")', ("accelerator_lease_grant",))
@@ -380,7 +408,46 @@ def test_blade_gate_and_cost_are_transactional(lab):
     assert refused.error.guard_id == "usd_cap"
 
 
-def test_attempt_dag_adoption_and_eval_only_path(lab):
+@pytest.mark.parametrize(("timeout_s", "cost", "message"), [
+    (10**400, 0, "Stage cache policy or deadline is invalid"),
+    (10, -1, "Estimated costs must be finite nonnegative numbers"),
+    (10, 10**400, "Estimated costs must be finite nonnegative numbers"),
+])
+def test_invalid_pipeline_numbers_refuse_before_admission(
+    lab: SimpleNamespace, timeout_s: float, cost: float, message: str,
+) -> None:
+    _start(lab)
+    scoring = d.StageSpec("score", "score", timeout_s=timeout_s, evaluator_ref="contract:eval")
+
+    receipt = _experiment(lab, "invalid", stages=(scoring,), cost=cost)
+
+    assert receipt.error.code == E.INVALID_REQUEST
+    assert receipt.error.message == message
+    snapshot = _snapshot(lab)
+    assert not snapshot.attempts and not snapshot.experiments and not snapshot.stages
+    assert all(item.kind != "place_stage" for item in lab.authority.outbox.values())
+
+
+def test_unrepresentable_metric_refuses_without_settling_stage(lab: SimpleNamespace) -> None:
+    _start(lab)
+    stage, = _experiment(lab, "invalid-metric").response["stages"]
+    grant, launched = _place(lab, stage)
+    proof = d.ReleaseProof(grant.invocation_key, grant.fence, "fake-process-tree-exit", tree_terminated=True)
+    evidence = d.StageEvidence(
+        d.MeasurementValidity.VALID_PROTECTED, {"score": 10**400}, evidence_ref="fact:invalid-metric",
+    )
+    before = _snapshot(lab)
+
+    receipt = _observe(lab, grant, launched, d.StageState.SUCCEEDED, proof=proof, evidence=evidence)
+
+    assert receipt.error.code == E.INVALID_REQUEST
+    assert receipt.error.message == "Metrics must be finite numbers"
+    after = _snapshot(lab)
+    assert (after.stages, after.attempts, after.fact_refs) == (before.stages, before.attempts, before.fact_refs)
+    assert all(item.kind != "release_stage" for item in lab.authority.outbox.values())
+
+
+def test_attempt_dag_adoption_and_eval_only_path(lab: SimpleNamespace) -> None:
     _start(lab)
     artifact = lab.artifacts.put(d.BlobPut(), [b"raw"], lab.owner).ref
     registered = lab.service.submit(c.SubmitArtifact("study", c.ArtifactPayload(artifact)), lab.owner)
@@ -407,7 +474,7 @@ def test_attempt_dag_adoption_and_eval_only_path(lab):
     assert sm.transition_stage(cached, d.StageState.REUSED, producer_verified=True).state == d.StageState.REUSED
 
 
-def test_paired_results_record_three_evidence_bound_scope_strikes(lab):
+def test_paired_results_record_three_evidence_bound_scope_strikes(lab: SimpleNamespace) -> None:
     _start(lab)
     control, = _experiment(lab, "control").response["stages"]
     _settle(lab, control, 0.75)
@@ -425,13 +492,15 @@ def test_paired_results_record_three_evidence_bound_scope_strikes(lab):
     assert result.error.guard_id == guard.guard_id
     assert policy.KillList.matching((guard,), "ns", "recsys", "other", guard.fingerprint) is None
     assert policy.KillList.matching((guard,), "ns", "search", "default", guard.fingerprint) is None
-    assert policy.KillList.strike((guard,), "ns", "recsys", "default", guard.fingerprint, guard.evidence_refs[-1]) == guard
+    assert policy.KillList.strike(
+        (guard,), "ns", "recsys", "default", guard.fingerprint, guard.evidence_refs[-1],
+    ) == guard
     status = lab.service.status(c.StatusCommand("study"), lab.owner)
     assert status["science"]["best"]["id"] == "control"
     assert status["guards"]["kill_list_active"] == 1
 
 
-def test_problem_resolution_requires_evidence_and_scoped_occurrence_remains_independent():
+def test_problem_resolution_requires_evidence_and_scoped_occurrence_remains_independent() -> None:
     p = d.Problem("ns", "P1", "All predeclared regression cases pass")
     occurrence = d.ProblemOccurrence("case", "ns", "P1", "study", "recsys")
     with pytest.raises(ProtocolError):
@@ -445,7 +514,7 @@ def test_problem_resolution_requires_evidence_and_scoped_occurrence_remains_inde
     assert sm.transition_problem(p, d.ProblemState.REOPENED, evidence_ref="regression").state == d.ProblemState.REOPENED
 
 
-def test_study_problem_and_lesson_commands_project_from_durable_journal(tmp_path):
+def test_study_problem_and_lesson_commands_project_from_durable_journal(tmp_path: Path) -> None:
     from looplab_v2 import create_kernel
     from looplab_v2.adapters.authority.sqlite_store import SQLiteAuthorityStore
     from looplab_v2.adapters.knowledge.sqlite_kg import SQLiteKnowledgeStore
@@ -463,7 +532,7 @@ def test_study_problem_and_lesson_commands_project_from_durable_journal(tmp_path
     }, owner)
     assert started.error is None, started.error
 
-    def problem(**payload):
+    def problem(**payload: object) -> d.CommandReceipt:
         return kernel.dispatch("submit", {"study_id": "study", "kind": "problem", "payload": {
             "problem_id": "leakage", **payload,
         }}, owner)
@@ -472,7 +541,8 @@ def test_study_problem_and_lesson_commands_project_from_durable_journal(tmp_path
     assert problem(resolution_criteria="Protected replay finds no overlap").error is None
     assert kernel.dispatch("status", {"study_id": "study"}, owner)["guards"]["open_problems"] == ["leakage"]
     assert problem(state="PROVEN", evidence_ref=" ").error.code == E.INVALID_REQUEST
-    assert problem(state="PROVEN", evidence_ref="test", resolution_criteria="Changed criteria").error.code == E.INVALID_REQUEST
+    changed = problem(state="PROVEN", evidence_ref="test", resolution_criteria="Changed criteria")
+    assert changed.error.code == E.INVALID_REQUEST
     assert problem(state="PROVEN", evidence_ref="test").response["problem"].state == d.ProblemState.PROVEN
     assert problem(state="RESOLVED", evidence_ref="report", criteria_met=True).error.code == E.INVALID_REQUEST
     assert problem(state="PARTIALLY_MITIGATED", evidence_ref="partial").error is None
@@ -520,7 +590,7 @@ def test_study_problem_and_lesson_commands_project_from_durable_journal(tmp_path
         assert records["implementation-fault"]["implementation_status"] == "REFUTED_DESIGN_INSTANCE"
 
 
-def test_meter_reports_slots_prefetch_control_delta_and_resume_hints(lab):
+def test_meter_reports_slots_prefetch_control_delta_and_resume_hints(lab: SimpleNamespace) -> None:
     study = _start(lab, protocol=replace(PROTOCOL, prefetch_depth=3, device_hours_cap=20))
     _settle(lab, _experiment(lab, "control").response["stages"][0], 0.6)
     _settle(lab, _experiment(lab, "best", control="exp-control").response["stages"][0], 0.8)
@@ -558,7 +628,7 @@ def test_meter_reports_slots_prefetch_control_delta_and_resume_hints(lab):
     assert len(d.canonical_json(result)) <= 2048
 
 
-def test_meter_remains_deterministic_and_bounded_under_unicode_overflow():
+def test_meter_remains_deterministic_and_bounded_under_unicode_overflow() -> None:
     study = d.Study("🧪" * 1000, "ns", "测\0" * 1000, "task")
     attempts = tuple(d.Attempt(f"a-{i}", f"e-{i}", study.study_id, 1, 1, "source", "cfg")
                      for i in range(1300))

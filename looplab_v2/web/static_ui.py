@@ -24,7 +24,9 @@ h1 { margin:0 0 18px; font-size:clamp(26px,4vw,38px); letter-spacing:-.043em; }
 h2 { font-size:19px; margin:0 0 14px; } h3 { font-size:15px; margin:0 0 8px; }
 p { line-height:1.55; }
 button, select, input { font:inherit; }
-button, input, select { min-height:38px; border:1px solid #adbed1; border-radius:6px; color:var(--ink); background:white; padding:6px 10px; }
+button, input, select {
+  min-height:38px; border:1px solid #adbed1; border-radius:6px; color:var(--ink); background:white; padding:6px 10px;
+}
 button { cursor:pointer; font-weight:600; }
 button:hover { background:#e9f1fb; }
 :focus-visible { outline:3px solid #2862bb; outline-offset:3px; }
@@ -42,7 +44,9 @@ input[type=checkbox] { width:17px; min-height:17px; }
 .tile small, .muted, .empty, .metric-label { color:var(--muted); }
 .tile strong { display:block; font-size:24px; margin-top:5px; overflow-wrap:anywhere; }
 .meter-details { margin:0 0 20px; }
-.shelf-row { display:flex; align-items:center; flex-wrap:wrap; gap:10px 24px; padding:12px 0; border-top:1px solid var(--line); }
+.shelf-row {
+  display:flex; align-items:center; flex-wrap:wrap; gap:10px 24px; padding:12px 0; border-top:1px solid var(--line);
+}
 .shelf-row > div { flex:1 1 270px; }
 .shelf-row p { margin:5px 0 0; }
 .band { display:flex; gap:12px; flex-wrap:wrap; border-top:1px solid var(--line); padding:12px 0; }
@@ -50,9 +54,15 @@ input[type=checkbox] { width:17px; min-height:17px; }
 .group { padding:10px; border:1px solid var(--line); border-radius:8px; max-width:100%; overflow-wrap:anywhere; }
 .group summary { font-weight:600; cursor:pointer; }
 .members { display:grid; grid-template-columns:repeat(var(--columns),minmax(114px,1fr)); gap:8px; margin-top:10px; }
-.attempt { display:flex; flex-direction:column; gap:6px; border:1px solid var(--line); border-radius:7px; padding:8px; min-width:0; }
+.attempt {
+  display:flex; flex-direction:column; gap:6px; border:1px solid var(--line); border-radius:7px;
+  padding:8px; min-width:0;
+}
 .attempt button { text-align:left; overflow-wrap:anywhere; padding:4px 6px; }
-.badge { display:inline-block; background:#eaf1fa; color:#274b76; border-radius:5px; padding:3px 6px; font-size:11px; margin:2px; overflow-wrap:anywhere; }
+.badge {
+  display:inline-block; background:#eaf1fa; color:#274b76; border-radius:5px; padding:3px 6px;
+  font-size:11px; margin:2px; overflow-wrap:anywhere;
+}
 .links button { min-height:26px; font-size:11px; margin:2px; }
 .krow { border-top:1px solid var(--line); padding:10px 0; }
 .krow p { margin:6px 0; }
@@ -61,7 +71,10 @@ pre { white-space:pre-wrap; overflow-wrap:anywhere; font-size:13px; }
 table { border-collapse:collapse; width:100%; font-size:14px; }
 th, td { padding:7px; border-bottom:1px solid var(--line); text-align:left; overflow-wrap:anywhere; }
 .table-wrap { overflow:auto; }
-dialog { width:min(660px,100%); max-width:100%; max-height:100dvh; height:100dvh; margin:0 0 0 auto; border:0; border-left:1px solid var(--line); padding:22px; }
+dialog {
+  width:min(660px,100%); max-width:100%; max-height:100dvh; height:100dvh;
+  margin:0 0 0 auto; border:0; border-left:1px solid var(--line); padding:22px;
+}
 dialog::backdrop { background:#0b193188; }
 dialog form { display:flex; justify-content:space-between; align-items:center; margin-bottom:22px; }
 dialog h2 { margin:0; }
@@ -75,7 +88,9 @@ dialog h2 { margin:0; }
 <body>
 <header><div class="header-inner"><span class="brand">LoopLab</span>
 <nav aria-label="Dashboard">
-<a href="/overview">Overview / Graph / Attempt</a><a href="/pipeline">Pipeline</a><a href="/approvals">Approvals &amp; Knowledge</a>
+<a href="/overview">Overview / Graph / Attempt</a>
+<a href="/pipeline">Pipeline</a>
+<a href="/approvals">Approvals &amp; Knowledge</a>
 </nav></div></header>
 <main>
 <h1 id="title"></h1>
@@ -86,7 +101,9 @@ dialog h2 { margin:0; }
 </form>
 <div class="controls" id="filters" hidden>
 <label>Study<select id="study"><option value="">All studies</option></select></label>
-<label class="check" id="collapse-label"><input id="collapse" type="checkbox" checked> Auto-collapse settled groups</label>
+<label class="check" id="collapse-label">
+  <input id="collapse" type="checkbox" checked> Auto-collapse settled groups
+</label>
 <button type="button" id="refresh">Refresh</button>
 </div>
 <p class="status" id="status" role="status"></p>
@@ -161,7 +178,8 @@ async function detail(id) {
       const present = value != null && (typeof value !== 'object' || Object.keys(value).length > 0);
       if (present && title === 'Logs') {
         for (const log of value) {
-          const label = [log.stage_id, log.name || log.stream, log.truncated ? 'tail' : null].filter(Boolean).join(' · ');
+          const label = [log.stage_id, log.name || log.stream, log.truncated ? 'tail' : null]
+            .filter(Boolean).join(' · ');
           section.append(node('h3', label || 'Output'), node('pre', log.text ?? JSON.stringify(log)));
         }
       } else if (present && title === 'Parquet cohorts') {
@@ -218,8 +236,8 @@ function graph(data) {
         members.style.setProperty('--columns', Math.min(group.attempts.length, group.columns));
         for (const attempt of group.attempts) {
           const card = node('article', undefined, 'attempt');
-          card.append(button(attempt.id, () => detail(attempt.id)), node('small', attempt.arm + ' · ' + attempt.study_id, 'muted'),
-            paintBadges(attempt.badges));
+          card.append(button(attempt.id, () => detail(attempt.id)),
+            node('small', attempt.arm + ' · ' + attempt.study_id, 'muted'), paintBadges(attempt.badges));
           const ids = predecessors.get(attempt.id) || [];
           if (ids.length) {
             const links = node('div', 'Parents ', 'links');
@@ -246,7 +264,8 @@ function overview(data) {
   const budget = (spent, cap) => spent == null ? '—' : cap == null ? spent : spent + ' / ' + cap;
   const metrics = {'Study':meter.study, 'State':meter.state, 'Attempts':meter.science?.attempts,
     'Best metric':meter.science?.best?.metric, 'Delta vs control':meter.science?.best?.delta_vs_ctrl,
-    'Active slots':meter.resources?.active_slots, 'Device hours':budget(meter.resources?.gpu_h_spent, meter.resources?.gpu_h_cap),
+    'Active slots':meter.resources?.active_slots,
+    'Device hours':budget(meter.resources?.gpu_h_spent, meter.resources?.gpu_h_cap),
     'Spend (USD)':budget(meter.resources?.usd_spent, meter.resources?.usd_cap),
     'Alpha remaining':meter.science?.alpha_remaining, 'Active Kill-List':meter.guards?.kill_list_active,
     'Resumable attempts':meter.resumable_count};
@@ -269,8 +288,10 @@ function pipeline(data) {
       const triggers = [...(on.events || []), ...['cron', 'every_s', 'every_nodes']
         .filter(key => on[key] != null).map(key => key.replaceAll('_', ' ') + ' ' + on[key])];
       if (on.manual) triggers.push('manual');
+      const blocks = blade.blocks?.join(', ') || 'No blocked transitions';
+      const origin = blade.origin?.ref ? ' · ' + blade.origin.ref : '';
       text.append(node('h3', blade['id@version'] || blade.id + '@' + blade.version),
-        node('p', (blade.blocks?.join(', ') || 'No blocked transitions') + (blade.origin?.ref ? ' · ' + blade.origin.ref : ''), 'muted'));
+        node('p', blocks + origin, 'muted'));
       if (triggers.length) text.append(node('p', 'Runs on ' + triggers.join(', '), 'muted'));
       const util = blade.telemetry_30d || {};
       text.append(node('p', 'Last 30 days · ' + ['caught', 'false_alarms', 'p95_ms', 'usd']
@@ -304,7 +325,8 @@ function approvalDrawer(rows, kernel) {
   body.replaceChildren();
   for (const row of rows) {
     if (kernel) {
-      body.append(node('h3', row.obligation.kind), node('pre', JSON.stringify(row.obligation.envelope.context, null, 2)));
+      body.append(node('h3', row.obligation.kind),
+        node('pre', JSON.stringify(row.obligation.envelope.context, null, 2)));
     } else {
       const draft = row.job.draft;
       previewLine(body, draft.preview.space + ' / ' + draft.preview.title,
@@ -332,7 +354,9 @@ function approvalDrawer(rows, kernel) {
               throw Error(settled?.receipt?.reason || 'The decision is awaiting accepted evidence.');
             }
           }
-          drawer.close(); await refresh(); message(decision === 'approve' ? 'Approval recorded.' : 'Rejection recorded.');
+          drawer.close();
+          await refresh();
+          message(decision === 'approve' ? 'Approval recorded.' : 'Rejection recorded.');
         } catch (error) {
           body.append(node('p', error.message, 'error'));
           for (const button of controls.children) button.disabled = false;
@@ -349,7 +373,9 @@ function approvals(data) {
   const inbox = panel('Approval inbox');
   if (!data) inbox.append(node('p', 'Connect an owner credential to review approvals.', 'empty'));
   else {
-    if (!data.obligations.length && !data.publications.length) inbox.append(node('p', 'No pending approvals.', 'empty'));
+    if (!data.obligations.length && !data.publications.length) {
+      inbox.append(node('p', 'No pending approvals.', 'empty'));
+    }
     const selectedRows = [];
     if (data.publications.length) {
       const review = button('Review selected pages', () => approvalDrawer([...selectedRows]));
@@ -363,14 +389,16 @@ function approvals(data) {
           review.disabled = !selectedRows.length;
         };
         const target = row.job.draft.preview;
-        label.append(check, node('span', target.space + ' / ' + target.title + (target.page_id ? ' · ' + target.page_id : '')));
+        const pageLabel = target.space + ' / ' + target.title + (target.page_id ? ' · ' + target.page_id : '');
+        label.append(check, node('span', pageLabel));
         inbox.append(label);
       }
       inbox.append(review);
     }
     for (const row of data.obligations) {
       const item = node('div', undefined, 'preview');
-      item.append(button('Review ' + row.obligation.kind, () => approvalDrawer([row], {enabled: data.can_acknowledge})));
+      item.append(button('Review ' + row.obligation.kind,
+        () => approvalDrawer([row], {enabled: data.can_acknowledge})));
       inbox.append(item);
     }
     if (data.delivery?.length) {
@@ -399,7 +427,8 @@ function knowledge(data) {
   toolbar.append(select, input);
   if (knowledgeKind === 'Kill-List') {
     const scope = node('input');
-    scope.placeholder = 'Filter by scope'; scope.value = knowledgeScope; scope.setAttribute('aria-label', 'Filter by scope');
+    scope.placeholder = 'Filter by scope'; scope.value = knowledgeScope;
+    scope.setAttribute('aria-label', 'Filter by scope');
     scope.onchange = () => { knowledgeScope = scope.value.trim(); knowledgeAfter = 0; refresh(); };
     toolbar.append(scope);
   } else if (knowledgeKind === 'Problem') {
@@ -411,8 +440,9 @@ function knowledge(data) {
   group.append(toolbar);
   for (const row of data.items) {
     const item = node('details', undefined, 'krow');
-    item.append(node('summary', row.canonical_title || row.title || row.name || row.problem_id || row.guard_id || row.entity_id || knowledgeKind),
-      node('pre', JSON.stringify(row, null, 2)));
+    const title = row.canonical_title || row.title || row.name || row.problem_id ||
+      row.guard_id || row.entity_id || knowledgeKind;
+    item.append(node('summary', title), node('pre', JSON.stringify(row, null, 2)));
     group.append(item);
   }
   if (!data.items.length) group.append(node('p', 'No matching records.', 'empty'));
@@ -469,7 +499,13 @@ byId('connect').onsubmit = async event => {
   try {
     const data = await api('/api/overview');
     byId('token').value = ''; byId('filters').hidden = false; updateStudies(data.studies); refresh();
-  } catch (error) { auth = undefined; ++renderId; screen.replaceChildren(); byId('filters').hidden = true; message(error.message, true); }
+  } catch (error) {
+    auth = undefined;
+    ++renderId;
+    screen.replaceChildren();
+    byId('filters').hidden = true;
+    message(error.message, true);
+  }
 };
 byId('study').onchange = event => { selected = event.target.value; refresh(); };
 byId('collapse').onchange = () => { openGroups.clear(); refresh(); };

@@ -16,11 +16,11 @@ import stat
 import tempfile
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from threading import RLock
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol, Self, overload
 
 import yaml
 from yaml.nodes import MappingNode
@@ -33,6 +33,7 @@ from .sqlite_kg import SQLiteKnowledgeStore, _access, _conflict, _invalid, _json
 _MAX_BYTES = 2 * 1024 * 1024
 _WIKILINK = re.compile(r"\[\[([^\[\]\n]+)\]\]")
 _SYNC_TYPES = {"Concept", "Lesson", "Problem"}
+_PushStatus = Literal["create", "update", "unchanged", "conflict"]
 _JOURNAL = """
 CREATE TABLE IF NOT EXISTS actions (
     scope TEXT NOT NULL, action_id TEXT NOT NULL, digest TEXT NOT NULL,
@@ -81,6 +82,16 @@ class ConfluencePage:
     content: str
 
 
+@dataclass(frozen=True, slots=True)
+class _PushPlan:
+    intent: d.SyncIntent
+    title: str
+    local_digest: str
+    proposed_digest: str
+    current: d.RemoteRevision | None
+    status: _PushStatus
+
+
 class ConfluenceClient(Protocol):
     """Transport for one configured space. Page IDs may be client-stable creation keys."""
 
@@ -93,7 +104,7 @@ class ConfluenceClient(Protocol):
 
 
 class _FrontmatterLoader(yaml.SafeLoader):
-    def construct_mapping(self, node: MappingNode, deep: bool = False) -> dict:
+    def construct_mapping(self, node: MappingNode, deep: bool = False) -> dict[str, Any]:
         keys = set()
         for key_node, _ in node.value:
             key = self.construct_object(key_node)
@@ -103,9 +114,56 @@ class _FrontmatterLoader(yaml.SafeLoader):
         return super().construct_mapping(node, deep=deep)
 
 
+def _document_aliases(value: object, kind: str) -> tuple[dict[str, str], ...]:
+    """Validate alias identities and normalize them into a stable order."""
+    if not isinstance(value, (tuple, list)) or (value and kind != "Concept"):
+        raise _invalid("Aliases must be a list and belong to a concept")
+    aliases: dict[tuple[str, str], dict[str, str]] = {}
+    for alias in value:
+        alias = {"alias_text": alias} if isinstance(alias, str) else alias
+        if not isinstance(alias, dict):
+            raise _invalid("A concept alias must be a string or mapping")
+        text = _text(alias.get("alias_text"), "alias_text")
+        language = _text(alias.get("language", "en"), "language")
+        scope = _text(alias.get("scope_ref", "*"), "scope_ref")
+        if (text, language) in aliases:
+            raise _invalid("Duplicate concept alias")
+        aliases[text, language] = {"alias_text": text, "language": language, "scope_ref": scope}
+    return tuple(aliases[key] for key in sorted(aliases))
+
+
+def _document_facts(value: object, kind: str) -> dict[str, Any]:
+    """Validate editorial facts and apply the defaults for their entity type."""
+    defaults = {
+        "Concept": {},
+        "Lesson": {"direction_assessment": "INCONCLUSIVE", "implementation_status": "VALID_IMPL",
+                   "applicability_scope": {}, "evidence_refs": []},
+        "Problem": {"state": None, "severity": "medium", "resolution_criteria": None, "evidence_refs": []},
+    }[kind]
+    if not isinstance(value, dict) or value.keys() - defaults.keys():
+        raise _invalid("Invalid knowledge base facts")
+    facts = {**defaults, **value}
+    if "evidence_refs" in facts:
+        facts["evidence_refs"] = _strings(facts["evidence_refs"], "evidence_refs")
+    if kind == "Problem" and facts["state"] not in {"PROVEN", "PARTIALLY_MITIGATED", "RESOLVED"}:
+        raise _invalid("Only proven problems can sync to a knowledge base")
+    return json.loads(_json(facts))
+
+
+@overload
+def _document(content: str, *, unmanaged_ok: Literal[False] = False) -> dict[str, Any]: ...
+
+
+@overload
+def _document(content: str, *, unmanaged_ok: bool) -> dict[str, Any] | None: ...
+
+
 def _document(content: str, *, unmanaged_ok: bool = False) -> dict[str, Any] | None:
-    if not isinstance(content, str) or len(content.encode("utf-8")) > _MAX_BYTES:
-        raise _invalid("Knowledge document exceeds the supported size")
+    try:
+        if not isinstance(content, str) or len(content.encode("utf-8")) > _MAX_BYTES:
+            raise _invalid("Knowledge document exceeds the supported size")
+    except UnicodeEncodeError as error:
+        raise _invalid("Knowledge document must use UTF-8") from error
     lines = content.splitlines(keepends=True)
     if not lines or lines[0].strip() != "---":
         if unmanaged_ok:
@@ -122,41 +180,15 @@ def _document(content: str, *, unmanaged_ok: bool = False) -> dict[str, Any] | N
             raise _invalid("Knowledge frontmatter requires a mapping")
         result = {field: _text(metadata.get(field), field)
                   for field in ("namespace_id", "entity_id", "type_id", "title")}
-        if result["type_id"] not in _SYNC_TYPES:
+        kind = result["type_id"]
+        if kind not in _SYNC_TYPES:
             raise _invalid("Knowledge base supports concepts, lessons, and proven problems")
-        aliases = metadata.get("aliases", ())
-        if not isinstance(aliases, (tuple, list)) or aliases and result["type_id"] != "Concept":
-            raise _invalid("Aliases must be a list and belong to a concept")
-        alias_map = {}
-        for alias in aliases:
-            alias = {"alias_text": alias} if isinstance(alias, str) else alias
-            if not isinstance(alias, dict):
-                raise _invalid("A concept alias must be a string or mapping")
-            text = _text(alias.get("alias_text"), "alias_text")
-            language = _text(alias.get("language", "en"), "language")
-            scope = _text(alias.get("scope_ref", "*"), "scope_ref")
-            if (text, language) in alias_map:
-                raise _invalid("Duplicate concept alias")
-            alias_map[text, language] = {"alias_text": text, "language": language, "scope_ref": scope}
-        facts = metadata.get("facts", {})
-        allowed = {
-            "Concept": {},
-            "Lesson": {"direction_assessment": "INCONCLUSIVE", "implementation_status": "VALID_IMPL",
-                       "applicability_scope": {}, "evidence_refs": []},
-            "Problem": {"state": None, "severity": "medium", "resolution_criteria": None, "evidence_refs": []},
-        }[result["type_id"]]
-        if not isinstance(facts, dict) or facts.keys() - allowed.keys():
-            raise _invalid("Invalid knowledge base facts")
-        facts = {**allowed, **facts}
-        if "evidence_refs" in facts:
-            facts["evidence_refs"] = _strings(facts["evidence_refs"], "evidence_refs")
-        if result["type_id"] == "Problem" and facts["state"] not in {"PROVEN", "PARTIALLY_MITIGATED", "RESOLVED"}:
-            raise _invalid("Only proven problems can sync to a knowledge base")
+        aliases = _document_aliases(metadata.get("aliases", ()), kind)
+        facts = _document_facts(metadata.get("facts", {}), kind)
         return {
             **result, "body": "".join(lines[end + 1:]),
             "domain_ids": tuple(sorted(_strings(metadata.get("domain_ids", ()), "domain_ids"))),
-            "aliases": tuple(alias_map[key] for key in sorted(alias_map)),
-            "facts": json.loads(_json(facts)),
+            "aliases": aliases, "facts": facts,
         }
     except (yaml.YAMLError, TypeError, ValueError, RecursionError):
         raise _invalid("Invalid knowledge document frontmatter") from None
@@ -164,7 +196,8 @@ def _document(content: str, *, unmanaged_ok: bool = False) -> dict[str, Any] | N
 
 def _render(document: dict[str, Any]) -> str:
     metadata = {key: value for key, value in document.items() if key != "body" and value}
-    return "---\n" + yaml.safe_dump(d.to_wire(metadata), allow_unicode=True, sort_keys=True) + "---\n" + document["body"]
+    frontmatter = yaml.safe_dump(d.to_wire(metadata), allow_unicode=True, sort_keys=True)
+    return f"---\n{frontmatter}---\n{document['body']}"
 
 
 def _revision(target: d.PublicationTarget, version: str, content: str) -> d.RemoteRevision:
@@ -195,16 +228,20 @@ class _KnowledgeBaseSync(ABC):
         if state_path is None:
             state_path = ":memory:" if store.path == ":memory:" else str(Path(store.path).resolve()) + ".sync.sqlite"
         self._lock = RLock()
-        self._journal = sqlite3.connect(state_path, isolation_level=None, check_same_thread=False)
-        self._journal.row_factory = sqlite3.Row
-        self._journal.execute("PRAGMA journal_mode = WAL")
-        self._journal.executescript(_JOURNAL)
+        with ExitStack() as cleanup:
+            self._journal = sqlite3.connect(state_path, isolation_level=None, check_same_thread=False)
+            cleanup.callback(self._journal.close)
+            self._journal.row_factory = sqlite3.Row
+            self._journal.execute("PRAGMA journal_mode = WAL")
+            self._journal.executescript(_JOURNAL)
+            cleanup.pop_all()
 
     def close(self) -> None:
+        """Close the connector journal after any active transaction finishes."""
         with self._lock:
             self._journal.close()
 
-    def __enter__(self) -> _KnowledgeBaseSync:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *exc: object) -> None:
@@ -252,6 +289,14 @@ class _KnowledgeBaseSync(ABC):
         document = self.store._editorial_snapshot(db, self.access, row)
         return document, d.content_digest(document)
 
+    @overload
+    def _remote_document(
+        self, revision: d.RemoteRevision, *, unmanaged_ok: Literal[False] = False,
+    ) -> dict[str, Any]: ...
+
+    @overload
+    def _remote_document(self, revision: d.RemoteRevision, *, unmanaged_ok: bool) -> dict[str, Any] | None: ...
+
     def _remote_document(self, revision: d.RemoteRevision, *, unmanaged_ok: bool = False) -> dict[str, Any] | None:
         if revision.content is None or revision.digest != d.content_digest(revision.content):
             raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Knowledge page readback has an invalid digest")
@@ -294,7 +339,9 @@ class _KnowledgeBaseSync(ABC):
                 visible.append(revision)
                 if len(visible) > limit:
                     break
-        next_cursor = d.SyncCursor(_json((fence, visible[limit - 1].target.remote_id))) if len(visible) > limit else None
+        next_cursor = None
+        if len(visible) > limit:
+            next_cursor = d.SyncCursor(_json((fence, visible[limit - 1].target.remote_id)))
         return d.ChangePage(tuple(visible[:limit]), next_cursor)
 
     def readback(self, target: d.PublicationTarget) -> d.RemoteRevision:
@@ -329,11 +376,20 @@ class _KnowledgeBaseSync(ABC):
             return d.SyncIntent(target, entity_id, link["remote_version"] if link else None,
                                 link["base_digest"] if link else None, _render(document))
 
-    def _check_push(
-        self, db: sqlite3.Connection, intent: d.SyncIntent,
-    ) -> tuple[dict[str, Any], str, d.RemoteRevision | None, str]:
+    def _publication_remote(self, revision: d.RemoteRevision, entity_id: str) -> d.RemoteRevision | None:
+        """Return a version only when the remote page has the expected managed identity."""
+        try:
+            document = self._remote_document(revision, unmanaged_ok=True)
+        except ProtocolError as error:
+            if error.code != ErrorCode.INVALID_REQUEST:
+                raise
+            return None
+        return revision if document is not None and document["entity_id"] == entity_id else None
+
+    def _check_push(self, db: sqlite3.Connection, intent: d.SyncIntent) -> _PushPlan:
+        """Validate local content and classify the proposed remote operation."""
         document, local_digest = self._local(db, intent.entity_id)
-        if document is None:
+        if document is None or local_digest is None:
             raise _invalid("Knowledge entity is unavailable")
         proposed = _document(intent.content)
         if d.content_digest(proposed) != local_digest:
@@ -342,19 +398,21 @@ class _KnowledgeBaseSync(ABC):
         if link is not None and link["entity_id"] != intent.entity_id:
             raise _conflict("A sync target cannot change entity identity")
         current = self._read(intent.target)
+        proposed_digest = d.content_digest(intent.content)
+        status: _PushStatus
         if current is None:
             status = "create" if intent.base_version is None else "conflict"
         else:
-            remote = self._remote_document(current, unmanaged_ok=True)
-            if remote is None or remote["entity_id"] != intent.entity_id:
-                current, status = None, "conflict"
-            elif current.digest == d.content_digest(intent.content):
+            current = self._publication_remote(current, intent.entity_id)
+            if current is None:
+                status = "conflict"
+            elif current.digest == proposed_digest:
                 status = "unchanged"
             elif (intent.base_version, intent.base_digest) == (current.version, current.digest):
                 status = "update"
             else:
                 status = "conflict"
-        return document, local_digest, current, status
+        return _PushPlan(intent, document["title"], local_digest, proposed_digest, current, status)
 
     def _validate_batch(self, batch: d.EditorialBatch) -> None:
         seen = set()
@@ -372,9 +430,11 @@ class _KnowledgeBaseSync(ABC):
         with self.store._transaction() as db:
             results = []
             for intent in batch.intents:
-                document, _, current, status = self._check_push(db, intent)
-                results.append(SyncPreview(intent.target, document["title"], self.space,
-                                           current.version if current else None, d.content_digest(intent.content), status))
+                plan = self._check_push(db, intent)
+                results.append(SyncPreview(
+                    intent.target, plan.title, self.space, plan.current.version if plan.current else None,
+                    plan.proposed_digest, plan.status,
+                ))
             return tuple(results)
 
     def approve(self, batch: d.EditorialBatch, key: d.ActionKey, access: d.AccessContext) -> tuple[SyncPreview, ...]:
@@ -405,7 +465,7 @@ class _KnowledgeBaseSync(ABC):
         with self._state() as state:
             self._approved_action(state, batch, key)
         with self._state() as state, self.store._transaction(write=True) as db:
-            return self._push(state, db, batch, key)
+            return self._push(state, db, batch, key, self._approved_action(state, batch, key))
 
     def _approved_action(self, state: sqlite3.Connection, batch: d.EditorialBatch, key: d.ActionKey) -> sqlite3.Row:
         action = self._action(state, key, batch)
@@ -415,42 +475,57 @@ class _KnowledgeBaseSync(ABC):
 
     def _push(
         self, state: sqlite3.Connection, db: sqlite3.Connection, batch: d.EditorialBatch, key: d.ActionKey,
+        action: sqlite3.Row,
     ) -> d.SyncReceipt:
-        action = self._approved_action(state, batch, key)
         if action["receipt"]:
             for intent in batch.intents:
                 self._local(db, intent.entity_id)  # Reapply grants before returning saved content.
             return _receipt(action["receipt"])
 
-        revisions, conflicts = [], []
-        plans = [(intent, *self._check_push(db, intent)) for intent in batch.intents]
-        for intent, document, local_digest, current, status in plans:
-            if status in {"create", "update"}:
-                try:
-                    self._write(intent, document["title"], d.content_digest((self._scope, key.action_id, intent.target)))
-                except ProtocolError as error:
-                    if error.code != ErrorCode.PROTOCOL_REV_CONFLICT:
-                        raise
-                    status = "conflict"
-                current = self._read(intent.target)
-                if current is not None:
-                    remote = self._remote_document(current, unmanaged_ok=True)
-                    if remote is None or remote["entity_id"] != intent.entity_id:
-                        current = None
-                if status != "conflict" and (current is None or current.content != intent.content
-                                             or current.digest != d.content_digest(intent.content)):
-                    status = "readback_mismatch"
-            if status in {"conflict", "readback_mismatch"}:
-                self._record_conflict(state, db, intent.target, intent.entity_id, status,
-                                      intent.base_digest, local_digest, current)
+        revisions: list[d.RemoteRevision] = []
+        conflicts: list[d.PublicationTarget] = []
+        # Validate every intent before any external write.
+        plans = [self._check_push(db, intent) for intent in batch.intents]
+        for plan in plans:
+            intent = plan.intent
+            current, failure = self._publish(plan, key)
+            if failure is not None:
+                self._record_conflict(state, db, intent.target, intent.entity_id, failure,
+                                      intent.base_digest, plan.local_digest, current)
                 conflicts.append(intent.target)
                 continue
-            self.store._record_sync(db, current, intent.entity_id, local_digest, self._scope)
+            if current is None:
+                raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Publication completed without remote readback")
+            self.store._record_sync(db, current, intent.entity_id, plan.local_digest, self._scope)
             revisions.append(current)
         receipt = d.SyncReceipt(tuple(revisions), tuple(conflicts))
         state.execute("UPDATE actions SET receipt = ? WHERE scope = ? AND action_id = ?",
                       (_json(receipt), self._scope, key.action_id))
         return receipt
+
+    def _publish(self, plan: _PushPlan, key: d.ActionKey) -> tuple[d.RemoteRevision | None, str | None]:
+        """Execute a planned write and verify its readback before recording success."""
+        if plan.status == "conflict":
+            return plan.current, "conflict"
+        if plan.status == "unchanged":
+            return plan.current, None
+        intent = plan.intent
+        action_id = d.content_digest((self._scope, key.action_id, intent.target))
+        failure = None
+        try:
+            self._write(intent, plan.title, action_id)
+        except ProtocolError as error:
+            if error.code != ErrorCode.PROTOCOL_REV_CONFLICT:
+                raise
+            failure = "conflict"
+
+        current = self._read(intent.target)
+        if current is not None:
+            current = self._publication_remote(current, intent.entity_id)
+        if failure is None and (current is None or current.content != intent.content
+                                or current.digest != plan.proposed_digest):
+            failure = "readback_mismatch"
+        return current, failure
 
     def _record_conflict(
         self, state: sqlite3.Connection, db: sqlite3.Connection, target: d.PublicationTarget, entity_id: str,
@@ -487,7 +562,9 @@ class _KnowledgeBaseSync(ABC):
                 conflicts.append(conflict)
             return tuple(conflicts)
 
-    def _wiki_targets(self, db: sqlite3.Connection, document: dict[str, Any], target: d.PublicationTarget) -> tuple[str, ...]:
+    def _wiki_targets(
+        self, db: sqlite3.Connection, document: dict[str, Any], target: d.PublicationTarget,
+    ) -> tuple[str, ...]:
         links = set()
         for value in _WIKILINK.findall(document["body"]):
             raw = value.split("|", 1)[0].split("#", 1)[0].strip().removesuffix(".md")
@@ -563,7 +640,8 @@ class _KnowledgeBaseSync(ABC):
         return None
 
     def _resolution(
-        self, state: sqlite3.Connection, db: sqlite3.Connection, conflict_id: str, *, local_key: d.ActionKey | None = None,
+        self, state: sqlite3.Connection, db: sqlite3.Connection, conflict_id: str, *,
+        local_key: d.ActionKey | None = None,
     ) -> tuple[SyncConflict, dict[str, Any] | None, d.RemoteRevision | None]:
         row = state.execute("SELECT * FROM conflicts WHERE scope = ? AND conflict_id = ?",
                             (self._scope, conflict_id)).fetchone()
@@ -574,9 +652,8 @@ class _KnowledgeBaseSync(ABC):
         if conflict.resolution:
             return conflict, local, None
         remote = self._read(conflict.target)
-        if digest == conflict.local_digest and (remote.version if remote else None, remote.digest if remote else None) == (
-            conflict.remote_version, conflict.remote_digest,
-        ):
+        remote_identity = (remote.version, remote.digest) if remote is not None else (None, None)
+        if digest == conflict.local_digest and remote_identity == (conflict.remote_version, conflict.remote_digest):
             return conflict, local, remote
         if local_key and local and remote and digest == conflict.local_digest and remote.content == _render(local):
             action = state.execute("SELECT digest FROM actions WHERE scope = ? AND action_id = ?",
@@ -615,9 +692,13 @@ class _KnowledgeBaseSync(ABC):
                     return conflict
                 raise _conflict("Sync conflict already has a resolution")
             if prefer == "local" and local is not None:
-                receipt = self._push(state, db, self._resolution_batch(conflict, local), key)
+                batch = self._resolution_batch(conflict, local)
+                action = self._approved_action(state, batch, key)
+                receipt = self._push(state, db, batch, key, action)
                 if receipt.conflicts:
                     return conflict
+                if action["receipt"] and receipt.revisions != (remote,):
+                    raise _conflict("Saved publication no longer matches the remote page")
             elif prefer == "remote" and remote is not None:
                 document = self._remote_document(remote)
                 if document["entity_id"] != conflict.entity_id:
@@ -626,8 +707,9 @@ class _KnowledgeBaseSync(ABC):
                     return conflict
             else:
                 raise _invalid("The selected sync resolution has no content")
-            state.execute("UPDATE conflicts SET resolution = ?, resolution_action_id = ? WHERE scope = ? AND conflict_id = ?",
-                          (prefer, key.action_id, self._scope, conflict_id))
+            state.execute("""
+                UPDATE conflicts SET resolution = ?, resolution_action_id = ? WHERE scope = ? AND conflict_id = ?
+            """, (prefer, key.action_id, self._scope, conflict_id))
             resolved = state.execute("SELECT * FROM conflicts WHERE scope = ? AND conflict_id = ?",
                                      (self._scope, conflict_id)).fetchone()
             return self._conflict_row(resolved)
@@ -663,22 +745,26 @@ class MarkdownWikiKnowledgeSync(_KnowledgeBaseSync):
             fd = os.open(path, flags)
         except FileNotFoundError:
             return None
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise _invalid("Wiki target is not a regular file")
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                raw = stream.read(_MAX_BYTES + 1)
+        finally:
             os.close(fd)
-            raise _invalid("Wiki target is not a regular file")
-        with os.fdopen(fd, "rb") as stream:
-            raw = stream.read(_MAX_BYTES + 1)
         if len(raw) > _MAX_BYTES:
             raise _invalid("Knowledge document exceeds the supported size")
         try:
             content = raw.decode("utf-8")
-        except UnicodeDecodeError:
-            raise _invalid("Wiki Markdown must use UTF-8") from None
-        return _revision(target, d.content_digest(content), content)
+        except UnicodeDecodeError as error:
+            raise _invalid("Wiki Markdown must use UTF-8") from error
+        digest = d.content_digest(content)
+        return d.RemoteRevision(target, digest, digest, content)
 
     def _list(self) -> Iterable[d.RemoteRevision]:
         for path in self.root.rglob("*.md"):
-            target = d.PublicationTarget(self.connector_id, path.relative_to(self.root).as_posix(), self.access.namespace_id)
+            remote_id = path.relative_to(self.root).as_posix()
+            target = d.PublicationTarget(self.connector_id, remote_id, self.access.namespace_id)
             try:
                 revision = self._read(target)
             except ProtocolError as error:
@@ -691,24 +777,25 @@ class MarkdownWikiKnowledgeSync(_KnowledgeBaseSync):
     def _write(self, intent: d.SyncIntent, title: str, action_id: str) -> None:
         path = self._path(intent.target)
         path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(mode="wb", prefix=".looplab-", dir=path.parent, delete=False) as stream:
-            staged = Path(stream.name)
-            try:
+        staged = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="wb", prefix=".looplab-", dir=path.parent, delete=False) as stream:
+                staged = Path(stream.name)
                 stream.write(intent.content.encode("utf-8"))
                 stream.flush()
                 os.fsync(stream.fileno())
-                stream.close()
-                current = self._read(intent.target)
-                if (current.version if current else None) != intent.base_version:
-                    raise _conflict("Wiki page changed before write")
-                if current is None:
-                    try:
-                        os.link(staged, path)
-                    except FileExistsError:
-                        raise _conflict("Wiki page was created concurrently") from None
-                else:
-                    os.replace(staged, path)
-            finally:
+            current = self._read(intent.target)
+            if (current.version if current else None) != intent.base_version:
+                raise _conflict("Wiki page changed before write")
+            if current is None:
+                try:
+                    os.link(staged, path)
+                except FileExistsError as error:
+                    raise _conflict("Wiki page was created concurrently") from error
+            else:
+                os.replace(staged, path)
+        finally:
+            if staged is not None:
                 staged.unlink(missing_ok=True)
 
 
@@ -719,7 +806,8 @@ class ConfluenceKnowledgeSync(_KnowledgeBaseSync):
 
     def __init__(
         self, client: ConfluenceClient, store: SQLiteKnowledgeStore, access: d.AccessContext, *, space: str,
-        connector_id: str = "confluence_kb", default_acl_policy_id: str = "default", state_path: str | Path | None = None,
+        connector_id: str = "confluence_kb", default_acl_policy_id: str = "default",
+        state_path: str | Path | None = None,
     ) -> None:
         self.client = client
         self.space = _text(space, "space")

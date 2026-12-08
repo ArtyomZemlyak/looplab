@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from importlib import import_module
 import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
-from typing import TYPE_CHECKING, TextIO
+from typing import TYPE_CHECKING, Any, Protocol, TextIO
 from urllib.parse import quote, urlencode
 from uuid import uuid4
 
@@ -17,14 +18,14 @@ from looplab_v2.clients import guide
 from looplab_v2.clients.sdk import LoopLabClient, Reply, json_object
 from looplab_v2.protocol.commands import COMMANDS, verb_spec
 from looplab_v2.protocol.dto import (
-    AccessContext, ActionKey, AgentGuidanceDial, BlobPut, BoundaryPlan, ExecutionFence,
+    AccessContext, ActionKey, AgentGuidanceDial, BlobPut, BoundaryPlan, BoundaryReceipt, ExecutionFence,
     IsolationContour, IsolationRequest, StageSpec, StageState, canonical_json, content_digest,
 )
 from looplab_v2.protocol.errors import ErrorCode, ProtocolError
 from looplab_v2.protocol.schema_gen import command_schema
 
 if TYPE_CHECKING:
-    from looplab_v2.core.ports import ArtifactStore
+    from looplab_v2.core.ports import ArtifactStore, IsolationProvider
     from looplab_v2.runtime.bash_reconcile import BashObservation
     from looplab_v2.runtime.stage_dag import StageDAG
 
@@ -379,7 +380,17 @@ def _submit_observation(client: LoopLabClient, study: Mapping, contract: str, st
     })
 
 
-def _isolation_runtime():
+class _BoundaryLauncher(Protocol):
+    def __call__(
+        self, boundary: BoundaryReceipt, argv: Sequence[str], cwd: Path, env: Mapping[str, str],
+        stdout: Path, stderr: Path, *, timeout_s: float | None = None,
+    ) -> tuple[int, bool]: ...
+
+
+_EvaluatorResolver = Callable[[Mapping[str, Any]], Sequence[str]]
+
+
+def _isolation_runtime() -> tuple[IsolationProvider, _BoundaryLauncher | None, _EvaluatorResolver | None]:
     """Load an operator-installed provider and its boundary-aware stage launcher.
 
     The launcher takes a BoundaryReceipt followed by the StageExecutor arguments.
@@ -403,11 +414,10 @@ def _isolated_refusal(message: str) -> ProtocolError:
     return ProtocolError(ErrorCode.ISOLATION_UNENFORCEABLE, message)
 
 
-def _run_stages(options: argparse.Namespace, client: LoopLabClient) -> Reply:
-    from looplab_v2.adapters.isolation.profiles import PROFILE_REQUIREMENTS
-    from looplab_v2.runtime.bash_reconcile import run_command
-    from looplab_v2.runtime.workspace import snapshot_tree
-
+def _load_stage_isolation(
+    options: argparse.Namespace,
+) -> tuple[IsolationContour | None, IsolationProvider, _BoundaryLauncher | None, _EvaluatorResolver | None]:
+    """Load the runtime and reject an explicitly requested boundary without a launcher."""
     requested = IsolationContour(options.profile) if options.profile else None
     if options.isolated and requested == IsolationContour.L0:
         raise _isolated_refusal("L0 cannot physically isolate a command")
@@ -420,25 +430,35 @@ def _run_stages(options: argparse.Namespace, client: LoopLabClient) -> Reply:
         raise
     if needs_boundary and not callable(launch_bound):
         raise _isolated_refusal("No physical isolation launcher is configured")
+    return requested, provider, launch_bound, resolve_evaluator
 
-    snapshot, study, revision = _study_context(client, options.study_id)
+
+def _stage_profile(
+    options: argparse.Namespace, requested: IsolationContour | None, study: Mapping[str, Any],
+    revision: Mapping[str, Any], launcher: _BoundaryLauncher | None,
+) -> tuple[IsolationContour, tuple[str, ...]]:
+    """Resolve the execution contour and capabilities required by the active study."""
+    from looplab_v2.adapters.isolation.profiles import PROFILE_REQUIREMENTS
+
     if study["state"] != "OPEN":
         raise ValueError("The study is closed to new execution")
     minimum = IsolationContour(revision["isolation_minimum"])
-    contour = requested or (IsolationContour.L2_HOST if options.isolated and minimum == IsolationContour.L0 else minimum)
+    default = IsolationContour.L2_HOST if options.isolated and minimum == IsolationContour.L0 else minimum
+    contour = requested or default
     required = tuple(sorted(set(revision["required_capabilities"]) | PROFILE_REQUIREMENTS[contour]))
     if minimum != IsolationContour.L0 and contour != minimum:
         raise _isolated_refusal("The selected profile does not match the study protocol")
     isolated = contour != IsolationContour.L0
-    if (study["mode"] == "isolated" or required or isolated) and (not isolated or not callable(launch_bound)):
+    if (study["mode"] == "isolated" or required or isolated) and (not isolated or not callable(launcher)):
         raise _isolated_refusal("The study requires a bound physical isolation launcher")
+    return contour, required
 
-    attempt = uuid4().hex
-    workspace = options.workspace.resolve(strict=True)
-    run_dir = _outside_git(options.run_dir or _state_dir() / "runs" / attempt)
-    scope = content_digest((snapshot["namespace_id"], options.study_id))
-    cache_dir = _outside_git(options.cache_dir or _state_dir() / "stage-cache" / scope)
-    dag = _stage_dag(options, cache_dir=cache_dir)
+
+def _stage_requests(
+    dag: StageDAG, provider: IsolationProvider, contour: IsolationContour, required: tuple[str, ...],
+) -> dict[str, IsolationRequest]:
+    """Validate every stage's evaluator and resource constraints before execution."""
+    isolated = contour != IsolationContour.L0
     requests = {}
     for spec in dag.stages:
         if spec.role == "score" and not spec.evaluator_ref:
@@ -450,65 +470,121 @@ def _run_stages(options: argparse.Namespace, client: LoopLabClient) -> Reply:
         if contour not in supported.contours or not set(required) <= set(supported.capabilities):
             raise _isolated_refusal("The requested isolation profile or capabilities are unavailable")
         requests[spec.stage_id] = request
+    return requests
 
-    refusal = None
 
-    def execute(argv, cwd, env, stdout, stderr, *, timeout_s=None):
-        nonlocal refusal
-        if refusal is not None:
-            raise refusal
+@dataclass
+class _StageExecution:
+    """Attest and destroy each stage boundary, retaining the first protocol refusal."""
+
+    provider: IsolationProvider
+    launcher: _BoundaryLauncher | None
+    contour: IsolationContour
+    required: tuple[str, ...]
+    requests: Mapping[str, IsolationRequest]
+    attempt: str
+    scope: str
+    refusal: ProtocolError | None = None
+
+    def __call__(
+        self, argv: Sequence[str], cwd: Path, env: Mapping[str, str], stdout: Path, stderr: Path,
+        *, timeout_s: float | None = None,
+    ) -> tuple[int, bool]:
+        from looplab_v2.runtime.bash_reconcile import run_command
+
+        if self.refusal is not None:
+            raise self.refusal
         name = env["LOOPLAB_STAGE_ID"]
-        request = requests[name]
-        fence = ExecutionFence(attempt, 1)
-        invocation = content_digest((scope, attempt, name))
+        fence = ExecutionFence(self.attempt, 1)
+        invocation = content_digest((self.scope, self.attempt, name))
+        plan = BoundaryPlan(self.requests[name], invocation, fence, {
+            "stage_id": name, "argv": argv, "cwd": str(cwd), "stage_dir": env["LOOPLAB_STAGE_DIR"],
+        })
         boundary = None
         try:
-            boundary = provider.prepare(BoundaryPlan(request, invocation, fence, {
-                "stage_id": name, "argv": argv, "cwd": str(cwd), "stage_dir": env["LOOPLAB_STAGE_DIR"],
-            }), ActionKey(invocation))
-            attestation = provider.attest(boundary.ref, boundary.nonce)
+            boundary = self.provider.prepare(plan, ActionKey(invocation))
+            attestation = self.provider.attest(boundary.ref, boundary.nonce)
             if (not boundary.nonce or attestation.nonce != boundary.nonce
-                or not attestation.evidence_ref or attestation.contour != contour
-                or any(getattr(attestation, capability, False) is not True for capability in required)):
+                or not attestation.evidence_ref or attestation.contour != self.contour
+                or any(getattr(attestation, capability, False) is not True for capability in self.required)):
                 raise _isolated_refusal("The prepared boundary could not be attested")
-            return (launch_bound(boundary, argv, cwd, env, stdout, stderr, timeout_s=timeout_s)
-                    if isolated else run_command(argv, cwd, env, stdout, stderr, timeout_s=timeout_s))
+            if self.contour == IsolationContour.L0:
+                return run_command(argv, cwd, env, stdout, stderr, timeout_s=timeout_s)
+            if self.launcher is None:
+                raise _isolated_refusal("No physical isolation launcher is configured")
+            return self.launcher(boundary, argv, cwd, env, stdout, stderr, timeout_s=timeout_s)
         except ProtocolError as error:
-            refusal = error
+            self.refusal = error
             raise
         finally:
             if boundary is not None:
-                try:
-                    if not provider.destroy(boundary.ref, fence).destroyed:
-                        raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Boundary teardown could not be verified")
-                except ProtocolError as error:
-                    refusal = refusal or error
-                    raise
+                self._destroy(boundary, fence)
 
-    # Only the owner-installed resolver can supply a protected evaluator.
-    def evaluator(ref: str):
-        contract = next((row for row in revision["eval_contracts"] if ref == "contract:" + row["eval_contract_id"]), None)
-        if not isolated or contract is None or resolve_evaluator is None:
+    def _destroy(self, boundary: BoundaryReceipt, fence: ExecutionFence) -> None:
+        """Stop later stage launches when teardown cannot be proved."""
+        try:
+            if not self.provider.destroy(boundary.ref, fence).destroyed:
+                raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Boundary teardown could not be verified")
+        except ProtocolError as error:
+            self.refusal = self.refusal or error
+            raise
+        except OSError as error:
+            failure = ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Boundary teardown could not be verified")
+            self.refusal = self.refusal or failure
+            raise failure from error
+
+
+def _protected_evaluator(
+    revision: Mapping[str, Any], resolve: _EvaluatorResolver | None,
+) -> Callable[[str], Sequence[str]]:
+    """Resolve a protected evaluator from the active authority revision and owner-installed runtime."""
+
+    def evaluator(ref: str) -> Sequence[str]:
+        contract = next(
+            (row for row in revision["eval_contracts"] if ref == "contract:" + row["eval_contract_id"]), None,
+        )
+        if contract is None or not callable(resolve):
             raise _isolated_refusal("A protected stage requires an isolated, authority-bound evaluator")
-        return resolve_evaluator(contract)
+        return resolve(contract)
+
+    return evaluator
+
+
+def _run_stages(options: argparse.Namespace, client: LoopLabClient) -> Reply:
+    """Validate the study, snapshot its source, and run stages under the selected contour."""
+    from looplab_v2.runtime.workspace import snapshot_tree
+
+    requested, provider, launch_bound, resolve_evaluator = _load_stage_isolation(options)
+    snapshot, study, revision = _study_context(client, options.study_id)
+    contour, required = _stage_profile(options, requested, study, revision, launch_bound)
+    isolated = contour != IsolationContour.L0
+    attempt = uuid4().hex
+    workspace = options.workspace.resolve(strict=True)
+    run_dir = _outside_git(options.run_dir or _state_dir() / "runs" / attempt)
+    scope = content_digest((snapshot["namespace_id"], options.study_id))
+    cache_dir = _outside_git(options.cache_dir or _state_dir() / "stage-cache" / scope)
+    dag = _stage_dag(options, cache_dir=cache_dir)
+    requests = _stage_requests(dag, provider, contour, required)
+    execution = _StageExecution(provider, launch_bound, contour, required, requests, attempt, scope)
 
     excluded = {workspace / ".venv", _state_dir().resolve()}
     if isolated:
         excluded.update(workspace / name for name in ("eval", "Lockbox", "lockbox"))
-    excluded = frozenset(path for path in excluded if path != workspace and path.is_relative_to(workspace))
+    source_exclusions = frozenset(path for path in excluded if path != workspace and path.is_relative_to(workspace))
     with TemporaryDirectory(prefix="looplab-run-source-") as directory:
         source = workspace
-        if any(path.exists() or path.is_symlink() for path in excluded):
+        if any(path.exists() or path.is_symlink() for path in source_exclusions):
             source = Path(directory) / "source"
-            snapshot_tree(workspace, source, excluded=excluded | {cache_dir, run_dir})
+            snapshot_tree(workspace, source, excluded=source_exclusions | {cache_dir, run_dir})
         runs = dag.run(
             source, run_dir, resume_of=options.resume_of, resume_from=options.resume_from,
-            resume_from_checkpoint=options.resume_from_checkpoint, executor=execute, evaluator=evaluator,
+            resume_from_checkpoint=options.resume_from_checkpoint, executor=execution,
+            evaluator=_protected_evaluator(revision, resolve_evaluator if isolated else None),
             env={"PATH": os.getenv("PATH", os.defpath)}, measurement_digest=revision["measurement_digest"],
             runtime_digest=content_digest((scope, contour, required, os.getenv("LOOPLAB_ISOLATION_FACTORY"))),
         )
-    if refusal is not None:
-        raise refusal
+    if execution.refusal is not None:
+        raise execution.refusal
     return Reply(200, {
         "study_id": options.study_id, "attempt_id": run_dir.name, "profile": contour,
         "run_dir": str(run_dir), "stages": {name: result.wire() for name, result in runs.items()},
@@ -521,13 +597,13 @@ def _shadow_compare(path: Path) -> dict:
     )
     from looplab_v2.runtime.bash_reconcile import read_json
 
-    def array(row, field, *, optional=False):
+    def array(row: Mapping[str, Any], field: str, *, optional: bool = False) -> list[Any]:
         value = row.get(field, []) if optional else row[field]
         if not isinstance(value, list):
             raise ValueError(f"{field} must be an array")
         return value
 
-    def arm(row):
+    def arm(row: Mapping[str, Any]) -> ArmObservation:
         return ArmObservation(row["wall_seconds"], tuple(array(row, "claimed_improvements")),
                               tuple(ComputeRecord(**record) for record in array(row, "compute")))
 

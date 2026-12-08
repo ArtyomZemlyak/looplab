@@ -326,8 +326,10 @@ def _allocator_reservation(allocator: ports.ResourceAllocator, ctx: CaseContext)
     plan = allocator.plan(request, inventory)
     _require(isinstance(plan, d.AllocationPlan) and plan.request == request and plan.resource_ids,
              "Fixture resources could not be planned")
-    _require(len(set(plan.resource_ids)) == len(plan.resource_ids)
-             and len(plan.resource_ids) >= request.accelerator_count, "Allocation plan is partial or duplicates devices")
+    _require(
+        len(set(plan.resource_ids)) == len(plan.resource_ids) >= request.accelerator_count,
+        "Allocation plan is partial or duplicates devices",
+    )
     key = ctx.key("reserve")
     # Exact concurrent retries must see the same reservation.
     rendezvous = Barrier(2, timeout=5)
@@ -549,7 +551,9 @@ CONTRACTS = {
     )),),
     "compute": (
         Component(ports.ComputeBackend, (_case(_compute_launch, "fenced launch recovery"),)),
-        Component(ports.ResourceAllocator, (_case(_allocator_reservation, "atomic reservation and proof-based release"),)),
+        Component(ports.ResourceAllocator, (
+            _case(_allocator_reservation, "atomic reservation and proof-based release"),
+        )),
     ),
     "isolation": (Component(ports.IsolationProvider, (_case(_isolation_boundary, "fail-closed boundary"),)),),
     "agent": (

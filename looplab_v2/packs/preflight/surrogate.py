@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from math import fsum, isfinite, dist
+from math import dist, fsum, isfinite
+from operator import index
+from sys import float_info
 
 from looplab_v2.protocol.dto import (
     Attempt, AttemptState, FrozenDTO, ImplementationAssessment, JSONMap, MeasurementValidity,
@@ -35,10 +37,15 @@ class NumericSurrogate:
         self, bounds: Mapping[str, tuple[float, float]], *, ruler: str, endpoint: str,
         direction: str, neighbors: int = 5, warmup: int = 3,
     ) -> None:
-        if (not bounds or not ruler or not endpoint or direction not in {"min", "max"}
-                or neighbors < 1 or warmup < 1
-                or any(not isfinite(high - low) or high <= low for low, high in bounds.values())):
+        try:
+            neighbors, warmup = index(neighbors), index(warmup)
+        except TypeError as error:
+            raise ValueError("Surrogate neighbor and warmup counts must be integers") from error
+        if not bounds or not ruler or not endpoint or direction not in {"min", "max"} or neighbors < 1 or warmup < 1:
             raise ValueError("Invalid surrogate definition")
+        for key, (low, high) in bounds.items():
+            if not -float_info.max <= low < high <= float_info.max or high - low > float_info.max:
+                raise ValueError(f"Surrogate bounds for {key} require a positive finite span")
         self.ruler = ruler
         self.endpoint = endpoint
         self.direction = direction
@@ -70,7 +77,7 @@ class NumericSurrogate:
                 continue
             metric = attempt.metrics.get(self.endpoint)
             point = self._point(sample.params)
-            if point is None or type(metric) not in {int, float} or not isfinite(metric):
+            if point is None or type(metric) not in {int, float} or not -float_info.max <= metric <= float_info.max:
                 continue
             if attempt.attempt_id in seen:
                 raise ValueError("Duplicate surrogate attempt")
@@ -111,7 +118,15 @@ class NumericSurrogate:
 
     def acquisition(self, prediction: SurrogatePrediction, *, exploration: float = 0.0) -> float:
         """Return signed expected utility with a nearest-distance exploration bonus."""
-        if not isfinite(exploration) or exploration < 0:
+        if not 0 <= exploration <= float_info.max:
             raise ValueError("Exploration must be finite and nonnegative")
+        if not (
+            -float_info.max <= prediction.estimate <= float_info.max
+            and 0 <= prediction.nearest_distance <= float_info.max
+        ):
+            raise ValueError("Prediction requires a finite estimate and a finite nonnegative distance")
         utility = prediction.estimate if self.direction == "max" else -prediction.estimate
-        return utility + exploration * prediction.nearest_distance
+        score = utility + exploration * prediction.nearest_distance
+        if not isfinite(score):
+            raise ValueError("Acquisition score must be finite")
+        return score

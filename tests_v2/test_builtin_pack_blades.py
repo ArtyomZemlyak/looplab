@@ -1,15 +1,20 @@
 """Preset and event delivery acceptance tests for the shipped blade documents."""
 
 import asyncio
+from collections.abc import Iterator
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from importlib.resources import files
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
 
 from looplab_v2.blades import BladeDispatcher, RSILifecycle, SQLiteBladeRegistry, telemetry_30d
-from looplab_v2.blades.registry import ACCELERATOR_GATE, EVERY_NODES, compile_enforcement
+from looplab_v2.blades.dispatcher import DispatchReport
+from looplab_v2.blades.registry import ACCELERATOR_GATE, EVERY_NODES, compile_enforcement, parse_manifest
+from looplab_v2.packs import builtin_blades
 from looplab_v2.packs.builtin_blades import apply_preset, install_builtin_packs, load_builtin_manifests
 from looplab_v2.packs.upstream import CheckpointHistory, current_base, promote_base
 from looplab_v2.protocol import commands as c, dto as d
@@ -33,32 +38,36 @@ GATES = {"temporal-leakage", "reward-hack-scan", "alpha-spending-gate", "graded-
 
 
 @pytest.fixture
-def registry():
+def registry() -> Iterator[SQLiteBladeRegistry]:
     with SQLiteBladeRegistry() as adapter:
         yield adapter
 
 
-def _event(event_id, event_type, policy=POLICY, **payload):
+def _event(
+    event_id: str, event_type: str, policy: d.PolicySnapshot = POLICY, **payload: object,
+) -> d.AuthorityEvent:
     return d.AuthorityEvent(
         event_id, "test", event_type, "operator", payload, policy.revision.study_id,
         policy.revision.protocol_rev, created_at_utc=UTC,
     )
 
 
-def _fixture(blade_id, group):
+def _fixture(blade_id: str, group: str) -> d.JSONMap:
     manifest = next(row for row in load_builtin_manifests() if row.blade_id == blade_id)
     return manifest.manifest["selftest"][group][0]["input"]
 
 
-def _gpu_context(preset, *, failing_blade=None):
-    context = {"preset": preset, "accelerator_count": 4, "estimated_device_hours": 20}
-    for blade_id in GATES:
+def _gpu_context(preset: str, *, failing_blade: str | None = None) -> dict[str, object]:
+    context: dict[str, object] = {"preset": preset, "accelerator_count": 4, "estimated_device_hours": 20}
+    for blade_id in sorted(GATES):
         context.update(_fixture(blade_id, "positive" if blade_id == failing_blade else "negative"))
     return context
 
 
 @pytest.mark.parametrize("pack", PACKS)
-def test_builtin_manifest_documents_load_safely_and_run_both_fixture_polarities(registry, pack):
+def test_builtin_manifest_documents_load_safely_and_run_both_fixture_polarities(
+    registry: SQLiteBladeRegistry, pack: str,
+) -> None:
     directory = files("looplab_v2.packs").joinpath("manifests")
     documents = tuple(yaml.safe_load_all(directory.joinpath(f"{pack}.yaml").read_text(encoding="utf-8")))
     assert {row["id"] for row in documents} == PACKS[pack]
@@ -86,7 +95,53 @@ def test_builtin_manifest_documents_load_safely_and_run_both_fixture_polarities(
                 assert receipt.evidence_ref
 
 
-def test_preset_switch_preserves_prior_study_revision_and_requires_owner(tmp_path):
+@pytest.mark.parametrize(("extra", "message"), [
+    ("preset_enforcement: blocking\n", "must map supported presets"),
+    ("preset_enforcement: {unknown-preset: off}\n", "must map supported presets"),
+    ("preset_enforcement: {heavy-gpu-ddp: blocking}\n", "require an authority blade"),
+    ("preset_enforcement: {heavy-gpu-ddp: invalid-mode}\n", "Invalid blade enforcement"),
+    ("--- # Empty descriptor\n", "Blade manifest"),
+])
+def test_invalid_builtin_manifest_reports_its_file_and_document(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra: str, message: str,
+) -> None:
+    source = files("looplab_v2.packs").joinpath("manifests", "memory.yaml").read_text(encoding="utf-8")
+    _, first, *_ = source.split("\n---\n")
+    manifests = tmp_path / "manifests"
+    manifests.mkdir()
+    (manifests / "memory.yaml").write_text(f"--- # Memora\n{first.rstrip()}\n{extra}", encoding="utf-8")
+    monkeypatch.setattr(builtin_blades, "files", lambda _: tmp_path)
+    monkeypatch.setattr(builtin_blades, "_code_digest", lambda: d.content_digest("test"))
+
+    with pytest.raises(ProtocolError, match=message) as error:
+        load_builtin_manifests()
+    assert error.value.code == ErrorCode.INVALID_REQUEST
+    document = 2 if extra.startswith("---") else 1
+    assert str(error.value).startswith(f"memory.yaml document {document}:")
+
+
+def test_builtin_update_installs_without_rewriting_the_previous_pin(tmp_path: Path) -> None:
+    path = tmp_path / "blades.sqlite"
+    source = files("looplab_v2.packs").joinpath("manifests", "memory.yaml").read_text(encoding="utf-8")
+    _, first, *_ = source.split("\n---\n")
+    installed = parse_manifest(first.replace("version: 1.0.1", "version: 1.0.0"), code_digest=d.content_digest("old"))
+    previous = d.BladeSelection(installed.blade_id, installed.version)
+    with SQLiteBladeRegistry(path) as adapter:
+        adapter.install(d.VerifiedBundle(installed, d.ArtifactRef(installed.manifest_digest)), OWNER)
+        adapter.activate(previous, POLICY, OWNER)
+
+    with SQLiteBladeRegistry(path) as adapter:
+        next_policy = replace(POLICY, revision=replace(POLICY.revision, protocol_rev=2))
+        updated = install_builtin_packs(adapter, policy=next_policy, actor=OWNER)
+        current = next(manifest for manifest in updated if manifest.blade_id == installed.blade_id)
+        assert current.version == "1.0.1"
+        assert current.code_digest != installed.code_digest
+        assert adapter.resolve(previous) == installed
+        historical, = adapter.active(OWNER.access.namespace_id, POLICY)
+        assert historical.version == previous.version
+
+
+def test_preset_switch_preserves_prior_study_revision_and_requires_owner(tmp_path: Path) -> None:
     path = tmp_path / "blades.sqlite"
     next_policy = replace(POLICY, revision=replace(POLICY.revision, protocol_rev=2))
     with SQLiteBladeRegistry(path) as registry:
@@ -112,10 +167,10 @@ def test_preset_switch_preserves_prior_study_revision_and_requires_owner(tmp_pat
         assert {row.blade_id for row in registry.active("test", POLICY) if row.enforcement == "blocking"} == set()
 
 
-def test_classic_dispatch_never_awaits_pre_run_checks(registry):
+def test_classic_dispatch_never_awaits_pre_run_checks(registry: SQLiteBladeRegistry) -> None:
     install_builtin_packs(registry, policy=POLICY, actor=OWNER)
 
-    async def drive():
+    async def drive() -> None:
         dispatcher = BladeDispatcher(registry)
         context = _gpu_context(CLASSIC, failing_blade="temporal-leakage")
         report = await dispatcher.dispatch(
@@ -137,10 +192,12 @@ def test_classic_dispatch_never_awaits_pre_run_checks(registry):
     ("alpha-spending-gate", None),
     ("graded-novelty", None),
 ])
-def test_heavy_dispatch_rejects_each_gate_and_accepts_clean_inputs(registry, blade_id, finding):
+def test_heavy_dispatch_rejects_each_gate_and_accepts_clean_inputs(
+    registry: SQLiteBladeRegistry, blade_id: str, finding: str | None,
+) -> None:
     install_builtin_packs(registry, HEAVY, policy=POLICY, actor=OWNER)
 
-    async def drive():
+    async def drive() -> None:
         dispatcher = BladeDispatcher(registry, utcnow=lambda: UTC)
         blocked = await dispatcher.dispatch(
             _event("bad-candidate", "attempt.snapshot_frozen", **_gpu_context(HEAVY, failing_blade=blade_id)),
@@ -168,10 +225,10 @@ def test_heavy_dispatch_rejects_each_gate_and_accepts_clean_inputs(registry, bla
     asyncio.run(drive())
 
 
-def test_heavy_holds_lockbox_during_embargo_or_without_current_evidence(registry):
+def test_heavy_holds_lockbox_during_embargo_or_without_current_evidence(registry: SQLiteBladeRegistry) -> None:
     install_builtin_packs(registry, HEAVY, policy=POLICY, actor=OWNER)
 
-    async def drive():
+    async def drive() -> None:
         dispatcher = BladeDispatcher(registry)
         context = _gpu_context(HEAVY)
         lockbox = {
@@ -206,7 +263,9 @@ def test_heavy_holds_lockbox_during_embargo_or_without_current_evidence(registry
     asyncio.run(drive())
 
 
-def test_heavy_kernel_refuses_admission_before_queueing_a_gpu_stage(lab, registry):
+def test_heavy_kernel_refuses_admission_before_queueing_a_gpu_stage(
+    lab: SimpleNamespace, registry: SQLiteBladeRegistry,
+) -> None:
     lab.service.blades = registry
     contract = d.EvalContract("score", "scorer-closure", "release", "score")
     start = lab.service.start(c.StartCommand(
@@ -229,14 +288,16 @@ def test_heavy_kernel_refuses_admission_before_queueing_a_gpu_stage(lab, registr
     assert not any(row.kind == "place_stage" for row in lab.authority.outbox.values())
 
 
-def test_publication_blades_fire_on_start_five_node_cadence_and_successful_finish(registry):
+def test_publication_blades_fire_on_start_five_node_cadence_and_successful_finish(
+    registry: SQLiteBladeRegistry,
+) -> None:
     install_builtin_packs(registry, HEAVY, policy=POLICY, actor=OWNER)
 
-    async def drive():
+    async def drive() -> None:
         dispatcher = BladeDispatcher(registry, utcnow=lambda: UTC)
         drafted = []
 
-        async def collect(report):
+        async def collect(report: DispatchReport) -> None:
             assert report.allowed and report.blocking_ms == 0.0
             delivery, = await asyncio.gather(*report.background)
             assert delivery.state == d.ObligationState.SATISFIED
@@ -246,7 +307,8 @@ def test_publication_blades_fire_on_start_five_node_cadence_and_successful_finis
             assert emitted.payload["markdown"].startswith("# ")
             drafted.append(delivery.selection.blade_id)
 
-        await collect(await dispatcher.dispatch(_event("begin", "study.started", summary="Compare two rankers."), POLICY))
+        started = _event("begin", "study.started", summary="Compare two rankers.")
+        await collect(await dispatcher.dispatch(started, POLICY))
         assert not await dispatcher.tick(
             POLICY, namespace_id="test", now=UTC, study_started_at=UTC, settled_nodes=4,
         )
@@ -268,10 +330,10 @@ def test_publication_blades_fire_on_start_five_node_cadence_and_successful_finis
     asyncio.run(drive())
 
 
-def test_implementation_lesson_emits_scoped_problem_and_indexes_memora_cues(registry):
+def test_implementation_lesson_emits_scoped_problem_and_indexes_memora_cues(registry: SQLiteBladeRegistry) -> None:
     install_builtin_packs(registry, policy=POLICY, actor=OWNER)
 
-    async def drive():
+    async def drive() -> None:
         dispatcher = BladeDispatcher(registry)
         fixture = _fixture("lesson-distiller", "negative")
         study = {**fixture["study"], "namespace_id": "test"}
@@ -292,7 +354,9 @@ def test_implementation_lesson_emits_scoped_problem_and_indexes_memora_cues(regi
     asyncio.run(drive())
 
 
-def test_upstream_hooks_relay_committed_checkpoint_and_promotion(lab, registry):
+def test_upstream_hooks_relay_committed_checkpoint_and_promotion(
+    lab: SimpleNamespace, registry: SQLiteBladeRegistry,
+) -> None:
     owner = d.OwnerGrant(lab.owner)
     namespace = lab.owner.namespace_id
     revision = POLICY.revision
@@ -323,7 +387,7 @@ def test_upstream_hooks_relay_committed_checkpoint_and_promotion(lab, registry):
     snapshot = lab.authority.rows[namespace]
     new_policy = d.PolicySnapshot(max(snapshot.revisions, key=lambda row: row.protocol_rev))
 
-    async def drive():
+    async def drive() -> None:
         dispatcher = BladeDispatcher(registry)
         await dispatcher.dispatch(checkpoint_event, POLICY)
         await dispatcher.dispatch(promotion_event, new_policy)

@@ -18,7 +18,7 @@ from tempfile import TemporaryDirectory, TemporaryFile
 from threading import Event, Lock, Thread
 from time import monotonic
 from types import MappingProxyType
-from typing import Final
+from typing import Final, TypeGuard
 
 import yaml
 
@@ -51,6 +51,11 @@ def _terminate_group(leader: int) -> None:
             raise
 
 
+def _valid_retry_delay(value: object) -> TypeGuard[int | float]:
+    """Validate a provider hint without converting an unbounded JSON integer to float."""
+    return (type(value) is int or type(value) is float) and 0 <= value <= sys.float_info.max
+
+
 def _rate_limit_output(stderr: str, exit_code: int) -> d.JSONMap | None:
     for line in stderr.splitlines()[-20:]:
         if not line.lstrip().startswith("{"):
@@ -61,8 +66,7 @@ def _rate_limit_output(stderr: str, exit_code: int) -> d.JSONMap | None:
             continue
         if isinstance(row, dict) and (row.get("status_code") == 429 or row.get("status") == 429):
             delay = row.get("retry_after_s")
-            return ({"status_code": 429, "retry_after_s": delay}
-                    if type(delay) in (float, int) and isfinite(delay) and delay >= 0 else {"status_code": 429})
+            return {"status_code": 429, "retry_after_s": delay} if _valid_retry_delay(delay) else {"status_code": 429}
     if _RATE_LIMIT.search(stderr) or exit_code == 75 and re.search(r"\b429\b", stderr):
         delay = _RETRY_AFTER.search(stderr)
         return {"status_code": 429, "retry_after_s": float(delay[1])} if delay and len(delay[1]) < 32 else {
@@ -153,7 +157,8 @@ class BackendRegistry:
         backends = dict(DEFAULT_BACKENDS) if include_defaults else {}
         if discover_plugins:
             discovered = set()
-            for entry in sorted(entry_points(group="looplab_v2.agent_backend"), key=lambda item: (item.name, item.value)):
+            entries = entry_points(group="looplab_v2.agent_backend")
+            for entry in sorted(entries, key=lambda item: (item.name, item.value)):
                 # Entries point to an installed YAML resource, e.g. agent_pkg:backend.yaml.
                 module, sep, filename = entry.value.partition(":")
                 if not sep or not module or not filename or Path(filename).name != filename or (
@@ -193,9 +198,15 @@ def validate_invocation(request: d.AgentInvocation) -> float:
     if claim.expires_at_utc.tzinfo is None or claim.expires_at_utc.utcoffset() is None:
         raise ProtocolError(ErrorCode.INVALID_REQUEST, "Agent claim time must have a timezone")
     ttl = (claim.expires_at_utc - datetime.now(timezone.utc)).total_seconds()
-    if claim.obligation_id != request.envelope.obligation_id or not claim.holder_principal or claim.claim_rev < 1 or ttl <= 0:
+    if (
+        claim.obligation_id != request.envelope.obligation_id or not claim.holder_principal
+        or claim.claim_rev < 1 or ttl <= 0
+    ):
         raise ProtocolError(ErrorCode.STALE_CLAIM_REV, "Invocation requires a current envelope claim")
-    if not isfinite(request.timeout_s) or request.timeout_s <= 0 or not isfinite(request.budget_usd) or request.budget_usd < 0:
+    if (
+        not isfinite(request.timeout_s) or request.timeout_s <= 0
+        or not isfinite(request.budget_usd) or request.budget_usd < 0
+    ):
         raise ProtocolError(ErrorCode.INVALID_REQUEST, "Invalid invocation timeout or budget")
     return min(request.timeout_s, ttl)
 

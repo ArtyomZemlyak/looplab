@@ -5,6 +5,7 @@ from __future__ import annotations
 from hashlib import sha256
 from io import StringIO
 import json
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -151,16 +152,25 @@ def test_all_concrete_adapters_pass_port_contracts(tmp_path: Path) -> None:
 
         def kg_seed(namespace: str) -> tuple[d.AuthorityEvent, ...]:
             return (
-                d.AuthorityEvent(f"{namespace}:g1", namespace, "project", owner.principal_id,
-                                 {"acl_grant": {"acl_policy_id": "default", "principal_pattern": "*", "permission": "read"}}, seq=2),
-                d.AuthorityEvent(f"{namespace}:g2", namespace, "project", owner.principal_id,
-                                 {"acl_grant": {"acl_policy_id": "default", "principal_pattern": owner.principal_id, "permission": "sync"}}, seq=3),
-                d.AuthorityEvent(f"{namespace}:g3", namespace, "project", owner.principal_id,
-                                 {"acl_grant": {"acl_policy_id": "owner_only", "principal_pattern": owner.principal_id, "permission": "read"}}, seq=4),
+                d.AuthorityEvent(
+                    f"{namespace}:g1", namespace, "project", owner.principal_id,
+                    {"acl_grant": {"acl_policy_id": "default", "principal_pattern": "*", "permission": "read"}}, seq=2,
+                ),
+                d.AuthorityEvent(
+                    f"{namespace}:g2", namespace, "project", owner.principal_id,
+                    {"acl_grant": {"acl_policy_id": "default", "principal_pattern": owner.principal_id,
+                                   "permission": "sync"}}, seq=3,
+                ),
+                d.AuthorityEvent(
+                    f"{namespace}:g3", namespace, "project", owner.principal_id,
+                    {"acl_grant": {"acl_policy_id": "owner_only", "principal_pattern": owner.principal_id,
+                                   "permission": "read"}}, seq=4,
+                ),
                 d.AuthorityEvent(f"{namespace}:e1", namespace, "project", owner.principal_id,
                                  {"entity": {"type_id": "Concept", "entity_id": "port-test-concept",
                                              "canonical_title": "Shared Concept",
-                                             "domain_ids": ["search", "embeddings"], "acl_policy_id": "default"}}, seq=5),
+                                             "domain_ids": ["search", "embeddings"],
+                                             "acl_policy_id": "default"}}, seq=5),
                 d.AuthorityEvent(f"{namespace}:e2", namespace, "project", owner.principal_id,
                                  {"entity": {"type_id": "Concept", "entity_id": "port-test-secret",
                                              "canonical_title": "port-test-private-alias",
@@ -209,7 +219,9 @@ def test_all_concrete_adapters_pass_port_contracts(tmp_path: Path) -> None:
 
     # Port 4: ComputeBackend (LocalProcessBackend) + ResourceAllocator (GangResourceAllocator)
     inc = authority.health().store_incarnation_id
-    alloc_c = GangResourceAllocator(LocalInventoryProvider(), database=tmp_path / "alloc_c.sqlite", store_incarnation=lambda: inc)
+    alloc_c = GangResourceAllocator(
+        LocalInventoryProvider(), database=tmp_path / "alloc_c.sqlite", store_incarnation=lambda: inc,
+    )
     compute = LocalProcessBackend(tmp_path / "proc", allocator=alloc_c, store_incarnation=lambda: inc)
     inv = alloc_c.inventory(d.PoolRef("port-test"))
     pre_res = alloc_c.reserve(alloc_c.plan(d.ResourceSpec(), inv), d.ActionKey("pre-reserve-compute"))
@@ -220,7 +232,9 @@ def test_all_concrete_adapters_pass_port_contracts(tmp_path: Path) -> None:
     assert comp_report.passed, comp_report.summary
     alloc_c.close()
 
-    alloc = GangResourceAllocator(LocalInventoryProvider(), database=tmp_path / "alloc.sqlite", store_incarnation=lambda: inc)
+    alloc = GangResourceAllocator(
+        LocalInventoryProvider(), database=tmp_path / "alloc.sqlite", store_incarnation=lambda: inc,
+    )
     alloc_report = run_port_tests("ResourceAllocator", alloc, namespace=ns, fixtures=ContractFixtures(
         store_incarnation_id=inc,
         bind_reservation=lambda ref, inv_key, fence: alloc.bind_execution(ref, inv_key, fence),
@@ -255,10 +269,14 @@ def test_all_concrete_adapters_pass_port_contracts(tmp_path: Path) -> None:
     outbox = PublicationOutbox(tmp_path / "publications.sqlite")
     remote = _FakeConfluenceRemote()
     pub_target = d.PublicationTarget("confluence", "page-1", ns)
-    draft = PublicationDraft(pub_target, PublicationPreview("SPACE", "Report", None), pub_ref, PublicationPhase.POST_RUN)
+    draft = PublicationDraft(
+        pub_target, PublicationPreview("SPACE", "Report", None), pub_ref, PublicationPhase.POST_RUN,
+    )
     job = outbox.enqueue(draft, d.ActionKey(f"{ns}:publish"))
     approved = outbox.approve_many([ApprovalSelection(job.key, job.revision, job.draft.digest)], owner)
-    inner_pub = ConfluencePublisher(outbox, remote, lambda _ref, _ns: pub_content, connector_id="confluence", namespace_id=ns)
+    inner_pub = ConfluencePublisher(
+        outbox, remote, lambda _ref, _ns: pub_content, connector_id="confluence", namespace_id=ns,
+    )
     fenced_pub = FencedPublisher(outbox, inner_pub)
     delivery_report = run_port_tests("delivery", (sink, fenced_pub), namespace=ns, fixtures=ContractFixtures(
         drain_delivery=lambda: sink.drain(tracker),
@@ -283,14 +301,29 @@ def test_all_concrete_adapters_pass_port_contracts(tmp_path: Path) -> None:
         assert blade_report.passed, blade_report.summary
 
 
+def test_local_runtime_preserves_handles_until_the_supervisor_stops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with build_local_runtime(tmp_path / "runtime", install_packs=False) as runtime, monkeypatch.context() as patch:
+        patch.setattr(runtime.supervisor, "stop", lambda **_kwargs: False)
+        with pytest.raises(TimeoutError, match="still draining"):
+            runtime.close()
+        assert runtime.knowledge.watermark(runtime.namespace_id).last_authority_seq == 0
+
+    with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+        runtime.knowledge.watermark(runtime.namespace_id)
+
+
 def test_e2e_wired_study_lifecycle_and_git_untouched(tmp_path: Path) -> None:
     """Full end-to-end study on the real local composition root without touching user .git."""
     # 0. Initialize a real user git repository and fingerprint .git before running anything.
     user_repo = tmp_path / "user-repo"
     user_repo.mkdir()
     (user_repo / "train.py").write_text("print('baseline')\n", encoding="utf-8")
-    git_env = {"GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "t@example.com",
-               "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "t@example.com", "PATH": "/usr/bin:/bin:/usr/local/bin"}
+    git_env = {
+        "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "t@example.com",
+        "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "t@example.com", "PATH": "/usr/bin:/bin:/usr/local/bin",
+    }
     subprocess.run(["git", "init", "-q"], cwd=user_repo, env=git_env, check=True)
     subprocess.run(["git", "add", "train.py"], cwd=user_repo, env=git_env, check=True)
     subprocess.run(["git", "commit", "-q", "-m", "initial"], cwd=user_repo, env=git_env, check=True)
@@ -391,7 +424,7 @@ def test_e2e_wired_study_lifecycle_and_git_untouched(tmp_path: Path) -> None:
             assert resumed_run["eval"].state == d.StageState.SUCCEEDED
             assert train_counter.read_text() == "x"  # train was NOT re-executed!
 
-            # Submit staged experiment into authority + exercise REAL allocator + isolation + compute + grant_stage + observe_stage!
+            # Submit a staged experiment and exercise allocation, isolation, compute, grants, and observations.
             staged_submit = client.submit({
                 "study_id": "study-e2e", "protocol_rev": 1, "driver_term": 1,
                 "idempotency_key": "submit-staged-1", "kind": "experiment",
@@ -493,8 +526,11 @@ def test_e2e_wired_study_lifecycle_and_git_untouched(tmp_path: Path) -> None:
             wm = runtime.knowledge.watermark(ns)
             base_seq = wm.last_authority_seq
             kg_events = (
-                d.AuthorityEvent("kg-acl", ns, "project", owner.principal_id,
-                                 {"acl_grant": {"acl_policy_id": "default", "principal_pattern": "*", "permission": "read"}}, seq=base_seq + 1),
+                d.AuthorityEvent(
+                    "kg-acl", ns, "project", owner.principal_id,
+                    {"acl_grant": {"acl_policy_id": "default", "principal_pattern": "*", "permission": "read"}},
+                    seq=base_seq + 1,
+                ),
                 d.AuthorityEvent("kg-concept", ns, "project", owner.principal_id,
                                  {"entity": {"type_id": "Concept", "entity_id": "hard-negative-mining",
                                              "canonical_title": "Hard Negative Mining",
@@ -503,7 +539,8 @@ def test_e2e_wired_study_lifecycle_and_git_untouched(tmp_path: Path) -> None:
                                  {"entity": {"type_id": "Problem", "entity_id": "train-val-leakage",
                                              "canonical_title": "Train/Val Split Leakage",
                                              "domain_ids": ["search"],
-                                             "payload": {"state": "SUSPECTED", "resolution_criteria": "Zero overlap"}}}, seq=base_seq + 3),
+                                             "payload": {"state": "SUSPECTED", "resolution_criteria": "Zero overlap"}}},
+                                 seq=base_seq + 3),
                 d.AuthorityEvent("kg-prob-proven", ns, "project", owner.principal_id,
                                  {"entity": {"type_id": "Problem", "entity_id": "train-val-leakage",
                                              "canonical_title": "Train/Val Split Leakage",
@@ -532,7 +569,8 @@ def test_e2e_wired_study_lifecycle_and_git_untouched(tmp_path: Path) -> None:
                 b = _blade_bundle(blade_id, enforcement=mode, blocks=blocks, cron=cron, authority_tier=tier)
                 rev = runtime.blades.install(b, d.OwnerGrant(owner))
                 runtime.blades.bind_runner(
-                    rev, lambda env: d.AcceptanceReceipt(not env.context.get("bad", False), "ev:checked"), d.OwnerGrant(owner),
+                    rev, lambda env: d.AcceptanceReceipt(not env.context.get("bad", False), "ev:checked"),
+                    d.OwnerGrant(owner),
                 )
                 if tier == "authority":
                     assert runtime.blades.selftest(rev, corpus).passed
@@ -558,7 +596,9 @@ def test_e2e_wired_study_lifecycle_and_git_untouched(tmp_path: Path) -> None:
             status_args = {"study_id": "study-e2e"}
             sdk_status = client.invoke("status", status_args)
             cli_status_out = StringIO()
-            assert cli.main(["status", "--json", "--request", json.dumps(status_args)], client=client, stdout=cli_status_out) == 0
+            assert cli.main(
+                ["status", "--json", "--request", json.dumps(status_args)], client=client, stdout=cli_status_out,
+            ) == 0
             mcp_bytes, mcp_err = _mcp_call(mcp, "status", status_args)
             http_status = http.post("/v1/status", json=status_args, headers=owner_hdr)
             assert not mcp_err and http_status.status_code == 200 == sdk_status.status
@@ -626,7 +666,7 @@ def test_cli_serve_wires_full_local_runtime(tmp_path: Path, monkeypatch: pytest.
 
 
 def test_e2e_heavy_gpu_ddp_supervisor_packs_and_waves(tmp_path: Path) -> None:
-    """Spaceship E2E: heavy-gpu-ddp preset, 2+2 gang + prefetch, RuntimeSupervisor, L1 isolation, UI approval, 6+6 waves."""
+    """Run heavy-gpu-ddp with gang prefetch, supervisor, L1 isolation, UI approval, and 6+6 waves."""
     from datetime import datetime, timedelta, timezone
 
     state_dir = tmp_path / "ddp-state"

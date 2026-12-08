@@ -7,22 +7,20 @@ from typing import BinaryIO, Protocol
 
 from looplab_v2.protocol.dto import (
     AccessContext, AcceptanceReceipt, ActionKey, AgentCapabilities, AgentInvocation, AgentInvocationRef,
-    AgentObservation, AllocationPlan, AllocationRef, AllocationSnapshot, ApprovedPublication,
-    ArtifactMetadata, ArtifactReceipt, ArtifactRef, AuthorityEvent, AuthorityQuery,
-    AuthoritySnapshot, AuthorityTime, BladeRevision, BladeSelection, BlobPut, BlobSpec,
-    BoundaryPlan, BoundaryReceipt, BoundaryRef, ByteRange, CancelGrant, CancelReceipt,
+    AgentObservation, AllocationPlan, AllocationSnapshot, ApprovedPublication,
+    ArtifactMetadata, ArtifactReceipt, ArtifactRef, AuthorityQuery, AuthoritySnapshot, AuthorityTime,
+    BladeRevision, BladeSelection, BlobPut, BoundaryPlan, BoundaryReceipt, BoundaryRef, ByteRange, CancelReceipt,
     ChangePage, ClaimToken, CommandKey, CommandReceipt, CommitPlan, CommitReceipt,
     ComputeCapabilities, Cursor, DeliveryBatch, DeliveryReceipt, EditorialBatch,
     EventPage, ExecutionFence, ExecutionGrant, ExecutionLookup, ExecutionObservation,
     ExecutionRef, FixtureRef, FrozenManifest, GraphPage, GraphQuery, InventorySnapshot,
     IsolationAttestation, IsolationCapabilities, IsolationRequest, LaunchReceipt, LockScope,
-    MaterializationReceipt, MaterializationTarget, NoPlacement, OwnerGrant, Page,
-    PlacementRequest, PolicySnapshot, PoolRef, ProjectionBatch, ProjectionReceipt,
+    MaterializationReceipt, MaterializationTarget, NoPlacement, OwnerGrant, PolicySnapshot, PoolRef,
+    ProjectionBatch, ProjectionReceipt,
     ProjectionWatermark, PublicationReceipt, PublicationTarget, ReadbackReceipt,
     ReleaseProof, ReleaseReceipt, RemoteRevision, ReservationReceipt, ReservationRef,
-    ResourceSpec, RetrievalPage, RetrievalQuery, StoreHealth, SyncCursor, SyncIntent,
-    SyncReceipt, TaskEnvelope, TeardownReceipt, TestReport, Trigger, VerifiedBundle, WaveOrder,
-    WaveReceipt, WaveRef,
+    ResourceSpec, RetrievalPage, RetrievalQuery, StoreHealth, SyncCursor, SyncReceipt, TaskEnvelope,
+    TeardownReceipt, TestReport, Trigger, VerifiedBundle, WaveOrder, WaveReceipt, WaveRef,
 )
 
 # --- PORT 1: AuthorityStore (SQLite WAL default; Postgres cluster parity) ---
@@ -60,9 +58,13 @@ class ArtifactStore(Protocol):
     def capabilities(self) -> dict[str, bool]: ...
     def put(self, spec: BlobPut, chunks: Iterable[bytes], access: AccessContext) -> ArtifactReceipt: ...
     def stat(self, ref: ArtifactRef, access: AccessContext) -> ArtifactMetadata | None: ...
-    def open(self, ref: ArtifactRef, span: ByteRange | None, access: AccessContext) -> AbstractContextManager[BinaryIO]: ...
+    def open(
+        self, ref: ArtifactRef, span: ByteRange | None, access: AccessContext,
+    ) -> AbstractContextManager[BinaryIO]: ...
     def verify(self, ref: ArtifactRef, access: AccessContext) -> ArtifactReceipt: ...
-    def materialize(self, ref: ArtifactRef, target: MaterializationTarget, access: AccessContext) -> MaterializationReceipt: ...
+    def materialize(
+        self, ref: ArtifactRef, target: MaterializationTarget, access: AccessContext,
+    ) -> MaterializationReceipt: ...
 
 # --- PORT 4: ResourceAllocator + ComputeBackend (CPU/NVIDIA/ROCm/TPU/Slurm/K8s/Ray/SSH; 0 CUDA in kernel) ---
 class ResourceAllocator(Protocol):

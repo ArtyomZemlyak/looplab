@@ -1,12 +1,19 @@
 """Owner decisions on exact authority obligations."""
 
+from __future__ import annotations
+
 from dataclasses import replace
+from typing import TYPE_CHECKING
 
 from looplab_v2.core.leases import issue_claim, live_claim
 from looplab_v2.core.state_machine import TERMINAL_OBLIGATIONS, transition_obligation
 from looplab_v2.protocol import dto as d
 from looplab_v2.protocol.commands import AckCommand
 from looplab_v2.protocol.errors import ErrorCode, ProtocolError
+
+if TYPE_CHECKING:
+    from looplab_v2.core.ports import AuthorityView
+    from looplab_v2.core.service import KernelService
 
 
 def human_acceptance(obligation: d.Obligation, payload: d.JSONMap) -> d.AcceptanceReceipt:
@@ -17,14 +24,14 @@ def human_acceptance(obligation: d.Obligation, payload: d.JSONMap) -> d.Acceptan
     return d.AcceptanceReceipt(True, "human-approval:" + digest, payload=payload)
 
 
-def decide(service, actor: d.AccessContext, obligation_id: str, decision: str, preview_digest: str,
+def decide(service: KernelService, actor: d.AccessContext, obligation_id: str, decision: str, preview_digest: str,
            *, publication: d.Obligation | None = None) -> d.CommandReceipt:
     """Claim the selected row atomically, then settle it through the canonical ack verb."""
     if actor.role != "owner" or not actor.principal_id or not actor.session_id:
         raise ProtocolError(ErrorCode.FORBIDDEN_CAPABILITY, "An authenticated owner is required")
     command = None
 
-    def claim(view, clock):
+    def claim(view: AuthorityView, clock: d.AuthorityTime) -> d.CommitPlan:
         nonlocal command
         snapshot = view.get_snapshot(d.AuthorityQuery(actor.namespace_id))
         row = next((item for item in snapshot.obligations if item.obligation_id == obligation_id), publication)

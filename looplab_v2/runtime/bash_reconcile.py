@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 import json
 from math import isfinite
@@ -172,20 +173,20 @@ def run_command(
     *, timeout_s: float | None = None,
 ) -> tuple[int, bool]:
     """Run argv directly and capture both streams. Kill the process group on interruption."""
-    with stdout.open("xb") as out, stderr.open("xb") as err:
-        with subprocess.Popen(tuple(argv), cwd=cwd, env=env, stdout=out, stderr=err,
-                              start_new_session=True) as process:
-            try:
-                return process.wait(timeout=timeout_s), False
-            except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                exit_code = process.wait()
-                if isinstance(exc, KeyboardInterrupt):
-                    raise
-                return exit_code, True
+    with (
+        stdout.open("xb") as out,
+        stderr.open("xb") as err,
+        subprocess.Popen(tuple(argv), cwd=cwd, env=env, stdout=out, stderr=err, start_new_session=True) as process,
+    ):
+        try:
+            return process.wait(timeout=timeout_s), False
+        except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            exit_code = process.wait()
+            if isinstance(exc, KeyboardInterrupt):
+                raise
+            return exit_code, True
 
 
 def wrap_command(
@@ -304,17 +305,77 @@ def adopt_run(
                            metrics=metrics, artifacts=artifacts, diagnostics=tuple(diagnostics))
 
 
-def runtime_cli(argv: Sequence[str] | None = None) -> int:
-    """CLI entry and mounting point for local FreeHand operations."""
-    from .stage_dag import StageDAG, stage_begin, stage_checkpoint, stage_done
+def _wrap_cli(options: argparse.Namespace) -> int:
+    """Run an ordinary command and propagate its shell exit status."""
+    command = options.argv[1:] if options.argv[:1] == ["--"] else options.argv
+    result = wrap_command(command, options.run_dir or Path(".looplab/runs") / uuid4().hex, cwd=options.cwd)
+    print(canonical_json(result.wire()).decode())
+    if result.exit_code is None:
+        return 1
+    return 128 - result.exit_code if result.exit_code < 0 else result.exit_code
 
+
+def _adopt_cli(options: argparse.Namespace) -> int:
+    """Print the evidence observed at an unmanaged run location."""
+    result = adopt_run(options.target, store=LocalCASArtifactStore(options.store))
+    print(canonical_json(result.wire()).decode())
+    return 0 if result.run_dir and result.run_dir.is_dir() else 1
+
+
+def _stage_execution_cli(options: argparse.Namespace) -> int:
+    """Bind the stage inputs and print the ordered execution receipts."""
+    from .stage_dag import StageDAG
+
+    run_dir = options.run_dir or Path(".looplab/runs") / uuid4().hex
+    dag = StageDAG.from_yaml(options.stages, cache_dir=options.cache_dir)
+    env: dict[str, str] = {}
+    for declaration in options.env:
+        name, separator, value = declaration.partition("=")
+        if not name or not separator and name not in os.environ:
+            raise ValueError(f"No value was provided for environment variable {name!r}")
+        env[name] = value if separator else os.environ[name]
+    inputs: dict[str, ArtifactRef] = {}
+    for declaration in options.input:
+        name, separator, digest = declaration.partition("=")
+        if not name or not separator:
+            raise ValueError("An input binding must use REF=SHA256")
+        inputs[name] = ArtifactRef(require_digest(digest))
+    runs = dag.run(
+        options.workspace, run_dir, env=env, input_artifacts=inputs, resume_of=options.resume_of,
+        resume_from=options.resume_from, resume_from_checkpoint=options.resume_from_checkpoint,
+    )
+    print(canonical_json({key: value.wire() for key, value in runs.items()}).decode())
+    return int(any(run.state.value == "FAILED" for run in runs.values()))
+
+
+def _stage_marker_cli(options: argparse.Namespace) -> int:
+    """Publish a cooperative shell marker and print its receipt."""
+    from .stage_dag import stage_begin, stage_checkpoint, stage_done
+
+    if options.action == "begin":
+        result = stage_begin(options.stage_id)
+    elif options.action == "checkpoint":
+        checkpoint = stage_checkpoint(
+            options.path, step=options.step, metadata=json.loads(options.meta), stage_id=options.stage_id,
+        )
+        result = {"checkpoint_sha256": checkpoint.sha256}
+    else:
+        result = stage_done(options.stage_id, outputs=options.outputs)
+    print(canonical_json(result).decode())
+    return 0
+
+
+def _runtime_parser() -> argparse.ArgumentParser:
+    """Register local runtime commands and their handlers."""
     parser = argparse.ArgumentParser(prog="ll")
     commands = parser.add_subparsers(dest="command", required=True)
     wrap = commands.add_parser("wrap")
+    wrap.set_defaults(handler=_wrap_cli)
     wrap.add_argument("--run-dir", type=Path)
     wrap.add_argument("--cwd", type=Path)
     wrap.add_argument("argv", nargs=argparse.REMAINDER)
     adopt = commands.add_parser("adopt")
+    adopt.set_defaults(handler=_adopt_cli)
     adopt.add_argument("target")
     adopt.add_argument("--store", type=Path, default=Path(".looplab/adopted-artifacts"))
     execute = argparse.ArgumentParser(add_help=False)
@@ -327,62 +388,30 @@ def runtime_cli(argv: Sequence[str] | None = None) -> int:
     execute.add_argument("--resume-of")
     execute.add_argument("--resume-from")
     execute.add_argument("--resume-from-checkpoint", type=Path)
-    commands.add_parser("submit", parents=[execute])
+    commands.add_parser("submit", parents=[execute]).set_defaults(handler=_stage_execution_cli)
     stage = commands.add_parser("stage").add_subparsers(dest="action", required=True)
-    stage.add_parser("run", parents=[execute])
-    stage.add_parser("begin").add_argument("stage_id")
+    stage.add_parser("run", parents=[execute]).set_defaults(handler=_stage_execution_cli)
+    begin = stage.add_parser("begin")
+    begin.set_defaults(handler=_stage_marker_cli)
+    begin.add_argument("stage_id")
     checkpoint = stage.add_parser("checkpoint")
+    checkpoint.set_defaults(handler=_stage_marker_cli)
     checkpoint.add_argument("path")
     checkpoint.add_argument("--step", type=int, required=True)
     checkpoint.add_argument("--meta", default="{}")
     checkpoint.add_argument("--stage-id")
     done = stage.add_parser("done")
+    done.set_defaults(handler=_stage_marker_cli)
     done.add_argument("stage_id")
     done.add_argument("--outputs", type=Path, required=True)
-    options = parser.parse_args(argv)
+    return parser
+
+
+def runtime_cli(argv: Sequence[str] | None = None) -> int:
+    """CLI entry and mounting point for local FreeHand operations."""
+    options = _runtime_parser().parse_args(argv)
     try:
-        if options.command == "wrap":
-            command = options.argv[1:] if options.argv[:1] == ["--"] else options.argv
-            result = wrap_command(command, options.run_dir or Path(".looplab/runs") / uuid4().hex,
-                                  cwd=options.cwd)
-            print(canonical_json(result.wire()).decode())
-            return 1 if result.exit_code is None else (
-                128 - result.exit_code if result.exit_code < 0 else result.exit_code
-            )
-        if options.command == "adopt":
-            result = adopt_run(options.target, store=LocalCASArtifactStore(options.store))
-            print(canonical_json(result.wire()).decode())
-            return 0 if result.run_dir and result.run_dir.is_dir() else 1
-        if options.command == "submit" or options.action == "run":
-            run_dir = options.run_dir or Path(".looplab/runs") / uuid4().hex
-            dag = StageDAG.from_yaml(options.stages, cache_dir=options.cache_dir)
-            env = {}
-            for declaration in options.env:
-                name, separator, value = declaration.partition("=")
-                if not name or not separator and name not in os.environ:
-                    raise ValueError(f"No value was provided for environment variable {name!r}")
-                env[name] = value if separator else os.environ[name]
-            inputs = {}
-            for declaration in options.input:
-                name, separator, digest = declaration.partition("=")
-                if not name or not separator:
-                    raise ValueError("An input binding must use REF=SHA256")
-                inputs[name] = ArtifactRef(require_digest(digest))
-            runs = dag.run(options.workspace, run_dir, env=env, input_artifacts=inputs, resume_of=options.resume_of,
-                           resume_from=options.resume_from,
-                           resume_from_checkpoint=options.resume_from_checkpoint)
-            print(canonical_json({key: value.wire() for key, value in runs.items()}).decode())
-            return int(any(run.state.value == "FAILED" for run in runs.values()))
-        if options.action == "begin":
-            result = stage_begin(options.stage_id)
-        elif options.action == "checkpoint":
-            result = {"checkpoint_sha256": stage_checkpoint(
-                options.path, step=options.step, metadata=json.loads(options.meta), stage_id=options.stage_id,
-            ).sha256}
-        else:
-            result = stage_done(options.stage_id, outputs=options.outputs)
-        print(canonical_json(result).decode())
-        return 0
+        return options.handler(options)
     except (OSError, ValueError, ProtocolError) as exc:
         print(str(exc), file=sys.stderr)
         return 1

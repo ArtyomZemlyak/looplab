@@ -73,11 +73,11 @@ class LegacyRun(d.FrozenDTO):
 
 @contextmanager
 def _open_source(path: Path) -> Iterator[BinaryIO]:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    archive_flags = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     # Reject symlinks on platforms without O_NOFOLLOW too.
     if path.is_symlink():
         raise LegacyImportError(f"Archive member {path.name} is a symlink")
-    with os.fdopen(os.open(path, flags), "rb") as stream:
+    with open(path, "rb", opener=lambda member, flags: os.open(member, flags | archive_flags)) as stream:
         before = os.fstat(stream.fileno())
         if not stat.S_ISREG(before.st_mode):
             raise LegacyImportError(f"Archive member {path.name} must be a regular file")
@@ -234,7 +234,8 @@ def upcast_run(
         events, digest = _read_events(root / "events.jsonl")
         sidecars = _read_sidecars(root, sidecar_names)
     except OSError as error:
-        raise LegacyImportError(f"Could not read the legacy archive: {error.strerror or type(error).__name__}") from error
+        detail = error.strerror or type(error).__name__
+        raise LegacyImportError(f"Could not read the legacy archive: {detail}") from error
 
     launch = next((event.data for event in events if event.type == "run_started"), {})
     identity = (_text(launch.get("run_uid")) or _text(launch.get("run_id"))

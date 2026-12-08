@@ -149,13 +149,17 @@ class ProfileIsolationProvider:
         if not key.action_id or not plan.invocation_key or not plan.fence.store_incarnation_id or (
             plan.fence.execution_fence < 1
         ):
-            raise ProtocolError(ErrorCode.INVALID_REQUEST, "A boundary requires an action, invocation, and execution fence")
+            raise ProtocolError(
+                ErrorCode.INVALID_REQUEST, "A boundary requires an action, invocation, and execution fence",
+            )
         ref = BoundaryRef("isolation:" + content_digest(key))
         with self._lock:
             boundary = self._boundaries.get(ref)
             if boundary is not None:
                 if boundary.plan != plan:
-                    raise ProtocolError(ErrorCode.IDEMPOTENCY_PAYLOAD_MISMATCH, "Boundary action already binds another plan")
+                    raise ProtocolError(
+                        ErrorCode.IDEMPOTENCY_PAYLOAD_MISMATCH, "Boundary action already binds another plan",
+                    )
                 if boundary.teardown is not None:
                     raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Boundary has already been destroyed")
                 if boundary.prepared:
@@ -245,7 +249,9 @@ class ProfileIsolationProvider:
         with self._lock:
             record = self._boundaries.get(boundary)
             if record is None or record.plan.fence != fence or record.busy:
-                raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Boundary custody could not be verified for this fence")
+                raise ProtocolError(
+                    ErrorCode.EXECUTION_UNKNOWN, "Boundary custody could not be verified for this fence",
+                )
             if record.teardown is not None:
                 return record.teardown
             try:

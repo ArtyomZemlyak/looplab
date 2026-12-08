@@ -1,15 +1,19 @@
 """Deterministic, byte-bounded FreeHand status projection."""
 
-from collections.abc import Mapping
+from collections.abc import Callable, Iterable, Mapping
+from contextlib import suppress
 from math import isfinite
+from typing import TypeGuard, TypeVar
 
 from looplab_v2.protocol.dto import (
-    AttemptState, AuthoritySnapshot, CardState, MeasurementValidity, ObligationState, ProblemState,
-    StageState, canonical_json,
+    Attempt, AttemptState, AuthoritySnapshot, CardState, EvalContract, Experiment, MeasurementValidity, Obligation,
+    ObligationState, ProblemState, ProtocolRevision, StageRun, StageState, Study, canonical_json,
 )
 
 METER_BYTE_LIMIT = 2048
 _FIELD_BYTES = 80
+_ELLIPSIS = "…"
+_ELLIPSIS_BYTES = len(_ELLIPSIS.encode("utf-8"))
 _ACTIVE_OBLIGATIONS = {
     ObligationState.PENDING, ObligationState.CLAIMED, ObligationState.RUNNING,
     ObligationState.RETRY_WAIT, ObligationState.NEEDS_BACKFILL,
@@ -21,12 +25,18 @@ _VALID_MEASUREMENTS = {MeasurementValidity.VALID_OBSERVED, MeasurementValidity.V
 _OPEN_PROBLEMS = {ProblemState.SUSPECTED, ProblemState.PROVEN, ProblemState.PARTIALLY_MITIGATED, ProblemState.REOPENED}
 _PRIORITY = {"must": 0, "should": 1, "info": 2}
 
+_ResumeHint = tuple[str, list[str], str, str | None]
+_Row = TypeVar("_Row")
 
-def _finite_number(value: object) -> bool:
+
+def _finite_number(value: object) -> TypeGuard[int | float]:
     return type(value) is int or type(value) is float and isfinite(value)
 
 
-def _best_measurement(attempts, experiments, contract, supplied):
+def _best_measurement(
+    attempts: list[Attempt], experiments: Mapping[str, Experiment], contract: EvalContract | None, supplied: object,
+) -> dict[str, object] | None:
+    """Find the best comparable outcome and its designated control delta."""
     if contract is None:
         return None
     comparable = [
@@ -44,24 +54,28 @@ def _best_measurement(attempts, experiments, contract, supplied):
     control_id = experiments[best.experiment_id].control_exp_id
     delta = None
     if control_id is not None:
-        controls = [(row, score) for row, score in comparable if row.experiment_id == control_id
-                    and row.measurement_validity == best.measurement_validity]
+        controls = [
+            (row, score) for row, score in comparable
+            if row.experiment_id == control_id and row.measurement_validity == best.measurement_validity
+        ]
         if controls:
             _, control_metric = min(controls, key=lambda row: (row[0].attempt_no, row[0].attempt_id))
-            try:
+            # Finite operands can still yield an unrepresentable difference.
+            with suppress(OverflowError):
                 delta = metric - control_metric
-            except OverflowError:
-                pass  # The source values can be finite while their difference is unrepresentable.
     elif any(row.control_exp_id == best.experiment_id for row in experiments.values()):
         delta = 0
-    result = {"id": best.attempt_id, "metric": metric, "tier": best.inferential_tier, "delta_vs_ctrl": delta}
+    result: dict[str, object] = {
+        "id": best.attempt_id, "metric": metric, "tier": best.inferential_tier, "delta_vs_ctrl": delta,
+    }
     if isinstance(supplied, Mapping) and supplied.get("id") == best.attempt_id:
         result.update({key: supplied[key] for key in ("delta_vs_ctrl", "ci95") if key in supplied})
     return result
 
 
-def _stage_progress(stages):
-    latest = {}
+def _stage_progress(stages: Iterable[StageRun]) -> tuple[list[StageRun], list[_ResumeHint]]:
+    """Track physical slot occupancy and the latest usable resume point per attempt."""
+    latest: dict[tuple[str, str], StageRun] = {}
     occupied = []
     for stage in stages:
         identity = (stage.attempt_id, stage.stage_id)
@@ -69,7 +83,8 @@ def _stage_progress(stages):
             latest[identity] = stage
         if not stage.termination_confirmed and stage.state in _OCCUPIED_STAGES:
             occupied.append(stage)
-    cached, restart = {}, {}
+    cached: dict[str, list[str]] = {}
+    restart: dict[str, list[StageRun]] = {}
     for stage in latest.values():
         if stage.state in {StageState.SUCCEEDED, StageState.REUSED} and stage.output_manifest_ref:
             cached.setdefault(stage.attempt_id, []).append(stage.stage_id)
@@ -85,142 +100,200 @@ def _stage_progress(stages):
     return occupied, resumable
 
 
-def build_meter(snapshot: AuthoritySnapshot, study_id: str | None = None, *, scope_key: str = "default") -> dict:
-    """Return a JSON object bounded when serialized with canonical_json."""
-    study = next((row for row in sorted(snapshot.studies, key=lambda row: row.study_id)
-                  if study_id is None or row.study_id == study_id), None)
-    if study is None:
-        return {"study": None, "overflow": {"fields": 0, "items": 0}}
-
-    attempts = sorted((row for row in snapshot.attempts if row.study_id == study.study_id),
-                      key=lambda row: row.attempt_id)
+def _execution_activity(
+    snapshot: AuthoritySnapshot, attempts: list[Attempt],
+) -> tuple[int, Attempt | None, list[_ResumeHint]]:
+    """Count active slots and choose the attempt whose contour the meter displays."""
     attempts_by_id = {row.attempt_id: row for row in attempts}
     active = [row for row in attempts if row.state in _ACTIVE_ATTEMPTS]
     stages = [row for row in snapshot.stages if row.attempt_id in attempts_by_id]
     occupied, resumable = _stage_progress(stages)
     staged_attempts = {row.attempt_id for row in stages}
     slots = len(occupied) + sum(row.attempt_id not in staged_attempts for row in active)
+    display_attempt = active[-1] if active else None
+    if occupied:
+        display_attempt = attempts_by_id[max(stage.attempt_id for stage in occupied)]
+    return slots, display_attempt, resumable
 
-    rev = next((row for row in snapshot.revisions
-                if (row.study_id, row.protocol_rev) == (study.study_id, study.protocol_rev)), None)
-    contracts = rev.eval_contracts if rev else ()
-    experiments = {row.experiment_id: row for row in snapshot.experiments if row.study_id == study.study_id}
-    observed_resources = snapshot.resource_meter
-    observed_science = snapshot.science_meter
-    best = _best_measurement(attempts, experiments, contracts[0] if contracts else None, observed_science.get("best"))
 
-    local_problem_ids = {row.problem_id for row in snapshot.occurrences if row.study_id == study.study_id
-                         and row.namespace_id == study.namespace_id}
-    problems = sorted(row.problem_id for row in snapshot.problems if row.state in _OPEN_PROBLEMS
-                      and row.namespace_id == study.namespace_id and row.problem_id in local_problem_ids)
-    pending = sorted((row for row in snapshot.obligations
-                      if row.study_id == study.study_id and row.state in _ACTIVE_OBLIGATIONS),
-                     key=lambda row: (_PRIORITY[row.priority_class], row.obligation_id))
-    cards = [row for row in snapshot.cards if row.study_id == study.study_id]
-    preparing = sum(row.state == CardState.PREPARING for row in cards)
-    prepared = sum(row.state == CardState.PREPARED for row in cards)
-    prefetch = sum(row.kind == "prepare_card" for row in pending)
-    overflow = {"fields": 0, "items": len(resumable) + len(problems) + len(pending)}
+class _MeterOutput:
+    """Compact fields and tentatively add optional data within the serialized byte budget."""
 
-    def compact(value, limit=_FIELD_BYTES):
+    def __init__(self, omitted_items: int) -> None:
+        self.result: dict[str, object] = {}
+        self.overflow = {"fields": 0, "items": omitted_items}
+
+    def compact(self, value: object, limit: int = _FIELD_BYTES) -> str | int | float | bool | None:
         if isinstance(value, str):
             prefix = value[:limit].encode("utf-8", errors="replace").decode("utf-8")
             if len(value) <= limit and len(canonical_json(prefix)) <= limit:
                 return prefix
-            overflow["fields"] += 1
-            while len(canonical_json(prefix)) + len("…".encode("utf-8")) > limit:
+            self.overflow["fields"] += 1
+            while len(canonical_json(prefix)) + _ELLIPSIS_BYTES > limit:
                 prefix = prefix[:-1]
-            return prefix + "…"
-        if value is None or type(value) is bool or _finite_number(value) and abs(value) <= 10**30:
+            return prefix + _ELLIPSIS
+        if value is None or isinstance(value, bool) or _finite_number(value) and abs(value) <= 10**30:
             return value
-        overflow["fields"] += 1
+        self.overflow["fields"] += 1
         return None
 
-    def resource_number(key, fallback=None):
-        value = observed_resources.get(key, fallback)
-        return compact(value if _finite_number(value) or value is None else fallback)
+    def _fits(self) -> bool:
+        # Reserve room for the overflow counters to grow as fields are omitted.
+        return len(canonical_json(self.result)) <= METER_BYTE_LIMIT - 32
 
-    display_attempt = active[-1] if active else None
-    if occupied:
-        display_attempt = attempts_by_id[max(stage.attempt_id for stage in occupied)]
-    mode = study.mode if display_attempt is None else f"{study.mode}:{display_attempt.isolation_attestation.contour}"
-    resources = {
-        "active_slots": slots, "active": compact(observed_resources.get("active", slots), 40),
-        "free_slots": resource_number("free_slots"),
-        "gpu_h_spent": resource_number("gpu_h_spent", sum(row.device_hours_spent for row in attempts)),
-        "gpu_h_cap": resource_number("gpu_h_cap", rev.budget.device_hours_cap if rev else None),
-        "usd_spent": resource_number("usd_spent", sum(row.usd_spent for row in attempts)),
-        "usd_cap": resource_number("usd_cap", rev.budget.usd_cap if rev else None),
+    def add_field(self, target: dict[str, object], key: str, value: object) -> None:
+        before = self.overflow["fields"]
+        if key == "ci95" and isinstance(value, (tuple, list)) and len(value) == 2:
+            target[key] = [self.compact(item, 32) for item in value]
+        else:
+            target[key] = self.compact(value)
+        if not self._fits():
+            del target[key]
+            self.overflow["fields"] = before + 1
+
+    def add_rows(self, target: list[object], rows: Iterable[_Row], compact_row: Callable[[_Row], object]) -> None:
+        for row in rows:
+            before = self.overflow.copy()
+            self.overflow["items"] -= 1
+            target.append(compact_row(row))
+            if not self._fits():
+                target.pop()
+                self.overflow.update(before)
+                break
+
+    def resume_row(self, row: _ResumeHint) -> dict[str, object]:
+        attempt_id, cached, stage_id, checkpoint = row
+        self.overflow["items"] += max(0, len(cached) - 8)
+        item: dict[str, object] = {
+            "attempt": self.compact(attempt_id),
+            "stages_cached": [self.compact(stage, 24) for stage in cached[:8]],
+            "next": self.compact(stage_id, 48),
+        }
+        if checkpoint:
+            item["checkpoint_ref"] = self.compact(checkpoint)
+        return item
+
+    def obligation_row(self, row: Obligation) -> dict[str, object]:
+        return {"id": self.compact(row.obligation_id), "kind": self.compact(row.kind), "class": row.priority_class}
+
+
+def _resources(
+    output: _MeterOutput, observed: Mapping[str, object], attempts: list[Attempt],
+    revision: ProtocolRevision | None, slots: int,
+) -> dict[str, object]:
+    """Project resource observations with authority accounting as the fallback."""
+    def number(key: str, fallback: float | None = None) -> str | int | float | bool | None:
+        value = observed.get(key, fallback)
+        return output.compact(value if _finite_number(value) or value is None else fallback)
+
+    return {
+        "active_slots": slots,
+        "active": output.compact(observed.get("active", slots), 40),
+        "free_slots": number("free_slots"),
+        "gpu_h_spent": number("gpu_h_spent", sum(row.device_hours_spent for row in attempts)),
+        "gpu_h_cap": number("gpu_h_cap", revision.budget.device_hours_cap if revision else None),
+        "usd_spent": number("usd_spent", sum(row.usd_spent for row in attempts)),
+        "usd_cap": number("usd_cap", revision.budget.usd_cap if revision else None),
     }
-    science = {"attempts": len(attempts), **{key: compact(observed_science.get(key), 48)
-                                           for key in ("alpha_remaining", "alpha_waves_left", "lockbox")}}
+
+
+def _queue(
+    snapshot: AuthoritySnapshot, study: Study, revision: ProtocolRevision | None,
+    pending: list[Obligation], output: _MeterOutput,
+) -> dict[str, object]:
+    """Summarize card preparation and its outstanding obligations."""
+    cards = [row for row in snapshot.cards if row.study_id == study.study_id]
+    preparing = sum(row.state == CardState.PREPARING for row in cards)
+    prepared = sum(row.state == CardState.PREPARED for row in cards)
+    prefetch = sum(row.kind == "prepare_card" for row in pending)
+    return {
+        "prepared_cards": prepared,
+        "preparing_cards": preparing,
+        "prefetch_depth": output.compact(revision.prefetch_depth) if revision else 0,
+        "prefetch_queued": prepared + preparing + prefetch,
+    }
+
+
+def _open_problems(snapshot: AuthoritySnapshot, study: Study) -> list[str]:
+    """List unresolved problems with occurrences in the selected study."""
+    local_ids = {
+        row.problem_id for row in snapshot.occurrences
+        if row.study_id == study.study_id and row.namespace_id == study.namespace_id
+    }
+    return sorted(
+        row.problem_id for row in snapshot.problems
+        if row.state in _OPEN_PROBLEMS and row.namespace_id == study.namespace_id and row.problem_id in local_ids
+    )
+
+
+def build_meter(
+    snapshot: AuthoritySnapshot, study_id: str | None = None, *, scope_key: str = "default",
+) -> dict[str, object]:
+    """Return a JSON object bounded when serialized with canonical_json."""
+    study = next((row for row in sorted(snapshot.studies, key=lambda row: row.study_id)
+                  if study_id is None or row.study_id == study_id), None)
+    if study is None:
+        return {"study": None, "overflow": {"fields": 0, "items": 0}}
+
+    attempts = sorted(
+        (row for row in snapshot.attempts if row.study_id == study.study_id), key=lambda row: row.attempt_id,
+    )
+    slots, display_attempt, resumable = _execution_activity(snapshot, attempts)
+    revision = next((row for row in snapshot.revisions
+                     if (row.study_id, row.protocol_rev) == (study.study_id, study.protocol_rev)), None)
+    contract = revision.eval_contracts[0] if revision and revision.eval_contracts else None
+    experiments = {row.experiment_id: row for row in snapshot.experiments if row.study_id == study.study_id}
+    best = _best_measurement(attempts, experiments, contract, snapshot.science_meter.get("best"))
+
+    problems = _open_problems(snapshot, study)
+    pending = sorted(
+        (row for row in snapshot.obligations if row.study_id == study.study_id and row.state in _ACTIVE_OBLIGATIONS),
+        key=lambda row: (_PRIORITY[row.priority_class], row.obligation_id),
+    )
+    output = _MeterOutput(len(resumable) + len(problems) + len(pending))
+    compact = output.compact
+    mode = study.mode if display_attempt is None else f"{study.mode}:{display_attempt.isolation_attestation.contour}"
+    resources = _resources(output, snapshot.resource_meter, attempts, revision, slots)
+    science: dict[str, object] = {"attempts": len(attempts)}
+    for key in ("alpha_remaining", "alpha_waves_left", "lockbox"):
+        science[key] = compact(snapshot.science_meter.get(key), 48)
+    best_summary: dict[str, object] = {}
     if best is not None:
-        science["best"] = {"id": compact(best["id"]), "metric": compact(best["metric"]),
-                           "tier": compact(best["tier"], 48), "delta_vs_ctrl": compact(best["delta_vs_ctrl"], 48)}
-    result = {
+        best_summary = {"id": compact(best["id"]), "metric": compact(best["metric"]),
+                        "tier": compact(best["tier"], 48), "delta_vs_ctrl": compact(best["delta_vs_ctrl"], 48)}
+        science["best"] = best_summary
+    resume_rows: list[object] = []
+    problem_rows: list[object] = []
+    obligation_rows: list[object] = []
+    result = output.result
+    result.update({
         "study": compact(study.study_id), "domain": compact(study.domain_id), "state": compact(study.state, 32),
         "protocol_rev": compact(study.protocol_rev), "driver_term": compact(study.driver_term),
         "mode": compact(mode, 48), "guidance": compact(study.guidance_dial, 32),
-        "resources": resources, "science": science, "resumable": [], "resumable_count": len(resumable),
+        "resources": resources, "science": science, "resumable": resume_rows, "resumable_count": len(resumable),
         "guards": {
-            "scope_key": compact(scope_key, 48), "open_problems": [],
+            "scope_key": compact(scope_key, 48), "open_problems": problem_rows,
             "kill_list_active": sum(row.active and row.guard_kind == "KILL_LIST_BAN" and
                                     (row.namespace_id, row.domain_id, row.scope_key) ==
                                     (study.namespace_id, study.domain_id, scope_key) for row in snapshot.guards),
             "blocking_gates": sum(row.blocks_transition is not None for row in pending),
         },
-        "queue": {"prepared_cards": prepared, "preparing_cards": preparing,
-                  "prefetch_depth": compact(rev.prefetch_depth) if rev else 0,
-                  "prefetch_queued": prepared + preparing + prefetch, "pending_obligations": []},
-        "overflow": overflow,
-    }
-
-    def fits():
-        # Allow room for the overflow counters to grow as fields are omitted.
-        return len(canonical_json(result)) <= METER_BYTE_LIMIT - 32
-
-    def add_field(target, key, value):
-        before = overflow["fields"]
-        if key == "ci95" and isinstance(value, (tuple, list)) and len(value) == 2:
-            target[key] = [compact(item, 32) for item in value]
-        else:
-            target[key] = compact(value)
-        if not fits():
-            del target[key]
-            overflow["fields"] = before + 1
-
-    def add_rows(target, rows, compact_row):
-        for row in rows:
-            before = overflow.copy()
-            overflow["items"] -= 1
-            target.append(compact_row(row))
-            if not fits():
-                target.pop()
-                overflow.update(before)
-                break
-
-    def resume_row(row):
-        attempt_id, cached, stage_id, checkpoint = row
-        overflow["items"] += max(0, len(cached) - 8)
-        item = {"attempt": compact(attempt_id), "stages_cached": [compact(stage, 24) for stage in cached[:8]],
-                "next": compact(stage_id, 48)}
-        if checkpoint:
-            item["checkpoint_ref"] = compact(checkpoint)
-        return item
-
-    add_rows(result["resumable"], resumable[:1], resume_row)
-    if "pool" in observed_resources:
-        add_field(resources, "pool", observed_resources["pool"])
-    if best and "ci95" in best:
-        add_field(science["best"], "ci95", best["ci95"])
-    if display_attempt or attempts:
-        add_field(result, "provenance", (display_attempt or attempts[-1]).provenance_level.value.lower())
-    add_field(result, "next_hint", "Wait for admitted work to settle." if slots else "Peek at the next obligation.")
-    add_rows(result["resumable"], resumable[1:] if result["resumable"] else (), resume_row)
-    add_rows(result["guards"]["open_problems"], problems, compact)
-    add_rows(result["queue"]["pending_obligations"], pending, lambda row: {
-        "id": compact(row.obligation_id), "kind": compact(row.kind), "class": row.priority_class,
+        "queue": {**_queue(snapshot, study, revision, pending, output), "pending_obligations": obligation_rows},
+        "overflow": output.overflow,
     })
+    output.add_rows(resume_rows, resumable[:1], output.resume_row)
+    if "pool" in snapshot.resource_meter:
+        output.add_field(resources, "pool", snapshot.resource_meter["pool"])
+    if best is not None and "ci95" in best:
+        output.add_field(best_summary, "ci95", best["ci95"])
+    if provenance_attempt := display_attempt or (attempts[-1] if attempts else None):
+        output.add_field(result, "provenance", provenance_attempt.provenance_level.value.lower())
+    next_hint = "Wait for admitted work to settle." if slots else "Peek at the next obligation."
+    output.add_field(result, "next_hint", next_hint)
+    if resume_rows:
+        output.add_rows(resume_rows, resumable[1:], output.resume_row)
+    output.add_rows(problem_rows, problems, compact)
+    output.add_rows(obligation_rows, pending, output.obligation_row)
     return result
 
 

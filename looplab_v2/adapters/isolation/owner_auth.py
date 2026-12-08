@@ -161,7 +161,10 @@ class PrincipalAuthenticator:
             ):
                 raise _unauthenticated()
             capabilities = tuple(claims["capabilities"])
-            if not (set(capabilities) <= self._worker_capabilities if kind == PrincipalKind.WORKER else not capabilities):
+            permitted = (
+                set(capabilities) <= self._worker_capabilities if kind == PrincipalKind.WORKER else not capabilities
+            )
+            if not permitted:
                 raise _unauthenticated()
         except (ValueError, KeyError, TypeError, RecursionError):
             raise _unauthenticated() from None
@@ -169,7 +172,9 @@ class PrincipalAuthenticator:
             claims["audience"] != audience or claims["scope"] != scope
         ):
             raise ProtocolError(ErrorCode.FORBIDDEN_CAPABILITY, "Credential scope does not match the request")
-        access = AccessContext(f"{kind}:{claims['subject']}", claims["namespace"], claims["session"], kind, capabilities)
+        access = AccessContext(
+            f"{kind}:{claims['subject']}", claims["namespace"], claims["session"], kind, capabilities,
+        )
         return AuthenticatedPrincipal(kind, access, expires)
 
     def authenticate_unix(self, connection: socket.socket, namespace: str) -> AuthenticatedPrincipal:

@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import sys
 import time
+from types import ModuleType
 
 from looplab_v2.protocol.dto import (
     BoundaryRef, ExecutionFence, ExecutionGrant, ExecutionLookup, ReservationRef,
@@ -21,7 +22,7 @@ def _stopping(directory: Path) -> bool:
     return (directory / "cancel.json").exists() or (directory / "stop.json").exists()
 
 
-def _run_rank(config: dict, rank: int) -> tuple[str, int | None, bool]:
+def _run_rank(config: dict, rank: int) -> tuple[StageState, int | None, bool]:
     import ray
     from ray.util import get_node_ip_address
 
@@ -70,7 +71,7 @@ def _run_rank(config: dict, rank: int) -> tuple[str, int | None, bool]:
         time.sleep(0.1)
 
 
-def _wait_ready(ray, ready, directory: Path, deadline: float | None) -> bool:
+def _wait_ready(ray: ModuleType, ready: object, directory: Path, deadline: float | None) -> bool:
     while not _stopping(directory):
         if deadline is not None and time.monotonic() >= deadline:
             _write(directory / "stop.json", {"reason": "timeout"})

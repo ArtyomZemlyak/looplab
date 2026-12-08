@@ -2,7 +2,7 @@
 ---
 api_version: looplab.blade/v1
 id: temporal-leakage
-version: 1.0.0
+version: 1.0.1
 pack: pack:trust
 kind: validator
 implementation:
@@ -66,7 +66,7 @@ fallback:
 ---
 api_version: looplab.blade/v1
 id: reward-hack-scan
-version: 1.0.0
+version: 1.0.1
 pack: pack:trust
 kind: validator
 implementation:
@@ -114,7 +114,7 @@ fallback:
 ---
 api_version: looplab.blade/v1
 id: harden-exploit
-version: 1.0.0
+version: 1.0.1
 pack: pack:trust
 kind: validator
 implementation:
@@ -181,7 +181,7 @@ fallback:
 ---
 api_version: looplab.blade/v1
 id: alpha-spending-gate
-version: 1.0.0
+version: 1.0.1
 pack: pack:trust
 kind: validator
 implementation:
@@ -230,7 +230,7 @@ fallback:
 ---
 api_version: looplab.blade/v1
 id: memo-verifier
-version: 1.0.0
+version: 1.0.1
 pack: pack:trust
 kind: validator
 implementation:

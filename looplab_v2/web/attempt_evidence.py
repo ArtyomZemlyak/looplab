@@ -3,31 +3,36 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from hashlib import sha256
 import json
 from math import isfinite
 from pathlib import Path, PurePosixPath
 from string import hexdigits
+from typing import TYPE_CHECKING, BinaryIO, TypeGuard
 
 from looplab_v2.adapters.artifacts.local_cas import open_regular
 from looplab_v2.protocol import dto as d
 from looplab_v2.protocol.errors import ProtocolError
 
+if TYPE_CHECKING:
+    from looplab_v2.core.ports import ArtifactStore, ComputeBackend
+    from looplab_v2.core.service import KernelService
+
 _LOG_BYTES = 16_384
 _MANIFEST_BYTES = 65_536
 
 
-def _digest(value: object) -> bool:
+def _digest(value: object) -> TypeGuard[str]:
     return isinstance(value, str) and len(value) == 64 and all(char in hexdigits for char in value)
 
 
-def _tail(source, size: int) -> dict:
+def _tail(source: BinaryIO, size: int) -> dict[str, object]:
     source.seek(max(0, size - _LOG_BYTES))
     return {"text": source.read(_LOG_BYTES).decode("utf-8", "replace"), "truncated": size > _LOG_BYTES}
 
 
-def _local_log(compute, stage: d.StageRun) -> dict | None:
+def _local_log(compute: ComputeBackend | None, stage: d.StageRun) -> dict[str, object] | None:
     # The built-in runner owns the custody directory. Stage JSON never supplies a log path.
     directory = getattr(getattr(compute, "_custody", None), "path", None)
     if not isinstance(directory, Path):
@@ -40,7 +45,7 @@ def _local_log(compute, stage: d.StageRun) -> dict | None:
         return None
 
 
-def _manifest(store, ref: d.ArtifactRef, actor: d.AccessContext) -> dict:
+def _manifest(store: ArtifactStore, ref: d.ArtifactRef, actor: d.AccessContext) -> dict:
     with store.open(ref, None, actor) as source:
         raw = source.read(_MANIFEST_BYTES + 1)
     if len(raw) > _MANIFEST_BYTES:
@@ -52,7 +57,9 @@ def _manifest(store, ref: d.ArtifactRef, actor: d.AccessContext) -> dict:
     return row if isinstance(row, dict) else {}
 
 
-def _stage_files(store, stage: d.StageRun, actor: d.AccessContext):
+def _stage_files(
+    store: ArtifactStore, stage: d.StageRun, actor: d.AccessContext,
+) -> Iterator[tuple[d.ArtifactRef, str]]:
     from looplab_v2.runtime.stage_dag import OutputTree
 
     if not _digest(stage.output_manifest_ref):
@@ -73,7 +80,7 @@ def _stage_files(store, stage: d.StageRun, actor: d.AccessContext):
         return
 
 
-def _cohorts(store, ref: d.ArtifactRef, actor: d.AccessContext,
+def _cohorts(store: ArtifactStore, ref: d.ArtifactRef, actor: d.AccessContext,
              attempt: d.Attempt, contract: d.EvalContract | None, *, is_parquet: bool) -> list[dict]:
     from pyarrow import ArrowException
     import pyarrow.parquet as pq
@@ -137,23 +144,55 @@ def _cohorts(store, ref: d.ArtifactRef, actor: d.AccessContext,
     ]
 
 
-def read_evidence(service, full: d.AuthoritySnapshot, attempt: d.Attempt, experiment: d.Experiment | None,
-                  stages: list[d.StageRun], actor: d.AccessContext) -> dict:
+def _attempt_diff(
+    full: d.AuthoritySnapshot, attempt: d.Attempt, experiment: d.Experiment | None,
+) -> dict[str, object]:
+    """Describe the source and configuration changes from the recorded comparison attempt."""
     parent = next((row for row in full.attempts if row.attempt_id == attempt.parent_attempt_id), None)
     reference = parent
     if reference is None and experiment is not None and experiment.control_exp_id:
         reference = next((row for row in full.attempts if row.experiment_id == experiment.control_exp_id
                           and row.measurement_validity in {d.MeasurementValidity.VALID_OBSERVED,
                                                            d.MeasurementValidity.VALID_PROTECTED}), None)
-    diff = {
+    return {
         "against_attempt": reference.attempt_id if reference else None,
         "source": {"before": reference.source_digest if reference else None, "after": attempt.source_digest},
         "config": {"before": reference.applied_config_digest if reference else None,
                    "after": attempt.applied_config_digest},
         "intervention": experiment.intervention if experiment else "",
     }
-    # The authority read capability may belong to a worker scoped to claims. Evidence can
-    # include process output or per-query scores, so require a separate log/artifact grant.
+
+
+def _observation_names(
+    store: ArtifactStore, attached: Mapping[str, d.ArtifactRef], actor: d.AccessContext,
+) -> dict[str, str]:
+    """Read display names for attached artifacts from wrapped or adopted observations."""
+    named: dict[str, str] = {}
+    for ref in attached.values():
+        try:
+            meta = store.stat(ref, actor)
+            if meta is None or meta.media_type != "application/json" or meta.size_bytes > _MANIFEST_BYTES:
+                continue
+            manifest = _manifest(store, ref, actor)
+            if manifest.get("provenance_level") not in {"UNMANAGED_ADOPTED", "WRAPPED_OBSERVED"}:
+                continue
+            files = manifest.get("artifacts")
+            if isinstance(files, Mapping):
+                for name, value in files.items():
+                    digest = value.get("sha256") if isinstance(value, Mapping) else None
+                    if _digest(digest) and digest in attached:
+                        named[digest] = name
+        except (OSError, KeyError, ProtocolError):
+            continue
+    return named
+
+
+def read_evidence(
+    service: KernelService, full: d.AuthoritySnapshot, attempt: d.Attempt, experiment: d.Experiment | None,
+    stages: list[d.StageRun], actor: d.AccessContext,
+) -> dict[str, object]:
+    """Read comparison metadata and any logs and cohort evidence the actor may access."""
+    diff = _attempt_diff(full, attempt, experiment)
     if actor.role != "owner" and "read:attempt_evidence" not in actor.capabilities:
         return {"diff": diff, "logs": [], "cohorts": []}
 
@@ -166,22 +205,7 @@ def read_evidence(service, full: d.AuthoritySnapshot, attempt: d.Attempt, experi
     attached = {ref.sha256: ref for ref in attempt.artifact_refs}
     named = {}
     if attempt.provenance_level in {d.ExecutionProvenance.UNMANAGED_ADOPTED, d.ExecutionProvenance.WRAPPED_OBSERVED}:
-        for ref in attached.values():
-            try:
-                meta = store.stat(ref, actor)
-                if meta is None or meta.media_type != "application/json" or meta.size_bytes > _MANIFEST_BYTES:
-                    continue
-                manifest = _manifest(store, ref, actor)
-                if manifest.get("provenance_level") not in {"UNMANAGED_ADOPTED", "WRAPPED_OBSERVED"}:
-                    continue
-                files = manifest.get("artifacts")
-                if isinstance(files, Mapping):
-                    for name, value in files.items():
-                        digest = value.get("sha256") if isinstance(value, Mapping) else None
-                        if _digest(digest) and digest in attached:
-                            named[digest] = name
-            except (OSError, KeyError, ProtocolError):
-                continue
+        named = _observation_names(store, attached, actor)
     stage_files = [(ref, name, stage) for stage in stages for ref, name in _stage_files(store, stage, actor)]
     stage_refs = {ref for ref, _, _ in stage_files}
     refs = [*stage_files, *((ref, named.get(ref.sha256, ""), None) for ref in attached.values()

@@ -16,15 +16,18 @@ from pathlib import Path
 import sqlite3
 from tempfile import NamedTemporaryFile
 from threading import Event
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 from urllib.parse import quote, urlencode
 
 from looplab_v2.clients.sdk import HTTPTransport
 from looplab_v2.protocol.dto import (
-    AccessContext, ActionKey, ArtifactRef, AuthorityEvent, Cursor, DeliveryBatch, DeliveryReceipt, canonical_json, content_digest,
-    to_wire,
+    AccessContext, ActionKey, ArtifactRef, AuthorityEvent, Cursor, DeliveryBatch, DeliveryReceipt,
+    canonical_json, content_digest, to_wire,
 )
 from looplab_v2.protocol.errors import ErrorCode, ProtocolError
+
+if TYPE_CHECKING:
+    from looplab_v2.adapters.delivery.outbox_publisher import PublicationJob
 
 _LOG = logging.getLogger(__name__)
 
@@ -65,26 +68,24 @@ def tracking_record(event: Mapping) -> dict:
 class FileTracker:
     """Offline tracker. One atomic JSON file per event, including its artifact references."""
 
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         self.path.mkdir(parents=True, exist_ok=True)
 
     def record(self, event: Mapping) -> None:
         target = self.path / (content_digest((event["namespace_id"], event["event_id"])) + ".json")
         data = canonical_json(tracking_record(event))
-        with NamedTemporaryFile(dir=self.path, delete=False) as file:
-            staging = Path(file.name)
-            try:
+        staging = None
+        try:
+            with NamedTemporaryFile(dir=self.path, delete=False) as file:
+                staging = Path(file.name)
                 file.write(data)
                 file.flush()
                 os.fsync(file.fileno())
-            except OSError:
-                staging.unlink(missing_ok=True)
-                raise
-        try:
             os.replace(staging, target)
         finally:
-            staging.unlink(missing_ok=True)
+            if staging is not None:
+                staging.unlink(missing_ok=True)
 
 
 class MLflowRESTTracker:
@@ -93,7 +94,7 @@ class MLflowRESTTracker:
     def __init__(
         self, url: str, run_id: str, artifact_path: str, *, authorization: str | None = None,
         read_artifact: Callable[[ArtifactRef, str], bytes] | None = None,
-    ):
+    ) -> None:
         self.transport = HTTPTransport(url)
         if authorization:
             self.transport.headers["Authorization"] = authorization
@@ -145,7 +146,7 @@ class MLflowRESTTracker:
 class MLflowSink:
     """Only queue persistence runs on the caller's thread. Delivery runs in a worker."""
 
-    def __init__(self, spool: str | Path):
+    def __init__(self, spool: str | Path) -> None:
         self.spool = str(spool)
         with self._db() as db:
             db.executescript("""
@@ -161,8 +162,8 @@ class MLflowSink:
     @contextmanager
     def _db(self) -> Iterator[sqlite3.Connection]:
         db = sqlite3.connect(self.spool)
-        db.row_factory = sqlite3.Row
         try:
+            db.row_factory = sqlite3.Row
             with db:
                 yield db
         finally:
@@ -187,7 +188,9 @@ class MLflowSink:
     def drain(self, tracker: Tracker, *, limit: int = 100) -> int:
         """Deliver pending batches. Run one draining process per spool."""
         with self._db() as db:
-            rows = db.execute("SELECT * FROM batches WHERE delivered IS NULL ORDER BY rowid LIMIT ?", (limit,)).fetchall()
+            rows = db.execute(
+                "SELECT * FROM batches WHERE delivered IS NULL ORDER BY rowid LIMIT ?", (limit,),
+            ).fetchall()
         delivered = 0
         for row in rows:
             count = 0
@@ -238,9 +241,12 @@ class MLflowSink:
                     continue
                 try:
                     timestamp = row.get("created_at_utc")
-                    event = AuthorityEvent(**{**row, "created_at_utc": datetime.fromisoformat(timestamp) if timestamp else None})
+                    created = datetime.fromisoformat(timestamp) if timestamp else None
+                    event = AuthorityEvent(**{**row, "created_at_utc": created})
                 except (TypeError, ValueError):
-                    raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "The publication feed returned an invalid event") from None
+                    raise ProtocolError(
+                        ErrorCode.EXECUTION_UNKNOWN, "The publication feed returned an invalid event",
+                    ) from None
                 publication_schedule.record(event)
         key = ActionKey(content_digest((source, cursor, end)))
         with self._db() as db:
@@ -309,9 +315,11 @@ def main(argv: list[str] | None = None) -> int:
         if (not isinstance(schedule, ConfluenceSchedule) or not isinstance(publisher, ConfluencePublisher)
             or (publisher.namespace_id, publisher.connector_id, publisher.outbox.path) !=
             (schedule.namespace_id, schedule.connector_id, schedule.outbox.path)):
-            parser.error("The factory must return a schedule and publisher for the same connector, namespace, and outbox")
+            parser.error(
+                "The factory must return a schedule and publisher for the same connector, namespace, and outbox",
+            )
 
-        def deliver_publications():
+        def deliver_publications() -> tuple[PublicationJob, ...]:
             return schedule.outbox.drain(schedule.namespace_id, publisher)
 
     read_artifact = None

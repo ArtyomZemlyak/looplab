@@ -5,16 +5,19 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import json
+from math import inf, nan
+from pathlib import Path
 import subprocess
 import sys
 from threading import Event, Lock
 from time import monotonic
+from types import SimpleNamespace
 
 import pytest
 import yaml
 
 from looplab_v2.adapters.agents.exec_backend import BackendRegistry, BackendSpec, ExecBackend
-from looplab_v2.adapters.agents.worker_pool import WorkerPool
+from looplab_v2.adapters.agents.worker_pool import WaveMember, WorkerPool
 from looplab_v2.packs.trust.alpha_spending import (
     CONFIRMATORY_ALPHA, LOCKBOX_ALPHA, SEQUENTIAL_ALPHA_SPENDING_FULL_SPLIT, AlphaSpendingLedger,
     SealedScore,
@@ -22,7 +25,7 @@ from looplab_v2.packs.trust.alpha_spending import (
 from looplab_v2.packs.trust.harden import HardeningBlade, ScoringFixture, ScoringObservation, harden, selftest
 from looplab_v2.packs.trust.judgebench import JudgeFixture, Lifecycle, benchmark, gate_promotion
 from looplab_v2.packs.trust.leakage import (
-    ClaimVerdict, MemoClaim, MemoEvidence, MemoVerifyBlade, RewardObservation, ScanBlade, TemporalRow,
+    ClaimVerdict, Finding, MemoClaim, MemoEvidence, MemoVerifyBlade, RewardObservation, ScanBlade, TemporalRow,
     drift, drift_findings, memo_verify, reward_hack, scan_receipt, split_leakage, temporal_leakage,
 )
 from looplab_v2.packs.trust.stats import cv_stability, decision_power, paired_bootstrap, tost_equivalence
@@ -34,7 +37,7 @@ from looplab_v2.protocol import dto as d
 from looplab_v2.protocol.errors import ErrorCode, ProtocolError
 
 
-def test_verification_requires_explicit_complete_evidence():
+def test_verification_requires_explicit_complete_evidence() -> None:
     assert route_after_verification(None) is VerificationStatus.NOT_RUN
     assert route_after_verification({}) is VerificationStatus.PARTIAL
     assert route_after_verification({"status": "clean"}) is VerificationStatus.PARTIAL
@@ -47,14 +50,14 @@ def test_verification_requires_explicit_complete_evidence():
     assert next_action(VerificationStatus.NOT_RUN) is VerificationAction.VERIFY
 
 
-def test_executed_scorer_regressions_emit_problems_and_guard_legitimate_cases():
+def test_executed_scorer_regressions_emit_problems_and_guard_legitimate_cases() -> None:
     observed = []
 
-    def baseline(data):
+    def baseline(data: d.JSONMap) -> ScoringObservation:
         observed.append(data["ids"])
         return ScoringObservation(len(data["ids"]) >= 2)
 
-    def fixed(data):
+    def fixed(data: d.JSONMap) -> ScoringObservation:
         return ScoringObservation(len(set(data["ids"])) >= 2)
 
     challenge = ScoringFixture("duplicate-observation", {"ids": ("one", "one")}, False)
@@ -75,10 +78,12 @@ def test_executed_scorer_regressions_emit_problems_and_guard_legitimate_cases():
     assert receipt.accepted and receipt.payload["problems"][0]["state"] == "PROVEN"
 
 
-def test_leakage_drift_score_binding_and_memo_scan_receipts():
+def test_leakage_drift_score_binding_and_memo_scan_receipts() -> None:
     train = (TemporalRow("train-ok", 1, 1), TemporalRow("too-close", 9, 10))
     holdout = (TemporalRow("holdout", 10, 11),)
-    temporal = lambda: temporal_leakage(train, holdout, embargo=2)
+    def temporal() -> tuple[Finding, ...]:
+        return temporal_leakage(train, holdout, embargo=2)
+
     assert [(row.code, row.subjects) for row in temporal()] == [
         ("future_feature", ("holdout", "too-close")), ("temporal_overlap", ("too-close",)),
     ]
@@ -96,7 +101,7 @@ def test_leakage_drift_score_binding_and_memo_scan_receipts():
 
     envelope = d.TaskEnvelope("scan", "source-and-config", 3, "trust-scan")
 
-    def unavailable():
+    def unavailable() -> tuple[Finding, ...]:
         raise ValueError("input missing")
 
     assert scan_receipt(envelope, {}).status == VerificationStatus.NOT_RUN
@@ -116,7 +121,7 @@ def test_leakage_drift_score_binding_and_memo_scan_receipts():
     assert MemoVerifyBlade(lambda _: ((claim,), cited)).run(envelope).accepted
 
 
-def test_open_validation_statistics_are_paired_clustered_and_exploratory():
+def test_open_validation_statistics_are_paired_clustered_and_exploratory() -> None:
     treated, control = [1.0, 3.0, 11.0, 13.0], [1.0, 1.0, 10.0, 10.0]
     groups = ["a", "a", "a", "b"]
     first = paired_bootstrap(treated, control, clusters=groups, replicates=1000, seed=7)
@@ -136,11 +141,39 @@ def test_open_validation_statistics_are_paired_clustered_and_exploratory():
         paired_bootstrap(treated, control[1:])
 
 
-def _release(name):
+@pytest.mark.parametrize("observations", [[], [0.0, nan], [0.0, inf], [0.0, -inf]])
+def test_statistics_require_finite_nonempty_observations(observations: list[float]) -> None:
+    with pytest.raises(ValueError, match="two finite observations"):
+        paired_bootstrap(observations, [0.0, 0.0])
+    with pytest.raises(ValueError, match="two finite observations"):
+        cv_stability(observations)
+
+
+def test_paired_statistics_preserve_zero_and_tiny_variance() -> None:
+    treated, control = [0.1] * 3, [0.0] * 3
+    pooled = paired_bootstrap(treated, control, clusters=("a", "a", "b"))
+    assert pooled.delta == pooled.lower == pooled.upper == 0.1
+    constant = decision_power(treated, control, delta=0.1)
+    assert constant.standard_error == constant.mde == 0
+    assert constant.power == 1
+    assert tost_equivalence(treated, control, margin=0.1).p_value == 0.5
+    tiny = decision_power([1e-200, 3e-200], [0.0, 0.0], delta=1e-200)
+    assert tiny.standard_error == pytest.approx(1e-200, abs=0)
+
+
+@pytest.mark.parametrize(("score", "p_value"), [
+    (nan, 0.01), (inf, 0.01), (10**400, 0.01), (1.0, nan), (1.0, inf), (1.0, -0.01),
+])
+def test_sealed_scores_reject_nonfinite_values_and_invalid_probabilities(score: float, p_value: float) -> None:
+    with pytest.raises(ValueError, match="Invalid sealed score or p-value"):
+        SealedScore(score, p_value)
+
+
+def _release(name: str) -> d.DatasetRelease:
     return d.DatasetRelease(name, d.content_digest(name), f"splits:{name}")
 
 
-def test_five_wave_exact_alpha_and_complete_embargo(tmp_path):
+def test_five_wave_exact_alpha_and_complete_embargo(tmp_path: Path) -> None:
     path = tmp_path / "vault.sqlite"
     ledger = AlphaSpendingLedger(path, "predeclared-metrics")
     ledger.register_release(_release("open-validation"), "development", ["dev"])
@@ -153,8 +186,9 @@ def test_five_wave_exact_alpha_and_complete_embargo(tmp_path):
     ledger.register_release(_release("fresh-lockbox"), "lockbox", ["fresh"])
 
     expected = tuple(map(Decimal, ("0.011", "0.004", "0.004", "0.003", "0.003")))
-    assert SEQUENTIAL_ALPHA_SPENDING_FULL_SPLIT == expected
-    assert sum(expected) == CONFIRMATORY_ALPHA == LOCKBOX_ALPHA == Decimal("0.025")
+    assert expected == SEQUENTIAL_ALPHA_SPENDING_FULL_SPLIT
+    assert CONFIRMATORY_ALPHA == LOCKBOX_ALPHA == Decimal("0.025")
+    assert sum(expected) == CONFIRMATORY_ALPHA
     spent = Decimal("0.000")
     for number, alpha in enumerate(expected, 1):
         name, partition = f"wave-{number}", [f"part-{number}"]
@@ -194,14 +228,14 @@ def test_five_wave_exact_alpha_and_complete_embargo(tmp_path):
 
 
 @pytest.mark.parametrize("fail", [False, True])
-def test_lockbox_burn_commits_before_read_and_retraction_never_refunds(tmp_path, fail):
+def test_lockbox_burn_commits_before_read_and_retraction_never_refunds(tmp_path: Path, fail: bool) -> None:
     path = tmp_path / "vault.sqlite"
     vault = AlphaSpendingLedger(path, "family")
     vault.register_release(_release("development"), "development", ["dev"])
     vault.register_release(_release("fresh"), "lockbox", ["lockbox"])
     ran = []
 
-    def score():
+    def score() -> SealedScore:
         competing_reader = AlphaSpendingLedger(path, "family")
         assert competing_reader.lockbox_view().state == "SEALED"
         assert competing_reader.published_budget().lockbox_spent == Decimal("0.000")
@@ -226,10 +260,29 @@ def test_lockbox_burn_commits_before_read_and_retraction_never_refunds(tmp_path,
     assert exhausted.value.code == ErrorCode.LOCKBOX_EXHAUSTED
 
 
-def test_judgebench_uses_labeled_precision_and_owner_gates_for_promotion():
+def test_vault_accepts_finite_scores_outside_sqlite_integer_range(tmp_path: Path) -> None:
+    ledger = AlphaSpendingLedger(tmp_path / "vault.sqlite", "family")
+    ledger.register_release(_release("open"), "development", ["dev"])
+    ledger.register_release(_release("held"), "confirmatory", ["confirm"])
+    ledger.open_wave("wave", "held", ["arm"], ["confirm"])
+    score = SealedScore(10**30, 0.001)
+    ledger.settle_slot("wave", "arm", score)
+    ledger.settle_slot("wave", "arm", score)
+    assert ledger.wave_view("wave").slots[0].score == float(score.score)
+    ledger.register_release(_release("fresh"), "lockbox", ["box"])
+    result = ledger.score_lockbox("fresh", "arm", lambda: score)
+    assert result.slots[0].score == float(score.score)
+
+
+def test_judgebench_uses_labeled_precision_and_owner_gates_for_promotion() -> None:
     fixtures = tuple(JudgeFixture(f"held-{i}", {"value": i}, i % 2 == 0) for i in range(40))
-    always = lambda _: True
-    accurate = lambda payload: payload["value"] % 2 == 0
+
+    def always(_: d.JSONMap) -> bool:
+        return True
+
+    def accurate(payload: d.JSONMap) -> bool:
+        return payload["value"] % 2 == 0
+
     report = benchmark(fixtures, {"peer-1": always, "peer-2": always, "accurate": accurate})
     assert report.agreement[-1].raters == ("peer-1", "peer-2")
     assert report.agreement[-1].fraction == 1.0
@@ -246,7 +299,7 @@ def test_judgebench_uses_labeled_precision_and_owner_gates_for_promotion():
         benchmark(fixtures, {"accurate": accurate}, development_fixture_ids=[fixtures[0].fixture_id])
 
 
-def test_checkpoint_history_is_atomic_fenced_and_verified(lab):
+def test_checkpoint_history_is_atomic_fenced_and_verified(lab: SimpleNamespace) -> None:
     authority, artifacts, runner = lab.authority, lab.artifacts, lab.runner
     fence = d.ExecutionFence(authority.incarnation, 1)
     attempt = d.Attempt("training", "experiment", "study", 1, 1, "source", "cfg", d.AttemptState.RUNNING)
@@ -279,7 +332,7 @@ def test_checkpoint_history_is_atomic_fenced_and_verified(lab):
         history.history(runner, ref)
 
 
-def test_base_promotion_only_stales_affected_preparation(lab, tmp_path):
+def test_base_promotion_only_stales_affected_preparation(lab: SimpleNamespace, tmp_path: Path) -> None:
     authority, artifacts, owner = lab.authority, lab.artifacts, lab.owner
     git_dir = tmp_path / ".git"
     git_dir.mkdir()
@@ -321,17 +374,19 @@ def test_base_promotion_only_stales_affected_preparation(lab, tmp_path):
     assert git_index.read_bytes() == b"untouched"
 
 
-def _claim():
+def _claim() -> d.ClaimToken:
     return d.ClaimToken("research", 1, "worker", datetime.now(timezone.utc) + timedelta(seconds=30),
                         "session", "incarnation")
 
 
-def _agent(provider, content, claim, *, timeout=2.0):
+def _agent(provider: str, content: str, claim: d.ClaimToken, *, timeout: float = 2.0) -> d.AgentInvocation:
     return d.AgentInvocation(d.TaskEnvelope("research", "input", 1, "proposal", {"prompt": content}),
                              provider, "fixture-model", claim, timeout)
 
 
-def test_twelve_workers_retry_429_reap_two_hangs_and_synthesize(tmp_path, monkeypatch):
+def test_twelve_workers_retry_429_reap_two_hangs_and_synthesize(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     agent_script = tmp_path / "agent.py"
     agent_script.write_text(
         """import json, os, pathlib, subprocess, sys, time
@@ -348,7 +403,10 @@ if request['rate_limited'] and not state.exists():
 if request['hang']:
     marker = directory / ('alive-' + slot)
     late = directory / ('late-' + slot)
-    worker = 'import pathlib, sys, time; pathlib.Path(sys.argv[1]).touch(); time.sleep(2.4); pathlib.Path(sys.argv[2]).touch()'
+    worker = (
+        'import pathlib, sys, time; pathlib.Path(sys.argv[1]).touch(); '
+        'time.sleep(2.4); pathlib.Path(sys.argv[2]).touch()'
+    )
     subprocess.Popen([sys.executable, '-c', worker, str(marker), str(late)])
     time.sleep(30)
 print(json.dumps({'slot': slot, 'recommendation': 'shared validation protocol'}))
@@ -367,7 +425,7 @@ print(json.dumps({'slot': slot, 'recommendation': 'shared validation protocol'})
     backend = ExecBackend(BackendRegistry.from_yaml([registry_path]))
     arbiter_calls = []
 
-    def arbiter(order, members):
+    def arbiter(order: d.WaveOrder, members: tuple[WaveMember, ...]) -> d.JSONMap:
         arbiter_calls.append((order.wave_id, members))
         return {"summary": "shared validation protocol", "sources": [row.slot for row in members]}
 
@@ -394,7 +452,7 @@ print(json.dumps({'slot': slot, 'recommendation': 'shared validation protocol'})
     assert manifest.ref == receipt.manifest_ref
     assert [member.slot for member in manifest.members if member.attempts == 2] == [1, 7]
     assert [member.slot for member in manifest.members if member.observation.state == "TIMED_OUT"] == [5, 11]
-    assert set(member.family for member in arbiter_calls[0][1]) == {"codex", "kimi"}
+    assert {member.family for member in arbiter_calls[0][1]} == {"codex", "kimi"}
     assert manifest.synthesis["summary"] == "shared validation protocol"
     assert len(manifest.synthesis["sources"]) >= 8
     for name in ("codex", "kimi"):
@@ -404,7 +462,7 @@ print(json.dumps({'slot': slot, 'recommendation': 'shared validation protocol'})
     assert not tuple(tmp_path.glob("late-*"))
 
 
-def test_pool_returns_at_quorum_and_memory_guard_refuses_to_launch(tmp_path):
+def test_pool_returns_at_quorum_and_memory_guard_refuses_to_launch(tmp_path: Path) -> None:
     script = tmp_path / "simple.py"
     script.write_text(
         "import sys, time\nif sys.stdin.read() == 'slow': time.sleep(30)\nprint('proposal')\n", encoding="utf-8",
@@ -427,18 +485,18 @@ def test_pool_returns_at_quorum_and_memory_guard_refuses_to_launch(tmp_path):
     assert pool.manifest(wave).synthesis["families"] == {"custom": 1}
 
 
-def test_provider_concurrency_is_bounded_across_waves():
+def test_provider_concurrency_is_bounded_across_waves() -> None:
     class ObservedAgent:
-        def __init__(self):
+        def __init__(self) -> None:
             self.lock = Lock()
             self.active = Counter()
             self.peak = Counter()
             self.running = {}
 
-        def capabilities(self):
+        def capabilities(self) -> d.AgentCapabilities:
             return d.AgentCapabilities(("x", "y"))
 
-        def invoke(self, request, key):
+        def invoke(self, request: d.AgentInvocation, key: d.ActionKey) -> d.AgentObservation:
             ref = d.AgentInvocationRef(key.action_id)
             provider = request.provider
             with self.lock:
@@ -447,7 +505,7 @@ def test_provider_concurrency_is_bounded_across_waves():
                 self.running[ref] = provider, monotonic() + 0.1
             return d.AgentObservation(ref, "RUNNING")
 
-        def observe(self, ref):
+        def observe(self, ref: d.AgentInvocationRef) -> d.AgentObservation:
             with self.lock:
                 provider, deadline = self.running[ref]
                 if monotonic() < deadline:
@@ -456,7 +514,7 @@ def test_provider_concurrency_is_bounded_across_waves():
                 self.active[provider] -= 1
                 return d.AgentObservation(ref, "SUCCEEDED", {"proposal": provider})
 
-        def cancel(self, ref, claim):
+        def cancel(self, ref: d.AgentInvocationRef, claim: d.ClaimToken) -> d.CancelReceipt:
             with self.lock:
                 provider, _ = self.running.pop(ref)
                 self.active[provider] -= 1
@@ -472,7 +530,7 @@ def test_provider_concurrency_is_bounded_across_waves():
     assert backend.peak == {"x": 1, "y": 2}
 
 
-def test_worker_pool_standalone_entrypoint(tmp_path):
+def test_worker_pool_standalone_entrypoint(tmp_path: Path) -> None:
     registry = tmp_path / "cli.yaml"
     registry.write_text(yaml.safe_dump({"backends": {"test": {
         "command": [sys.executable, "-c", "import sys; print(sys.stdin.read())"],

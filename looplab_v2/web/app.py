@@ -40,7 +40,7 @@ class Director(Protocol):
 class RegistryDirector:
     """Adapt the built-in blade registry to the dashboard's active policy."""
 
-    def __init__(self, service: KernelService, registry: BladeRegistry):
+    def __init__(self, service: KernelService, registry: BladeRegistry) -> None:
         self.service = service
         self.registry = registry
 
@@ -189,6 +189,7 @@ def create_app(
     attempt_detail: Callable[[d.Attempt, d.AccessContext], Mapping] | None = None,
     approve_obligation: Callable[[d.Obligation, d.AccessContext, Mapping], object] | None = None,
 ) -> FastAPI:
+    """Compose the authenticated dashboard and the protocol command routes."""
     app = http_server.create_app(service, auth=auth)
     # Keep any acceptance verifier supplied by the operator at the composition root.
     service._accept.setdefault(d.AcceptanceMode.HUMAN_APPROVAL, human_acceptance)
@@ -196,27 +197,50 @@ def create_app(
     if director is None and callable(getattr(service.blades, "active", None)):
         director = RegistryDirector(service, service.blades)
 
-    def access(request: Request) -> d.AccessContext:
-        return app.state.auth(request)
+    _mount_screens(app)
+    _mount_overview(app, service, attempt_detail)
+    _mount_pipeline(app, service, director)
+    _mount_approval_inbox(app, service, publications)
+    _mount_approval_actions(app, service, publications, approve_obligation)
+    _mount_knowledge(app, service)
+    return app
 
-    def snapshot(actor: d.AccessContext, study: str | None = None) -> d.AuthoritySnapshot:
-        return service.status(StatusCommand(study, "full"), actor)
+
+def _access(request: Request) -> d.AccessContext:
+    return request.app.state.auth(request)
+
+
+def _snapshot(service: KernelService, actor: d.AccessContext, study: str | None = None) -> d.AuthoritySnapshot:
+    return service.status(StatusCommand(study, "full"), actor)
+
+
+def _mount_screens(app: FastAPI) -> None:
+    """Serve the dashboard shell at each screen URL."""
 
     def _index(request: Request) -> Response:
         return HTMLResponse(HTML, headers={
             "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY",
-            "Content-Security-Policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
-                                       "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+            "Content-Security-Policy": (
+                "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+                "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+            ),
         })
 
     for path in sorted(_APIS):
         app.add_api_route(path, _index, methods=["GET"], include_in_schema=False)
 
+
+def _mount_overview(
+    app: FastAPI, service: KernelService,
+    attempt_detail: Callable[[d.Attempt, d.AccessContext], Mapping] | None,
+) -> None:
+    """Register the study overview and attempt inspector."""
+
     @app.get("/api/overview", include_in_schema=False)
     def overview(request: Request, study_id: str | None = None, collapse: bool = True,
                  scope: str = "default") -> Response:
-        actor = access(request)
-        full = snapshot(actor, study_id)
+        actor = _access(request)
+        full = _snapshot(service, actor, study_id)
         meter = build_meter(full, study_id, scope_key=scope)
         return http_server.json_response({"meter": meter, "studies": full.studies,
                                          "graph": graph_projection(full, meter, collapse=collapse),
@@ -224,8 +248,8 @@ def create_app(
 
     @app.get("/api/attempts/{attempt_id:path}", include_in_schema=False)
     def attempt(request: Request, attempt_id: str) -> Response:
-        actor = access(request)
-        full = snapshot(actor)
+        actor = _access(request)
+        full = _snapshot(service, actor)
         row = next((item for item in full.attempts if item.attempt_id == attempt_id), None)
         if row is None:
             raise _refuse("Attempt is unavailable")
@@ -242,17 +266,21 @@ def create_app(
             response.update({key: detail[key] for key in ("diff", "logs", "cohorts") if key in detail})
         return http_server.json_response(response)
 
+
+def _mount_pipeline(app: FastAPI, service: KernelService, director: Director | None) -> None:
+    """Register the pipeline projection and its owner controls."""
+
     @app.get("/api/pipeline", include_in_schema=False)
     def pipeline(request: Request, study_id: str | None = None) -> Response:
-        actor = access(request)
-        snapshot(actor, study_id)
+        actor = _access(request)
+        _snapshot(service, actor, study_id)
         payload = director.view(actor, study_id) if director is not None else _empty_pipeline()
         return http_server.json_response({**payload, "can_configure": director is not None and actor.role == "owner"})
 
     @app.post("/api/pipeline/{blade_id:path}/enforcement", include_in_schema=False)
     @app.put("/api/pipeline/{blade_id:path}", include_in_schema=False)
     async def set_pipeline(request: Request, blade_id: str, study_id: str | None = None) -> Response:
-        actor = access(request)
+        actor = _access(request)
         _require_owner(actor)
         arguments = await http_server.read_arguments(request)
         mode = arguments.get("enforcement")
@@ -260,26 +288,34 @@ def create_app(
             raise _refuse("Choose off, async, advisory, or blocking")
         if director is None:
             raise _refuse("No Director is configured")
-        await run_in_threadpool(snapshot, actor, study_id)
+        await run_in_threadpool(_snapshot, service, actor, study_id)
         return http_server.json_response(await run_in_threadpool(director.set, actor, study_id, blade_id, mode))
 
-    def publication_obligation(job: PublicationJob, full: d.AuthoritySnapshot) -> d.Obligation:
-        namespace = job.draft.target.namespace_id
-        subject = "publication:" + d.content_digest((namespace, job.key))
-        saved = next((row for row in full.obligations if row.obligation_id == subject), None)
-        study = next((row for row in full.studies if row.study_id == job.draft.study_id), None)
-        context = {"draft": job.draft, "action_id": job.key.action_id}
-        envelope = d.TaskEnvelope(subject, job.draft.digest,
-                                  saved.envelope.protocol_rev if saved else (study.protocol_rev if study else 1),
-                                  "looplab.human_approval/v1", d.to_wire(context))
-        return d.Obligation(subject, namespace, job.draft.study_id, "publication_approval",
-                            envelope, acceptance=d.AcceptanceMode.HUMAN_APPROVAL)
+
+def _publication_obligation(job: PublicationJob, full: d.AuthoritySnapshot) -> d.Obligation:
+    """Derive the approval envelope from the draft and its recorded protocol revision."""
+    namespace = job.draft.target.namespace_id
+    subject = "publication:" + d.content_digest((namespace, job.key))
+    saved = next((row for row in full.obligations if row.obligation_id == subject), None)
+    study = next((row for row in full.studies if row.study_id == job.draft.study_id), None)
+    context = {"draft": job.draft, "action_id": job.key.action_id}
+    envelope = d.TaskEnvelope(subject, job.draft.digest,
+                              saved.envelope.protocol_rev if saved else (study.protocol_rev if study else 1),
+                              "looplab.human_approval/v1", d.to_wire(context))
+    return d.Obligation(subject, namespace, job.draft.study_id, "publication_approval",
+                        envelope, acceptance=d.AcceptanceMode.HUMAN_APPROVAL)
+
+
+def _mount_approval_inbox(
+    app: FastAPI, service: KernelService, publications: PublicationOutbox | None,
+) -> None:
+    """Register the owner inbox for kernel approvals and publication previews."""
 
     @app.get("/api/approvals", include_in_schema=False)
     def approvals(request: Request, study_id: str | None = None) -> Response:
-        actor = access(request)
+        actor = _access(request)
         _require_owner(actor)
-        full = snapshot(actor, study_id)
+        full = _snapshot(service, actor, study_id)
         obligations = [{"obligation": ob, "preview_digest": d.content_digest(ob.envelope)}
                        for ob in full.obligations if ob.acceptance == d.AcceptanceMode.HUMAN_APPROVAL
                        and ob.state not in TERMINAL_OBLIGATIONS and ob.kind != "publication_approval"]
@@ -291,116 +327,155 @@ def create_app(
                 if job.status != PublicationStatus.AWAITING_APPROVAL:
                     delivery.append(job)
                     continue
-                ob = publication_obligation(job, full)
+                ob = _publication_obligation(job, full)
                 drafts.append({"job": job, "preview_digest": job.draft.digest, "obligation_id": ob.obligation_id,
                                "decision_digest": d.content_digest(ob.envelope)})
         return http_server.json_response({"obligations": obligations, "publications": drafts,
                                          "delivery": delivery[-10:][::-1], "can_acknowledge": True})
 
-    def read_selection(actor: d.AccessContext, full: d.AuthoritySnapshot, item: object, decision: str
-                       ) -> tuple[d.Obligation, ApprovalSelection]:
-        if (publications is None or not isinstance(item, dict)
-            or set(item) != {"action_id", "revision", "preview_digest"}
-            or not isinstance(item["action_id"], str) or type(item["revision"]) is not int
-            or not isinstance(item["preview_digest"], str)):
-            raise _refuse("The decision must bind the displayed publication and revision")
-        job = publications.get(actor.namespace_id, d.ActionKey(item["action_id"]))
-        settled = {PublicationStatus.APPROVED, PublicationStatus.WRITING, PublicationStatus.VERIFYING,
-                   PublicationStatus.PUBLISHED, PublicationStatus.PARTIAL, PublicationStatus.CONFLICT}
-        if decision == "reject":
-            settled = {PublicationStatus.REJECTED}
-        # Drafts are immutable and always enter the approval inbox at revision one.
-        if (item["revision"] != 1 or job.draft.digest != item["preview_digest"]
-            or job.status not in settled | {PublicationStatus.AWAITING_APPROVAL}):
-            raise ProtocolError(ErrorCode.PROTOCOL_REV_CONFLICT, "Review the current publication before deciding")
-        return publication_obligation(job, full), ApprovalSelection(job.key, item["revision"], item["preview_digest"])
 
-    def acknowledge(actor: d.AccessContext, obligation_id: str, decision: str, digest: str,
-                    publication: d.Obligation | None = None) -> d.CommandReceipt:
-        receipt = decide(service, actor, obligation_id, decision, digest, publication=publication)
-        if detail := receipt.error:
-            raise ProtocolError(detail.code, detail.message, retryable=detail.retryable, guard_id=detail.guard_id,
-                                evidence_ref=detail.evidence_ref, owner_override=detail.owner_override)
-        if publication is not None:
-            expected = d.ObligationState.SATISFIED if decision == "approve" else d.ObligationState.FAILED
-            if d.to_wire(receipt.response)["obligation"]["state"] != expected:
-                raise ProtocolError(ErrorCode.PROTOCOL_REV_CONFLICT, "The kernel did not accept the publication decision")
-        return receipt
+def _read_publication_selection(
+    publications: PublicationOutbox, actor: d.AccessContext, full: d.AuthoritySnapshot, item: object, decision: str,
+) -> tuple[d.Obligation, ApprovalSelection]:
+    """Fence a displayed preview against the current publication row."""
+    if (not isinstance(item, dict)
+        or set(item) != {"action_id", "revision", "preview_digest"}
+        or not isinstance(item["action_id"], str) or type(item["revision"]) is not int
+        or not isinstance(item["preview_digest"], str)):
+        raise _refuse("The decision must bind the displayed publication and revision")
+    job = publications.get(actor.namespace_id, d.ActionKey(item["action_id"]))
+    settled = {PublicationStatus.APPROVED, PublicationStatus.WRITING, PublicationStatus.VERIFYING,
+               PublicationStatus.PUBLISHED, PublicationStatus.PARTIAL, PublicationStatus.CONFLICT}
+    if decision == "reject":
+        settled = {PublicationStatus.REJECTED}
+    # Drafts are immutable and always enter the approval inbox at revision one.
+    if (item["revision"] != 1 or job.draft.digest != item["preview_digest"]
+        or job.status not in settled | {PublicationStatus.AWAITING_APPROVAL}):
+        raise ProtocolError(ErrorCode.PROTOCOL_REV_CONFLICT, "Review the current publication before deciding")
+    return _publication_obligation(job, full), ApprovalSelection(job.key, item["revision"], item["preview_digest"])
+
+
+def _acknowledge(
+    service: KernelService, actor: d.AccessContext, obligation_id: str, decision: str, digest: str,
+    publication: d.Obligation | None = None,
+) -> d.CommandReceipt:
+    """Record the decision and verify that the kernel settled a publication approval."""
+    receipt = decide(service, actor, obligation_id, decision, digest, publication=publication)
+    if detail := receipt.error:
+        raise ProtocolError(detail.code, detail.message, retryable=detail.retryable, guard_id=detail.guard_id,
+                            evidence_ref=detail.evidence_ref, owner_override=detail.owner_override)
+    if publication is not None:
+        expected = d.ObligationState.SATISFIED if decision == "approve" else d.ObligationState.FAILED
+        obligation = d.to_wire(receipt.response).get("obligation")
+        if not isinstance(obligation, Mapping) or obligation.get("state") != expected:
+            raise ProtocolError(
+                ErrorCode.PROTOCOL_REV_CONFLICT, "The kernel did not accept the publication decision",
+            )
+    return receipt
+
+
+def _record_batch(
+    service: KernelService, publications: PublicationOutbox, actor: d.AccessContext, selections: list[object],
+) -> tuple[PublicationJob, ...]:
+    """Validate every selected preview before recording any batch decisions."""
+    full = _snapshot(service, actor)
+    rows = [_read_publication_selection(publications, actor, full, item, "approve") for item in selections]
+    if len({selection.key for _, selection in rows}) != len(rows):
+        raise _refuse("Select distinct publication previews")
+    for obligation, _ in rows:
+        digest = d.content_digest(obligation.envelope)
+        _acknowledge(service, actor, obligation.obligation_id, "approve", digest, obligation)
+    return publications.approve_many([selection for _, selection in rows], actor)
+
+
+def _record_decision(
+    service: KernelService, publications: PublicationOutbox | None, actor: d.AccessContext,
+    obligation_id: str, arguments: Mapping[str, object],
+) -> tuple[d.CommandReceipt, PublicationJob | None]:
+    """Settle a kernel approval and update the outbox for a publication decision."""
+    decision, digest = arguments.get("decision"), arguments.get("preview_digest")
+    if not isinstance(decision, str) or decision not in {"approve", "reject"} or not isinstance(digest, str):
+        raise _refuse("Choose approve or reject and bind the displayed preview")
+    if set(arguments) - {"decision", "preview_digest", "publication"}:
+        raise _refuse("Unexpected approval decision fields")
+    if "publication" not in arguments:
+        if obligation_id.startswith("publication:"):
+            raise _refuse("The decision must include the publication preview")
+        return _acknowledge(service, actor, obligation_id, decision, digest), None
+
+    full = _snapshot(service, actor)
+    if publications is None:
+        raise _refuse("The decision must bind the displayed publication and revision")
+    ob, selection = _read_publication_selection(publications, actor, full, arguments["publication"], decision)
+    if obligation_id != ob.obligation_id:
+        raise ProtocolError(ErrorCode.PROTOCOL_REV_CONFLICT, "Review the current publication before deciding")
+    receipt = _acknowledge(service, actor, obligation_id, decision, digest, ob)
+    decide_publication = publications.approve if decision == "approve" else publications.reject
+    return receipt, decide_publication(selection, actor)
+
+
+def _decision_response(result: tuple[d.CommandReceipt, PublicationJob | None]) -> Response:
+    receipt, job = result
+    data = {"acknowledgement": receipt, "publication": job} if job is not None else receipt
+    return http_server.json_response(data, receipt.http_status)
+
+
+def _mount_approval_actions(
+    app: FastAPI, service: KernelService, publications: PublicationOutbox | None,
+    approve_obligation: Callable[[d.Obligation, d.AccessContext, Mapping], object] | None,
+) -> None:
+    """Register owner decisions on individual and batched previews."""
 
     @app.post("/api/approvals/publications", include_in_schema=False)
     async def approve(request: Request) -> Response:
-        actor = access(request)
+        actor = _access(request)
         _require_owner(actor)
         body = await http_server.read_arguments(request)
         selections = body.get("selections")
         if publications is None or not isinstance(selections, list) or not selections:
             raise _refuse("Select publication previews for approval")
 
-        def record_batch():
-            full = snapshot(actor)
-            rows = [read_selection(actor, full, item, "approve") for item in selections]
-            if len({selection.key for _, selection in rows}) != len(rows):
-                raise _refuse("Select distinct publication previews")
-            for ob, _ in rows:
-                acknowledge(actor, ob.obligation_id, "approve", d.content_digest(ob.envelope), ob)
-            return publications.approve_many([selection for _, selection in rows], actor)
-
-        return http_server.json_response(await run_in_threadpool(record_batch))
-
-    def record_decision(actor: d.AccessContext, obligation_id: str, arguments: Mapping
-                        ) -> tuple[d.CommandReceipt, PublicationJob | None]:
-        decision, digest = arguments.get("decision"), arguments.get("preview_digest")
-        if not isinstance(decision, str) or decision not in {"approve", "reject"} or not isinstance(digest, str):
-            raise _refuse("Choose approve or reject and bind the displayed preview")
-        if set(arguments) - {"decision", "preview_digest", "publication"}:
-            raise _refuse("Unexpected approval decision fields")
-        if "publication" not in arguments:
-            if obligation_id.startswith("publication:"):
-                raise _refuse("The decision must include the publication preview")
-            return acknowledge(actor, obligation_id, decision, digest), None
-
-        ob, selection = read_selection(actor, snapshot(actor), arguments["publication"], decision)
-        if obligation_id != ob.obligation_id:
-            raise ProtocolError(ErrorCode.PROTOCOL_REV_CONFLICT, "Review the current publication before deciding")
-        receipt = acknowledge(actor, obligation_id, decision, digest, ob)
-        decide_publication = publications.approve if decision == "approve" else publications.reject
-        return receipt, decide_publication(selection, actor)
-
-    def decision_response(result: tuple[d.CommandReceipt, PublicationJob | None]) -> Response:
-        receipt, job = result
-        data = {"acknowledgement": receipt, "publication": job} if job is not None else receipt
-        return http_server.json_response(data, receipt.http_status)
+        jobs = await run_in_threadpool(_record_batch, service, publications, actor, selections)
+        return http_server.json_response(jobs)
 
     @app.post("/api/approvals/{obligation_id:path}/decision", include_in_schema=False)
     async def approval_decision(request: Request, obligation_id: str) -> Response:
-        actor = access(request)
+        actor = _access(request)
         _require_owner(actor)
         arguments = await http_server.read_arguments(request)
-        return decision_response(await run_in_threadpool(record_decision, actor, obligation_id, arguments))
+        return _decision_response(await run_in_threadpool(
+            _record_decision, service, publications, actor, obligation_id, arguments,
+        ))
 
     @app.post("/api/approvals/obligations/{obligation_id:path}", include_in_schema=False)
     async def approve_kernel(request: Request, obligation_id: str) -> Response:
-        actor = access(request)
+        actor = _access(request)
         _require_owner(actor)
         arguments = await http_server.read_arguments(request)
         if approve_obligation is None:
-            return decision_response(await run_in_threadpool(
-                record_decision, actor, obligation_id, {**arguments, "decision": "approve"},
+            return _decision_response(await run_in_threadpool(
+                _record_decision, service, publications, actor, obligation_id, {**arguments, "decision": "approve"},
             ))
-        full = await run_in_threadpool(snapshot, actor)
-        ob = next((row for row in full.obligations if row.obligation_id == obligation_id
-                   and row.acceptance == d.AcceptanceMode.HUMAN_APPROVAL and row.state not in TERMINAL_OBLIGATIONS), None)
+        full = await run_in_threadpool(_snapshot, service, actor)
+        ob = next((
+            row for row in full.obligations if row.obligation_id == obligation_id
+            and row.acceptance == d.AcceptanceMode.HUMAN_APPROVAL and row.state not in TERMINAL_OBLIGATIONS
+        ), None)
         if ob is None:
             raise _refuse("This obligation is unavailable for dashboard approval")
         if arguments.get("preview_digest") != d.content_digest(ob.envelope):
             raise ProtocolError(ErrorCode.PROTOCOL_REV_CONFLICT, "Review the current obligation before approving")
         return http_server.json_response(await run_in_threadpool(approve_obligation, ob, actor, arguments))
 
+
+def _mount_knowledge(app: FastAPI, service: KernelService) -> None:
+    """Register the scoped knowledge and guard projections."""
+
     @app.get("/api/knowledge", include_in_schema=False)
     def knowledge(request: Request, kind: str = "Problem", domain: str | None = None, after: int = 0,
                   scope: str | None = None, proven: bool = False) -> Response:
-        actor = access(request)
-        full = snapshot(actor)
+        actor = _access(request)
+        full = _snapshot(service, actor)
         domain, scope = domain or None, scope or None
         if kind not in {"Problem", "Concept", "Kill-List"}:
             raise _refuse("Choose Problem, Concept, or Kill-List")
@@ -428,8 +503,6 @@ def create_app(
             rows = []
         return http_server.json_response({"items": rows[after:after + 100],
                                          "next_cursor": d.Cursor(after + 100) if len(rows) > after + 100 else None})
-
-    return app
 
 
 def _problems(snapshot: d.AuthoritySnapshot, domain: str | None) -> list:

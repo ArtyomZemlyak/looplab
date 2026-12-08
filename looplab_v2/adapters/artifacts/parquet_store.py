@@ -146,7 +146,8 @@ class ParquetStore:
             pq.write_table(table, stream, compression="zstd")
             size = stream.tell()
             stream.seek(0)
-            schema = pq.ParquetFile(stream).schema_arrow.remove_metadata()
+            with pq.ParquetFile(stream) as parquet:
+                schema = parquet.schema_arrow.remove_metadata()
             stream.seek(0)
             artifact = self.artifacts.put(BlobPut(_PARQUET, size), file_chunks(stream), access)
         if not artifact.verified:
@@ -194,14 +195,13 @@ class ParquetStore:
         if any(type(getattr(manifest, key)) is not type(value) or getattr(manifest, key) != value
                for key, value in bound.items()):
             raise ArtifactIntegrityError("Parquet manifest differs from the required identity or row alignment")
-        with self.artifacts.open(manifest.artifact, None, access) as stream:
-            with pq.ParquetFile(stream) as parquet:
-                schema = parquet.schema_arrow
-                if (schema.metadata or {}).get(_BINDING) != canonical_json(bound) or (
-                    parquet.metadata.num_rows != manifest.row_count
-                    or sha256(schema.remove_metadata().serialize().to_pybytes()).hexdigest() != manifest.schema_hash
-                ):
-                    raise ArtifactIntegrityError("Parquet data does not match its manifest")
-                table = parquet.read().replace_schema_metadata(None)
+        with self.artifacts.open(manifest.artifact, None, access) as stream, pq.ParquetFile(stream) as parquet:
+            schema = parquet.schema_arrow
+            if (schema.metadata or {}).get(_BINDING) != canonical_json(bound) or (
+                parquet.metadata.num_rows != manifest.row_count
+                or sha256(schema.remove_metadata().serialize().to_pybytes()).hexdigest() != manifest.schema_hash
+            ):
+                raise ArtifactIntegrityError("Parquet data does not match its manifest")
+            table = parquet.read().replace_schema_metadata(None)
         _validate_table(table, kind, expected_row_ids, expected_cohorts)
         return table

@@ -2,7 +2,7 @@
 ---
 api_version: looplab.blade/v1
 id: pre-run-design-doc
-version: 1.0.0
+version: 1.0.1
 pack: publish
 kind: publisher
 acceptance: human_approval
@@ -38,7 +38,7 @@ fallback:
 ---
 api_version: looplab.blade/v1
 id: mid-run-status-update
-version: 1.0.0
+version: 1.0.1
 pack: publish
 kind: publisher
 acceptance: human_approval
@@ -77,7 +77,7 @@ fallback:
 ---
 api_version: looplab.blade/v1
 id: final-study-report
-version: 1.0.0
+version: 1.0.1
 pack: publish
 kind: publisher
 acceptance: human_approval

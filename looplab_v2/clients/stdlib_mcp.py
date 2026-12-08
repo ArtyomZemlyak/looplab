@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
-from typing import Any, TextIO
+from typing import TextIO
 
 from looplab_v2.clients.sdk import LoopLabClient, MAX_COMMAND_BYTES
 from looplab_v2.protocol import SCHEMA_VERSION
@@ -15,15 +15,15 @@ _VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 _TOOLS = frozenset(tool["name"] for tool in mcp_tools())
 
 
-def _error(request_id: object, code: int, message: str) -> dict:
+def _error(request_id: object, code: int, message: str) -> dict[str, object]:
     return {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}
 
 
 class MCPServer:
-    def __init__(self, client: LoopLabClient):
+    def __init__(self, client: LoopLabClient) -> None:
         self.client = client
 
-    def handle(self, request: object) -> dict | None:
+    def handle(self, request: object) -> dict[str, object] | None:
         if not isinstance(request, dict):
             return _error(None, -32600, "Invalid Request")
         request_id = request.get("id")
@@ -52,8 +52,12 @@ class MCPServer:
             if not isinstance(name, str) or name not in _TOOLS or not isinstance(arguments, dict):
                 return _error(request_id, -32602, "Unknown tool or invalid tool arguments")
             reply = self.client.invoke(name, arguments, prepare=False)
+            try:
+                body = canonical_json(reply.body).decode()
+            except (TypeError, ValueError, RecursionError):
+                return _error(request_id, -32603, "Tool response could not be encoded")
             result = {
-                "content": [{"type": "text", "text": canonical_json(reply.body).decode()}],
+                "content": [{"type": "text", "text": body}],
                 "structuredContent": reply.body,
                 "isError": reply.status >= 400,
             }
@@ -61,7 +65,7 @@ class MCPServer:
             return _error(request_id, -32601, "Method not found")
         return {"jsonrpc": "2.0", "id": request_id, "result": result}
 
-    def handle_line(self, line: str) -> dict | None:
+    def handle_line(self, line: str) -> dict[str, object] | None:
         try:
             if len(line.encode("utf-8")) > MAX_COMMAND_BYTES:
                 return _error(None, -32600, "Request too large")

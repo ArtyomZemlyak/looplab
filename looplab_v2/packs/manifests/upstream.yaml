@@ -2,7 +2,7 @@
 ---
 api_version: looplab.blade/v1
 id: checkpoint-tracker
-version: 1.0.0
+version: 1.0.1
 pack: pack:upstream
 kind: hook
 implementation:
@@ -39,7 +39,7 @@ fallback:
 ---
 api_version: looplab.blade/v1
 id: base-promoter
-version: 1.0.0
+version: 1.0.1
 pack: pack:upstream
 kind: hook
 implementation:

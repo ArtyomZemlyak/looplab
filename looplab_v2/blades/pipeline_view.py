@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict
 from datetime import datetime, timezone
 from shlex import quote
+from typing import Any
 
 from looplab_v2.protocol.dto import BladeSelection, FrozenManifest, OwnerGrant, PolicySnapshot, to_wire
 
@@ -17,10 +18,10 @@ _TOGGLE_MODES = ("off", "async", "advisory", "blocking")
 
 def pipeline_view(
     registry: SQLiteBladeRegistry, policy: PolicySnapshot, *, namespace_id: str, now: datetime | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Group effective activations and their 30-day utility for both clients."""
     now = now or datetime.now(timezone.utc)
-    shelves: dict[str, list[dict]] = {name: [] for name in SHELVES}
+    shelves: dict[str, list[dict[str, Any]]] = {name: [] for name in SHELVES}
     for manifest in registry.active(namespace_id, policy, include_off=True):
         selection = BladeSelection(manifest.blade_id, manifest.version)
         summary = telemetry_30d(registry, selection, now)
@@ -53,7 +54,7 @@ def _cell(value: object) -> str:
     return "".join(char if char.isprintable() else " " for char in str(value))
 
 
-def format_pipeline(payload: dict) -> str:
+def format_pipeline(payload: dict[str, Any]) -> str:
     """Render the Director view as a plain CLI table."""
     headers = ("BLADE", "ON", "BLOCKS", "ENFORCEMENT", "ORIGIN", "CAUGHT", "FALSE ALARMS", "P95 MS", "USD")
     sections = []

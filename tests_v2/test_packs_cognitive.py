@@ -1,6 +1,7 @@
 """Regression and cross-pack tests for the unpacked cognitive blades."""
 
 from dataclasses import replace
+from math import inf, nan
 
 import pytest
 
@@ -30,7 +31,7 @@ from looplab_v2.packs.preflight.early_stop import (
 from looplab_v2.packs.preflight.foresight import (
     Candidate, Evaluation, predict_before_execute, select_full_fidelity_winner, select_pilot_winner,
 )
-from looplab_v2.packs.preflight.surrogate import NumericSurrogate, SurrogateSample
+from looplab_v2.packs.preflight.surrogate import NumericSurrogate, SurrogatePrediction, SurrogateSample
 from looplab_v2.protocol.dto import (
     AcceptanceMode, Attempt, AttemptState, EvalContract, Experiment, ImplementationAssessment,
     MeasurementValidity, ProblemState, ProtocolRevision, ScientificAssessment, Study, TaskEnvelope,
@@ -42,10 +43,13 @@ PILOT = EvalContract("pilot", "pilot-code", "release-1", "score")
 
 
 def evaluated(
-    tag, metric=0.5, *, contract=FULL, implementation=ImplementationAssessment.CLEAN,
-    science=ScientificAssessment.INCONCLUSIVE, validity=MeasurementValidity.VALID_PROTECTED,
-    state=AttemptState.SUCCEEDED, control=None, parent=None, candidate=None,
-):
+    tag: str, metric: float | None = 0.5, *, contract: EvalContract = FULL,
+    implementation: ImplementationAssessment = ImplementationAssessment.CLEAN,
+    science: ScientificAssessment = ScientificAssessment.INCONCLUSIVE,
+    validity: MeasurementValidity = MeasurementValidity.VALID_PROTECTED,
+    state: AttemptState = AttemptState.SUCCEEDED, control: str | None = None, parent: str | None = None,
+    candidate: str | None = None,
+) -> tuple[Experiment, Attempt]:
     experiment = Experiment(f"exp-{tag}", STUDY.study_id, tag, contract, STUDY.protocol_rev,
                             control_exp_id=control, scope_key="rankers", fingerprint="hard-negatives")
     attempt = Attempt(
@@ -58,10 +62,10 @@ def evaluated(
     return experiment, attempt
 
 
-def test_unicode_memora_policy_cache_and_pre_retrieval_cues():
+def test_unicode_memora_policy_cache_and_pre_retrieval_cues() -> None:
     calls = []
 
-    def abstract(text):
+    def abstract(text: str) -> Abstraction:
         calls.append(text)
         return lexical_abstraction(text)
 
@@ -87,7 +91,8 @@ def test_unicode_memora_policy_cache_and_pre_retrieval_cues():
     index.upsert("ns", "public", "unrelated", Abstraction("unrelated", ("private cue",)))
     index.upsert("ns", "public", "expanded", Abstraction("vector encoding", ("DENSE",)))
     index.upsert("other", "public", "other-tenant", public)
-    assert [row.entity_id for row in index.search("поиск", namespace_id="ns", allowed_policy_ids=("public",))] == ["seed"]
+    matches = index.search("поиск", namespace_id="ns", allowed_policy_ids=("public",))
+    assert [row.entity_id for row in matches] == ["seed"]
     assert [row.entity_id for row in index.search(
         "", namespace_id="ns", allowed_policy_ids=("public",), seed_ids=("secret", "seed"),
     )] == ["expanded"]
@@ -97,7 +102,7 @@ def test_unicode_memora_policy_cache_and_pre_retrieval_cues():
     assert public.merge(Abstraction("поиск", ("индексация",))).cue_terms >= {"индексация", "dense"}
 
 
-def test_hybrid_merge_fuses_independent_ranked_sources():
+def test_hybrid_merge_fuses_independent_ranked_sources() -> None:
     lexical = lexical_scores("Cyrillic поиск", {"a": "ПоИск", "b": "Cyrillic поиск", "c": "unrelated"})
     vectors = vector_scores((2, 0), {"a": (1, 0.1), "b": (1, 1), "c": (-1, 0)})
     cues = {"a": 0.4, "c": 1.0}
@@ -111,7 +116,7 @@ def test_hybrid_merge_fuses_independent_ranked_sources():
         vector_scores((1, 2), {"broken": (1,)})
 
 
-def test_m6_preserves_ties_and_nulls_without_letting_trust_flags_enter():
+def test_m6_preserves_ties_and_nulls_without_letting_trust_flags_enter() -> None:
     base = evaluated("base")
     rows = (base, *(evaluated(tag, score, control=base[0].experiment_id) for tag, score in (
         ("gain", 0.8), ("tie", 0.5), ("null", None), ("regression", 0.1),
@@ -134,7 +139,7 @@ def test_m6_preserves_ties_and_nulls_without_letting_trust_flags_enter():
     assert select_comparison_pairs((ComparisonInput(*broken), ComparisonInput(*fixed)))[0].outcome == PairOutcome.DEBUG
 
 
-def test_refuted_implementation_produces_problem_and_leaves_existing_kill_list_intact():
+def test_refuted_implementation_produces_problem_and_leaves_existing_kill_list_intact() -> None:
     experiment, broken = evaluated("broken", implementation=ImplementationAssessment.DEFECTIVE_IMPL,
                                    science=ScientificAssessment.KILL)
     first = KillList.strike((), "ns", "retrieval", "rankers", experiment.fingerprint, "prior-1")
@@ -146,7 +151,8 @@ def test_refuted_implementation_produces_problem_and_leaves_existing_kill_list_i
     assert effects.occurrence.problem_id == effects.problem.problem_id
     assert effects.occurrence.attempt_id == broken.attempt_id
     assert effects.direction_strike is None
-    assert second.strikes == 2 and KillList.matching((second,), "ns", "retrieval", "rankers", experiment.fingerprint) is None
+    assert second.strikes == 2
+    assert KillList.matching((second,), "ns", "retrieval", "rankers", experiment.fingerprint) is None
     finding = lesson_guard(effects.lesson, asserts_direction_refuted=True)
     assert finding.advisory and finding.flagged
 
@@ -160,7 +166,7 @@ def test_refuted_implementation_produces_problem_and_leaves_existing_kill_list_i
         classify_lesson(STUDY, experiment, clean, evidence_ref="unbound")
 
 
-def test_skill_draft_rechecks_evidence_and_belief_split_remains_diagnostic():
+def test_skill_draft_rechecks_evidence_and_belief_split_remains_diagnostic() -> None:
     lessons = []
     for tag in ("repeated-1", "repeated-2"):
         exp, attempt = evaluated(tag, science=ScientificAssessment.GO)
@@ -187,7 +193,7 @@ def test_skill_draft_rechecks_evidence_and_belief_split_remains_diagnostic():
     assert first.evidence_refs == ("live", "substituted")
 
 
-def test_novelty_exact_closure_config_precedes_equal_params_and_semantic_recall():
+def test_novelty_exact_closure_config_precedes_equal_params_and_semantic_recall() -> None:
     precedent = NoveltyRecord("old", "ruler-a", "code-a", "config-a", {"weight": 1},
                               ("mining",), Abstraction("hard negatives", ("сложные негативы",)))
     corpus = [NoveltyRecord(f"unrelated-{n:04d}", "ruler-a", f"code-{n}", "config")
@@ -210,7 +216,7 @@ def test_novelty_exact_closure_config_precedes_equal_params_and_semantic_recall(
     assert taxonomy_dedup({"mining": ("ПОИСК",), "search": ("поиск",), "other": ("index",)}) == (("mining", "search"),)
 
 
-def test_lock_in_emits_nonblocking_wave_for_current_evidence():
+def test_lock_in_emits_nonblocking_wave_for_current_evidence() -> None:
     visits = tuple(NicheVisit(str(n), ("mining",), f"ref-{n}") for n in range(6))
     signal = lock_in_signal(visits, window=4)
     assert signal.fired and signal.diversity == 0 and signal.current_streak == 4
@@ -229,7 +235,7 @@ def test_lock_in_emits_nonblocking_wave_for_current_evidence():
     assert lock_in_signal(repeated, window=4).diversity == 0
 
 
-def test_qd_certified_pool_keeps_a_clean_elite_when_a_flagged_entry_wins_the_audit():
+def test_qd_certified_pool_keeps_a_clean_elite_when_a_flagged_entry_wins_the_audit() -> None:
     rows = []
     for tag, score, descriptor, flags in (
         ("flagged", 0.99, 0.4, ("suspicious",)),
@@ -254,7 +260,7 @@ def test_qd_certified_pool_keeps_a_clean_elite_when_a_flagged_entry_wins_the_aud
     assert archive.build(reversed(rows)) == views
 
 
-def test_concept_effects_group_authorized_matched_controls_by_domain_and_ruler():
+def test_concept_effects_group_authorized_matched_controls_by_domain_and_ruler() -> None:
     context = ConceptContext("retrieval", "rankers", "low-data", "impl-a", "full", "accuracy",
                              "full-ruler", "baseline", "confirmatory", "VALID_PROTECTED", "max")
     other = replace(context, domain_id="translation", endpoint="error", direction="min")
@@ -272,7 +278,7 @@ def test_concept_effects_group_authorized_matched_controls_by_domain_and_ruler()
     assert retrieval.pairs == (("r1", "r0"),) and translation.pairs == (("t1", "t0"),)
 
 
-def test_activation_needs_guarded_marker_and_matched_sensitivity_control():
+def test_activation_needs_guarded_marker_and_matched_sensitivity_control() -> None:
     sources = {"model.py": 'if config["enabled"]:\n    print("path-on")\n    result = expensive()\n'}
     enabled = ActivationProbe("on", "pilot", 3, "closure", {"enabled": True, "other": 1}, "path-on\n",
                               0.75, "on-ref", MeasurementValidity.VALID_OBSERVED)
@@ -299,13 +305,13 @@ def test_activation_needs_guarded_marker_and_matched_sensitivity_control():
     assert critic_check(sources["model.py"], changed_parameters=("enabled",)) == ()
 
 
-def rung(candidate, ruler, value, *, protected=False, resource=10):
+def rung(candidate: str, ruler: str, value: float, *, protected: bool = False, resource: int = 10) -> RungSample:
     validity = MeasurementValidity.VALID_PROTECTED if protected else MeasurementValidity.VALID_OBSERVED
     return RungSample(f"{candidate}-{ruler}", ruler, resource, "steps", value,
                       f"{candidate}-{ruler}-proof", validity)
 
 
-def test_fidelity_calibration_requires_rejected_arms_and_cross_boundary_accuracy():
+def test_fidelity_calibration_requires_rejected_arms_and_cross_boundary_accuracy() -> None:
     roster = {"a": "retained", "b": "retained", "c": "rejected", "d": "rejected"}
     calibration = {"roster": roster, "cheap_rung": ("pilot", 10, "steps"), "full_rung": ("full", 100, "steps")}
     pairs = [FidelityPair(key, rung(key, "pilot", cheap), rung(key, "full", full, protected=True, resource=100))
@@ -321,7 +327,7 @@ def test_fidelity_calibration_requires_rejected_arms_and_cross_boundary_accuracy
     assert not inverted.calibrated and inverted.cross_boundary_agreement == 0.5
 
 
-def test_asha_uses_exact_rung_and_candidate_reported_trajectory_only_vetoes():
+def test_asha_uses_exact_rung_and_candidate_reported_trajectory_only_vetoes() -> None:
     sample = rung("slow", "pilot", 0.25)
     valid = [rung(key, "pilot", value) for key, value in (("a", 0.8), ("b", 0.75), ("c", 0.70))]
     mixed = [*valid, rung("different-size", "pilot", 0.99, resource=20), rung("different-ruler", "full", 0.99)]
@@ -334,9 +340,11 @@ def test_asha_uses_exact_rung_and_candidate_reported_trajectory_only_vetoes():
         AshaDecision.CONTINUE
     )
     assert asha_rung_monitor(sample, valid[1:], review=review, **options).decision == AshaDecision.INSUFFICIENT
-    assert asha_rung_monitor(replace(sample, value=0.8), valid, review=review, **options).decision == AshaDecision.CONTINUE
+    meets_cutoff = replace(sample, value=0.8)
+    assert asha_rung_monitor(meets_cutoff, valid, review=review, **options).decision == AshaDecision.CONTINUE
     assert asha_rung_monitor(replace(sample, validity=MeasurementValidity.UNVERIFIED_SELF_REPORTED),
                              valid, review=review, **options).decision == AshaDecision.INSUFFICIENT
+    assert loss_trajectory(()).points == 0
     ascending = loss_trajectory(tuple(LossPoint(i, i + 1) for i in range(6)))
     descending = loss_trajectory(tuple(LossPoint(i, 1 / (i + 1)) for i in range(6)))
     assert not ascending.vetoes_stop and descending.vetoes_stop
@@ -345,7 +353,7 @@ def test_asha_uses_exact_rung_and_candidate_reported_trajectory_only_vetoes():
                              **options).decision == AshaDecision.CONTINUE
 
 
-def test_foresight_surrogate_asha_and_ablation_work_as_one_preflight_flow():
+def test_foresight_surrogate_asha_and_ablation_work_as_one_preflight_flow() -> None:
     samples = [SurrogateSample(evaluated(f"history-{i}", metric)[1], "full", {"weight": i})
                for i, metric in enumerate((0.20, 0.6, 0.85))]
     flagged = SurrogateSample(evaluated("flagged-history", 1.0)[1], "full", {"weight": 0}, ("leakage",))
@@ -419,7 +427,40 @@ def test_foresight_surrogate_asha_and_ablation_work_as_one_preflight_flow():
         )
 
 
-def test_blade_receipts_bind_current_envelope_and_keep_implementation_evidence_advisory():
+def test_surrogate_rejects_nonfinite_inputs_and_accepts_constant_history() -> None:
+    for bound in (nan, inf, 10**400):
+        with pytest.raises(ValueError, match="positive finite span"):
+            NumericSurrogate({"weight": (0, bound)}, ruler="full", endpoint="score", direction="max")
+
+    surrogate = NumericSurrogate({"weight": (0, 3)}, ruler="full", endpoint="score", direction="max", warmup=2)
+    point = {"weight": 1}
+    assert surrogate.fit(()).predict(point) is None
+    surrogate.fit(
+        SurrogateSample(evaluated(f"sample-{i}", metric)[1], "full", {"weight": i % 2})
+        for i, metric in enumerate((0.25, nan, 0.25, inf, 10**400))
+    )
+    assert surrogate.predict({"weight": nan}) is None
+    prediction = surrogate.predict(point)
+    assert prediction is not None
+    assert prediction.estimate == 0.25
+    assert prediction.neighbor_attempt_ids == ("attempt-sample-0", "attempt-sample-2")
+
+
+@pytest.mark.parametrize(("prediction", "exploration", "message"), [
+    (SurrogatePrediction(nan, 0, (), ()), 0.0, "finite estimate"),
+    (SurrogatePrediction(1, inf, (), ()), 0.0, "finite nonnegative distance"),
+    (SurrogatePrediction(1, 0, (), ()), inf, "Exploration must be finite"),
+    (SurrogatePrediction(1, 2, (), ()), 1e308, "Acquisition score must be finite"),
+])
+def test_surrogate_acquisition_requires_finite_inputs_and_output(
+    prediction: SurrogatePrediction, exploration: float, message: str,
+) -> None:
+    surrogate = NumericSurrogate({"weight": (0, 3)}, ruler="full", endpoint="score", direction="max")
+    with pytest.raises(ValueError, match=message):
+        surrogate.acquisition(prediction, exploration=exploration)
+
+
+def test_blade_receipts_bind_current_envelope_and_keep_implementation_evidence_advisory() -> None:
     probe = ActivationProbe("on", "pilot", 3, "closure", {"enabled": True}, "", 0.5,
                             "on-ref", MeasurementValidity.VALID_OBSERVED)
     control = replace(probe, attempt_id="off", config={"enabled": False}, evidence_ref="off-ref")

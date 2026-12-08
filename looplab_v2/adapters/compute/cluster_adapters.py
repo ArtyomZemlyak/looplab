@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from math import ceil, isfinite
 from pathlib import Path
-from typing import Protocol
+from typing import NotRequired, Protocol, TypedDict, TypeVar
 
 from looplab_v2.protocol.dto import (
     CancelReceipt, ComputeCapabilities, ExecutionFence, ExecutionGrant, ExecutionLookup,
@@ -558,9 +558,8 @@ class KubernetesComputeBackend(_SchedulerBackend):
         conditions = {item.get("type") for item in condition_rows
                       if item.get("status") == "True" and isinstance(item.get("type"), str)}
         ending = conditions.intersection({"Complete", "Failed", "Suspended"})
-        if ending:
-            if status.get("active") or status.get("terminating"):
-                return _RUNNING
+        if ending and (status.get("active") or status.get("terminating")):
+            return _RUNNING
         if ending or status.get("active"):
             _, uid = native.split("/", 1)
             pods = self._document(self._execute(self._command(
@@ -915,6 +914,17 @@ class _SSHNode:
         return CancelReceipt(True)
 
 
+class _SSHRank(TypedDict):
+    node: str
+    key: str
+    argv: tuple[str, ...]
+    stdin: str | None
+    ref: NotRequired[ExecutionRef | dict[str, str] | None]
+
+
+_RankResult = TypeVar("_RankResult")
+
+
 class SSHComputeBackend(_SSHNode):
     """Run on one SSH host or fan a leased gang out to configured inventory hosts.
 
@@ -948,7 +958,7 @@ class SSHComputeBackend(_SSHNode):
         vendors = tuple(AcceleratorVendor) if self._allocator is not None else base.accelerator_vendors
         return replace(base, accelerator_vendors=vendors, features=(*base.features, "gang"))
 
-    def _ranks(self, grant: ExecutionGrant) -> list[dict]:
+    def _ranks(self, grant: ExecutionGrant) -> list[_SSHRank]:
         _check_grant(grant)
         stage, request = grant.stage, grant.stage.resources
         needs = _requirements(request)
@@ -970,7 +980,7 @@ class SSHComputeBackend(_SSHNode):
         destinations = [self._nodes[node].host.rsplit("@", 1)[-1] for node in nodes]
         if len(set(destinations)) != len(nodes):
             raise _unsupported("SSH gang groups require distinct hosts")
-        ranks = []
+        ranks: list[_SSHRank] = []
         for rank, node in enumerate(nodes):
             assigned = devices[node]
             local = replace(stage, resources=replace(request, accelerator_count=len(assigned),
@@ -1000,7 +1010,7 @@ class SSHComputeBackend(_SSHNode):
         return ExecutionRef(invocation, record["digest"], self._endpoint)
 
     @staticmethod
-    def _parallel(function, ranks: list[dict]) -> list:
+    def _parallel(function: Callable[[_SSHRank], _RankResult], ranks: list[_SSHRank]) -> list[_RankResult]:
         with ThreadPoolExecutor(max_workers=min(16, len(ranks))) as executor:
             return list(executor.map(function, ranks))
 
@@ -1024,9 +1034,10 @@ class SSHComputeBackend(_SSHNode):
             if not all(rank.get("ref") for rank in record["ranks"]):
                 if record.get("stopping"):
                     raise _unknown("SSH gang stopped before every rank acquired custody")
-                def launch_rank(rank):
-                    if rank.get("ref") is not None:
-                        return rank["ref"]
+
+                def launch_rank(rank: _SSHRank) -> ExecutionRef | dict[str, str] | None:
+                    if (ref := rank.get("ref")) is not None:
+                        return ref
                     command = SchedulerCommand(tuple(rank["argv"]), rank["stdin"])
                     try:
                         return self._nodes[rank["node"]]._launch_reply(command, rank["key"], grant.fence).ref
@@ -1061,9 +1072,11 @@ class SSHComputeBackend(_SSHNode):
                     record["stopping"] = True
                     _write(path, record)
 
-                def observe_rank(rank):
-                    native = ExecutionRef(**rank["ref"]) if rank.get("ref") else None
-                    method = "stop" if record.get("stopping") else "reconcile"
+                method = "stop" if record.get("stopping") else "reconcile"
+
+                def observe_rank(rank: _SSHRank) -> ExecutionObservation:
+                    ref = rank.get("ref")
+                    native = ExecutionRef(**ref) if isinstance(ref, dict) else ref
                     return self._nodes[rank["node"]]._observe(ExecutionLookup(rank["key"], fence, native),
                                                               method=method)
 
@@ -1105,5 +1118,7 @@ class SSHComputeBackend(_SSHNode):
             return super().cancel(target, fence)
         observation = self._gang_observation(ExecutionLookup(target.invocation_key, fence, target), cancel=True)
         proof = observation.release_proof
-        return CancelReceipt(True, delivered=observation.state == StageState.CANCELLED,
-                             termination_confirmed=proof is not None, evidence_ref=proof.evidence_ref if proof else None)
+        return CancelReceipt(
+            True, delivered=observation.state == StageState.CANCELLED,
+            termination_confirmed=proof is not None, evidence_ref=proof.evidence_ref if proof else None,
+        )

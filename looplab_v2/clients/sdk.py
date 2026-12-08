@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass
 from http import client as http_client
 import json
@@ -57,10 +58,14 @@ class Reply:
             return None
         detail = self.body.get("error", self.body)
         try:
+            message, retryable = detail["message"], detail["retryable"]
+            if not isinstance(message, str) or type(retryable) is not bool:
+                raise ValueError("Invalid refusal fields")
+            fields = {name: detail.get(name) for name in ("guard_id", "evidence_ref", "owner_override")}
+            if any(value is not None and not isinstance(value, str) for value in fields.values()):
+                raise ValueError("Invalid refusal references")
             return ProtocolError(
-                ErrorCode(detail["code"]), detail["message"], retryable=detail["retryable"],
-                guard_id=detail.get("guard_id"), evidence_ref=detail.get("evidence_ref"),
-                owner_override=detail.get("owner_override"),
+                ErrorCode(detail["code"]), message, retryable=retryable, **fields,
             )
         except (KeyError, ValueError, TypeError, AttributeError):
             return ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "The control plane returned an invalid refusal",
@@ -80,19 +85,18 @@ def dispatch(service: KernelService, access: AccessContext, verb: str, arguments
 
 
 class _UnixConnection(http_client.HTTPConnection):
-    def __init__(self, path: str, timeout: float):
+    def __init__(self, path: str, timeout: float) -> None:
         super().__init__("localhost", timeout=timeout)
         self.path = path
 
     def connect(self) -> None:
-        sock = socket.socket(socket.AF_UNIX)
-        try:
+        with ExitStack() as cleanup:
+            sock = socket.socket(socket.AF_UNIX)
+            cleanup.callback(sock.close)
             sock.settimeout(self.timeout)
             sock.connect(self.path)
-        except OSError:
-            sock.close()
-            raise
-        self.sock = sock
+            self.sock = sock
+            cleanup.pop_all()
 
 
 class HTTPTransport:
@@ -132,21 +136,23 @@ class HTTPTransport:
             body = canonical_json(arguments) if arguments is not None else data
             headers = self.headers if data is None else {**self.headers, "Content-Type": "application/octet-stream"}
             conn.request(method, self.endpoint.path.rstrip("/") + path, body=body, headers=headers)
-            response = conn.getresponse()
-            raw = response.read()
-            if allow_empty and 200 <= response.status < 300 and not raw:
-                return Reply(response.status, {})
-            if response.status >= 500 and not raw:
+            with conn.getresponse() as response:
+                status, raw = response.status, response.read()
+            if allow_empty and 200 <= status < 300 and not raw:
+                return Reply(status, {})
+            if status >= 500 and not raw:
                 raise OSError("Control plane unavailable")
             try:
                 value = json_object(raw)
             except ProtocolError:
-                if response.status in {502, 503, 504}:
+                if status in {502, 503, 504}:
                     raise OSError("Control plane unavailable") from None
-                raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "The control plane returned an invalid response") from None
-            if response.status < 200 or 300 <= response.status < 400:
+                raise ProtocolError(
+                    ErrorCode.EXECUTION_UNKNOWN, "The control plane returned an invalid response",
+                ) from None
+            if status < 200 or 300 <= status < 400:
                 raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "The control plane returned an unexpected status")
-            return Reply(response.status, value)
+            return Reply(status, value)
         finally:
             conn.close()
 
@@ -226,7 +232,10 @@ class LoopLabClient:
                 if saved := self._prepared.get(identity):
                     self._prepared.move_to_end(identity)
                     return saved.copy()
-        if verb in {"submit", "finish"} and any(arguments.get(name) is None for name in ("protocol_rev", "driver_term")):
+        needs_fence = verb in {"submit", "finish"} and (
+            arguments.get("protocol_rev") is None or arguments.get("driver_term") is None
+        )
+        if needs_fence:
             revision, term = self._study_fence(arguments["study_id"])
             if arguments.get("protocol_rev") is None:
                 arguments["protocol_rev"] = revision
@@ -280,8 +289,10 @@ class LoopLabClient:
         return reply.body
 
 
-def _command_method(verb: str):
-    def command(self: LoopLabClient, request=None, /, **arguments: Any) -> dict[str, Any]:
+def _command_method(verb: str) -> Callable[..., dict[str, Any]]:
+    def command(
+        self: LoopLabClient, request: Mapping | FrozenDTO | None = None, /, **arguments: Any,
+    ) -> dict[str, Any]:
         if request is not None:
             if arguments:
                 raise TypeError("Pass a request object or keyword arguments")

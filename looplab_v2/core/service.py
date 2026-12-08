@@ -12,10 +12,29 @@ from math import isfinite
 from threading import Condition
 from time import monotonic
 from types import ModuleType
+from typing import Any, TypeGuard
 from uuid import uuid4
 
 from looplab_v2.protocol import commands as cmd, dto as d
 from looplab_v2.protocol.errors import ErrorCode as E, ProtocolError, refuse_admission
+
+_WriteRequest = (
+    cmd.StartCommand | cmd.SubmitCommand | cmd.AckCommand | cmd.NextCommand | cmd.FinishCommand
+    | d.StagePlacement | d.StageUpdate
+)
+_WriteResult = tuple[
+    d.JSONMap | ProtocolError, tuple[d.AuthorityEvent, ...], d.AuthorityChanges, tuple[d.OutboxItem, ...],
+]
+
+
+def _finite_float(value: object) -> TypeGuard[int | float]:
+    """Check that the value is numeric and representable as a finite float."""
+    if type(value) not in (int, float):
+        return False
+    try:
+        return isfinite(value)
+    except OverflowError:
+        return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,12 +49,13 @@ class KernelRules:
 
 class KernelService:
     def __init__(
-        self, authority, *, rules: KernelRules, knowledge=None, knowledge_sync=None,
-        artifacts=None, compute=None, allocator=None, isolation=None, agent=None,
-        waves=None, event_sink=None, publisher=None, blades=None,
+        self, authority: Any, *, rules: KernelRules, knowledge: Any = None, knowledge_sync: Any = None,
+        artifacts: Any = None, compute: Any = None, allocator: Any = None, isolation: Any = None, agent: Any = None,
+        waves: Any = None, event_sink: Any = None, publisher: Any = None, blades: Any = None,
         accept: Mapping[d.AcceptanceMode, Callable[[d.Obligation, d.JSONMap], d.AcceptanceReceipt]] | None = None,
         wait_for_change: Callable[[d.Cursor, float, d.AccessContext], None] | None = None,
     ) -> None:
+        # The composition root types injected adapters against the ports to keep this module independent.
         self._rules = rules
         self.authority = authority
         self.knowledge = knowledge
@@ -54,7 +74,9 @@ class KernelService:
         self._condition = Condition()
         self._latest = 0
 
-    def dispatch(self, verb: str, arguments: d.JSONMap, access: d.AccessContext):
+    def dispatch(
+        self, verb: str, arguments: d.JSONMap, access: d.AccessContext,
+    ) -> d.CommandReceipt | d.AuthoritySnapshot | dict[str, object]:
         """Transport boundary. Authenticated access is always supplied separately."""
         request = cmd.parse_command(verb, arguments)
         if isinstance(request, cmd.WaitCommand):
@@ -97,12 +119,13 @@ class KernelService:
         event_type: str, payload: d.JSONMap, *, discriminator: str = "",
     ) -> d.AuthorityEvent:
         return d.AuthorityEvent(
-            d.content_digest((key, event_type, discriminator)), actor.namespace_id, event_type, actor.principal_id, payload,
+            d.content_digest((key, event_type, discriminator)),
+            actor.namespace_id, event_type, actor.principal_id, payload,
             study.study_id if study else None, study.protocol_rev if study else None, created_at_utc=time.now,
         )
 
     @staticmethod
-    def _outbox(key: d.CommandKey, study: d.Study, kind: str, subject_id: str, **payload) -> d.OutboxItem:
+    def _outbox(key: d.CommandKey, study: d.Study, kind: str, subject_id: str, **payload: object) -> d.OutboxItem:
         return d.OutboxItem(d.ActionKey(d.content_digest((key, kind, subject_id))), study.namespace_id,
                             study.study_id, kind, subject_id, payload)
 
@@ -118,18 +141,23 @@ class KernelService:
             with self._condition:
                 self._condition.wait_for(lambda: self._latest > cursor.seq, remaining)
 
-    def _write(self, verb, request, access, scope_id, apply, *, claim=False):
+    def _write(
+        self, verb: str, request: _WriteRequest, access: d.AccessContext, scope_id: str | None,
+        apply: Callable[[d.AuthoritySnapshot, d.AuthorityTime, d.CommandKey], _WriteResult], *, claim: bool = False,
+    ) -> d.CommitReceipt:
         if not access.principal_id or not access.namespace_id:
             raise ProtocolError(E.UNAUTHENTICATED, "An authenticated principal is required")
         command_id = request.idempotency_key or uuid4().hex
         key = d.CommandKey(access.principal_id, d.content_digest((access.namespace_id, scope_id)), command_id)
         digest = d.content_digest((verb, access.session_id, request))
 
-        def transaction(view, time: d.AuthorityTime) -> d.CommitPlan:
+        def transaction(view: Any, time: d.AuthorityTime) -> d.CommitPlan:
             existing = view.get_receipt(key)
             if existing is not None:
                 if existing.request_digest != digest:
-                    raise ProtocolError(E.IDEMPOTENCY_PAYLOAD_MISMATCH, "The command key already binds different arguments")
+                    raise ProtocolError(
+                        E.IDEMPOTENCY_PAYLOAD_MISMATCH, "The command key already binds different arguments",
+                    )
                 return d.CommitPlan(receipt=existing, replayed=True)
             query = d.AuthorityQuery(access.namespace_id)
             snapshot = view.get_snapshot(query)
@@ -161,7 +189,9 @@ class KernelService:
             not contract.eval_contract_id or not contract.closure_sha256 or not contract.endpoint
             or contract.direction not in {"min", "max"} for contract in spec.eval_contracts
         ):
-            raise ProtocolError(E.INVALID_REQUEST, "Evaluation contracts need unique IDs, closure digests, and valid directions")
+            raise ProtocolError(
+                E.INVALID_REQUEST, "Evaluation contracts need unique IDs, closure digests, and valid directions",
+            )
         self._rules.policy.validate_isolation_capabilities(spec.required_capabilities)
         if study.mode == "isolated" and spec.isolation_minimum == d.IsolationContour.L0:
             raise ProtocolError(E.ISOLATION_UNENFORCEABLE, "Isolated mode requires an enforceable isolation contour")
@@ -185,7 +215,7 @@ class KernelService:
             raise ProtocolError(E.INVALID_REQUEST, "Choose explicit study_id or a create_spec with domain")
         study_id = create.study_id if create else request.study_id
 
-        def apply(snapshot, time, key):
+        def apply(snapshot: d.AuthoritySnapshot, time: d.AuthorityTime, key: d.CommandKey) -> _WriteResult:
             prior = next((row for row in snapshot.studies if row.study_id == study_id), None)
             revisions = ()
             if create:
@@ -223,7 +253,8 @@ class KernelService:
                 payload["study"] = study
                 outbox = (self._outbox(key, study, "project_knowledge", study.study_id),)
             event = self._event(key, access, time, study, event_type, payload)
-            return {"study": study, "driver": driver}, (event,), d.AuthorityChanges((study,), revisions, drivers), outbox
+            changes = d.AuthorityChanges(studies=(study,), revisions=revisions, drivers=drivers)
+            return {"study": study, "driver": driver}, (event,), changes, outbox
 
         return self._write("start", request, access, study_id, apply).receipt
 
@@ -244,7 +275,7 @@ class KernelService:
         if isinstance(request, cmd.SubmitAmend) and access.role != "owner":
             raise ProtocolError(E.FORBIDDEN_CAPABILITY, "Only the owner can amend a protocol")
 
-        def apply(snapshot, time, key):
+        def apply(snapshot: d.AuthoritySnapshot, time: d.AuthorityTime, key: d.CommandKey) -> _WriteResult:
             study = self._study(snapshot, request.study_id)
             revision = self._protocol(snapshot, study)
             self._rules.leases.require_revision(study, request.protocol_rev)
@@ -265,7 +296,10 @@ class KernelService:
 
         return self._write("submit", request, access, request.study_id, apply).receipt
 
-    def _amend(self, payload, snapshot, study, current, access, time, key):
+    def _amend(
+        self, payload: cmd.AmendPayload, snapshot: d.AuthoritySnapshot, study: d.Study, current: d.ProtocolRevision,
+        access: d.AccessContext, time: d.AuthorityTime, key: d.CommandKey,
+    ) -> _WriteResult:
         if study.state in self._rules.state_machine.TERMINAL_STUDIES:
             raise ProtocolError(E.INVALID_REQUEST, "A terminal study cannot take amendments")
         preset = payload.preset or study.preset_id
@@ -284,7 +318,8 @@ class KernelService:
         affected = {card.card_id for card in cards}
         obligations = tuple(
             self._rules.state_machine.transition_obligation(ob, d.ObligationState.SUPERSEDED)
-            for ob in snapshot.obligations if ob.study_id == study.study_id and ob.state not in self._rules.state_machine.TERMINAL_OBLIGATIONS
+            for ob in snapshot.obligations if ob.study_id == study.study_id
+            and ob.state not in self._rules.state_machine.TERMINAL_OBLIGATIONS
             and ob.kind == "prepare_card" and ob.envelope.context.get("card_id") in affected
         )
         event = self._event(key, access, time, study, "protocol_amended",
@@ -294,7 +329,10 @@ class KernelService:
             studies=(study,), revisions=(revision,), cards=cards, obligations=obligations,
         ), ()
 
-    def _card(self, payload, snapshot, study, revision, access, time, key):
+    def _card(
+        self, payload: cmd.CardPayload, snapshot: d.AuthoritySnapshot, study: d.Study, revision: d.ProtocolRevision,
+        access: d.AccessContext, time: d.AuthorityTime, key: d.CommandKey,
+    ) -> _WriteResult:
         card = next((row for row in snapshot.cards if row.card_id == payload.card_id), None)
         dependencies = payload.depends_on
         if dependencies.measurement_digest not in (None, revision.measurement_digest) or (
@@ -327,13 +365,16 @@ class KernelService:
         event = self._event(key, access, time, study, "card_submitted", {"card": card})
         return {"card": card}, (event,), d.AuthorityChanges(cards=(card,)), ()
 
-    def _verified_artifacts(self, refs, access):
+    def _verified_artifacts(self, refs: tuple[d.ArtifactRef, ...], access: d.AccessContext) -> None:
         for ref in refs:
             receipt = self.artifacts.verify(ref, access) if self.artifacts else None
             if receipt is None or not receipt.verified or receipt.ref != ref:
                 raise refuse_admission("artifact_integrity", ref.sha256, "Artifact could not be verified")
 
-    def _artifact(self, payload, study, access, time, key):
+    def _artifact(
+        self, payload: cmd.ArtifactPayload, study: d.Study, access: d.AccessContext,
+        time: d.AuthorityTime, key: d.CommandKey,
+    ) -> _WriteResult:
         self._verified_artifacts((payload.artifact,), access)
         if payload.fact_ref not in (None, payload.artifact.sha256):
             raise ProtocolError(E.INVALID_REQUEST, "Artifact fact reference must match the verified digest")
@@ -343,7 +384,10 @@ class KernelService:
             self._outbox(key, study, "project_knowledge", payload.artifact.sha256),
         )
 
-    def _problem(self, payload, snapshot, study, access, time, key):
+    def _problem(
+        self, payload: cmd.ProblemPayload, snapshot: d.AuthoritySnapshot, study: d.Study,
+        access: d.AccessContext, time: d.AuthorityTime, key: d.CommandKey,
+    ) -> _WriteResult:
         valid_text = self._rules.state_machine.valid_knowledge_text
         if not valid_text(payload.problem_id) or not all(map(valid_text, payload.question_ids)):
             raise ProtocolError(E.INVALID_REQUEST, "Problem and question IDs must be valid knowledge identifiers")
@@ -356,7 +400,9 @@ class KernelService:
         event_payload = {"evidence_ref": ref, "criteria_met": payload.criteria_met}
         if problem is None:
             if payload.state != d.ProblemState.SUSPECTED or not valid_text(payload.resolution_criteria):
-                raise ProtocolError(E.INVALID_REQUEST, "Record a suspected problem with predeclared resolution criteria")
+                raise ProtocolError(
+                    E.INVALID_REQUEST, "Record a suspected problem with predeclared resolution criteria",
+                )
             problem = d.Problem(
                 study.namespace_id, payload.problem_id, payload.resolution_criteria, payload.severity or "medium",
                 evidence_refs=(ref,) if ref else (), question_ids=tuple(dict.fromkeys(payload.question_ids)),
@@ -383,7 +429,10 @@ class KernelService:
             self._outbox(key, study, "project_knowledge", problem.problem_id),
         )
 
-    def _lesson(self, payload, study, access, time, key):
+    def _lesson(
+        self, payload: cmd.LessonPayload, study: d.Study, access: d.AccessContext,
+        time: d.AuthorityTime, key: d.CommandKey,
+    ) -> _WriteResult:
         lesson = self._rules.state_machine.record_lesson(d.Lesson(
             study.namespace_id, payload.lesson_id, payload.direction_assessment, payload.implementation_status,
             payload.applicability_scope, payload.evidence_refs, study.domain_id,
@@ -394,146 +443,281 @@ class KernelService:
         )
 
     @staticmethod
-    def _eval_contract(revision, contract_id):
+    def _eval_contract(revision: d.ProtocolRevision, contract_id: str) -> d.EvalContract:
         contract = next((row for row in revision.eval_contracts if row.eval_contract_id == contract_id), None)
         if contract is None:
-            raise refuse_admission("eval_contract", contract_id, "Evaluation contract is unavailable in the active protocol")
+            raise refuse_admission(
+                "eval_contract", contract_id, "Evaluation contract is unavailable in the active protocol",
+            )
         return contract
 
-    def _experiment(self, request, snapshot, study, revision, access, time, key):
-        p = request.payload
-        if any(row.attempt_id == p.attempt_id for row in snapshot.attempts):
+    def _experiment(
+        self, request: cmd.SubmitExperiment | cmd.SubmitEval | cmd.SubmitAdopt, snapshot: d.AuthoritySnapshot,
+        study: d.Study, revision: d.ProtocolRevision, access: d.AccessContext, time: d.AuthorityTime, key: d.CommandKey,
+    ) -> _WriteResult:
+        """Freeze a submission and admit it, or record the gate that holds it."""
+        payload = request.payload
+        if any(row.attempt_id == payload.attempt_id for row in snapshot.attempts):
             raise ProtocolError(E.PROTOCOL_REV_CONFLICT, "Attempt ID is already in use")
-        contract = self._eval_contract(revision, p.eval_contract_id)
-        scope_key, control, intervention, contrast = "default", None, "", ""
-        parent, card = None, None
-        number = 1
+        contract = self._eval_contract(revision, payload.eval_contract_id)
+        card = None
         if isinstance(request, cmd.SubmitEval):
-            parent = next((row for row in snapshot.attempts if row.attempt_id == p.parent_attempt_id
-                           and row.study_id == study.study_id), None)
-            if parent is None or parent.state not in {d.AttemptState.SUCCEEDED, d.AttemptState.REUSED} or (
-                not parent.artifact_refs
-            ):
-                raise refuse_admission("frozen_predictions", p.parent_attempt_id, "A settled parent with frozen artifacts is required")
-            self._verified_artifacts(parent.artifact_refs, access)
-            previous = next((row for row in snapshot.experiments if row.experiment_id == parent.experiment_id), None)
-            if previous is None:
-                raise refuse_admission("parent_experiment", p.parent_attempt_id, "The parent experiment is unavailable")
-            experiment_id, arm_name = p.experiment_id or previous.experiment_id, previous.arm_name
-            source, config, seed = parent.source_digest, parent.applied_config_digest, parent.seed
-            scope_key, intervention, contrast = previous.scope_key, previous.intervention, previous.contrast
-            if experiment_id == previous.experiment_id:
-                if previous.eval_contract != contract:
-                    raise refuse_admission("pinned_eval_contract", experiment_id,
-                                           "A different evaluation contract requires a new experiment ID")
-                number = 1 + max(row.attempt_no for row in snapshot.attempts if row.experiment_id == experiment_id)
-                control = previous.control_exp_id
-            if not any(stage.role == "score" for stage in p.stages) or any(
-                stage.role not in {"score", "postprocess"} for stage in p.stages
-            ):
-                raise ProtocolError(E.INVALID_REQUEST, "An evaluation requires a score stage and allows only scoring and postprocessing")
+            experiment, attempt = self._evaluation_design(request, snapshot, study, contract, access)
         else:
-            experiment_id, arm_name = p.experiment_id, p.arm_name
-            source, config = p.source_digest, p.applied_config_digest
-            seed = None
-            if isinstance(request, cmd.SubmitExperiment):
-                seed, scope_key, control = p.seed, p.scope_key, p.control_exp_id
-                intervention, contrast = p.intervention, p.contrast
-                if p.card_id:
-                    card = next((row for row in snapshot.cards if row.card_id == p.card_id
-                                 and row.study_id == study.study_id and row.state == d.CardState.PREPARED), None)
-                    if card is None:
-                        raise refuse_admission("prepared_card", p.card_id, "Experiment admission requires the referenced prepared card")
-                if p.inferential_tier != d.InferentialTier.EXPLORATORY or p.wave_id is not None:
-                    raise refuse_admission("protected_release", contract.release_id,
-                                           "Confirmatory work requires the protected release workflow")
-        if number == 1 and any(row.experiment_id == experiment_id for row in snapshot.experiments):
-            raise ProtocolError(E.PROTOCOL_REV_CONFLICT, "Experiment ID is already in use")
-        if control is not None and not any(
-            row.experiment_id == control and row.study_id == study.study_id
-            and row.eval_contract == contract for row in snapshot.experiments
-        ):
-            raise refuse_admission("designated_control", control, "Control must use the same evaluation contract in this study")
-        fingerprint = d.content_digest(intervention) if intervention else d.content_digest((source, config))
-        experiment = d.Experiment(experiment_id, study.study_id, arm_name, contract, study.protocol_rev,
-                                  card.card_id if card else None, control, intervention, contrast, scope_key, fingerprint)
-        attempt = d.Attempt(p.attempt_id, experiment_id, study.study_id, number, study.protocol_rev, source, config,
-                            attempt_kind=request.kind, parent_attempt_id=parent.attempt_id if parent else None, seed=seed)
+            experiment, attempt, card = self._new_experiment_design(request, snapshot, study, contract)
+        self._validate_experiment_identity(snapshot, experiment, attempt)
+        fingerprint = d.content_digest(
+            experiment.intervention or (attempt.source_digest, attempt.applied_config_digest),
+        )
+        experiment = replace(experiment, fingerprint=fingerprint)
         if isinstance(request, cmd.SubmitAdopt):
-            self._verified_artifacts(p.artifacts, access)
-            attempt = replace(attempt, attempt_kind="adopted", state=d.AttemptState.SUCCEEDED,
-                              measurement_validity=d.MeasurementValidity.UNVERIFIED_SELF_REPORTED if p.self_reported_metrics
-                              else d.MeasurementValidity.NOT_MEASURED, provenance_level=d.ExecutionProvenance.UNMANAGED_ADOPTED,
-                              scientific_assessment=d.ScientificAssessment.EXPLORATORY_ONLY, metrics=p.self_reported_metrics,
-                              artifact_refs=p.artifacts)
-            event = self._event(key, access, time, study, "attempt_adopted", {"attempt": attempt})
-            return {"attempt": attempt}, (event,), d.AuthorityChanges(experiments=(experiment,), attempts=(attempt,)), (
-                self._outbox(key, study, "project_knowledge", attempt.attempt_id),
-            )
+            return self._adopt_experiment(request.payload, study, experiment, attempt, access, time, key)
 
         if snapshot.reconciliation_required or snapshot.store_incarnation_id != time.store_incarnation_id:
             raise ProtocolError(E.EXECUTION_UNKNOWN, "The authority must reconcile before admitting new work")
-        guard = self._rules.policy.KillList.matching(snapshot.guards, study.namespace_id, study.domain_id, scope_key, fingerprint)
+        guard = self._rules.policy.KillList.matching(
+            snapshot.guards, study.namespace_id, study.domain_id, experiment.scope_key, fingerprint,
+        )
         if guard is not None:
-            raise refuse_admission(guard.guard_id, next(iter(guard.evidence_refs), guard.guard_id),
-                                   "A scoped admission guard holds this design")
-        order = self._rules.state_machine.stage_order(p.stages)
-        specs = {row.stage_id: row for row in p.stages}
-        for stage in p.stages:
+            raise refuse_admission(
+                guard.guard_id, next(iter(guard.evidence_refs), guard.guard_id),
+                "A scoped admission guard holds this design",
+            )
+        payload = request.payload
+        order = self._validate_pipeline(payload.stages, study, revision, contract)
+        attempt = self._reserve_experiment_budget(snapshot, study, revision, attempt, payload)
+        specs = {spec.stage_id: spec for spec in payload.stages}
+        stages = tuple(
+            d.StageRun(
+                attempt.attempt_id, stage_id, 1, specs[stage_id].role,
+                d.content_digest((study.namespace_id, attempt.attempt_id, stage_id, 1)),
+                d.StageState.WAITING if specs[stage_id].needs else d.StageState.READY, specs[stage_id],
+            )
+            for stage_id in order
+        )
+        gates, blocker = self._blocking_gates(snapshot, study, revision, attempt, stages)
+        if blocker:
+            event = self._event(
+                key, access, time, study, "admission_held",
+                {"guard_id": blocker, "attempt_id": attempt.attempt_id},
+            )
+            return (
+                refuse_admission(blocker, blocker, "A blocking blade requires current accepted evidence"),
+                (event,),
+                d.AuthorityChanges(obligations=gates),
+                tuple(self._outbox(key, study, "obligation_available", ob.obligation_id) for ob in gates),
+            )
+        return self._admit_experiment(study, experiment, attempt, card, stages, order, access, time, key)
+
+    def _evaluation_design(
+        self, request: cmd.SubmitEval, snapshot: d.AuthoritySnapshot, study: d.Study,
+        contract: d.EvalContract, access: d.AccessContext,
+    ) -> tuple[d.Experiment, d.Attempt]:
+        """Bind an evaluation to verified frozen artifacts and its parent's design."""
+        payload = request.payload
+        parent = next(
+            (row for row in snapshot.attempts
+             if row.attempt_id == payload.parent_attempt_id and row.study_id == study.study_id),
+            None,
+        )
+        if parent is None or parent.state not in {d.AttemptState.SUCCEEDED, d.AttemptState.REUSED} or (
+            not parent.artifact_refs
+        ):
+            raise refuse_admission(
+                "frozen_predictions", payload.parent_attempt_id, "A settled parent with frozen artifacts is required",
+            )
+        self._verified_artifacts(parent.artifact_refs, access)
+        previous = next((row for row in snapshot.experiments if row.experiment_id == parent.experiment_id), None)
+        if previous is None:
+            raise refuse_admission(
+                "parent_experiment", payload.parent_attempt_id, "The parent experiment is unavailable",
+            )
+        experiment_id = payload.experiment_id or previous.experiment_id
+        attempt_no = 1
+        control = None
+        if experiment_id == previous.experiment_id:
+            if previous.eval_contract != contract:
+                raise refuse_admission(
+                    "pinned_eval_contract", experiment_id,
+                    "A different evaluation contract requires a new experiment ID",
+                )
+            attempt_no = 1 + max(row.attempt_no for row in snapshot.attempts if row.experiment_id == experiment_id)
+            control = previous.control_exp_id
+        roles = {stage.role for stage in payload.stages}
+        if "score" not in roles or roles - {"score", "postprocess"}:
+            raise ProtocolError(
+                E.INVALID_REQUEST, "An evaluation requires a score stage and allows only scoring and postprocessing",
+            )
+        experiment = d.Experiment(
+            experiment_id, study.study_id, previous.arm_name, contract, study.protocol_rev,
+            control_exp_id=control, intervention=previous.intervention, contrast=previous.contrast,
+            scope_key=previous.scope_key,
+        )
+        attempt = d.Attempt(
+            payload.attempt_id, experiment_id, study.study_id, attempt_no, study.protocol_rev,
+            parent.source_digest, parent.applied_config_digest, attempt_kind=request.kind,
+            parent_attempt_id=parent.attempt_id, seed=parent.seed,
+        )
+        return experiment, attempt
+
+    @staticmethod
+    def _new_experiment_design(
+        request: cmd.SubmitExperiment | cmd.SubmitAdopt, snapshot: d.AuthoritySnapshot, study: d.Study,
+        contract: d.EvalContract,
+    ) -> tuple[d.Experiment, d.Attempt, d.Card | None]:
+        """Resolve the card and design metadata for a fresh experiment or adoption."""
+        card = None
+        seed = None
+        payload = request.payload
+        experiment = d.Experiment(payload.experiment_id, study.study_id, payload.arm_name, contract, study.protocol_rev)
+        if isinstance(request, cmd.SubmitExperiment):
+            payload = request.payload
+            if payload.card_id:
+                card = next((
+                    row for row in snapshot.cards if row.card_id == payload.card_id
+                    and row.study_id == study.study_id and row.state == d.CardState.PREPARED
+                ), None)
+                if card is None:
+                    raise refuse_admission(
+                        "prepared_card", payload.card_id, "Experiment admission requires the referenced prepared card",
+                    )
+            if payload.inferential_tier != d.InferentialTier.EXPLORATORY or payload.wave_id is not None:
+                raise refuse_admission(
+                    "protected_release", contract.release_id,
+                    "Confirmatory work requires the protected release workflow",
+                )
+            experiment = replace(
+                experiment, card_id=card.card_id if card else None, control_exp_id=payload.control_exp_id,
+                intervention=payload.intervention, contrast=payload.contrast, scope_key=payload.scope_key,
+            )
+            seed = payload.seed
+        attempt = d.Attempt(
+            payload.attempt_id, experiment.experiment_id, study.study_id, 1, study.protocol_rev,
+            payload.source_digest, payload.applied_config_digest, attempt_kind=request.kind, seed=seed,
+        )
+        return experiment, attempt, card
+
+    @staticmethod
+    def _validate_experiment_identity(
+        snapshot: d.AuthoritySnapshot, experiment: d.Experiment, attempt: d.Attempt,
+    ) -> None:
+        """Fence new IDs and require a comparable control in the same study."""
+        if attempt.attempt_no == 1 and any(
+            row.experiment_id == experiment.experiment_id for row in snapshot.experiments
+        ):
+            raise ProtocolError(E.PROTOCOL_REV_CONFLICT, "Experiment ID is already in use")
+        control = experiment.control_exp_id
+        if control is not None and not any(
+            row.experiment_id == control and row.study_id == experiment.study_id
+            and row.eval_contract == experiment.eval_contract for row in snapshot.experiments
+        ):
+            raise refuse_admission(
+                "designated_control", control, "Control must use the same evaluation contract in this study",
+            )
+
+    def _adopt_experiment(
+        self, payload: cmd.AdoptPayload, study: d.Study, experiment: d.Experiment, attempt: d.Attempt,
+        access: d.AccessContext, time: d.AuthorityTime, key: d.CommandKey,
+    ) -> _WriteResult:
+        """Record adopted artifacts without promoting self-reported metrics to measured evidence."""
+        self._verified_artifacts(payload.artifacts, access)
+        validity = (
+            d.MeasurementValidity.UNVERIFIED_SELF_REPORTED if payload.self_reported_metrics
+            else d.MeasurementValidity.NOT_MEASURED
+        )
+        attempt = replace(
+            attempt, attempt_kind="adopted", state=d.AttemptState.SUCCEEDED, measurement_validity=validity,
+            provenance_level=d.ExecutionProvenance.UNMANAGED_ADOPTED,
+            scientific_assessment=d.ScientificAssessment.EXPLORATORY_ONLY,
+            metrics=payload.self_reported_metrics, artifact_refs=payload.artifacts,
+        )
+        event = self._event(key, access, time, study, "attempt_adopted", {"attempt": attempt})
+        return {"attempt": attempt}, (event,), d.AuthorityChanges(experiments=(experiment,), attempts=(attempt,)), (
+            self._outbox(key, study, "project_knowledge", attempt.attempt_id),
+        )
+
+    def _validate_pipeline(
+        self, stages: tuple[d.StageSpec, ...], study: d.Study, revision: d.ProtocolRevision, contract: d.EvalContract,
+    ) -> tuple[str, ...]:
+        """Validate stage order, protected scoring, and enforceable resource requests."""
+        order = self._rules.state_machine.stage_order(stages)
+        for stage in stages:
             resource = stage.resources
-            if min(resource.cpu_cores, resource.ram_mib, resource.accelerator_count, resource.accelerator_memory_mib) < 0:
+            if min(
+                resource.cpu_cores, resource.ram_mib, resource.accelerator_count, resource.accelerator_memory_mib,
+            ) < 0:
                 raise ProtocolError(E.INVALID_REQUEST, "Stage resource requests must be nonnegative")
             if stage.cache not in {"hermetic", "declared", "disabled"} or (
-                stage.timeout_s is not None and (not isfinite(stage.timeout_s) or stage.timeout_s <= 0)
+                stage.timeout_s is not None and (not _finite_float(stage.timeout_s) or stage.timeout_s <= 0)
             ):
                 raise ProtocolError(E.INVALID_REQUEST, "Stage cache policy or deadline is invalid")
             if stage.role == "score":
                 if stage.evaluator_ref != f"contract:{contract.eval_contract_id}" or stage.argv:
-                    raise refuse_admission("protected_scorer", contract.eval_contract_id,
-                                           "Score stages must bind the authority-owned evaluation contract")
+                    raise refuse_admission(
+                        "protected_scorer", contract.eval_contract_id,
+                        "Score stages must bind the authority-owned evaluation contract",
+                    )
             elif not stage.argv:
                 raise ProtocolError(E.INVALID_REQUEST, "Non-score stages require an argument vector")
             self._probe_isolation(study, revision, resource)
         if revision.scientific_policy != d.ScientificPolicy.EXPLORATORY and not any(
-            stage.role == "score" for stage in p.stages
+            stage.role == "score" for stage in stages
         ):
-            raise refuse_admission("required_score", contract.eval_contract_id, "This protocol requires a protected score stage")
+            raise refuse_admission(
+                "required_score", contract.eval_contract_id, "This protocol requires a protected score stage",
+            )
+        return order
 
+    def _reserve_experiment_budget(
+        self, snapshot: d.AuthoritySnapshot, study: d.Study, revision: d.ProtocolRevision, attempt: d.Attempt,
+        payload: cmd.ExperimentPayload | cmd.EvalPayload,
+    ) -> d.Attempt:
+        """Account for observed spend and live reservations before reserving this attempt."""
+        if any(
+            not _finite_float(value) or value < 0 for value in (payload.estimated_device_hours, payload.estimated_usd)
+        ):
+            raise ProtocolError(E.INVALID_REQUEST, "Estimated costs must be finite nonnegative numbers")
         attempts = tuple(row for row in snapshot.attempts if row.study_id == study.study_id)
         live = [row for row in attempts if row.state not in self._rules.state_machine.TERMINAL_ATTEMPTS]
-        budget = replace(revision.budget, device_hours_spent=sum(row.device_hours_spent for row in attempts),
-                         usd_spent=sum(row.usd_spent for row in attempts),
-                         device_hours_reserved=sum(row.estimated_device_hours for row in live),
-                         usd_reserved=sum(row.estimated_usd for row in live))
-        self._rules.policy.reserve_budget(budget, p.estimated_device_hours, p.estimated_usd, study.study_id)
-        attempt = replace(attempt, estimated_device_hours=p.estimated_device_hours, estimated_usd=p.estimated_usd)
-        stages = tuple(d.StageRun(
-            attempt.attempt_id, stage_id, 1, specs[stage_id].role,
-            d.content_digest((study.namespace_id, attempt.attempt_id, stage_id, 1)),
-            d.StageState.WAITING if specs[stage_id].needs else d.StageState.READY, specs[stage_id],
-        ) for stage_id in order)
-        gates, blocker = self._blocking_gates(snapshot, study, revision, attempt, stages)
-        if blocker:
-            event = self._event(key, access, time, study, "admission_held",
-                                {"guard_id": blocker, "attempt_id": attempt.attempt_id})
-            return refuse_admission(blocker, blocker, "A blocking blade requires current accepted evidence"), (
-                event,
-            ), d.AuthorityChanges(obligations=gates), tuple(
-                self._outbox(key, study, "obligation_available", ob.obligation_id) for ob in gates
-            )
+        budget = replace(
+            revision.budget, device_hours_spent=sum(row.device_hours_spent for row in attempts),
+            usd_spent=sum(row.usd_spent for row in attempts),
+            device_hours_reserved=sum(row.estimated_device_hours for row in live),
+            usd_reserved=sum(row.estimated_usd for row in live),
+        )
+        self._rules.policy.reserve_budget(budget, payload.estimated_device_hours, payload.estimated_usd, study.study_id)
+        return replace(
+            attempt, estimated_device_hours=payload.estimated_device_hours, estimated_usd=payload.estimated_usd,
+        )
+
+    def _admit_experiment(
+        self, study: d.Study, experiment: d.Experiment, attempt: d.Attempt, card: d.Card | None,
+        stages: tuple[d.StageRun, ...], order: tuple[str, ...], access: d.AccessContext, time: d.AuthorityTime,
+        key: d.CommandKey,
+    ) -> _WriteResult:
+        """Commit the frozen entities and placement intent for ready stages."""
         attempt = self._rules.state_machine.transition_attempt(attempt, d.AttemptState.READY)
         admitted = (self._rules.state_machine.transition_card(card, d.CardState.ADMITTED),) if card else ()
-        event = self._event(key, access, time, study, "attempt.snapshot_frozen",
-                            {"attempt": attempt, "experiment": experiment_id, "stage_order": order})
-        outbox = tuple(self._outbox(
-            key, study, "place_stage", stage.invocation_key, attempt_id=attempt.attempt_id,
-            stage_id=stage.stage_id, protocol_rev=attempt.protocol_rev,
-        ) for stage in stages if stage.state == d.StageState.READY)
+        event = self._event(
+            key, access, time, study, "attempt.snapshot_frozen",
+            {"attempt": attempt, "experiment": experiment.experiment_id, "stage_order": order},
+        )
+        outbox = tuple(
+            self._outbox(
+                key, study, "place_stage", stage.invocation_key, attempt_id=attempt.attempt_id,
+                stage_id=stage.stage_id, protocol_rev=attempt.protocol_rev,
+            )
+            for stage in stages if stage.state == d.StageState.READY
+        )
         return {"attempt": attempt, "stages": stages}, (event,), d.AuthorityChanges(
-            cards=admitted, experiments=(experiment,) if number == 1 else (), attempts=(attempt,), stages=stages,
+            cards=admitted, experiments=(experiment,) if attempt.attempt_no == 1 else (),
+            attempts=(attempt,), stages=stages,
         ), outbox
 
-    def _blocking_gates(self, snapshot, study, revision, attempt, stages):
+    def _blocking_gates(
+        self, snapshot: d.AuthoritySnapshot, study: d.Study, revision: d.ProtocolRevision, attempt: d.Attempt,
+        stages: tuple[d.StageRun, ...],
+    ) -> tuple[tuple[d.Obligation, ...], str | None]:
         if self.blades is None:
             return (), None
         new_obligations = {}
@@ -542,14 +726,19 @@ class KernelService:
         for stage in stages:
             context = {
                 "estimated_device_hours": attempt.estimated_device_hours, "estimated_usd": attempt.estimated_usd,
-                "accelerator_count": stage.spec.resources.accelerator_count, "isolation_tier": revision.isolation_minimum.value,
+                "accelerator_count": stage.spec.resources.accelerator_count,
+                "isolation_tier": revision.isolation_minimum.value,
                 "inferential_tier": attempt.inferential_tier.value, "provenance_level": attempt.provenance_level.value,
                 "attempt_kind": attempt.attempt_kind, "domain": study.domain_id, "preset": study.preset_id,
                 "is_lockbox": False, "stage_role": stage.role,
             }
-            trigger = d.Trigger("attempt.snapshot_frozen", study.namespace_id, study.study_id, attempt.attempt_id, context)
+            trigger = d.Trigger(
+                "attempt.snapshot_frozen", study.namespace_id, study.study_id, attempt.attempt_id, context,
+            )
             for manifest in self.blades.match(trigger, d.PolicySnapshot(revision)):
-                if "accelerator_lease_grant" not in manifest.blocks or not self._rules.policy.is_blocking(manifest.enforcement, context):
+                if "accelerator_lease_grant" not in manifest.blocks or not self._rules.policy.is_blocking(
+                    manifest.enforcement, context,
+                ):
                     continue
                 digest = d.content_digest((revision.protocol_rev, attempt, stage.spec, manifest.manifest_digest))
                 obligation_id = f"gate:{digest}"
@@ -571,14 +760,16 @@ class KernelService:
     def ack(self, request: cmd.AckCommand, access: d.AccessContext) -> d.CommandReceipt:
         self._require(access, "ack", "drive", *(cap for cap in access.capabilities if cap.startswith("ack:")))
 
-        def apply(snapshot, time, key):
+        def apply(snapshot: d.AuthoritySnapshot, time: d.AuthorityTime, key: d.CommandKey) -> _WriteResult:
             ob = next((row for row in snapshot.obligations if row.obligation_id == request.obligation_id), None)
             if ob is None:
                 raise ProtocolError(E.INVALID_REQUEST, "Obligation is unavailable")
             self._require(access, "ack", f"ack:{ob.kind}")
             self._rules.leases.require_claim(ob, request.claim_rev, access, time)
             if ob.envelope != request.envelope:
-                raise ProtocolError(E.PROTOCOL_REV_CONFLICT, "The acknowledgement does not bind the frozen task envelope")
+                raise ProtocolError(
+                    E.PROTOCOL_REV_CONFLICT, "The acknowledgement does not bind the frozen task envelope",
+                )
             study = self._study(snapshot, ob.study_id) if ob.study_id is not None else None
             if ob.state == d.ObligationState.CLAIMED:
                 ob = self._rules.state_machine.transition_obligation(ob, d.ObligationState.RUNNING)
@@ -614,7 +805,7 @@ class KernelService:
         return self._write("ack", request, access, request.obligation_id, apply).receipt
 
     @staticmethod
-    def _acceptance_target(receipt):
+    def _acceptance_target(receipt: d.AcceptanceReceipt) -> d.ObligationState:
         if receipt.accepted and receipt.evidence_ref:
             return d.ObligationState.SATISFIED
         if receipt.accepted:
@@ -623,7 +814,10 @@ class KernelService:
             return d.ObligationState.NEEDS_BACKFILL
         return d.ObligationState.RETRY_WAIT if receipt.retryable else d.ObligationState.FAILED
 
-    def _accept_comparison(self, snapshot, study, ob, changes, key, access, time):
+    def _accept_comparison(
+        self, snapshot: d.AuthoritySnapshot, study: d.Study, ob: d.Obligation, changes: d.AuthorityChanges,
+        key: d.CommandKey, access: d.AccessContext, time: d.AuthorityTime,
+    ) -> tuple[d.AuthorityChanges, tuple[d.AuthorityEvent, ...]]:
         subject = ob.envelope.context["attempt_id"]
         attempt = next((row for row in snapshot.attempts if row.attempt_id == subject), None)
         if attempt is None:
@@ -644,17 +838,23 @@ class KernelService:
             event_type = "REFUTED_DESIGN_INSTANCE"
             updated = replace(updated, scientific_assessment=d.ScientificAssessment.INCONCLUSIVE)
         elif verdict == d.ScientificAssessment.KILL and implementation == d.ImplementationAssessment.CLEAN:
-            guards = (self._rules.policy.KillList.strike(snapshot.guards, study.namespace_id, study.domain_id, experiment.scope_key,
-                                             experiment.fingerprint, ref),)
+            guards = (self._rules.policy.KillList.strike(
+                snapshot.guards, study.namespace_id, study.domain_id, experiment.scope_key, experiment.fingerprint, ref,
+            ),)
         event = self._event(key, access, time, study, event_type, {"attempt": updated, "fact_ref": ref})
         return replace(changes, attempts=(updated,), guards=guards), (event,)
 
-    def _claimable(self, ob, time):
+    def _claimable(self, ob: d.Obligation, time: d.AuthorityTime) -> bool:
         if ob.state in {d.ObligationState.PENDING, d.ObligationState.RETRY_WAIT}:
             return True
-        return ob.state in {d.ObligationState.CLAIMED, d.ObligationState.RUNNING} and not self._rules.leases.live_claim(ob.claim, time)
+        return ob.state in {d.ObligationState.CLAIMED, d.ObligationState.RUNNING} and not self._rules.leases.live_claim(
+            ob.claim, time,
+        )
 
-    def _eligible(self, snapshot, request, access, time=None):
+    def _eligible(
+        self, snapshot: d.AuthoritySnapshot, request: cmd.NextCommand, access: d.AccessContext,
+        time: d.AuthorityTime | None = None,
+    ) -> d.Obligation | None:
         priority = {"must": 0, "should": 1, "info": 2}
         return next(iter(sorted((
             row for row in snapshot.obligations
@@ -667,7 +867,7 @@ class KernelService:
             and (self._claimable(row, time) if time else row.state == d.ObligationState.PENDING)
         ), key=lambda row: (priority[row.priority_class], row.obligation_id))), None)
 
-    def next(self, request: cmd.NextCommand, access: d.AccessContext):
+    def next(self, request: cmd.NextCommand, access: d.AccessContext) -> d.CommandReceipt | dict[str, object]:
         self._require(access, "claim", *(cap for cap in access.capabilities if cap.startswith("claim:")))
         if request.claim and not access.session_id:
             raise ProtocolError(E.UNAUTHENTICATED, "Claiming an obligation requires an authenticated session")
@@ -675,14 +875,16 @@ class KernelService:
         query = d.AuthorityQuery(access.namespace_id, request.study_id)
         while True:
             if request.claim:
-                def apply(snapshot, time, key):
+                def apply(snapshot: d.AuthoritySnapshot, time: d.AuthorityTime, key: d.CommandKey) -> _WriteResult:
                     ob = self._eligible(snapshot, request, access, time)
                     if ob is None:
                         return {}, (), d.AuthorityChanges(), ()
                     token = self._rules.leases.issue_claim(ob, access, time)
                     if ob.state != d.ObligationState.PENDING:
                         ob = self._rules.state_machine.transition_obligation(ob, d.ObligationState.PENDING)
-                    ob = self._rules.state_machine.transition_obligation(replace(ob, claim=token), d.ObligationState.CLAIMED)
+                    ob = self._rules.state_machine.transition_obligation(
+                        replace(ob, claim=token), d.ObligationState.CLAIMED,
+                    )
                     study = self._study(snapshot, ob.study_id) if ob.study_id is not None else None
                     event = self._event(key, access, time, study, "obligation_claimed",
                                         {"obligation_id": ob.obligation_id, "claim_rev": ob.claim_rev})
@@ -703,26 +905,29 @@ class KernelService:
                 return {"obligation": None, "cursor": cursor}
             self._wait_change(cursor, remaining, access)
 
-    def status(self, request: cmd.StatusCommand, access: d.AccessContext):
+    def status(self, request: cmd.StatusCommand, access: d.AccessContext) -> d.AuthoritySnapshot | dict[str, object]:
         self._require(access, "read")
-        snapshot = self.authority.snapshot(d.AuthorityQuery(access.namespace_id, request.study_id, cursor=request.cursor),
-                                           access)
+        query = d.AuthorityQuery(access.namespace_id, request.study_id, cursor=request.cursor)
+        snapshot = self.authority.snapshot(query, access)
         if request.study_id is not None:
             self._study(snapshot, request.study_id)
         if request.detail == "full":
             return snapshot
         return self._rules.meter.build_meter(snapshot, request.study_id, scope_key=request.scope_key)
 
-    def wait(self, request: cmd.WaitCommand, access: d.AccessContext):
+    def wait(self, request: cmd.WaitCommand, access: d.AccessContext) -> dict[str, object]:
         self._require(access, "read")
         deadline = monotonic() + request.timeout_s
         targets = set(request.targets)
+        machine = self._rules.state_machine
         while True:
             snapshot = self.authority.snapshot(d.AuthorityQuery(access.namespace_id), access)
-            visible = {row.study_id for row in snapshot.studies if row.state in self._rules.state_machine.TERMINAL_STUDIES}
-            visible.update(row.attempt_id for row in snapshot.attempts if row.state in self._rules.state_machine.TERMINAL_ATTEMPTS)
-            visible.update(row.invocation_key for row in snapshot.stages if row.state in self._rules.state_machine.TERMINAL_STAGES)
-            visible.update(row.obligation_id for row in snapshot.obligations if row.state in self._rules.state_machine.TERMINAL_OBLIGATIONS)
+            visible = {row.study_id for row in snapshot.studies if row.state in machine.TERMINAL_STUDIES}
+            visible.update(row.attempt_id for row in snapshot.attempts if row.state in machine.TERMINAL_ATTEMPTS)
+            visible.update(row.invocation_key for row in snapshot.stages if row.state in machine.TERMINAL_STAGES)
+            visible.update(
+                row.obligation_id for row in snapshot.obligations if row.state in machine.TERMINAL_OBLIGATIONS
+            )
             visible.update(snapshot.settled_targets)
             settled = sorted(targets & visible)
             done = len(settled) == len(targets) and (
@@ -735,7 +940,7 @@ class KernelService:
             self._wait_change(snapshot.cursor, remaining, access)
 
     @staticmethod
-    def _project(snapshot, changes):
+    def _project(snapshot: d.AuthoritySnapshot, changes: d.AuthorityChanges) -> d.AuthoritySnapshot:
         identities = {
             "studies": lambda row: row.study_id, "attempts": lambda row: row.attempt_id,
             "stages": lambda row: row.invocation_key, "obligations": lambda row: row.obligation_id,
@@ -747,27 +952,34 @@ class KernelService:
             merged[name] = tuple(items.values())
         return replace(snapshot, **merged)
 
-    def _settle_study(self, snapshot, changes, study, key, access, time):
+    def _settle_study(
+        self, snapshot: d.AuthoritySnapshot, changes: d.AuthorityChanges, study: d.Study,
+        key: d.CommandKey, access: d.AccessContext, time: d.AuthorityTime,
+    ) -> tuple[d.AuthorityChanges, tuple[d.AuthorityEvent, ...]]:
         if study.state not in {d.StudyState.DRAINING, d.StudyState.ABORTING}:
             return changes, ()
         abort = study.state == d.StudyState.ABORTING
         blockers = self._rules.state_machine.completion_blockers(self._project(snapshot, changes), study, abort=abort)
         if blockers:
             return changes, ()
-        settled = self._rules.state_machine.transition_study(study, d.StudyState.ABORTED if abort else d.StudyState.COMPLETED, blockers=())
+        target = d.StudyState.ABORTED if abort else d.StudyState.COMPLETED
+        settled = self._rules.state_machine.transition_study(study, target, blockers=())
         event = self._event(key, access, time, settled, "run_finished", {"outcome": settled.state})
         return replace(changes, studies=(settled,)), (event,)
 
     def finish(self, request: cmd.FinishCommand, access: d.AccessContext) -> d.CommandReceipt:
         self._require(access, "drive")
 
-        def apply(snapshot, time, key):
+        def apply(snapshot: d.AuthoritySnapshot, time: d.AuthorityTime, key: d.CommandKey) -> _WriteResult:
             study = self._study(snapshot, request.study_id)
             self._rules.leases.require_revision(study, request.protocol_rev)
             self._rules.leases.require_driver(study, self._driver(snapshot, study), access, time, request.driver_term)
-            incomplete_refs = set(request.fact_refs) - set(snapshot.fact_refs)
+            requested_refs = set(request.fact_refs)
+            incomplete_refs = requested_refs - set(snapshot.fact_refs)
             if incomplete_refs:
-                raise refuse_admission("finish_fact_refs", min(incomplete_refs), "Finish refers to unavailable evidence")
+                raise refuse_admission(
+                    "finish_fact_refs", min(incomplete_refs), "Finish refers to unavailable evidence",
+                )
             if request.force_reason and access.role != "owner":
                 raise ProtocolError(E.FORBIDDEN_CAPABILITY, "Only the owner can record a force reason")
             revision = self._protocol(snapshot, study)
@@ -777,9 +989,11 @@ class KernelService:
             events = ()
             if begin:
                 study = self._rules.state_machine.transition_study(study, target)
-                findings = tuple({"text": finding.text, "fact_refs": finding.fact_refs,
-                                  "exploratory": not finding.fact_refs or not set(finding.fact_refs) <= set(request.fact_refs)}
-                                 for finding in request.findings)
+                findings = tuple(
+                    {"text": finding.text, "fact_refs": finding.fact_refs,
+                     "exploratory": not finding.fact_refs or not set(finding.fact_refs) <= requested_refs}
+                    for finding in request.findings
+                )
                 events = (self._event(
                     key, access, time, study, "run_abort" if abort else "run_finish",
                     {"summary": request.summary, "fact_refs": request.fact_refs, "findings": findings,
@@ -802,12 +1016,16 @@ class KernelService:
                 changes = replace(changes, obligations=tuple(publications))
             changes, terminal = self._settle_study(snapshot, changes, study, key, access, time)
             current = changes.studies[0]
-            blockers = () if terminal else self._rules.state_machine.completion_blockers(self._project(snapshot, changes), study, abort=abort)
+            blockers = () if terminal else self._rules.state_machine.completion_blockers(
+                self._project(snapshot, changes), study, abort=abort,
+            )
             return {"study": current, "blockers": blockers}, events + terminal, changes, outbox
 
         return self._write("finish", request, access, request.study_id, apply).receipt
 
-    def _abort(self, snapshot, study, key):
+    def _abort(
+        self, snapshot: d.AuthoritySnapshot, study: d.Study, key: d.CommandKey,
+    ) -> tuple[tuple[d.Attempt, ...], tuple[d.StageRun, ...], tuple[d.OutboxItem, ...]]:
         attempts = {row.attempt_id: row for row in snapshot.attempts if row.study_id == study.study_id}
         updates, outbox, held = [], [], set()
         for stage in snapshot.stages:
@@ -825,9 +1043,13 @@ class KernelService:
         )
         return cancelled, tuple(updates), tuple(outbox)
 
-    def _stage_context(self, snapshot, invocation_key):
+    def _stage_context(
+        self, snapshot: d.AuthoritySnapshot, invocation_key: str,
+    ) -> tuple[d.Study, d.ProtocolRevision, d.Attempt, d.StageRun]:
         stage = next((row for row in snapshot.stages if row.invocation_key == invocation_key), None)
-        attempt = next((row for row in snapshot.attempts if stage is not None and row.attempt_id == stage.attempt_id), None)
+        attempt = next(
+            (row for row in snapshot.attempts if stage is not None and row.attempt_id == stage.attempt_id), None,
+        )
         if stage is None or attempt is None:
             raise ProtocolError(E.INVALID_REQUEST, "Stage invocation is unavailable")
         study = self._study(snapshot, attempt.study_id)
@@ -841,7 +1063,7 @@ class KernelService:
         """Commit a fenced launch intent before a consumer can launch a process."""
         self._require(access, "compute:place")
 
-        def apply(snapshot, time, key):
+        def apply(snapshot: d.AuthoritySnapshot, time: d.AuthorityTime, key: d.CommandKey) -> _WriteResult:
             study, revision, attempt, stage = self._stage_context(snapshot, request.stage_key)
             if study.state not in {d.StudyState.OPEN, d.StudyState.DRAINING}:
                 raise refuse_admission("study_running", study.study_id, "The study is closed to stage grants")
@@ -852,7 +1074,9 @@ class KernelService:
             if stage.state != d.StageState.READY or stage.spec is None:
                 raise ProtocolError(E.EXECUTION_UNKNOWN, "The invocation cannot receive a second launch grant")
             if request.reservation.plan.request != stage.spec.resources:
-                raise refuse_admission("resource_request", stage.invocation_key, "Reservation does not match the frozen stage")
+                raise refuse_admission(
+                    "resource_request", stage.invocation_key, "Reservation does not match the frozen stage",
+                )
             isolated = study.mode == "isolated" or revision.isolation_minimum != d.IsolationContour.L0 or (
                 bool(revision.required_capabilities)
             )
@@ -860,17 +1084,23 @@ class KernelService:
                              not self._rules.policy.qualifies_isolation(request.attestation, revision.isolation_minimum,
                                                              revision.required_capabilities)):
                 raise ProtocolError(E.ISOLATION_UNENFORCEABLE, "The physical boundary lacks required attestation")
-            fence = self._rules.leases.issue_execution_fence(d.StoreHealth(time.store_incarnation_id,
-                                                               reconciliation_required=snapshot.reconciliation_required))
-            stage = self._rules.state_machine.transition_stage(replace(stage, execution_fence=fence, reservation_ref=request.reservation.ref,
-                                                 boundary=request.boundary.ref), d.StageState.GRANTED)
+            health = d.StoreHealth(
+                time.store_incarnation_id, reconciliation_required=snapshot.reconciliation_required,
+            )
+            fence = self._rules.leases.issue_execution_fence(health)
+            stage = replace(
+                stage, execution_fence=fence, reservation_ref=request.reservation.ref, boundary=request.boundary.ref,
+            )
+            stage = self._rules.state_machine.transition_stage(stage, d.StageState.GRANTED)
             if attempt.state == d.AttemptState.READY:
                 attempt = self._rules.state_machine.transition_attempt(attempt, d.AttemptState.STARTING)
             provenance = attempt.provenance_level
             if isolated and provenance != d.ExecutionProvenance.UNMANAGED_ADOPTED:
                 provenance = d.ExecutionProvenance.ISOLATED_ATTESTED
-            attempt = replace(attempt, isolation_attestation=request.attestation if isolated else attempt.isolation_attestation,
-                              provenance_level=provenance)
+            attempt = replace(
+                attempt, isolation_attestation=request.attestation if isolated else attempt.isolation_attestation,
+                provenance_level=provenance,
+            )
             grant = d.ExecutionGrant(stage.invocation_key, d.content_digest(stage.spec), fence,
                                      request.reservation.ref, request.boundary.ref, stage.spec)
             event = self._event(key, access, time, study, "execution_intent", {"grant": grant})
@@ -885,11 +1115,12 @@ class KernelService:
         self._require(access, "compute:observe")
         observed = request.observation
 
-        def apply(snapshot, time, key):
+        def apply(snapshot: d.AuthoritySnapshot, time: d.AuthorityTime, key: d.CommandKey) -> _WriteResult:
             study, revision, attempt, stage = self._stage_context(snapshot, observed.invocation_key)
             self._rules.leases.require_execution_fence(stage.execution_fence, observed.fence, time.store_incarnation_id)
             if observed.ref is not None and (
-                observed.ref.invocation_key != observed.invocation_key or not observed.ref.native_id or not observed.ref.boot_id
+                observed.ref.invocation_key != observed.invocation_key
+                or not observed.ref.native_id or not observed.ref.boot_id
             ):
                 raise ProtocolError(E.EXECUTION_UNKNOWN, "Runner identity does not bind this invocation")
             native = d.to_wire(observed.ref) if observed.ref else stage.native_handle
@@ -899,7 +1130,9 @@ class KernelService:
                 raise ProtocolError(E.EXECUTION_UNKNOWN, "Running observation requires a native execution identity")
             stage = replace(stage, native_handle=native,
                             output_manifest_ref=observed.output_manifest_ref or stage.output_manifest_ref)
-            terminal_states = {d.StageState.SUCCEEDED, d.StageState.FAILED, d.StageState.CANCELLED, d.StageState.CRASHED}
+            terminal_states = {
+                d.StageState.SUCCEEDED, d.StageState.FAILED, d.StageState.CANCELLED, d.StageState.CRASHED,
+            }
             if observed.state in terminal_states:
                 self._rules.leases.require_release_proof(stage, observed.release_proof, time.store_incarnation_id)
                 if observed.state == d.StageState.SUCCEEDED and (
@@ -922,33 +1155,45 @@ class KernelService:
             if changes.attempts[0].state in self._rules.state_machine.TERMINAL_ATTEMPTS:
                 events += (self._event(key, access, time, study, "attempt.settled", {"attempt": changes.attempts[0]}),)
             facts = snapshot.fact_refs if not evidence.evidence_ref else (*snapshot.fact_refs, evidence.evidence_ref)
-            changes, terminal = self._settle_study(replace(snapshot, fact_refs=facts), changes, study, key, access, time)
+            changes, terminal = self._settle_study(
+                replace(snapshot, fact_refs=facts), changes, study, key, access, time,
+            )
             return {"attempt": changes.attempts[0], "stage": stage}, events + terminal, changes, outbox
 
         return self._write("observe_stage", request, access, observed.invocation_key, apply).receipt
 
-    def _validate_stage_evidence(self, evidence, stage, access):
+    def _validate_stage_evidence(
+        self, evidence: d.StageEvidence, stage: d.StageRun, access: d.AccessContext,
+    ) -> None:
         cost = (evidence.device_hours_spent, evidence.usd_spent)
-        if any(not isfinite(value) or value < 0 for value in cost):
+        if any(not _finite_float(value) or value < 0 for value in cost):
             raise ProtocolError(E.INVALID_REQUEST, "Stage accounting requires finite nonnegative measurements")
-        if stage.state not in self._rules.state_machine.TERMINAL_STAGES and (any(cost) or evidence != d.StageEvidence()):
+        if stage.state not in self._rules.state_machine.TERMINAL_STAGES and evidence != d.StageEvidence():
             raise ProtocolError(E.INVALID_REQUEST, "Stage results require settled execution")
         if evidence.metrics or evidence.measurement_validity != d.MeasurementValidity.NOT_MEASURED:
             observed = evidence.measurement_validity in {
                 d.MeasurementValidity.VALID_OBSERVED, d.MeasurementValidity.VALID_PROTECTED,
             }
-            if stage.state != d.StageState.SUCCEEDED or not evidence.evidence_ref or not evidence.metrics or not observed:
-                raise ProtocolError(E.INVALID_REQUEST, "Measured results require a successful stage and attributed evidence")
+            if (
+                stage.state != d.StageState.SUCCEEDED
+                or not evidence.evidence_ref or not evidence.metrics or not observed
+            ):
+                raise ProtocolError(
+                    E.INVALID_REQUEST, "Measured results require a successful stage and attributed evidence",
+                )
             if evidence.measurement_validity == d.MeasurementValidity.VALID_PROTECTED:
                 if "compute:score" not in access.capabilities:
                     raise ProtocolError(E.FORBIDDEN_CAPABILITY, "Protected evidence requires the scorer capability")
                 if stage.spec is None or stage.role != "score" or not stage.spec.evaluator_ref:
                     raise ProtocolError(E.FORBIDDEN_CAPABILITY, "Protected measurement requires a bound score stage")
-            if any(type(value) not in (int, float) or not isfinite(value) for value in evidence.metrics.values()):
+            if not all(map(_finite_float, evidence.metrics.values())):
                 raise ProtocolError(E.INVALID_REQUEST, "Metrics must be finite numbers")
         self._verified_artifacts(evidence.artifact_refs, access)
 
-    def _advance_attempt(self, snapshot, study, revision, attempt, current, evidence, key):
+    def _advance_attempt(
+        self, snapshot: d.AuthoritySnapshot, study: d.Study, revision: d.ProtocolRevision, attempt: d.Attempt,
+        current: d.StageRun, evidence: d.StageEvidence, key: d.CommandKey,
+    ) -> tuple[d.AuthorityChanges, tuple[d.OutboxItem, ...]]:
         stages = {row.stage_id: row for row in snapshot.stages if row.attempt_id == attempt.attempt_id}
         stages[current.stage_id] = current
         updates, outbox, obligations = [current], (), ()
@@ -977,8 +1222,9 @@ class KernelService:
         ):
             attempt = self._rules.state_machine.transition_attempt(attempt, d.AttemptState.RUNNING)
         if evidence != d.StageEvidence():
-            carry_metrics = not evidence.metrics or attempt.measurement_validity == d.MeasurementValidity.VALID_PROTECTED and (
-                evidence.measurement_validity != d.MeasurementValidity.VALID_PROTECTED
+            carry_metrics = not evidence.metrics or (
+                attempt.measurement_validity == d.MeasurementValidity.VALID_PROTECTED
+                and evidence.measurement_validity != d.MeasurementValidity.VALID_PROTECTED
             )
             refs = (*attempt.evidence_refs, evidence.evidence_ref) if evidence.evidence_ref else attempt.evidence_refs
             attempt = replace(
@@ -1001,21 +1247,31 @@ class KernelService:
                 )
                 attempt = self._rules.state_machine.transition_attempt(attempt, target)
             experiment = next(row for row in snapshot.experiments if row.experiment_id == attempt.experiment_id)
-            card_updates = tuple(self._rules.state_machine.transition_card(row, d.CardState.CONSUMED) for row in snapshot.cards
-                                 if row.card_id == experiment.card_id and row.state == d.CardState.ADMITTED)
+            card_updates = tuple(
+                self._rules.state_machine.transition_card(row, d.CardState.CONSUMED)
+                for row in snapshot.cards if row.card_id == experiment.card_id and row.state == d.CardState.ADMITTED
+            )
             obligations = self._comparison_obligations(snapshot, study, attempt)
             outbox += tuple(self._outbox(key, study, "obligation_available", ob.obligation_id) for ob in obligations)
             outbox += (self._outbox(key, study, "project_knowledge", attempt.attempt_id),)
         elif current.state == d.StageState.RUNNING and study.state == d.StudyState.OPEN:
             obligations = self._prefetch(snapshot, study, revision, current)
             outbox += tuple(self._outbox(key, study, "obligation_available", ob.obligation_id) for ob in obligations)
-        return d.AuthorityChanges(cards=card_updates, attempts=(attempt,), stages=tuple(updates), obligations=obligations), outbox
+        changes = d.AuthorityChanges(
+            cards=card_updates, attempts=(attempt,), stages=tuple(updates), obligations=obligations,
+        )
+        return changes, outbox
 
-    def _prefetch(self, snapshot, study, revision, stage):
+    def _prefetch(
+        self, snapshot: d.AuthoritySnapshot, study: d.Study, revision: d.ProtocolRevision, stage: d.StageRun,
+    ) -> tuple[d.Obligation, ...]:
         prepared = sum(row.study_id == study.study_id and row.state in {d.CardState.PREPARING, d.CardState.PREPARED}
                        for row in snapshot.cards)
-        ongoing = sum(row.study_id == study.study_id and row.kind == "prepare_card"
-                      and row.state not in self._rules.state_machine.TERMINAL_OBLIGATIONS for row in snapshot.obligations)
+        ongoing = sum(
+            row.study_id == study.study_id and row.kind == "prepare_card"
+            and row.state not in self._rules.state_machine.TERMINAL_OBLIGATIONS
+            for row in snapshot.obligations
+        )
         obligations = []
         for slot in range(max(0, revision.prefetch_depth - prepared - ongoing)):
             context = {"stage": stage.invocation_key, "slot": slot, "accelerators": 0}
@@ -1026,8 +1282,10 @@ class KernelService:
         return tuple(obligations)
 
     @staticmethod
-    def _comparison_obligations(snapshot, study, settled):
-        def measured(row):
+    def _comparison_obligations(
+        snapshot: d.AuthoritySnapshot, study: d.Study, settled: d.Attempt,
+    ) -> tuple[d.Obligation, ...]:
+        def measured(row: d.Attempt) -> bool:
             return row.state == d.AttemptState.SUCCEEDED and row.measurement_validity in {
                 d.MeasurementValidity.VALID_PROTECTED, d.MeasurementValidity.VALID_OBSERVED,
             } and bool(row.evidence_refs)

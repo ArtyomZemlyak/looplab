@@ -6,7 +6,7 @@ from collections.abc import Callable, Mapping
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, replace
 import json
-from math import isfinite
+import logging
 from pathlib import Path
 import sys
 from threading import BoundedSemaphore, Event, Lock, Thread
@@ -18,9 +18,10 @@ from looplab_v2.core.ports import AgentBackend
 from looplab_v2.protocol import dto as d
 from looplab_v2.protocol.errors import ErrorCode, ProtocolError
 
-from .exec_backend import BackendRegistry, ExecBackend, TERMINAL_AGENT_STATES, validate_invocation
+from .exec_backend import BackendRegistry, ExecBackend, TERMINAL_AGENT_STATES, _valid_retry_delay, validate_invocation
 
 _POLL = 0.02
+_LOG = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,7 +100,7 @@ class WorkerPool:
         if not (0 < initial_backoff_s <= max_backoff_s < float("inf") and 0 < arbiter_timeout_s < float("inf")):
             raise ValueError("Invalid worker pool timing")
         providers = backend.capabilities().providers
-        limits = {name: 6 for name in providers}
+        limits = dict.fromkeys(providers, 6)
         limits.update(provider_limits or {})
         if not limits or any(type(limit) is not int or limit < 1 for limit in limits.values()):
             raise ValueError("Provider limits must be positive integers")
@@ -139,7 +140,9 @@ class WorkerPool:
                 if request.claim != claim:
                     raise ProtocolError(ErrorCode.STALE_CLAIM_REV, "Wave invocations must bind the same envelope claim")
                 if request.provider not in self._providers:
-                    raise ProtocolError(ErrorCode.INVALID_REQUEST, f"Provider {request.provider!r} has no worker capacity")
+                    raise ProtocolError(
+                        ErrorCode.INVALID_REQUEST, f"Provider {request.provider!r} has no worker capacity",
+                    )
             families = tuple(self._family(request.provider) for request in order.invocations)
             distinct = len(set(families))
             required = self._min_families if self._min_families is not None else min(2, distinct, order.quorum)
@@ -190,7 +193,8 @@ class WorkerPool:
     ) -> None:
         try:
             manifest = self._collect(wave, order, families, min_families)
-        except Exception:  # noqa: BLE001 — A coordinator failure must still settle the observed wave.
+        except Exception as error:  # noqa: BLE001 — A coordinator failure must still settle the observed wave.
+            _LOG.warning("Wave coordinator failed (%s)", type(error).__name__)
             manifest = WaveManifest(wave.receipt.wave, wave.digest, order.quorum, min_families, "FAILED", ())
         with self._lock:
             if wave.cancelled.is_set() and manifest.state != "CANCELLED":
@@ -203,35 +207,48 @@ class WorkerPool:
     def _collect(
         self, wave: _Wave, order: d.WaveOrder, families: tuple[str, ...], min_families: int,
     ) -> WaveManifest:
-        members: dict[int, WaveMember] = {}
-        stop = Event()
-
-        def reached_quorum() -> bool:
-            successes = [row for row in members.values() if row.observation.state == "SUCCEEDED"]
-            return len(successes) >= order.quorum and len({row.family for row in successes}) >= min_families
-
-        with ThreadPoolExecutor(max_workers=min(self._max_workers, len(order.invocations))) as executor:
-            pending = {
-                executor.submit(self._run_member, wave, slot, request, families[slot], stop): slot
-                for slot, request in enumerate(order.invocations)
-            }
-            while pending:
-                completed, _ = wait(pending, timeout=_POLL, return_when=FIRST_COMPLETED)
-                for future in sorted(completed, key=pending.__getitem__):
-                    slot = pending.pop(future)
-                    members[slot] = self._member_result(future, wave, slot, order.invocations[slot], families[slot])
-                if wave.cancelled.is_set() or (self._finish_on_quorum and reached_quorum()):
-                    stop.set()
-        ordered = tuple(members[slot] for slot in sorted(members))
+        ordered = self._collect_members(wave, order, families, min_families)
         successes = tuple(member for member in ordered if member.observation.state == "SUCCEEDED")
         if wave.cancelled.is_set():
             state, synthesis = "CANCELLED", {}
-        elif reached_quorum():
+        elif self._reached_quorum(successes, order.quorum, min_families):
             result = self._arbitrate(order, successes, wave.cancelled)
             state, synthesis = ("SUCCEEDED", result) if result is not None else ("FAILED", {})
         else:
             state, synthesis = "FAILED", {}
         return WaveManifest(wave.receipt.wave, wave.digest, order.quorum, min_families, state, ordered, synthesis)
+
+    @staticmethod
+    def _reached_quorum(successes: tuple[WaveMember, ...], quorum: int, min_families: int) -> bool:
+        """Check both the successful slot count and provider-family requirement."""
+        return len(successes) >= quorum and len({member.family for member in successes}) >= min_families
+
+    def _collect_members(
+        self, wave: _Wave, order: d.WaveOrder, families: tuple[str, ...], min_families: int,
+    ) -> tuple[WaveMember, ...]:
+        """Collect slot results and signal workers before the executor joins them."""
+        members: dict[int, WaveMember] = {}
+        stop = Event()
+        with ThreadPoolExecutor(max_workers=min(self._max_workers, len(order.invocations))) as executor:
+            try:
+                pending = {
+                    executor.submit(self._run_member, wave, slot, request, families[slot], stop): slot
+                    for slot, request in enumerate(order.invocations)
+                }
+                while pending:
+                    completed, _ = wait(pending, timeout=_POLL, return_when=FIRST_COMPLETED)
+                    for future in sorted(completed, key=pending.__getitem__):
+                        slot = pending.pop(future)
+                        members[slot] = self._member_result(future, wave, slot, order.invocations[slot], families[slot])
+                    if wave.cancelled.is_set():
+                        stop.set()
+                    elif self._finish_on_quorum and completed:
+                        successes = tuple(row for row in members.values() if row.observation.state == "SUCCEEDED")
+                        if self._reached_quorum(successes, order.quorum, min_families):
+                            stop.set()
+            finally:
+                stop.set()
+        return tuple(members[slot] for slot in sorted(members))
 
     def _arbitrate(self, order: d.WaveOrder, successes: tuple[WaveMember, ...], cancelled: Event) -> d.JSONMap | None:
         result: list[d.JSONMap] = []
@@ -242,18 +259,21 @@ class WorkerPool:
                 value = self._arbiter(order, successes)
                 if isinstance(value, Mapping) and value:
                     result.append(json.loads(d.canonical_json(value)))
-            except Exception:  # noqa: BLE001 — An invalid or unavailable arbiter fails the wave.
-                return
+            except Exception as error:  # noqa: BLE001 — An invalid or unavailable arbiter fails the wave.
+                _LOG.warning("Wave arbiter failed (%s)", type(error).__name__)
             finally:
                 complete.set()
 
-        Thread(target=run, daemon=True).start()
+        # A caller-supplied arbiter may block beyond the deadline.
+        arbiter = Thread(target=run, daemon=True)
+        arbiter.start()
         deadline = monotonic() + self._arbiter_timeout
         while not cancelled.is_set():
             remaining = deadline - monotonic()
             if remaining <= 0:
                 break
             if complete.wait(min(remaining, _POLL)):
+                arbiter.join()
                 return result[0] if result else None
         return None
 
@@ -268,7 +288,8 @@ class WorkerPool:
             result = future.result()
             d.canonical_json(result.observation)
             return result
-        except Exception:  # noqa: BLE001 — An adapter failure must not stop unrelated worker slots.
+        except Exception as error:  # noqa: BLE001 — An adapter failure must not stop unrelated worker slots.
+            _LOG.warning("Wave slot %d failed (%s)", slot, type(error).__name__)
             ref = d.AgentInvocationRef(self._member_key(wave, slot, 1).action_id)
             return WaveMember(slot, request.provider, family, request.model, 0,
                               d.AgentObservation(ref, "FAILED", {"reason": "agent_adapter_failed"}))
@@ -283,12 +304,15 @@ class WorkerPool:
             if not provider.capacity.acquire(timeout=min(_POLL, remaining)):
                 continue
             reserved = False
-            worker = self._workers.acquire(blocking=False)
+            worker = False
             try:
+                worker = self._workers.acquire(blocking=False)
                 if worker:
                     with self._lock:
                         required = self._floor + self._reserved + self._memory_per_worker
-                        if not stop.is_set() and monotonic() >= provider.resume_at and self._available() >= required:
+                        if not stop.is_set() and provider.resume_at <= monotonic() < deadline and (
+                            self._available() >= required
+                        ):
                             self._reserved += self._memory_per_worker
                             reserved = True
                             return True
@@ -304,7 +328,7 @@ class WorkerPool:
         jitter = 1 + int(d.content_digest(key)[:4], 16) / 65535 / 4
         delay = min(self._max_backoff, self._initial_backoff * 2 ** min(attempt - 1, 30) * jitter)
         hint = observation.output.get("retry_after_s")
-        if type(hint) in (int, float) and isfinite(hint) and hint >= 0:
+        if _valid_retry_delay(hint):
             delay = max(delay, hint)
         with self._lock:
             provider.resume_at = max(provider.resume_at, monotonic() + delay)
@@ -340,10 +364,12 @@ class WorkerPool:
     def _execute(
         self, request: d.AgentInvocation, key: d.ActionKey, deadline: float, stop: Event,
     ) -> d.AgentObservation:
-        if stop.is_set() or deadline <= monotonic():
-            return d.AgentObservation(d.AgentInvocationRef(key.action_id), "CANCELLED" if stop.is_set() else "TIMED_OUT")
+        remaining = deadline - monotonic()
+        if stop.is_set() or remaining <= 0:
+            state = "CANCELLED" if stop.is_set() else "TIMED_OUT"
+            return d.AgentObservation(d.AgentInvocationRef(key.action_id), state)
         bounded = d.AgentInvocation(request.envelope, request.provider, request.model, request.claim,
-                                    min(request.timeout_s, deadline - monotonic()), request.budget_usd)
+                                    min(request.timeout_s, remaining), request.budget_usd)
         observation = self._backend.invoke(bounded, key)
         ref = observation.ref
         while observation.state not in TERMINAL_AGENT_STATES:

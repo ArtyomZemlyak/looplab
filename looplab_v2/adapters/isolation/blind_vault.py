@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import StrEnum
@@ -22,7 +22,7 @@ import ssl
 import stat
 import struct
 from time import monotonic
-from typing import Protocol
+from typing import Any, Protocol
 
 from looplab_v2.adapters.isolation.owner_auth import PrincipalAuthenticator, PrincipalKind, _peer_uid
 from looplab_v2.protocol.dto import canonical_json, content_digest
@@ -79,7 +79,10 @@ def _score_signature(key: bytes, receipt: ScoreReceipt) -> str:
 
 def verify_score_receipt(key: bytes, receipt: ScoreReceipt) -> bool:
     """Verify a score at a trusted authority that also holds the receipt key."""
-    return hmac.compare_digest(_score_signature(key, receipt), receipt.signature)
+    signature = receipt.signature
+    return isinstance(signature, str) and signature.isascii() and hmac.compare_digest(
+        _score_signature(key, receipt), signature,
+    )
 
 
 _SCHEMA = """
@@ -285,14 +288,18 @@ def _read_predictions(payload: bytes, row_count: int) -> list[float]:
         ) as file:
             metadata = file.metadata
             schema = metadata.schema
-            if metadata.metadata or metadata.num_rows != row_count or not 1 <= metadata.num_row_groups <= _MAX_ROW_GROUPS or (
-                schema.names != ["row_index", "prediction"] or len(schema) != 2
+            if (
+                metadata.metadata or metadata.num_rows != row_count
+                or not 1 <= metadata.num_row_groups <= _MAX_ROW_GROUPS
+                or schema.names != ["row_index", "prediction"] or len(schema) != 2
             ):
                 raise _invalid_predictions()
             for i, physical_type in enumerate(("INT64", "DOUBLE")):
                 col = schema.column(i)
-                if (col.path != col.name or col.physical_type != physical_type or col.max_repetition_level or
-                        col.max_definition_level > 1 or col.converted_type != "NONE" or str(col.logical_type) != "None"):
+                if (
+                    col.path != col.name or col.physical_type != physical_type or col.max_repetition_level
+                    or col.max_definition_level > 1 or col.converted_type != "NONE" or str(col.logical_type) != "None"
+                ):
                     raise _invalid_predictions()
             total_rows = 0
             total_bytes = 0
@@ -333,10 +340,10 @@ def encode_predictions(values: Sequence[float]) -> bytes:
 
     table = pa.table({"row_index": pa.array(range(len(values)), type=pa.int64()),
                       "prediction": pa.array(values, type=pa.float64())})
-    sink = pa.BufferOutputStream()
-    pq.write_table(table, sink, compression="NONE", use_dictionary=False, store_schema=False,
-                   write_statistics=False, write_page_checksum=True)
-    return sink.getvalue().to_pybytes()
+    with pa.BufferOutputStream() as sink:
+        pq.write_table(table, sink, compression="NONE", use_dictionary=False, store_schema=False,
+                       write_statistics=False, write_page_checksum=True)
+        return sink.getvalue().to_pybytes()
 
 
 class BlindVaultService:
@@ -444,6 +451,9 @@ def _recv(connection: socket.socket, size: int, deadline: float) -> bytes:
 
 
 class _VaultHandler(socketserver.BaseRequestHandler):
+    request: socket.socket
+    server: VaultUnixServer | VaultTLSServer
+
     def handle(self) -> None:
         try:
             timeout = self.request.gettimeout()
@@ -504,7 +514,8 @@ class VaultUnixServer(socketserver.UnixStreamServer):
             raise ValueError("The vault socket group must be unprivileged")
         self._socket_identity: tuple[int, int] | None = None
         super().__init__(str(self._path), _VaultHandler, bind_and_activate=False)
-        try:
+        with ExitStack() as cleanup:
+            cleanup.callback(self.server_close)
             self.server_bind()
             info = self._path.lstat()
             self._socket_identity = info.st_dev, info.st_ino
@@ -512,24 +523,26 @@ class VaultUnixServer(socketserver.UnixStreamServer):
                 os.chown(self._path, -1, worker_gid)
             self._path.chmod(0o600 if worker_gid is None else 0o660)
             self.server_activate()
-        except OSError:
-            self.server_close()
-            raise
+            cleanup.pop_all()
 
     def get_request(self) -> tuple[socket.socket, str]:
         connection, address = super().get_request()
-        connection.settimeout(self._timeout_s)
+        with ExitStack() as cleanup:
+            cleanup.enter_context(connection)
+            connection.settimeout(self._timeout_s)
+            cleanup.pop_all()
         return connection, address
 
     def server_close(self) -> None:
-        super().server_close()
-        if self._socket_identity is not None:
-            try:
-                info = self._path.lstat()
-                if (info.st_dev, info.st_ino) == self._socket_identity:
-                    self._path.unlink()
-            except FileNotFoundError:
-                pass
+        try:
+            super().server_close()
+        finally:
+            if self._socket_identity is not None:
+                with suppress(FileNotFoundError):
+                    info = self._path.lstat()
+                    if (info.st_dev, info.st_ino) == self._socket_identity:
+                        self._path.unlink()
+                self._socket_identity = None
 
 
 class VaultTLSServer(socketserver.TCPServer):
@@ -550,17 +563,15 @@ class VaultTLSServer(socketserver.TCPServer):
 
     def get_request(self) -> tuple[socket.socket, tuple[str, int]]:
         connection, address = super().get_request()
-        connection.settimeout(self._timeout_s)
-        try:
+        with ExitStack() as cleanup:
+            cleanup.enter_context(connection)
+            connection.settimeout(self._timeout_s)
             if self._context.verify_mode != ssl.CERT_REQUIRED:
                 raise OSError("The vault requires a mutual TLS server context")
-            secure = self._context.wrap_socket(connection, server_side=True)
-        except OSError:
-            connection.close()
-            raise
-        if not secure.getpeercert():
-            secure.close()
-            raise OSError("Client certificate is required")
+            secure = cleanup.enter_context(self._context.wrap_socket(connection, server_side=True))
+            if not secure.getpeercert():
+                raise OSError("Client certificate is required")
+            cleanup.pop_all()
         return secure, address
 
 
@@ -612,9 +623,11 @@ class VaultSocketTransport:
             context = self._context
             if context is None or not context.check_hostname or context.verify_mode != ssl.CERT_REQUIRED:
                 raise _unknown()
-            with socket.create_connection(address, timeout=self._timeout_s) as connection:
-                with context.wrap_socket(connection, server_hostname=self._hostname or address[0]) as secure:
-                    yield secure
+            with (
+                socket.create_connection(address, timeout=self._timeout_s) as connection,
+                context.wrap_socket(connection, server_hostname=self._hostname or address[0]) as secure,
+            ):
+                yield secure
         else:
             with socket.socket(socket.AF_UNIX) as connection:
                 connection.settimeout(self._timeout_s)
@@ -623,7 +636,7 @@ class VaultSocketTransport:
                     raise _unknown()
                 yield connection
 
-    def _exchange(self, header: bytes, payload: bytes) -> dict:
+    def _exchange(self, header: bytes, payload: bytes) -> dict[str, Any]:
         with self._connect() as connection:
             connection.sendall(_REQUEST_FRAME.pack(len(header), len(payload)) + header)
             if payload:

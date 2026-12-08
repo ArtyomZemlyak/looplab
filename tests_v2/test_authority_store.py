@@ -1,5 +1,6 @@
 """Contract coverage for authority commits, storage backends, and restore fencing."""
 
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import replace
@@ -9,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+from typing import Any, TypeAlias, cast
 from uuid import UUID, uuid4
 
 import pytest
@@ -20,10 +22,13 @@ from looplab_v2.adapters.authority import (
 )
 from looplab_v2.adapters.authority import migrations as authority_migrations, sqlite_store
 from looplab_v2.adapters.authority.migrations import (
-    AUTHORITY_TABLES, KIND_REGISTRIES, Migration, migrations_for, run_migrations, set_meta,
+    AUTHORITY_TABLES, KIND_REGISTRIES, Migration, get_meta, migrations_for, run_migrations, set_meta,
 )
+from looplab_v2.adapters.authority.postgres_store import PostgresConnection, PostgresCursor
 from looplab_v2.adapters.isolation.blind_vault import LockboxLedger, LockboxManifest, TicketState
 from looplab_v2.core.policy import KillList
+from looplab_v2.core.ports import AuthorityView
+from looplab_v2.core.service import KernelService
 from looplab_v2.packs.trust.alpha_spending import AlphaSpendingLedger
 from looplab_v2.protocol import commands as c, dto as d
 from looplab_v2.protocol.errors import ErrorCode as E, ProtocolError
@@ -35,16 +40,19 @@ WORKER = d.AccessContext("worker", "ns", "worker-session", capabilities=("claim"
 CONTRACT = d.EvalContract("eval", "closure", "release", "score")
 TIME = datetime(2026, 12, 8, 12, tzinfo=timezone.utc)
 
+_Store: TypeAlias = SQLiteAuthorityStore | PostgresAuthorityStore
+_AuthorityFixture: TypeAlias = tuple[_Store, Path, list[datetime]]
+
 
 @contextmanager
-def _raw(path):
-    with closing(sqlite3.connect(path)) as connection, connection:
-        connection.execute("PRAGMA foreign_keys = ON")
-        yield connection
+def _raw(path: Path) -> Iterator[sqlite3.Cursor]:
+    with closing(sqlite3.connect(path)) as connection, connection, closing(connection.cursor()) as cursor:
+        cursor.execute("PRAGMA foreign_keys = ON")
+        yield cursor
 
 
 class _RetryableDatabaseError(Exception):
-    def __init__(self, sqlstate):
+    def __init__(self, sqlstate: str) -> None:
         super().__init__(sqlstate)
         self.sqlstate = sqlstate
 
@@ -52,51 +60,61 @@ class _RetryableDatabaseError(Exception):
 class _PostgresHarness:
     """DBAPI adapter with transactional SQLite rows and PostgreSQL fault injection."""
 
-    def __init__(self, path, *, connect=None):
+    def __init__(
+        self, path: Path | None, *, connect: Callable[[], PostgresConnection] | None = None,
+    ) -> None:
         self.path = path
         self.native_connect = connect
-        self.fail_commits = []
-        self.statements = []
+        self.fail_commits: list[str] = []
+        self.statements: list[str] = []
         self.rollbacks = 0
+        self.close_error: str | None = None
+        self.closed_connections = 0
+        self.closed_cursors = 0
 
-    def connect(self):
+    def connect(self) -> "_PostgresConnection":
         return _PostgresConnection(self)
 
 
 class _PostgresConnection:
-    def __init__(self, harness):
+    def __init__(self, harness: _PostgresHarness) -> None:
         self.harness = harness
+        self.db: sqlite3.Connection | PostgresConnection
         if harness.native_connect is None:
+            assert harness.path is not None
             self.db = sqlite3.connect(harness.path, isolation_level=None)
-            self.db.execute("PRAGMA foreign_keys = ON")
+            with closing(self.db.cursor()) as cursor:
+                cursor.execute("PRAGMA foreign_keys = ON")
         else:
             self.db = harness.native_connect()
 
-    def cursor(self):
+    def cursor(self) -> "_PostgresCursor":
         return _PostgresCursor(self.db.cursor(), self.harness)
 
-    def commit(self):
+    def commit(self) -> None:
         if self.harness.fail_commits:
             state = self.harness.fail_commits.pop(0)
             if self.harness.native_connect is not None:
-                self.db.execute(f"DO $$ BEGIN RAISE SQLSTATE '{state}'; END $$")
+                with closing(self.db.cursor()) as cursor:
+                    cursor.execute(f"DO $$ BEGIN RAISE SQLSTATE '{state}'; END $$")
             raise _RetryableDatabaseError(state)
         self.db.commit()
 
-    def rollback(self):
+    def rollback(self) -> None:
         self.harness.rollbacks += 1
         self.db.rollback()
 
-    def close(self):
+    def close(self) -> None:
         self.db.close()
+        self.harness.closed_connections += 1
 
 
 class _PostgresCursor:
-    def __init__(self, cursor, harness):
+    def __init__(self, cursor: sqlite3.Cursor | PostgresCursor, harness: _PostgresHarness) -> None:
         self.cursor = cursor
         self.harness = harness
 
-    def execute(self, statement, parameters=()):
+    def execute(self, statement: str, parameters: tuple[object, ...] = (), /) -> None:
         self.harness.statements.append(statement)
         if self.harness.native_connect is None:
             if statement.startswith("SET TRANSACTION ISOLATION LEVEL"):
@@ -112,20 +130,26 @@ class _PostgresCursor:
                                           "INTEGER PRIMARY KEY AUTOINCREMENT").replace("%s", "?")
         self.cursor.execute(statement, parameters)
 
-    def fetchone(self):
+    def fetchone(self) -> tuple[Any, ...] | None:
         return self.cursor.fetchone()
 
-    def fetchall(self):
+    def fetchall(self) -> list[tuple[Any, ...]]:
         return self.cursor.fetchall()
 
-    def close(self):
+    def close(self) -> None:
         self.cursor.close()
+        self.harness.closed_cursors += 1
+        if self.harness.close_error is not None:
+            state = self.harness.close_error
+            self.harness.close_error = None
+            raise _RetryableDatabaseError(state)
 
 
 @pytest.fixture(params=["sqlite", "postgres"])
-def authority(request, tmp_path):
+def authority(request: pytest.FixtureRequest, tmp_path: Path) -> _AuthorityFixture:
     path = tmp_path / "authority.sqlite"
     now = [TIME]
+    store: _Store
     if request.param == "sqlite":
         store = SQLiteAuthorityStore(path, volatile_demo=True, clock=lambda: now[0])
     else:
@@ -134,48 +158,56 @@ def authority(request, tmp_path):
     return store, path, now
 
 
-def _start(kernel, study_id="study", actor=OWNER, key="start", domain="domain"):
+def _start(
+    kernel: KernelService, study_id: str = "study", actor: d.AccessContext = OWNER,
+    key: str = "start", domain: str = "domain",
+) -> d.CommandReceipt:
     return kernel.start(c.StartCommand(
         create_spec=c.CreateStudySpec(study_id, "task"), domain=domain,
         protocol=c.ProtocolSpec(eval_contracts=(CONTRACT,)), idempotency_key=key,
     ), actor)
 
 
-def _event(event_id, *, study="study", namespace="ns", **payload):
+def _event(
+    event_id: str, *, study: str = "study", namespace: str = "ns", **payload: object,
+) -> d.AuthorityEvent:
     return d.AuthorityEvent(event_id, namespace, "fact.recorded", OWNER.principal_id, payload, study, 1)
 
 
-def _outbox(action_id, *, kind="deliver", subject="subject"):
+def _outbox(action_id: str, *, kind: str = "deliver", subject: str = "subject") -> d.OutboxItem:
     return d.OutboxItem(d.ActionKey(action_id), "ns", "study", kind, subject, {"text": "λ"})
 
 
-def _launch_effect(action_id, stage):
+def _launch_effect(action_id: str, stage: d.StageRun) -> d.OutboxItem:
+    assert stage.execution_fence and stage.reservation_ref and stage.boundary and stage.spec
     grant = d.ExecutionGrant(stage.invocation_key, "request", stage.execution_fence, stage.reservation_ref,
                              stage.boundary, stage.spec)
     return d.OutboxItem(d.ActionKey(action_id), "ns", "study", "launch_stage", stage.invocation_key, {"grant": grant})
 
 
-def _receipt(key, digest="first", **payload):
+def _receipt(key: str, digest: str = "first", **payload: object) -> d.CommandReceipt:
     return d.CommandReceipt(d.CommandKey("owner", "scope", key), digest, payload)
 
 
-def _pending(store):
+def _pending(store: _Store) -> tuple[d.OutboxItem, ...]:
     return store.pending_outbox(OWNER, expected_incarnation=store.health().store_incarnation_id)
 
 
-def _grant_rows(store, *, invocation="invoke", suffix="", state=d.StageState.GRANTED):
+def _grant_rows(
+    store: _Store, *, invocation: str = "invoke", suffix: str = "", state: d.StageState = d.StageState.GRANTED,
+) -> tuple[d.Experiment, d.Attempt, d.StageRun, d.ReservationReceipt]:
     experiment = d.Experiment("exp" + suffix, "study", "arm", CONTRACT, 1)
     attempt = d.Attempt("try" + suffix, experiment.experiment_id, "study", 1, 1, "source", "cfg",
                         state=d.AttemptState.STARTING)
     spec = d.StageSpec("stage", "vendor.custom", ("execute",), resources=d.ResourceSpec(exclusive=True))
+    ref = d.ReservationRef("r" + suffix)
     stage = d.StageRun(attempt.attempt_id, spec.stage_id, 1, spec.role, invocation, state,
-                       spec, d.ExecutionFence(store.health().store_incarnation_id, 1),
-                       d.ReservationRef("r" + suffix), d.BoundaryRef("boundary"))
+                       spec, d.ExecutionFence(store.health().store_incarnation_id, 1), ref, d.BoundaryRef("boundary"))
     plan = d.AllocationPlan(d.PoolRef("pool"), "inventory", ("device-b", "device-a"), spec.resources)
-    return experiment, attempt, stage, d.ReservationReceipt(stage.reservation_ref, plan)
+    return experiment, attempt, stage, d.ReservationReceipt(ref, plan)
 
 
-def test_atomic_plan_commits_entities_receipt_events_reservation_and_outbox(authority):
+def test_atomic_plan_commits_entities_receipt_events_reservation_and_outbox(authority: _AuthorityFixture) -> None:
     store, path, _ = authority
     _start(create_kernel(store))
     initial_outbox = _pending(store)
@@ -191,11 +223,12 @@ def test_atomic_plan_commits_entities_receipt_events_reservation_and_outbox(auth
     changes = d.AuthorityChanges(cards=(card,), experiments=(exp,), attempts=(attempt,), stages=(stage,),
                                  obligations=(ob,), guards=(guard,), problems=(problem,), occurrences=(occurrence,))
     receipt = _receipt("apply", stage=stage, custom={"$type": "Study", "value": "raw payload"})
+    assert stage.execution_fence is not None
 
-    def apply(view, time):
+    def apply(view: AuthorityView, time: d.AuthorityTime) -> d.CommitPlan:
         assert time.store_incarnation_id == stage.execution_fence.store_incarnation_id
         assert view.get_receipt(receipt.key) is None
-        view.reserve_resources(stage.invocation_key, reservation)
+        cast(sqlite_store._AuthorityView, view).reserve_resources(stage.invocation_key, reservation)
         return d.CommitPlan(receipt, (_event("applied", fact_ref="proof"),), changes, (launch,))
 
     committed = store.transact(SCOPE, apply)
@@ -216,8 +249,8 @@ def test_atomic_plan_commits_entities_receipt_events_reservation_and_outbox(auth
 
     proof = d.ReleaseProof(stage.invocation_key, stage.execution_fence, "runner exit", tree_terminated=True)
 
-    def settle(view, _time):
-        view.release_resources(proof)
+    def settle(view: AuthorityView, _time: d.AuthorityTime) -> d.CommitPlan:
+        cast(sqlite_store._AuthorityView, view).release_resources(proof)
         return d.CommitPlan(changes=d.AuthorityChanges(stages=(
             replace(stage, state=d.StageState.FAILED, termination_confirmed=True),
         )))
@@ -227,7 +260,7 @@ def test_atomic_plan_commits_entities_receipt_events_reservation_and_outbox(auth
         assert sql.execute("SELECT DISTINCT state FROM resource_reservations").fetchall() == [("RELEASED",)]
 
 
-def test_late_outbox_failure_rolls_back_every_prior_write(authority):
+def test_late_outbox_failure_rolls_back_every_prior_write(authority: _AuthorityFixture) -> None:
     store, path, _ = authority
     _start(create_kernel(store))
     existing = _outbox("duplicate")
@@ -237,8 +270,8 @@ def test_late_outbox_failure_rolls_back_every_prior_write(authority):
     guard = d.Guard("guard", "ns", "domain", "scope", "any-kind", "f")
     receipt = _receipt("rollback")
 
-    def apply(view, _time):
-        view.reserve_resources(stage.invocation_key, reservation)
+    def apply(view: AuthorityView, _time: d.AuthorityTime) -> d.CommitPlan:
+        cast(sqlite_store._AuthorityView, view).reserve_resources(stage.invocation_key, reservation)
         return d.CommitPlan(
             receipt, (_event("rolled-back", fact_ref="uncommitted"),),
             d.AuthorityChanges(experiments=(exp,), attempts=(attempt,), stages=(stage,), guards=(guard,)),
@@ -254,10 +287,12 @@ def test_late_outbox_failure_rolls_back_every_prior_write(authority):
     with _raw(path) as sql:
         assert sql.execute("SELECT COUNT(*) FROM resource_reservations").fetchone() == (0,)
         assert sql.execute("SELECT COUNT(*) FROM guard_kinds WHERE kind_id = 'any-kind'").fetchone() == (0,)
-        assert sql.execute("SELECT COUNT(*) FROM command_receipts WHERE command_id = ?", ("rollback",)).fetchone() == (0,)
+        assert sql.execute(
+            "SELECT COUNT(*) FROM command_receipts WHERE command_id = ?", ("rollback",),
+        ).fetchone() == (0,)
 
 
-def test_idempotent_retry_replays_original_receipt_and_mismatch_is_409(authority):
+def test_idempotent_retry_replays_original_receipt_and_mismatch_is_409(authority: _AuthorityFixture) -> None:
     store, _, _ = authority
     kernel = create_kernel(store)
     first = _start(kernel)
@@ -276,11 +311,11 @@ def test_idempotent_retry_replays_original_receipt_and_mismatch_is_409(authority
     assert replayed.receipt.response["item"].state is d.StudyState.OPEN
 
 
-def test_concurrent_same_key_has_one_event_and_one_receipt(tmp_path):
+def test_concurrent_same_key_has_one_event_and_one_receipt(tmp_path: Path) -> None:
     path = tmp_path / "authority.sqlite"
     first, second = SQLiteAuthorityStore(path, volatile_demo=True), SQLiteAuthorityStore(path, volatile_demo=True)
 
-    def send(index):
+    def send(index: int) -> d.CommandReceipt:
         return _start(create_kernel((first, second)[index % 2]))
 
     with ThreadPoolExecutor(max_workers=8) as pool:
@@ -289,7 +324,52 @@ def test_concurrent_same_key_has_one_event_and_one_receipt(tmp_path):
     assert len(second.events(None, 100, OWNER).items) == 1
 
 
-def test_kernel_fences_revision_driver_term_and_claim_after_reassignment(authority):
+def test_sqlite_write_contention_is_retryable_before_callback(tmp_path: Path) -> None:
+    path = tmp_path / "authority.sqlite"
+    store = SQLiteAuthorityStore(path, busy_timeout=1, volatile_demo=True)
+    with _raw(path) as cursor:
+        cursor.execute("BEGIN IMMEDIATE")
+        with pytest.raises(ProtocolError, match="lock is busy") as error:
+            store.transact(SCOPE, lambda *_: pytest.fail("A blocked writer ran its callback"))
+    assert error.value.code is E.RESOURCE_BUSY and error.value.detail.retryable
+    assert _start(create_kernel(store)).committed_seq == 1
+
+
+def test_empty_commit_does_not_create_namespace_or_advance_cursor(authority: _AuthorityFixture) -> None:
+    store, path, _ = authority
+    assert store.transact(SCOPE, lambda *_: d.CommitPlan()) == d.CommitReceipt(None, d.Cursor(0))
+    with _raw(path) as cursor:
+        assert cursor.execute("SELECT COUNT(*) FROM namespaces").fetchone() == (0,)
+    assert _start(create_kernel(store)).committed_seq == 1
+    assert store.transact(SCOPE, lambda *_: d.CommitPlan()) == d.CommitReceipt(None, d.Cursor(1))
+
+
+@pytest.mark.parametrize("record", ["{", '{"$type":"missing","value":{}}', '{"$type":"AuthorityEvent","value":[]}'])
+def test_bad_journal_record_fails_closed_without_publishing(
+    authority: _AuthorityFixture, tmp_path: Path, record: str,
+) -> None:
+    store, path, _ = authority
+    _start(create_kernel(store))
+    with _raw(path) as cursor:
+        stored = cursor.execute("SELECT record_json FROM journal_events WHERE seq = 1").fetchone()
+        assert stored is not None
+        cursor.execute("UPDATE journal_events SET record_json = ? WHERE seq = 1", (record,))
+
+    with pytest.raises(ProtocolError, match="AuthorityEvent record is malformed") as error:
+        store.events(None, 10, OWNER)
+    assert error.value.code is E.EXECUTION_UNKNOWN
+    destination = tmp_path / "events.jsonl"
+    with pytest.raises(ProtocolError, match="AuthorityEvent record is malformed"):
+        store.export_events_jsonl(destination)
+    assert not destination.exists()
+    assert not list(tmp_path.glob(".events.jsonl.*"))
+
+    with _raw(path) as cursor:
+        cursor.execute("UPDATE journal_events SET record_json = ? WHERE seq = 1", stored)
+    assert store.export_events_jsonl(destination) == 1
+
+
+def test_kernel_fences_revision_driver_term_and_claim_after_reassignment(authority: _AuthorityFixture) -> None:
     store, _, now = authority
     kernel = create_kernel(store, accept={
         d.AcceptanceMode.SCHEMA_READBACK: lambda ob, payload: d.AcceptanceReceipt(True, "proof"),
@@ -326,7 +406,7 @@ def test_kernel_fences_revision_driver_term_and_claim_after_reassignment(authori
     assert not store.snapshot(QUERY, OWNER).cards
 
 
-def test_namespace_visibility_deterministic_export_and_pagination(authority, tmp_path):
+def test_namespace_visibility_deterministic_export_and_pagination(authority: _AuthorityFixture, tmp_path: Path) -> None:
     store, _, _ = authority
     _start(create_kernel(store))
     other = replace(OWNER, namespace_id="other")
@@ -365,37 +445,52 @@ def test_namespace_visibility_deterministic_export_and_pagination(authority, tmp
     assert not (tmp_path / "stale.jsonl").exists()
 
 
-def test_restore_fences_lockbox_and_alpha_spend_and_keeps_custody(tmp_path):
-    path = tmp_path / "authority.sqlite"
-    original = SQLiteAuthorityStore(path, volatile_demo=True)
-    _start(create_kernel(original))
-    exp, attempt, stage, reservation = _grant_rows(original, state=d.StageState.RUNNING)
-
-    def apply(view, _time):
-        view.reserve_resources(stage.invocation_key, reservation, active=True)
-        return d.CommitPlan(
-            changes=d.AuthorityChanges(experiments=(exp,), attempts=(attempt,), stages=(stage,)),
-            outbox=(_launch_effect("old-launch", stage),),
-        )
-
-    original.transact(SCOPE, apply)
+def _seed_release(path: Path) -> None:
+    """Create an unspent release and ticket that will be captured in the backup."""
     with _raw(path) as sql:
         sql.execute("INSERT INTO exposure_releases (release_id, content_sha256, dataset_name, vault_high_water) "
                     "VALUES ('release', 'sha', 'dataset', 'initial')")
-        sql.execute("INSERT INTO exposure_tickets (ticket_id, release_id, study_id, tier, alpha_allocated, state, "
-                    "manifest_digest) VALUES ('ticket', 'release', 'study', 'FINAL_LOCKBOX', 0.025, 'MINTED', 'design')")
-    old = original.health().store_incarnation_id
-    backup = original.backup(tmp_path / "backup.sqlite")
-    with pytest.raises(ProtocolError, match="through restore"):
-        SQLiteAuthorityStore(backup, volatile_demo=True)
+        _mint_exposure_ticket(sql)
 
-    vault_db = tmp_path / "independent-vault.sqlite"
+
+def _mint_exposure_ticket(sql: authority_migrations.SQL) -> None:
+    sql.execute(
+        "INSERT INTO exposure_tickets (ticket_id, release_id, study_id, tier, alpha_allocated, state, manifest_digest) "
+        "VALUES ('ticket', 'release', 'study', 'FINAL_LOCKBOX', 0.025, 'MINTED', 'design')",
+    )
+
+
+def _spend_after_backup(path: Path, vault_db: Path) -> None:
+    """Record spend in both the live authority and the independent vault."""
     with _raw(vault_db) as sql:
         sql.execute("CREATE TABLE spend (release_id TEXT PRIMARY KEY, waves INT, lockbox INT)")
         sql.execute("INSERT INTO spend VALUES ('release', 2, 1)")
     with _raw(path) as sql:
         sql.execute("UPDATE exposure_releases SET waves_consumed = 2, lockbox_consumed = 1")
         sql.execute("UPDATE exposure_tickets SET state = 'PRE_READ_BURNED'")
+
+
+def test_restore_fences_lockbox_and_alpha_spend_and_keeps_custody(tmp_path: Path) -> None:
+    path = tmp_path / "authority.sqlite"
+    original = SQLiteAuthorityStore(path, volatile_demo=True)
+    _start(create_kernel(original))
+    exp, attempt, stage, reservation = _grant_rows(original, state=d.StageState.RUNNING)
+
+    def apply(view: AuthorityView, _time: d.AuthorityTime) -> d.CommitPlan:
+        cast(sqlite_store._AuthorityView, view).reserve_resources(stage.invocation_key, reservation, active=True)
+        return d.CommitPlan(
+            changes=d.AuthorityChanges(experiments=(exp,), attempts=(attempt,), stages=(stage,)),
+            outbox=(_launch_effect("old-launch", stage),),
+        )
+
+    original.transact(SCOPE, apply)
+    _seed_release(path)
+    old = original.health().store_incarnation_id
+    backup = original.backup(tmp_path / "backup.sqlite")
+    with pytest.raises(ProtocolError, match="through restore"):
+        SQLiteAuthorityStore(backup, volatile_demo=True)
+    vault_db = tmp_path / "independent-vault.sqlite"
+    _spend_after_backup(path, vault_db)
 
     restored_path = tmp_path / "restored.sqlite"
     restored = SQLiteAuthorityStore.restore(backup, restored_path, volatile_demo=True)
@@ -415,20 +510,24 @@ def test_restore_fences_lockbox_and_alpha_spend_and_keeps_custody(tmp_path):
         assert sql.execute("SELECT state FROM exposure_tickets").fetchone() == ("OUTCOME_UNKNOWN",)
         assert sql.execute("SELECT DISTINCT state FROM resource_reservations").fetchall() == [("UNKNOWN_HELD",)]
 
-    def read_vault(incarnation, releases):
+    def read_vault(incarnation: str, releases: tuple[str, ...]) -> VaultReadback:
         assert releases == ("release",)
         with _raw(vault_db) as sql:
             counters = sql.execute("SELECT waves, lockbox FROM spend WHERE release_id = ?", releases).fetchone()
+        assert counters is not None
         return VaultReadback(incarnation, {"release": DisclosureWatermark(*counters, "vault:watermark")},
                              "vault:ledger")
 
-    def read_runner(incarnation, prior):
+    def read_runner(incarnation: str, prior: str) -> ExecutionReadback:
         assert prior == old
+        assert stage.execution_fence is not None
         proof = d.ReleaseProof(stage.invocation_key, stage.execution_fence, "host:ledger", tree_terminated=True)
         return ExecutionReadback(incarnation, "host:inventory", release_proofs=(proof,))
 
     with pytest.raises(ProtocolError, match="incomplete"):
-        restored.reconcile_restore(current, lambda incarnation, _: VaultReadback(incarnation, {}, "vault:ledger"), read_runner)
+        restored.reconcile_restore(
+            current, lambda incarnation, _: VaultReadback(incarnation, {}, "vault:ledger"), read_runner,
+        )
     with pytest.raises(ProtocolError, match="occupied"):
         restored.reconcile_restore(current, read_vault, lambda incarnation, _: ExecutionReadback(
             incarnation, "host:inventory", occupied_invocations=("created-after-backup",),
@@ -446,15 +545,57 @@ def test_restore_fences_lockbox_and_alpha_spend_and_keeps_custody(tmp_path):
     assert restored.snapshot(QUERY, OWNER).stages[0].state is d.StageState.CRASHED
     assert not {item.kind for item in _pending(restored)} & {"launch_stage", "place_stage"}
     with _raw(restored_path) as sql:
-        assert sql.execute("SELECT waves_consumed, lockbox_consumed, vault_high_water FROM exposure_releases").fetchone() == (
-            2, 1, "vault:watermark",
-        )
+        spend = sql.execute("SELECT waves_consumed, lockbox_consumed, vault_high_water FROM exposure_releases")
+        assert spend.fetchone() == (2, 1, "vault:watermark")
         assert sql.execute("SELECT DISTINCT state FROM resource_reservations").fetchall() == [("RELEASED",)]
         assert sql.execute("SELECT state FROM exposure_tickets").fetchone() == ("OUTCOME_UNKNOWN",)
 
 
+def test_restoring_pending_snapshot_preserves_oldest_execution_fence(tmp_path: Path) -> None:
+    original = SQLiteAuthorityStore(tmp_path / "authority.sqlite", volatile_demo=True)
+    old = original.health().store_incarnation_id
+    backup = original.backup(tmp_path / "backup.sqlite")
+    pending = SQLiteAuthorityStore.restore(backup, tmp_path / "pending.sqlite", volatile_demo=True)
+    pending_health = pending.health()
+    pending_backup = pending.backup(tmp_path / "pending-backup.sqlite")
+    restored = SQLiteAuthorityStore.restore(pending_backup, tmp_path / "restored.sqlite", volatile_demo=True)
+    current = restored.health()
+    assert len({old, pending_health.store_incarnation_id, current.store_incarnation_id}) == 3
+    assert current.reconciliation_required
+
+    def read_execution(incarnation: str, prior: str) -> ExecutionReadback:
+        assert prior == old
+        return ExecutionReadback(incarnation, "runner:inventory")
+
+    restored.reconcile_restore(
+        current.store_incarnation_id, lambda new, _: VaultReadback(new, {}, "vault:ledger"), read_execution,
+    )
+    restored.require_disclosure_incarnation(current.store_incarnation_id)
+    with pytest.raises(ProtocolError, match="prior store incarnation"):
+        restored.require_disclosure_incarnation(pending_health.store_incarnation_id)
+
+
+def test_restore_refuses_pending_backup_without_superseded_identity(tmp_path: Path) -> None:
+    original = SQLiteAuthorityStore(tmp_path / "authority.sqlite", volatile_demo=True)
+    backup = original.backup(tmp_path / "backup.sqlite")
+    pending = SQLiteAuthorityStore.restore(backup, tmp_path / "pending.sqlite", volatile_demo=True)
+    damaged = pending.backup(tmp_path / "damaged.sqlite")
+    with _raw(damaged) as sql:
+        assert get_meta(sql, "restored_from_incarnation_id") == original.health().store_incarnation_id
+        sql.execute("DELETE FROM schema_meta WHERE key = 'restored_from_incarnation_id'")
+
+    destination = tmp_path / "restored.sqlite"
+    with pytest.raises(ProtocolError, match="superseded authority identity") as error:
+        SQLiteAuthorityStore.restore(damaged, destination, volatile_demo=True)
+    assert error.value.code is E.EXECUTION_UNKNOWN
+    assert not destination.exists()
+    assert not list(tmp_path.glob(".restored.sqlite.*"))
+
+
 @pytest.mark.parametrize("kind", ["fuse.sshfs", "fuse.s3fs", "nfs4", "cifs", "smbfs", "tmpfs", "unknown"])
-def test_hot_path_filesystem_refuses_remote_volatile_and_unknown_mounts(tmp_path, monkeypatch, kind):
+def test_hot_path_filesystem_refuses_remote_volatile_and_unknown_mounts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str,
+) -> None:
     monkeypatch.setattr(sqlite_store, "_mounts", lambda: iter([(Path("/"), "ext4"), (tmp_path.resolve(), kind)]))
     target = tmp_path / "authority.sqlite"
     with pytest.raises(ProtocolError) as error:
@@ -465,8 +606,8 @@ def test_hot_path_filesystem_refuses_remote_volatile_and_unknown_mounts(tmp_path
     assert SQLiteAuthorityStore(target, volatile_demo=True).health().healthy
 
 
-def test_missing_mount_information_fails_closed(tmp_path, monkeypatch):
-    def denied():
+def test_missing_mount_information_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def denied() -> Iterator[tuple[Path, str]]:
         raise PermissionError("Mount information unavailable")
 
     monkeypatch.setattr(sqlite_store, "_mounts", denied)
@@ -474,7 +615,7 @@ def test_missing_mount_information_fails_closed(tmp_path, monkeypatch):
         check_local_filesystem(tmp_path / "authority.sqlite")
 
 
-def test_schema_pragmas_dynamic_kinds_and_migration_phases(tmp_path):
+def test_schema_pragmas_dynamic_kinds_and_migration_phases(tmp_path: Path) -> None:
     path = tmp_path / "authority.sqlite"
     store = SQLiteAuthorityStore(path, volatile_demo=True, busy_timeout=317)
     with closing(store._connect()) as sql:
@@ -500,6 +641,8 @@ def test_schema_pragmas_dynamic_kinds_and_migration_phases(tmp_path):
         verify=("SELECT COUNT(*) = 1 FROM expanded",), switch=("ALTER TABLE expanded RENAME TO switched",),
     )
     migrations = (*migrations_for("sqlite"), step)
+    with pytest.raises(ValueError, match="contiguous"):
+        store.migrate(migrations=(replace(migrations[0], version=True), *migrations[1:]))
     assert store.migrate(dry_run=True, migrations=migrations) == (3,)
     assert store.health().healthy
     with _raw(path) as sql:
@@ -517,7 +660,7 @@ def test_schema_pragmas_dynamic_kinds_and_migration_phases(tmp_path):
         store.transact(SCOPE, lambda *_: pytest.fail("An older writer must never run its callback"))
 
 
-def test_restore_upgrades_v1_backup_and_backfills_dynamic_kinds(tmp_path):
+def test_restore_upgrades_v1_backup_and_backfills_dynamic_kinds(tmp_path: Path) -> None:
     backup = tmp_path / "v1-backup.sqlite"
     guard = d.Guard("guard", "ns", "domain", "scope", "vendor.guard", "fingerprint")
     with _raw(backup) as sql:
@@ -525,7 +668,8 @@ def test_restore_upgrades_v1_backup_and_backfills_dynamic_kinds(tmp_path):
         sql.execute("INSERT INTO namespaces (namespace_id, policy_ref, created_at_utc) VALUES ('ns', '', 'time')")
         sql.execute(
             "INSERT INTO authoritative_guards (guard_id, namespace_id, domain_id, scope_key, guard_kind, fingerprint, "
-            "strikes, active, evidence_refs_json, created_at_utc, record_json) VALUES (?, ?, ?, ?, ?, ?, ?, 1, '[]', 'time', ?)",
+            "strikes, active, evidence_refs_json, created_at_utc, record_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 1, '[]', 'time', ?)",
             (guard.guard_id, guard.namespace_id, guard.domain_id, guard.scope_key, guard.guard_kind,
              guard.fingerprint, guard.strikes, sqlite_store._record(guard)),
         )
@@ -543,7 +687,7 @@ def test_restore_upgrades_v1_backup_and_backfills_dynamic_kinds(tmp_path):
         assert sql.execute("SELECT value FROM schema_meta WHERE key = 'schema_version'").fetchone() == ("1",)
 
 
-def test_postgres_retries_serialization_and_deadlock_without_repeating_commits(tmp_path):
+def test_postgres_retries_serialization_and_deadlock_without_repeating_commits(tmp_path: Path) -> None:
     harness = _PostgresHarness(tmp_path / "postgres-model.sqlite")
     store = PostgresAuthorityStore(harness.connect, retry_delay_s=0, max_retries=2, clock=lambda: TIME)
     _start(create_kernel(store))
@@ -551,7 +695,7 @@ def test_postgres_retries_serialization_and_deadlock_without_repeating_commits(t
     harness.fail_commits[:] = ["40001", "40P01"]
     callbacks = []
 
-    def apply(view, time):
+    def apply(view: AuthorityView, _time: d.AuthorityTime) -> d.CommitPlan:
         snapshot = view.get_snapshot(QUERY)
         callbacks.append(snapshot.cursor.seq)
         return d.CommitPlan(_receipt("pg"), (_event("pg-event"),), outbox=(_outbox("pg-outbox"),))
@@ -569,18 +713,42 @@ def test_postgres_retries_serialization_and_deadlock_without_repeating_commits(t
     with pytest.raises(_RetryableDatabaseError, match="40001"):
         store.transact(SCOPE, lambda *_: d.CommitPlan(events=(_event("never-committed"),)))
     assert [event.event_id for event in store.events(d.Cursor(1), 10, OWNER).items] == ["pg-event"]
+    assert harness.closed_cursors == harness.closed_connections
+
+
+def test_postgres_does_not_retry_after_committed_cursor_cleanup_failure(tmp_path: Path) -> None:
+    harness = _PostgresHarness(tmp_path / "postgres-model.sqlite")
+    store = PostgresAuthorityStore(harness.connect, retry_delay_s=0, clock=lambda: TIME)
+    _start(create_kernel(store))
+    closed_connections = harness.closed_connections
+    harness.close_error = "40001"
+    calls = 0
+
+    def apply(_view: AuthorityView, _time: d.AuthorityTime) -> d.CommitPlan:
+        nonlocal calls
+        calls += 1
+        return d.CommitPlan(_receipt("committed"), (_event("committed"),))
+
+    with pytest.raises(ProtocolError, match="resource cleanup failed") as error:
+        store.transact(SCOPE, apply)
+    assert error.value.code is E.EXECUTION_UNKNOWN
+    assert calls == 1 and harness.closed_connections == closed_connections + 1
+    assert harness.closed_cursors == harness.closed_connections
+    assert [event.event_id for event in store.events(d.Cursor(1), 10, OWNER).items] == ["committed"]
 
 
 @contextmanager
-def _postgres_parity_stores(path):
+def _postgres_parity_stores(
+    path: Path,
+) -> Iterator[tuple[_PostgresHarness, _PostgresHarness, Callable[[PostgresAuthorityStore], None]]]:
     """Use a native PostgreSQL test server when a DSN is configured."""
     dsn = os.environ.get("LOOPLAB_TEST_POSTGRES_DSN") or os.environ.get("LOOPLAB_PORT_TEST_POSTGRES_DSN")
     if not dsn:
-        original = _PostgresHarness(path / "authority.sqlite")
-        restored = _PostgresHarness(path / "restored.sqlite")
+        original_path, restored_path = path / "authority.sqlite", path / "restored.sqlite"
+        original, restored = _PostgresHarness(original_path), _PostgresHarness(restored_path)
 
-        def capture(_store):
-            with closing(sqlite3.connect(original.path)) as source, closing(sqlite3.connect(restored.path)) as copy:
+        def capture(_store: PostgresAuthorityStore) -> None:
+            with closing(sqlite3.connect(original_path)) as source, closing(sqlite3.connect(restored_path)) as copy:
                 source.backup(copy)
 
         yield original, restored, capture
@@ -590,14 +758,18 @@ def _postgres_parity_stores(path):
 
     source_schema = f"ll_authority_{uuid4().hex}"
     restore_schema = f"{source_schema}_restore"
-    with psycopg.connect(dsn, autocommit=True) as db:
-        db.execute(f"CREATE SCHEMA {source_schema}")
-        db.execute(f"CREATE SCHEMA {restore_schema}")
+    with psycopg.connect(dsn, autocommit=True) as db, db.cursor() as cursor:
+        cursor.execute(f"CREATE SCHEMA {source_schema}")
         try:
-            original = _PostgresHarness(None, connect=lambda: psycopg.connect(dsn, options=f"-c search_path={source_schema}"))
-            restored = _PostgresHarness(None, connect=lambda: psycopg.connect(dsn, options=f"-c search_path={restore_schema}"))
+            cursor.execute(f"CREATE SCHEMA {restore_schema}")
+            original = _PostgresHarness(
+                None, connect=lambda: psycopg.connect(dsn, options=f"-c search_path={source_schema}"),
+            )
+            restored = _PostgresHarness(
+                None, connect=lambda: psycopg.connect(dsn, options=f"-c search_path={restore_schema}"),
+            )
 
-            def capture(store):
+            def capture_native(store: PostgresAuthorityStore) -> None:
                 PostgresAuthorityStore(restored.connect, clock=lambda: TIME)
                 tables = (
                     "namespaces", "studies", "protocol_revisions", "driver_leases", "attempt_kinds", "stage_roles",
@@ -610,13 +782,18 @@ def _postgres_parity_stores(path):
                     for table in tables:
                         sql.execute(f"INSERT INTO {restore_schema}.{table} SELECT * FROM {source_schema}.{table}")
 
-            yield original, restored, capture
+            yield original, restored, capture_native
         finally:
-            db.execute(f"DROP SCHEMA {restore_schema} CASCADE")
-            db.execute(f"DROP SCHEMA {source_schema} CASCADE")
+            try:
+                cursor.execute(f"DROP SCHEMA IF EXISTS {restore_schema} CASCADE")
+            finally:
+                cursor.execute(f"DROP SCHEMA {source_schema} CASCADE")
 
 
-def _authority_parity_sequence(store, capture, restore, inject_serialization_failure, path):
+def _parity_admissions(
+    store: _Store,
+) -> tuple[d.CommandReceipt, d.CommandReceipt, d.CommandReceipt, tuple[d.CommandReceipt, ...]]:
+    """Apply identical command, guard and admission checks to each backend."""
     kernel = create_kernel(store)
     started = _start(kernel)
     assert _start(kernel) == started
@@ -631,7 +808,9 @@ def _authority_parity_sequence(store, capture, restore, inject_serialization_fai
     for number in range(1, 4):
         ref = f"evidence-{number}"
 
-        def record_strike(view, _time):
+        def record_strike(
+            view: AuthorityView, _time: d.AuthorityTime, *, ref: str = ref, number: int = number,
+        ) -> d.CommitPlan:
             guard = KillList.strike(view.get_snapshot(QUERY).guards, "ns", "domain", "main",
                                    d.content_digest("intervention"), ref)
             assert guard.active is (number == 3)
@@ -639,7 +818,7 @@ def _authority_parity_sequence(store, capture, restore, inject_serialization_fai
 
         store.transact(SCOPE, record_strike)
 
-    def submit(study, scope, name):
+    def submit(study: str, scope: str, name: str) -> d.CommandReceipt:
         return kernel.submit(c.SubmitExperiment(study, c.ExperimentPayload(
             name, f"attempt-{name}", "arm", CONTRACT.eval_contract_id, "source", "cfg",
             (d.StageSpec("run", "custom.fit", ("train",)),), intervention="intervention", scope_key=scope,
@@ -650,16 +829,21 @@ def _authority_parity_sequence(store, capture, restore, inject_serialization_fai
     assert submit("study", "main", "blocked") == blocked
     unblocked = (submit("study", "other-scope", "other-scope"), submit("other-study", "main", "other-domain"))
     assert all(receipt.error is None for receipt in unblocked)
+    return started, amended, blocked, unblocked
+
+
+def _seed_parity_releases(store: _Store) -> None:
+    """Create the two exposure releases that the parity sequence will reconcile."""
     with store._transaction(write=True) as sql:
         sql.execute(
             "INSERT INTO exposure_releases (release_id, content_sha256, dataset_name, vault_high_water) "
             "VALUES ('release', 'digest', 'dataset', 'initial'), ('wave-release', 'wave-digest', 'waves', 'initial')",
         )
-        sql.execute("INSERT INTO exposure_tickets (ticket_id, release_id, study_id, tier, alpha_allocated, state, "
-                    "manifest_digest) VALUES ('ticket', 'release', 'study', 'FINAL_LOCKBOX', 0.025, 'MINTED', 'design')")
-    old = store.health().store_incarnation_id
-    capture(store)
+        _mint_exposure_ticket(sql)
 
+
+def _burn_parity_disclosure(store: _Store, old: str, path: Path) -> tuple[Path, Path]:
+    """Spend one lockbox ticket and two alpha waves after the snapshot."""
     vault_path = path / "vault.sqlite"
     vault = LockboxLedger(vault_path, create=True)
     vault.mint("ticket", LockboxManifest("ns", "study", "release", "a" * 64, 1), principal_id="worker:predictor")
@@ -678,8 +862,13 @@ def _authority_parity_sequence(store, capture, restore, inject_serialization_fai
         sql.execute("UPDATE exposure_releases SET waves_consumed = 2 WHERE release_id = 'wave-release'")
         sql.execute("UPDATE exposure_releases SET lockbox_consumed = 1 WHERE release_id = 'release'")
         sql.execute("UPDATE exposure_tickets SET state = 'PRE_READ_BURNED'")
+    return vault_path, alpha_path
 
-    recovered = restore(old)
+
+def _parity_reconcile(
+    recovered: _Store, old: str, vault_path: Path, alpha_path: Path,
+) -> tuple[list[tuple[Any, ...]], tuple[Any, ...]]:
+    """Verify the restored fence and advance both ledgers using external readbacks."""
     new = recovered.health().store_incarnation_id
     assert old != new and recovered.health().reconciliation_required
     for incarnation in (old, new):
@@ -688,17 +877,19 @@ def _authority_parity_sequence(store, capture, restore, inject_serialization_fai
         assert fenced.value.code is E.EXECUTION_UNKNOWN
     assert not _pending(recovered)
 
-    def read_vault(incarnation, release_ids):
+    def read_vault(incarnation: str, release_ids: tuple[str, ...]) -> VaultReadback:
         assert release_ids == ("release", "wave-release")
         spent = int(LockboxLedger(vault_path).ticket_state("ticket") is TicketState.PRE_READ_BURNED)
         with _raw(alpha_path) as ledger:
-            waves = ledger.execute("SELECT COUNT(*) FROM waves WHERE release_id = 'wave-release'").fetchone()[0]
+            row = ledger.execute("SELECT COUNT(*) FROM waves WHERE release_id = 'wave-release'").fetchone()
+        assert row is not None
+        waves = row[0]
         return VaultReadback(incarnation, {
             "release": DisclosureWatermark(0, spent, "vault:lockbox"),
             "wave-release": DisclosureWatermark(waves, 0, "vault:waves"),
         }, "vault:ledger")
 
-    def read_compute(incarnation, prior):
+    def read_compute(incarnation: str, prior: str) -> ExecutionReadback:
         assert prior == old
         return ExecutionReadback(incarnation, "runner:inventory")
 
@@ -714,13 +905,19 @@ def _authority_parity_sequence(store, capture, restore, inject_serialization_fai
                             "FROM exposure_releases ORDER BY release_id").fetchall()
         ticket = sql.execute("SELECT state FROM exposure_tickets").fetchone()
     assert spend == [(0, 1, "vault:lockbox"), (2, 0, "vault:waves")] and ticket == ("OUTCOME_UNKNOWN",)
+    return spend, ticket
 
+
+def _parity_retry_and_export(
+    recovered: _Store, inject_serialization_failure: Callable[[], int], path: Path,
+) -> tuple[d.CommitReceipt, tuple[d.AuthorityEvent, ...], bytes]:
+    """Check that retry and export preserve the same committed journal."""
     prior = recovered.snapshot(QUERY, OWNER).cursor
     retry_plan = d.CommitPlan(_receipt("retry"), (_event("after-recovery"),), outbox=(_outbox("retry-effect"),))
     failures = inject_serialization_failure()
     observed_attempts = []
 
-    def apply(view, _time):
+    def apply(view: AuthorityView, _time: d.AuthorityTime) -> d.CommitPlan:
         observed_attempts.append(view.get_snapshot(QUERY).cursor)
         return retry_plan
 
@@ -732,13 +929,29 @@ def _authority_parity_sequence(store, capture, restore, inject_serialization_fai
     incremental = path / "incremental.jsonl"
     events = recovered.events(None, 100, OWNER).items
     assert recovered.export_events_jsonl(journal) == len(events)
-    assert recovered.export_events_jsonl(incremental, after=prior, expected_incarnation=new) == 1
+    current = recovered.health().store_incarnation_id
+    assert recovered.export_events_jsonl(incremental, after=prior, expected_incarnation=current) == 1
     assert incremental.read_bytes() == d.canonical_json(events[-1]) + b"\n"
-    return (started, amended, blocked, unblocked, receipt, recovered.snapshot(QUERY, OWNER), recovered.health(),
-            _pending(recovered), events, journal.read_bytes(), spend, ticket)
+    return receipt, events, journal.read_bytes()
 
 
-def test_complex_command_sequence_has_sqlite_postgres_parity(tmp_path, monkeypatch):
+def _authority_parity_sequence(
+    store: _Store, capture: Callable[[], object], restore: Callable[[str], _Store],
+    inject_serialization_failure: Callable[[], int], path: Path,
+) -> tuple[object, ...]:
+    """Collect observable results for comparison across backends."""
+    admissions = _parity_admissions(store)
+    _seed_parity_releases(store)
+    old = store.health().store_incarnation_id
+    capture()
+    vault_path, alpha_path = _burn_parity_disclosure(store, old, path)
+    recovered = restore(old)
+    disclosures = _parity_reconcile(recovered, old, vault_path, alpha_path)
+    journal = _parity_retry_and_export(recovered, inject_serialization_failure, path)
+    return admissions, disclosures, journal, recovered.snapshot(QUERY, OWNER), recovered.health(), _pending(recovered)
+
+
+def test_complex_command_sequence_has_sqlite_postgres_parity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(authority_migrations, "uuid4", lambda: UUID(int=1))
     monkeypatch.setattr(sqlite_store, "uuid4", lambda: UUID(int=2))
     local, cluster = tmp_path / "sqlite", tmp_path / "postgres"
@@ -747,28 +960,28 @@ def test_complex_command_sequence_has_sqlite_postgres_parity(tmp_path, monkeypat
     sqlite = SQLiteAuthorityStore(local / "authority.sqlite", volatile_demo=True, clock=lambda: TIME)
     backup = local / "backup.sqlite"
 
-    def restore_sqlite(old):
+    def restore_sqlite(old: str) -> SQLiteAuthorityStore:
         assert old == UUID(int=1).hex
         return SQLiteAuthorityStore.restore(backup, local / "restored.sqlite", volatile_demo=True, clock=lambda: TIME)
 
-    expected = _authority_parity_sequence(sqlite, lambda s: s.backup(backup), restore_sqlite, lambda: 0, local)
+    expected = _authority_parity_sequence(sqlite, lambda: sqlite.backup(backup), restore_sqlite, lambda: 0, local)
     with _postgres_parity_stores(cluster) as (original, restored, capture):
         pg = PostgresAuthorityStore(original.connect, clock=lambda: TIME)
 
-        def restore_postgres(old):
+        def restore_postgres(old: str) -> PostgresAuthorityStore:
             store = PostgresAuthorityStore(restored.connect, retry_delay_s=0, clock=lambda: TIME)
             assert store.fence_restored_snapshot(old) == store.health()
             return store
 
-        def inject():
+        def inject() -> int:
             restored.fail_commits[:] = ["40001"]
             return 1
 
-        assert _authority_parity_sequence(pg, capture, restore_postgres, inject, cluster) == expected
+        assert _authority_parity_sequence(pg, lambda: capture(pg), restore_postgres, inject, cluster) == expected
         assert restored.rollbacks == 1
 
 
-def test_kernel_grant_and_observation_persist_allocator_custody(tmp_path):
+def test_kernel_grant_and_observation_persist_allocator_custody(tmp_path: Path) -> None:
     path = tmp_path / "authority.sqlite"
     receipts = {}
     store = SQLiteAuthorityStore(path, volatile_demo=True, reservation_lookup=receipts.get)
@@ -817,20 +1030,20 @@ def test_kernel_grant_and_observation_persist_allocator_custody(tmp_path):
     assert any(item.kind == "release_stage" and item.payload["proof"] == proof for item in _pending(store))
 
 
-def test_mount_probe_uses_most_specific_local_mount(tmp_path, monkeypatch):
+def test_mount_probe_uses_most_specific_local_mount(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     mount = tmp_path.resolve()
     monkeypatch.setattr(sqlite_store, "_mounts", lambda: iter([(Path("/"), "nfs"), (mount, "ext4")]))
     assert SQLiteAuthorityStore(mount / "authority.sqlite").health().healthy
 
 
-def test_mount_probe_refuses_ambiguous_stacked_mounts(tmp_path, monkeypatch):
+def test_mount_probe_refuses_ambiguous_stacked_mounts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     mount = tmp_path.resolve()
     monkeypatch.setattr(sqlite_store, "_mounts", lambda: iter([(mount, "fuse.sshfs"), (mount, "apfs")]))
     with pytest.raises(ProtocolError, match="persistent local disk"):
         check_local_filesystem(mount / "authority.sqlite")
 
 
-def test_restore_never_requeues_an_invocation_that_executed_after_backup(tmp_path):
+def test_restore_never_requeues_an_invocation_that_executed_after_backup(tmp_path: Path) -> None:
     original = SQLiteAuthorityStore(tmp_path / "authority.sqlite", volatile_demo=True)
     kernel = create_kernel(original)
     _start(kernel)

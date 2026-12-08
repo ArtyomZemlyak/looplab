@@ -65,7 +65,8 @@ class ComputeRecord:
         if (not isinstance(self.work_key, str) or not self.work_key
                 or not isinstance(self.execution_id, str) or not self.execution_id):
             raise ValueError("A compute record needs work identity, execution identity, and a duration")
-        if type(self.compute_seconds) not in (int, float) or not isfinite(self.compute_seconds) or self.compute_seconds < 0:
+        if (type(self.compute_seconds) not in (int, float)
+                or not isfinite(self.compute_seconds) or self.compute_seconds < 0):
             raise ValueError("Compute duration must be finite and nonnegative")
 
 

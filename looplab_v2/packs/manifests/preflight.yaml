@@ -2,7 +2,7 @@
 ---
 api_version: looplab.blade/v1
 id: foresight-ranker
-version: 1.0.0
+version: 1.0.1
 pack: pack:preflight
 kind: cognition
 implementation:
@@ -47,7 +47,7 @@ fallback:
 ---
 api_version: looplab.blade/v1
 id: activation-probe
-version: 1.0.0
+version: 1.0.1
 pack: pack:preflight
 kind: validator
 implementation:
@@ -136,7 +136,7 @@ fallback:
 ---
 api_version: looplab.blade/v1
 id: asha-early-stop
-version: 1.0.0
+version: 1.0.1
 pack: pack:preflight
 kind: validator
 implementation:

@@ -2,7 +2,7 @@
 ---
 api_version: looplab.blade/v1
 id: memora-index
-version: 1.0.0
+version: 1.0.1
 pack: pack:memory
 kind: projector
 implementation:
@@ -40,7 +40,7 @@ fallback:
 ---
 api_version: looplab.blade/v1
 id: lesson-distiller
-version: 1.0.0
+version: 1.0.1
 pack: pack:memory
 kind: projector
 implementation:
@@ -135,7 +135,7 @@ fallback:
 ---
 api_version: looplab.blade/v1
 id: auto-skill-drafter
-version: 1.0.0
+version: 1.0.1
 pack: pack:memory
 kind: cognition
 implementation:

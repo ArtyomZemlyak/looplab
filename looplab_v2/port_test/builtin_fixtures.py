@@ -12,12 +12,16 @@ import os
 import re
 import sqlite3
 import sys
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from looplab_v2.protocol import dto as d
 from looplab_v2.protocol.errors import ErrorCode, ProtocolError
 
 from .contracts import ContractFixtures
+
+if TYPE_CHECKING:
+    from looplab_v2.adapters.authority.postgres_store import PostgresConnection
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,7 +66,7 @@ class _PostgresModelCursor:
         self.fetchall = cursor.fetchall
         self.close = cursor.close
 
-    def execute(self, sql: str, parameters: tuple = ()) -> None:
+    def execute(self, sql: str, parameters: tuple[object, ...] = ()) -> None:
         if sql.startswith("SET TRANSACTION ISOLATION LEVEL"):
             sql = "BEGIN" if sql.endswith("READ ONLY") else "BEGIN IMMEDIATE"
         elif sql == "SELECT pg_advisory_xact_lock(%s)":
@@ -88,11 +92,19 @@ class _PostgresModelCursor:
 
 class _PostgresModelConnection:
     def __init__(self, path: Path) -> None:
-        self._db = sqlite3.connect(path, isolation_level=None)
-        self._db.execute("PRAGMA foreign_keys = ON")
-        self.commit = self._db.commit
-        self.rollback = self._db.rollback
-        self.close = self._db.close
+        db = sqlite3.connect(path, isolation_level=None)
+        configured = False
+        try:
+            with closing(db.cursor()) as cursor:
+                cursor.execute("PRAGMA foreign_keys = ON")
+            configured = True
+        finally:
+            if not configured:
+                db.close()
+        self._db = db
+        self.commit = db.commit
+        self.rollback = db.rollback
+        self.close = db.close
 
     def cursor(self) -> _PostgresModelCursor:
         return _PostgresModelCursor(self._db.cursor())
@@ -123,27 +135,30 @@ def postgres_authority(work: FixtureWorkspace) -> AdapterFixture:
 
     work.cleanup.callback(drop_schema)
 
-    def connect():
+    def connect() -> PostgresConnection:
         connection = psycopg.connect(dsn, autocommit=True)
+        configured = False
         try:
-            connection.execute(sql.SQL("SET search_path TO {}").format(schema))
+            with connection.cursor() as cursor:
+                cursor.execute(sql.SQL("SET search_path TO {}").format(schema))
             connection.autocommit = False
-        except psycopg.Error:
-            connection.close()
-            raise
+            configured = True
+        finally:
+            if not configured:
+                connection.close()
         return connection
 
     return AdapterFixture(PostgresAuthorityStore(connect), fixtures, "Live PostgreSQL in a disposable schema")
 
 
 def _knowledge_events(namespace: str, owner: str) -> tuple[d.AuthorityEvent, ...]:
-    def entity(entity_id: str, title: str, acl: str) -> dict:
+    def entity(entity_id: str, title: str, acl: str) -> d.JSONMap:
         return {"entity": {
             "type_id": "Concept", "entity_id": entity_id, "canonical_title": title,
             "domain_ids": ["search", "embeddings", "recsys"], "acl_policy_id": acl,
         }}
 
-    def grant(acl: str, principal: str, permission: str) -> dict:
+    def grant(acl: str, principal: str, permission: str) -> d.JSONMap:
         return {"acl_grant": {"acl_policy_id": acl, "principal_pattern": principal, "permission": permission}}
 
     payloads = (

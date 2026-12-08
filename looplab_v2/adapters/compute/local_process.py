@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import fcntl
 import json
 import os
@@ -10,19 +11,20 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from functools import lru_cache
 from math import isfinite
 from pathlib import Path
 from threading import Thread
+from typing import TypedDict
 
 import psutil
 
 from looplab_v2.protocol.dto import (
     BoundaryRef, CancelReceipt, ComputeCapabilities, ExecutionFence, ExecutionGrant,
-    ExecutionLookup, ExecutionObservation, ExecutionRef, LaunchReceipt, ReleaseProof,
+    ExecutionLookup, ExecutionObservation, ExecutionRef, JSONMap, LaunchReceipt, ReleaseProof,
     ReservationRef, ResourceSpec, StageSpec, StageState, canonical_json, content_digest,
 )
 from looplab_v2.protocol.errors import ErrorCode, ProtocolError
@@ -36,6 +38,13 @@ _BOOTSTRAP = (
     "import sys; sys.path.insert(0, sys.argv.pop(1)); "
     "from looplab_v2.adapters.compute.local_process import _supervise; _supervise()"
 )
+
+
+class _StageConfig(TypedDict):
+    argv: Sequence[str]
+    cwd: str
+    timeout_s: float | None
+    grace_s: float
 
 
 def _unknown(message: str) -> ProtocolError:
@@ -64,10 +73,13 @@ def _check_grant(grant: ExecutionGrant) -> None:
 def _write(path: Path, value: object) -> None:
     descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=".write-")
     try:
-        with os.fdopen(descriptor, "wb") as stream:
-            stream.write(canonical_json(value))
-            stream.flush()
-            os.fsync(stream.fileno())
+        try:
+            with os.fdopen(descriptor, "wb", closefd=False) as stream:
+                stream.write(canonical_json(value))
+                stream.flush()
+                os.fsync(stream.fileno())
+        finally:
+            os.close(descriptor)
         os.replace(temporary, path)
         directory = os.open(path.parent, os.O_RDONLY)
         try:
@@ -142,9 +154,7 @@ def _pid_reused(pid: int, started: float) -> bool:
 
 
 @lru_cache(maxsize=1)
-def _darwin_proc():
-    import ctypes
-
+def _darwin_proc() -> ctypes.CDLL:
     libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
     libproc.proc_listpids.argtypes = (ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int)
     libproc.proc_listchildpids.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_int)
@@ -152,8 +162,6 @@ def _darwin_proc():
 
 
 def _darwin_pids(parent: int | None = None) -> tuple[int, ...]:
-    import ctypes
-
     native = _darwin_proc()
     query = native.proc_listpids if parent is None else native.proc_listchildpids
     args = (1, 0) if parent is None else (parent,)  # PROC_ALL_PIDS
@@ -217,7 +225,6 @@ def _signal_members(members: Mapping[int, float], sig: signal.Signals) -> bool:
 
 def _subreaper() -> None:
     if sys.platform == "linux":
-        import ctypes
         # The supervisor becomes the parent of orphaned grandchildren, including new sessions.
         libc = ctypes.CDLL(None, use_errno=True)
         if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
@@ -252,7 +259,10 @@ def _supervised_tree(
         with suppress(psutil.NoSuchProcess):
             tracked[process.pid] = process.create_time()
     tracked.pop(parent.pid, None)
-    return {pid: started for pid, started in tracked.items() if _process(pid, started) is not None}
+    live = {pid: started for pid, started in tracked.items() if _process(pid, started) is not None}
+    tracked.clear()
+    tracked.update(live)
+    return live
 
 
 def _reap_adopted() -> None:
@@ -265,70 +275,98 @@ def _reap_adopted() -> None:
             return
 
 
+def _wait_for_stage(
+    child: subprocess.Popen[bytes], parent: psutil.Process, tracked: dict[int, float],
+    result_path: Path, timeout: float | None, stopping: Callable[[], bool],
+) -> tuple[StageState, bool]:
+    """Wait for exit, cancellation, or timeout while journaling detached processes."""
+    _write(result_path.with_suffix(".running"), {"monotonic": time.monotonic()})
+    deadline = None if timeout is None else time.monotonic() + timeout
+    scan_at = 0.0
+    detached_path = result_path.with_suffix(".detached")
+    detached: dict[str, float] = {}
+    while (code := child.poll()) is None:
+        if stopping():
+            return StageState.CANCELLED, False
+        now = time.monotonic()
+        if deadline is not None and now >= deadline:
+            return StageState.FAILED, True
+        if now >= scan_at:
+            newly_detached = {}
+            for pid, started in _supervised_tree(parent, tracked).items():
+                with suppress(ProcessLookupError):
+                    if os.getsid(pid) != parent.pid and detached.get(str(pid)) != started:
+                        newly_detached[str(pid)] = started
+            if newly_detached:
+                detached.update(newly_detached)
+                _write(detached_path, detached)
+            scan_at = now + 0.1
+        time.sleep(_POLL_S)
+    if stopping():
+        return StageState.CANCELLED, False
+    return (StageState.SUCCEEDED if code == 0 else StageState.FAILED), False
+
+
+def _drain_stage(
+    child: subprocess.Popen[bytes], parent: psutil.Process, tracked: dict[int, float], grace: float,
+) -> int:
+    """Terminate remaining descendants and reap the stage and adopted children."""
+    settle_at = time.monotonic() + grace
+    sent: set[tuple[int, float]] = set()
+    try:
+        while members := _supervised_tree(parent, tracked, settling=True):
+            child.poll()
+            force = time.monotonic() >= settle_at
+            new = members if force else {pid: started for pid, started in members.items()
+                                         if (pid, started) not in sent}
+            _signal_members(new, signal.SIGKILL if force else signal.SIGTERM)
+            sent.update(new.items())
+            time.sleep(_POLL_S)
+    finally:
+        # The direct child is still ours to reap if session enumeration fails.
+        if child.poll() is None:
+            child.kill()
+        code = child.wait()
+        _reap_adopted()
+    return code
+
+
 def _supervise() -> None:
     """The launcher fsyncs native custody before allowing this process to start the stage."""
     result_path = Path(sys.argv[1])
-    raw = sys.stdin.buffer.readline()
+    with sys.stdin.buffer as gate:
+        raw = gate.readline()
     if not raw:
         _write(result_path, {"state": StageState.CRASHED, "never_spawned": True})
         return
-    config = json.loads(raw)
+    config: _StageConfig = json.loads(raw)
+    cancel_path = result_path.with_suffix(".cancel")
     cancelled = False
 
     def request_cancel(_signal: int, _frame: object) -> None:
         nonlocal cancelled
         cancelled = True
 
+    def stopping() -> bool:
+        return cancelled or cancel_path.exists()
+
     signal.signal(signal.SIGTERM, request_cancel)
-    if cancelled:
+    if stopping():
         _write(result_path, {"state": StageState.CANCELLED, "never_spawned": True})
-        return
-    try:
-        _subreaper()
-        child = subprocess.Popen(config["argv"], cwd=config["cwd"], stdin=subprocess.DEVNULL)
-    except OSError:
-        _write(result_path, {"state": StageState.FAILED, "never_spawned": True})
         return
     parent = psutil.Process()
     tracked: dict[int, float] = {}
-    _write(result_path.with_suffix(".running"), {"monotonic": time.monotonic()})
-    timeout = config["timeout_s"]
-    deadline = None if timeout is None else time.monotonic() + timeout
-    timed_out = False
-    code = child.poll()
-    scan_at = 0.0
-    detached: dict[str, float] = {}
-    while code is None and not cancelled:
-        now = time.monotonic()
-        if deadline is not None and now >= deadline:
-            timed_out = True
-            break
-        if now >= scan_at:
-            tracked = _supervised_tree(parent, tracked)
-            for pid, started in tracked.items():
-                with suppress(ProcessLookupError):
-                    if os.getsid(pid) != parent.pid and detached.get(str(pid)) != started:
-                        detached[str(pid)] = started
-                        _write(result_path.with_suffix(".detached"), detached)
-            scan_at = now + 0.1
-        time.sleep(_POLL_S)
-        code = child.poll()
-
-    outcome = StageState.FAILED if timed_out else (
-        StageState.CANCELLED if cancelled else StageState.SUCCEEDED if code == 0 else StageState.FAILED
-    )
-    settle_at = time.monotonic() + config["grace_s"]
-    sent: set[tuple[int, float]] = set()
-    while members := _supervised_tree(parent, tracked, settling=True):
-        child.poll()
-        force = time.monotonic() >= settle_at
-        new = members if force else {pid: started for pid, started in members.items()
-                                     if (pid, started) not in sent}
-        _signal_members(new, signal.SIGKILL if force else signal.SIGTERM)
-        sent.update(new.items())
-        time.sleep(_POLL_S)
-    code = child.wait()
-    _reap_adopted()
+    try:
+        _subreaper()
+        child = subprocess.Popen(config["argv"], cwd=config["cwd"], stdin=subprocess.DEVNULL)
+    except OSError as exc:
+        _write(result_path, {"state": StageState.FAILED, "never_spawned": True})
+        print(f"Stage could not start: {exc}", file=sys.stderr)
+        return
+    try:
+        outcome, timed_out = _wait_for_stage(child, parent, tracked, result_path, config["timeout_s"], stopping)
+    finally:
+        code = _drain_stage(child, parent, tracked, config["grace_s"])
     _write(result_path, {"state": outcome, "exit_code": code, "timed_out": timed_out})
 
 
@@ -379,7 +417,7 @@ class LocalProcessBackend:
         return self._launch(grant)
 
     def _launch(
-        self, grant: ExecutionGrant, *, assigned_devices: tuple[dict, ...] | None = None,
+        self, grant: ExecutionGrant, *, assigned_devices: tuple[JSONMap, ...] | None = None,
         rank_environment: dict[str, str] | None = None,
     ) -> LaunchReceipt:
         # Remote coordinators use native scheduler bindings under their own custody.
@@ -404,7 +442,8 @@ class LocalProcessBackend:
                 raise ProtocolError(ErrorCode.ISOLATION_UNENFORCEABLE, "This host cannot bind the reserved devices")
 
             record = {"invocation_key": grant.invocation_key, "grant_digest": digest, "fence": grant.fence,
-                      "reservation": grant.reservation, "resources": grant.stage.resources, "boot_id": self._boot}
+                      "reservation": grant.reservation, "resources": grant.stage.resources, "boot_id": self._boot,
+                      "cooperative_cancel": True}
             _write(path, record)
             if self._allocator is not None:
                 try:
@@ -422,22 +461,40 @@ class LocalProcessBackend:
                         stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
                         env={**accelerator_environment(devices), **(rank_environment or {})},
                     )
+                    native = self._open_launch_gate(runner, path, record, grant)
             except OSError as exc:
                 raise _unknown("The supervisor could not start") from exc
-            # Reap the supervisor even if clients stop polling this invocation.
-            Thread(target=runner.wait, daemon=True).start()
-            assert runner.stdin is not None
-            try:
-                with runner.stdin as gate:
-                    started = psutil.Process(runner.pid).create_time()
-                    native = ExecutionRef(grant.invocation_key, f"{runner.pid}:{started!r}", self._boot)
-                    _write(path, {**record, "pid": runner.pid, "started": started, "ref": native})
-                    gate.write(canonical_json({"argv": grant.stage.argv, "cwd": grant.stage.cwd,
-                                               "timeout_s": grant.stage.timeout_s,
-                                               "grace_s": self._term_grace_s}) + b"\n")
-            except (OSError, psutil.Error) as exc:
-                raise _unknown("Supervisor launch requires reconciliation") from exc
             return LaunchReceipt(native, grant.fence)
+
+    def _open_launch_gate(
+        self, runner: subprocess.Popen[bytes], path: Path, record: dict[str, object], grant: ExecutionGrant,
+    ) -> ExecutionRef:
+        """Start reaping and persist supervisor identity before sending the stage."""
+        reaping = False
+        assert runner.stdin is not None
+        try:
+            with runner.stdin as gate:
+                try:
+                    Thread(target=runner.wait, daemon=True).start()
+                except RuntimeError as exc:
+                    raise _unknown("The supervisor reaper could not start") from exc
+                reaping = True
+                started = psutil.Process(runner.pid).create_time()
+                native = ExecutionRef(grant.invocation_key, f"{runner.pid}:{started!r}", self._boot)
+                _write(path, {**record, "pid": runner.pid, "started": started, "ref": native})
+                config: _StageConfig = {
+                    "argv": grant.stage.argv, "cwd": grant.stage.cwd,
+                    "timeout_s": grant.stage.timeout_s, "grace_s": self._term_grace_s,
+                }
+                gate.write(canonical_json(config) + b"\n")
+        except (OSError, psutil.Error) as exc:
+            raise _unknown("Supervisor launch requires reconciliation") from exc
+        finally:
+            if not reaping:
+                # The gate never sent a stage, so the launcher can reap the supervisor directly.
+                runner.kill()
+                runner.wait()
+        return native
 
     def _stop_by_invocation(self, lookup: ExecutionLookup) -> ExecutionObservation:
         """Stop an authenticated remote invocation across a lost launch reply."""
@@ -593,7 +650,19 @@ class LocalProcessBackend:
             try:
                 if _pid_reused(pid, record["started"]):
                     return delivered
-                if _process(pid, record["started"]) is not None:
+                if _process(pid, record["started"]) is None:
+                    # Check each surviving session member's birth fingerprint before signaling.
+                    delivered = _signal_members(self._members(path, record), sig) or delivered
+                elif sig == signal.SIGTERM and record.get("cooperative_cancel"):
+                    # The supervisor may still be starting. A durable request
+                    # gives it a chance to confirm that the stage never ran.
+                    try:
+                        _write(path.with_suffix(".cancel"), {"requested": True})
+                    except OSError as exc:
+                        raise _unknown("The cancellation request could not be recorded") from exc
+                    delivered = True
+                else:
+                    # Supervisors started by older daemons still need a signal.
                     if sig == signal.SIGKILL:
                         detached = {child_pid: started for child_pid, started in self._members(path, record).items()
                                     if child_pid != pid}
@@ -601,9 +670,6 @@ class LocalProcessBackend:
                     with suppress(ProcessLookupError):
                         os.killpg(pid, sig)
                         delivered = True
-                else:
-                    # Check each surviving session member's birth fingerprint before signaling.
-                    delivered = _signal_members(self._members(path, record), sig) or delivered
                 deadline = time.monotonic() + duration
                 while time.monotonic() < deadline:
                     if not self._members(path, record):
@@ -626,10 +692,10 @@ class LocalProcessBackend:
             ref = self._native(record)
             lookup = ExecutionLookup(record["invocation_key"], ExecutionFence(**record["fence"]), ref)
             observation = self.reconcile(lookup)
-            if reap and ref is not None and observation.state in (
+            if reap and observation.ref is not None and observation.state in (
                 StageState.STARTING, StageState.RUNNING, StageState.UNKNOWN
             ):
-                self.cancel(ref, lookup.fence)
+                self.cancel(observation.ref, lookup.fence)
                 observation = self.reconcile(lookup)
             observations.append(observation)
         return tuple(observations)

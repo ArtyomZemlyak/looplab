@@ -7,7 +7,7 @@ scorer. Candidate assertions alone cannot stand in for those inputs.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import replace
 from decimal import Decimal, InvalidOperation
 from functools import wraps
@@ -18,10 +18,11 @@ import re
 from typing import TypeVar
 
 from looplab_v2.blades.registry import (
-    EVERY_NODES, Runner, SQLiteBladeRegistry, compile_enforcement, invalid, parse_manifest, require_owner,
+    EVERY_NODES, Runner, SQLiteBladeRegistry, can_block, compile_enforcement, invalid, parse_manifest, require_owner,
 )
 from looplab_v2.protocol import dto as d
 from looplab_v2.protocol.commands import decode_value
+from looplab_v2.protocol.errors import ProtocolError
 
 from .memory import auto_skills, lessons, memora
 from .novelty import graded_novelty, lock_in, qd_archive
@@ -31,7 +32,9 @@ from .upstream.promotion import ManagedBase
 
 _CLASSIC = "classic-ml-fast"
 _HEAVY = "heavy-gpu-ddp"
+_PRESETS = (_CLASSIC, _HEAVY)
 _PACKS = ("memory", "novelty", "preflight", "trust", "upstream", "publish")
+_DOCUMENT_START = re.compile(r"^---(?:[ \t]+#[^\n]*)?[ \t]*$", re.MULTILINE)
 _LOCAL_INSTALLER = d.OwnerGrant(d.AccessContext("looplab-builtins", "local", role="owner"))
 T = TypeVar("T")
 
@@ -61,7 +64,7 @@ def _receipt(
     return d.AcceptanceReceipt(accepted, f"builtin-evidence:{evidence}", reason=reason, payload=payload)
 
 
-def _output_event(event_type: str, payload: d.JSONMap) -> dict:
+def _output_event(event_type: str, payload: d.JSONMap) -> dict[str, object]:
     return {"type": event_type, "payload": payload}
 
 
@@ -195,7 +198,9 @@ def qd_archive_update(envelope: d.TaskEnvelope) -> d.AcceptanceReceipt:
     entries = (_decode(qd_archive.ArchiveEntry, row) for row in data["archive_entries"])
     views = archive.build(entries)
     accepted = bool(views.audit_occupancy)
-    return _receipt(envelope, accepted, {"archive": d.to_wire(views)}, "" if accepted else "No comparable archive entries")
+    return _receipt(
+        envelope, accepted, {"archive": d.to_wire(views)}, "" if accepted else "No comparable archive entries",
+    )
 
 
 @_with_evidence
@@ -435,33 +440,64 @@ def _code_digest() -> str:
     return d.content_digest(sorted((name, sha256(path.read_bytes()).hexdigest()) for name, path in sources))
 
 
+def _pack_manifests(pack: str, source: str, digest: str) -> Iterator[d.FrozenManifest]:
+    """Validate packaged YAML documents individually so they share the registry's bounds."""
+    preamble, *documents = _DOCUMENT_START.split(source)
+    if any(line.strip() and not line.lstrip().startswith("#") for line in preamble.splitlines()):
+        documents.insert(0, preamble)
+    if not documents:
+        raise invalid(f"Built-in manifest file {pack}.yaml contains no documents")
+    expected_pack = pack if pack == "publish" else f"pack:{pack}"
+    for number, document in enumerate(documents, 1):
+        try:
+            manifest = parse_manifest(document, code_digest=digest)
+            if manifest.manifest.get("pack") != expected_pack:
+                raise invalid(f"Manifest pack must be {expected_pack}")
+            overrides = manifest.manifest.get("preset_enforcement", {})
+            if not isinstance(overrides, Mapping) or set(overrides).difference(_PRESETS):
+                raise invalid("Preset enforcement must map supported presets to modes")
+            for mode in overrides.values():
+                compile_enforcement(mode)
+                if can_block(mode) and (not manifest.blocks or manifest.manifest["authority_tier"] != "authority"):
+                    raise invalid("Blocking presets require an authority blade with a declared transition")
+        except ProtocolError as error:
+            raise invalid(f"{pack}.yaml document {number}: {error}") from error
+        yield manifest
+
+
 def load_builtin_manifests() -> tuple[d.FrozenManifest, ...]:
     """Parse each declarative document using the registry's safe manifest loader."""
     digest = _code_digest()
     root = files(__package__).joinpath("manifests")
-    manifests = []
+    manifests: list[d.FrozenManifest] = []
+    ids: set[str] = set()
+    entries: set[str] = set()
     for pack in _PACKS:
-        # The packaged descriptors use an unindented, standalone document separator.
-        # Each document still passes through the same bounded YAML validator as plugins.
-        source = root.joinpath(f"{pack}.yaml").read_text(encoding="utf-8")
-        for document in re.split(r"^---[ \t]*$", source, flags=re.MULTILINE):
-            if any(line.strip() and not line.lstrip().startswith("#") for line in document.splitlines()):
-                manifests.append(parse_manifest(document, code_digest=digest))
-    entries = [manifest.manifest["implementation"].get("entry") for manifest in manifests]
-    ids = {manifest.blade_id for manifest in manifests}
-    if set(entries) != _RUNNERS.keys() or len(entries) != len(ids) or len(entries) != len(_RUNNERS):
-        raise invalid("Built-in manifest IDs and runner bindings must be unique and complete")
+        path = root.joinpath(f"{pack}.yaml")
+        try:
+            source = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as error:
+            raise invalid(f"Could not read built-in manifest file {path.name}") from error
+        for manifest in _pack_manifests(pack, source, digest):
+            entry = manifest.manifest["implementation"].get("entry")
+            if entry not in _RUNNERS:
+                raise invalid(f"Unknown built-in runner for {manifest.blade_id}: {entry!r}")
+            if manifest.blade_id in ids or entry in entries:
+                raise invalid(f"Duplicate built-in manifest ID or runner for {manifest.blade_id}")
+            ids.add(manifest.blade_id)
+            entries.add(entry)
+            manifests.append(manifest)
+    if missing := _RUNNERS.keys() - entries:
+        raise invalid(f"Missing built-in runner bindings: {', '.join(sorted(missing))}")
     return tuple(manifests)
 
 
 def _preset_enforcement(manifest: d.FrozenManifest, preset: str) -> str:
-    mode = manifest.manifest.get("preset_enforcement", {}).get(preset, manifest.enforcement)
-    compile_enforcement(mode)
-    return mode
+    return manifest.manifest.get("preset_enforcement", {}).get(preset, manifest.enforcement)
 
 
 def _check_preset(preset: str) -> None:
-    if preset not in (_CLASSIC, _HEAVY):
+    if preset not in _PRESETS:
         raise invalid("Unknown built-in blade preset")
 
 
@@ -515,7 +551,6 @@ def install_builtin_packs(
     require_owner(owner)
     manifests = load_builtin_manifests()
     for manifest in manifests:
-        _preset_enforcement(manifest, preset)
         ref = d.ArtifactRef(manifest.manifest_digest)
         revision = registry.install(d.VerifiedBundle(manifest, ref), owner)
         registry.bind_runner(revision, _RUNNERS[manifest.manifest["implementation"]["entry"]], owner)

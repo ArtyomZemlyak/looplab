@@ -124,8 +124,10 @@ def check_activation(
         return ActivationResult(ImplementationAssessment.CLEAN, "Guarded path and sensitivity observed.",
                                 seen, control_seen, sensitivity, refs)
     if not seen and not control_seen and sensitivity <= min_sensitivity:
-        return ActivationResult(ImplementationAssessment.INERT_PATH, "Declared path was absent with no measured sensitivity.",
-                                seen, control_seen, sensitivity, refs)
+        return ActivationResult(
+            ImplementationAssessment.INERT_PATH, "Declared path was absent with no measured sensitivity.",
+            seen, control_seen, sensitivity, refs,
+        )
     return ActivationResult(ImplementationAssessment.NOT_CHECKED, "Marker and sensitivity evidence disagree.",
                             seen, control_seen, sensitivity, refs)
 
@@ -218,12 +220,16 @@ def critic_check(
     referenced.update(node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)
                       and isinstance(node.ctx, ast.Load))
     for node in ast.walk(tree):
-        if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant):
-            if isinstance(node.ctx, ast.Load) and isinstance(node.slice.value, str):
-                referenced.add(node.slice.value)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get":
-            if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
-                referenced.add(node.args[0].value)
+        if (
+            isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant)
+            and isinstance(node.ctx, ast.Load) and isinstance(node.slice.value, str)
+        ):
+            referenced.add(node.slice.value)
+        if (
+            isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get"
+            and node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)
+        ):
+            referenced.add(node.args[0].value)
     for parameter in sorted(set(changed_parameters) - referenced):
         findings.append(CriticFinding("parameter_unreferenced", f"No static read found for {parameter}."))
     return tuple(findings)

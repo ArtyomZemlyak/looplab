@@ -124,5 +124,8 @@ def run_hook(event: str, stdin: TextIO | None = None, stdout: TextIO | None = No
             + _ADVICE[guidance]
         )}}
     else:
-        output = {"systemMessage": "Use ll wait for outstanding targets and confirm COMPLETED before reporting a finished study."}
+        output = {
+            "systemMessage": "Use ll wait for outstanding targets and confirm COMPLETED "
+                             "before reporting a finished study.",
+        }
     print(json.dumps(output), file=target)

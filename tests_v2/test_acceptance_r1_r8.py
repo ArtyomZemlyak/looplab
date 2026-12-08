@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import asyncio
 from collections import Counter
+from collections.abc import Callable, Sequence
 from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -13,11 +14,14 @@ from hashlib import pbkdf2_hmac, sha256
 from io import StringIO
 import json
 from os import environ
+from pathlib import Path
 import re
 import sqlite3
 import subprocess
 import sys
 from time import perf_counter
+from types import SimpleNamespace
+from typing import Any
 import warnings
 
 import pytest
@@ -38,13 +42,13 @@ from looplab_v2.adapters.compute.allocator import GangResourceAllocator
 from looplab_v2.adapters.isolation.profiles import ProfileIsolationProvider
 from looplab_v2.adapters.knowledge import MarkdownWikiKnowledgeSync, SQLiteKnowledgeStore
 from looplab_v2.blades import SQLiteBladeRegistry
-from looplab_v2.blades.dispatcher import BladeDispatcher
+from looplab_v2.blades.dispatcher import BladeDelivery, BladeDispatcher
 from looplab_v2.blades.registry import ACCELERATOR_GATE
 from looplab_v2.blades.rsi_lifecycle import RSILifecycle, RSIState, telemetry_30d
 from looplab_v2.clients import cli, http_server
 from looplab_v2.clients.sdk import LoopLabClient, OWNER_HEADER, Reply
 from looplab_v2.clients.stdlib_mcp import MCPServer
-from looplab_v2.compat_v1.shadow_compare import ArmObservation, ComputeRecord, Gate0Case, run_gate0
+from looplab_v2.compat_v1.shadow_compare import Arm, ArmObservation, ComputeRecord, Gate0Case, run_gate0
 from looplab_v2.core import policy, state_machine
 from looplab_v2.packs.builtin_blades import apply_preset, install_builtin_packs
 from looplab_v2.packs.memory.lessons import DirectionAssessment, ImplementationStatus, classify_lesson
@@ -76,7 +80,21 @@ from tests_v2.test_knowledge_graph import (
 )
 
 
-def test_r1_swiss_army_knife_toy_car_vs_spaceship(lab):
+async def _assert_cpu_preflight(
+    registry: SQLiteBladeRegistry, event: d.AuthorityEvent, current: d.PolicySnapshot, preset: str,
+) -> None:
+    """Verify CPU preflight stays off the blocking path and settles background work."""
+    dispatcher = BladeDispatcher(registry)
+    try:
+        report = await dispatcher.dispatch(event, current, transition=ACCELERATOR_GATE,
+                                           context={"preset": preset, "accelerator_count": 0})
+        assert report.allowed and report.blocking_ms == 0 and not report.blocking
+        assert report.background
+    finally:
+        await dispatcher.drain()
+
+
+def test_r1_swiss_army_knife_toy_car_vs_spaceship(lab: SimpleNamespace) -> None:
     assert CORE and PROTOCOL_SOURCES
     for path in (*CORE, *PROTOCOL_SOURCES):
         package = ".".join(path.parent.relative_to(ROOT).parts)
@@ -127,18 +145,12 @@ def test_r1_swiss_army_knife_toy_car_vs_spaceship(lab):
                 event = d.AuthorityEvent("pre-run", lab.owner.namespace_id, "attempt.snapshot_frozen",
                                          lab.owner.principal_id, study_id=preset, protocol_rev=1)
 
-                async def preflight():
-                    dispatcher = BladeDispatcher(registry)
-                    report = await dispatcher.dispatch(event, current, transition=ACCELERATOR_GATE,
-                                                       context={"preset": preset, "accelerator_count": 0})
-                    assert report.allowed and report.blocking_ms == 0 and not report.blocking
-                    assert report.background
-                    await dispatcher.drain()
-
-                asyncio.run(preflight())
+                asyncio.run(_assert_cpu_preflight(registry, event, current, preset))
 
 
-def _transport_parity(lab, http, verb, arguments):
+def _transport_parity(
+    lab: SimpleNamespace, http: TestClient, verb: str, arguments: d.JSONMap,
+) -> dict[str, Any]:
     client = LoopLabClient(lab.service, lab.owner)
     output = StringIO()
     assert cli.main([verb, "--json", "--request", json.dumps(arguments)], client=client, stdout=output) == 0
@@ -155,7 +167,27 @@ def _transport_parity(lab, http, verb, arguments):
     return response.json()
 
 
-def test_r2_state_machine_4_plus_2_meter_prefetch_kill_list(lab):
+def _assert_paired_comparison_kill_list(lab: SimpleNamespace) -> None:
+    """Verify three paired losses activate a guard in the study's domain and scope."""
+    for index in range(3):
+        stages = _experiment(lab, f"variant-{index}", control="exp-control", intervention="drop feature",
+                             config=f"config:{index}").response["stages"]
+        _settle(lab, stages[0], 0.5)
+        observation = next(row for row in _snapshot(lab).obligations if row.kind == "paired_comparison"
+                           and row.state == d.ObligationState.PENDING)
+        claimed = lab.service.next(c.NextCommand("study", ("paired_comparison",), claim=True), lab.worker)
+        ack = lab.service.ack(c.AckCommand(observation.obligation_id, claimed.response["claim"].claim_rev,
+                                           "ok", observation.envelope), lab.worker)
+        assert ack.error is None
+        guard, = _snapshot(lab).guards
+        assert guard.strikes == index + 1 and guard.active == (index == 2)
+    blocked = _experiment(lab, "blocked", intervention="drop feature", config="unseen")
+    assert blocked.error.guard_id == guard.guard_id
+    for domain, scope in (("search", "default"), ("recsys", "different")):
+        assert policy.KillList.matching((guard,), "ns", domain, scope, guard.fingerprint) is None
+
+
+def test_r2_state_machine_4_plus_2_meter_prefetch_kill_list(lab: SimpleNamespace) -> None:
     verbs = {"start", "submit", "ack", "finish", "next", "status"}
     schema = openapi_schema()
     assert {tool["name"] for tool in mcp_tools()} == set(c.COMMANDS) == verbs
@@ -164,7 +196,7 @@ def test_r2_state_machine_4_plus_2_meter_prefetch_kill_list(lab):
     assert b"epoch" not in public and b"expected_generation" not in public
     app = http_server.create_app(lab.service, auth=http_server.HeaderAuth(owners={"fixture-owner": lab.owner}))
     with TestClient(app, headers={OWNER_HEADER: "fixture-owner"}) as http:
-        def parity(verb, args):
+        def parity(verb: str, args: d.JSONMap) -> dict[str, Any]:
             return _transport_parity(lab, http, verb, args)
 
         assert parity("start", {"create_spec": {"study_id": "study", "task_key": "ranking"},
@@ -195,29 +227,15 @@ def test_r2_state_machine_4_plus_2_meter_prefetch_kill_list(lab):
                                   "payload": {"verified": True}, "idempotency_key": f"ack-{index}"})
             assert acked["response"]["obligation"]["state"] == "SATISFIED"
             card = c.CardPayload(f"prepared-{index}", f"hypothesis-{index}", prepared=True)
-            assert lab.service.submit(c.SubmitCard("study", card), lab.owner).response["card"].state == d.CardState.PREPARED
+            prepared = lab.service.submit(c.SubmitCard("study", card), lab.owner)
+            assert prepared.response["card"].state == d.CardState.PREPARED
         assert parity("status", {"study_id": "study"})["queue"]["prepared_cards"] == 2
         artifact = lab.artifacts.put(d.BlobPut(), [b"control predictions"], lab.runner).ref
         proof = d.ReleaseProof(stage.invocation_key, placement.fence, "fixture:tree-exited", tree_terminated=True)
         evidence = d.StageEvidence(d.MeasurementValidity.VALID_PROTECTED, {"score": 0.8}, (artifact,), "control:score")
         assert _observe(lab, placement, launch, d.StageState.SUCCEEDED, proof=proof, evidence=evidence).error is None
 
-        for index in range(3):
-            stages = _experiment(lab, f"variant-{index}", control="exp-control", intervention="drop feature",
-                                 config=f"config:{index}").response["stages"]
-            _settle(lab, stages[0], 0.5)
-            observation = next(row for row in _snapshot(lab).obligations if row.kind == "paired_comparison"
-                               and row.state == d.ObligationState.PENDING)
-            claimed = lab.service.next(c.NextCommand("study", ("paired_comparison",), claim=True), lab.worker)
-            ack = lab.service.ack(c.AckCommand(observation.obligation_id, claimed.response["claim"].claim_rev,
-                                               "ok", observation.envelope), lab.worker)
-            assert ack.error is None
-            guard, = _snapshot(lab).guards
-            assert guard.strikes == index + 1 and guard.active == (index == 2)
-        blocked = _experiment(lab, "blocked", intervention="drop feature", config="unseen")
-        assert blocked.error.guard_id == guard.guard_id
-        for domain, scope in (("search", "default"), ("recsys", "different")):
-            assert policy.KillList.matching((guard,), "ns", domain, scope, guard.fingerprint) is None
+        _assert_paired_comparison_kill_list(lab)
 
         meter = parity("status", {"study_id": "study"})
         assert len(d.canonical_json(meter)) <= 2048
@@ -236,17 +254,17 @@ def test_r2_state_machine_4_plus_2_meter_prefetch_kill_list(lab):
                 d.AttemptState.CANCELLED, d.AttemptState.SUCCEEDED}) == 5
 
 
-def test_r2_scheduler_places_cpu_single_device_two_gangs_full_gang_and_tpu(tmp_path):
+def test_r2_scheduler_places_cpu_single_device_two_gangs_full_gang_and_tpu(tmp_path: Path) -> None:
     pool = d.PoolRef("acceptance")
     colocated = SimulatedAcceleratorProvider(count=4, group_sizes=(2, 2), slurm_partition="batch")
     with closing(GangResourceAllocator(colocated, database=tmp_path / "leases.sqlite",
                                        store_incarnation=lambda: "fixture")) as allocator:
-        def reserve(request, key):
+        def reserve(request: d.ResourceSpec, key: str) -> d.ReservationReceipt:
             plan = allocator.plan(request, allocator.inventory(pool))
             assert isinstance(plan, d.AllocationPlan)
             return allocator.reserve(plan, d.ActionKey(key))
 
-        def release(reservation, key):
+        def release(reservation: d.ReservationReceipt, key: str) -> None:
             fence = d.ExecutionFence("fixture", 1)
             allocator.bind_execution(reservation.ref, key, fence)
             proof = d.ReleaseProof(key, fence, "fixture:no-launch", never_spawned=True)
@@ -275,10 +293,13 @@ def test_r2_scheduler_places_cpu_single_device_two_gangs_full_gang_and_tpu(tmp_p
         assert isinstance(placement, d.AllocationPlan)
         reservation = allocator.reserve(placement, d.ActionKey("tpu"))
         assert [row["tpu_slice"] for row in allocator.leased_devices(reservation.ref)] == ["slice-fixture"] * 2
-        assert isinstance(allocator.plan(replace(request, tpu_slice="missing"), allocator.inventory(pool)), d.NoPlacement)
+        missing_slice = allocator.plan(replace(request, tpu_slice="missing"), allocator.inventory(pool))
+        assert isinstance(missing_slice, d.NoPlacement)
 
 
-def test_r3_dual_contour_operator_never_blocked_vs_isolated(lab, tmp_path, monkeypatch):
+def test_r3_dual_contour_operator_never_blocked_vs_isolated(
+    lab: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     _start(lab)
     driver = lab.service.start(c.StartCommand(study_id="study", takeover=True), lab.driver).response["driver"]
     old_attempt = _experiment(lab, "pinned").response["attempt"]
@@ -318,7 +339,7 @@ def test_r3_dual_contour_operator_never_blocked_vs_isolated(lab, tmp_path, monke
     assert json.loads(output.getvalue())["code"] == ErrorCode.ISOLATION_UNENFORCEABLE
     assert not run.exists()
 
-    def git_bytes():
+    def git_bytes() -> dict[Path, bytes]:
         git = source / ".git"
         return {file.relative_to(git): sha256(file.read_bytes()).digest()
                 for file in git.rglob("*") if file.is_file()}
@@ -329,7 +350,7 @@ def test_r3_dual_contour_operator_never_blocked_vs_isolated(lab, tmp_path, monke
     assert git_bytes() == before
 
 
-def test_r4_hexagonal_8_ports_and_contract_test_kit(tmp_path):
+def test_r4_hexagonal_8_ports_and_contract_test_kit(tmp_path: Path) -> None:
     expected = {
         ("authority", "sqlite"), ("authority", "postgres"), ("knowledge", "sqlite"),
         ("knowledge_sync", "markdown"), ("artifacts", "local-cas"), ("compute", "local"),
@@ -378,7 +399,7 @@ def test_r4_hexagonal_8_ports_and_contract_test_kit(tmp_path):
                 assert any("REFERENCES" in schema for schema in schemas.values())
 
 
-def test_r5_cross_domain_kg_global_concept_and_first_class_problem(tmp_path):
+def test_r5_cross_domain_kg_global_concept_and_first_class_problem(tmp_path: Path) -> None:
     with SQLiteKnowledgeStore(tmp_path / "knowledge.sqlite") as store:
         domains = ("recsys", "search", "embeddings")
         concept = "shared-validation"
@@ -447,7 +468,7 @@ def test_r5_cross_domain_kg_global_concept_and_first_class_problem(tmp_path):
             assert store.search(d.RetrievalQuery("research", "revised term"), ALICE).items[0]["entity_id"] == concept
 
 
-def test_r6_event_cron_blades_3_shelf_director_and_rsi(lab):
+def test_r6_event_cron_blades_3_shelf_director_and_rsi(lab: SimpleNamespace) -> None:
     expression = 'blocking_if("accelerator_count >= 2 and estimated_usd > 0")'
     assert policy.is_blocking(expression, {"accelerator_count": 2, "estimated_usd": 1})
     assert not policy.is_blocking(expression, {"accelerator_count": 1, "estimated_usd": 1})
@@ -459,7 +480,7 @@ def test_r6_event_cron_blades_3_shelf_director_and_rsi(lab):
     with SQLiteBladeRegistry() as registry:
         seen = []
 
-        def publisher(envelope):
+        def publisher(envelope: d.TaskEnvelope) -> d.AcceptanceReceipt:
             seen.append(envelope.context["event_type"])
             return d.AcceptanceReceipt(True, "fixture:draft")
 
@@ -472,7 +493,7 @@ def test_r6_event_cron_blades_3_shelf_director_and_rsi(lab):
         with pytest.raises(ProtocolError, match="event cycle"):
             registry.install(_bundle("cycle-output", on={"events": ["second"]}, emits=["first"]), BLADE_OWNER)
 
-        async def dispatch():
+        async def dispatch() -> None:
             dispatcher = BladeDispatcher(registry, utcnow=lambda: UTC)
             pre = await dispatcher.dispatch(_event("begin"), POLICY)
             duplicate = await dispatcher.dispatch(_event("begin"), POLICY)
@@ -510,39 +531,44 @@ def test_r6_event_cron_blades_3_shelf_director_and_rsi(lab):
         assert registry.revision(selection).lifecycle == RSIState.BLOCKING
         assert telemetry_30d(registry, selection, UTC).caught == 3
 
-        _start(lab)
-        lab.service.blades = registry
-        pinned = d.PolicySnapshot(_snapshot(lab).revisions[0])
-        owner = d.OwnerGrant(lab.owner)
-        gate = _add(registry, "production-gate", actor=owner, policy=pinned, authority_tier="authority",
-                    blocks=[ACCELERATOR_GATE], enforcement="blocking")
-        advisor = _add(registry, "production-advisor", actor=owner, policy=pinned, enforcement="advisory")
-        background = _add(registry, "production-background", actor=owner, policy=pinned)
-        names = ["Blocking Gates", "Advisory", "Parallel Background & Cron"]
-        app = create_web_app(lab.service, auth=http_server.HeaderAuth(owners={"fixture": lab.owner}))
-        with TestClient(app, headers={OWNER_HEADER: "fixture"}) as http:
-            class LocalHTTP:
-                def request(self, method, path, arguments=None):
-                    response = http.request(method, path, json=arguments)
-                    return Reply(response.status_code, response.json())
-
-            client = LoopLabClient()
-            client.http = LocalHTTP()
-            output = StringIO()
-            assert cli.main(["pipeline", "--study-id", "study", "--json"], client=client, stdout=output) == 0
-            shelves = json.loads(output.getvalue())["shelves"]
-            assert [shelf["name"] for shelf in shelves] == names
-            assert [selection.blade_id for selection in (gate, advisor, background)] == [
-                shelf["blades"][0]["id"] for shelf in shelves
-            ]
-            changed = StringIO()
-            assert cli.main(["pipeline", "--study-id", "study", "set", gate.blade_id, "off", "--json"],
-                            client=client, stdout=changed) == 0, changed.getvalue()
-            assert json.loads(changed.getvalue())["enforcement"] == "off"
+        _assert_blade_pipeline(lab, registry)
         assert review.retire(selection, BLADE_OWNER).lifecycle == RSIState.RETIRED
 
 
-def _exercise_wave(tmp_path):
+def _assert_blade_pipeline(lab: SimpleNamespace, registry: SQLiteBladeRegistry) -> None:
+    """Check shelf ordering and policy changes through the web-backed CLI."""
+    _start(lab)
+    lab.service.blades = registry
+    pinned = d.PolicySnapshot(_snapshot(lab).revisions[0])
+    owner = d.OwnerGrant(lab.owner)
+    gate = _add(registry, "production-gate", actor=owner, policy=pinned, authority_tier="authority",
+                blocks=[ACCELERATOR_GATE], enforcement="blocking")
+    advisor = _add(registry, "production-advisor", actor=owner, policy=pinned, enforcement="advisory")
+    background = _add(registry, "production-background", actor=owner, policy=pinned)
+    names = ["Blocking Gates", "Advisory", "Parallel Background & Cron"]
+    app = create_web_app(lab.service, auth=http_server.HeaderAuth(owners={"fixture": lab.owner}))
+    with TestClient(app, headers={OWNER_HEADER: "fixture"}) as http:
+        class LocalHTTP:
+            def request(self, method: str, path: str, arguments: d.JSONMap | None = None) -> Reply:
+                response = http.request(method, path, json=arguments)
+                return Reply(response.status_code, response.json())
+
+        client = LoopLabClient()
+        client.http = LocalHTTP()
+        output = StringIO()
+        assert cli.main(["pipeline", "--study-id", "study", "--json"], client=client, stdout=output) == 0
+        shelves = json.loads(output.getvalue())["shelves"]
+        assert [shelf["name"] for shelf in shelves] == names
+        assert [selection.blade_id for selection in (gate, advisor, background)] == [
+            shelf["blades"][0]["id"] for shelf in shelves
+        ]
+        changed = StringIO()
+        assert cli.main(["pipeline", "--study-id", "study", "set", gate.blade_id, "off", "--json"],
+                        client=client, stdout=changed) == 0, changed.getvalue()
+        assert json.loads(changed.getvalue())["enforcement"] == "off"
+
+
+def _exercise_wave(tmp_path: Path) -> None:
     task = tmp_path / "agent.py"
     task.write_text("""import json, pathlib, sys, time
 directory = pathlib.Path(sys.argv[1])
@@ -586,7 +612,7 @@ print(json.dumps(request))
     assert all((tmp_path / f"{provider}-5").exists() for provider in providers)
 
 
-def test_r7_unpacked_v1_packs_synergy_and_alpha_spending(tmp_path):
+def test_r7_unpacked_v1_packs_synergy_and_alpha_spending(tmp_path: Path) -> None:
     reference = NoveltyRecord("previous", "scope", "original", "same", {"depth": 2}, ("concept",))
     candidate = replace(reference, experiment_id="candidate", code_closure_digest="new-code")
     grade = grade_novelty(candidate, NoveltyIndex((reference,)))
@@ -599,7 +625,8 @@ def test_r7_unpacked_v1_packs_synergy_and_alpha_spending(tmp_path):
                      lambda row: ScoringObservation(row["label"] > 0), cases[:1], cases[1:])
     problem, = outcome.problems
     assert problem.state == d.ProblemState.PROVEN and problem.evidence_refs == (outcome.evidence_ref,)
-    assert outcome.fix_report.passed and (outcome.fix_report.positive_count, outcome.fix_report.negative_count) == (1, 1)
+    assert outcome.fix_report.passed
+    assert (outcome.fix_report.positive_count, outcome.fix_report.negative_count) == (1, 1)
     with SQLiteKnowledgeStore() as store:
         suspected = replace(problem, state=d.ProblemState.SUSPECTED, evidence_refs=())
         ingest(store, grant(), ("problem.recorded", {"problem": suspected}, None),
@@ -616,7 +643,7 @@ def test_r7_unpacked_v1_packs_synergy_and_alpha_spending(tmp_path):
         ledger.register_release(d.DatasetRelease(name, sha256(name.encode()).hexdigest(), f"split:{name}"),
                                 name, members)
     schedule = tuple(map(Decimal, ("0.011", "0.004", "0.004", "0.003", "0.003")))
-    assert SEQUENTIAL_ALPHA_SPENDING_FULL_SPLIT == schedule
+    assert schedule == SEQUENTIAL_ALPHA_SPENDING_FULL_SPLIT
     assert sum(schedule) == LOCKBOX_ALPHA == Decimal("0.025")
     for index, (partition, alpha) in enumerate(zip(partitions, schedule, strict=True)):
         wave = f"wave-{index}"
@@ -639,7 +666,7 @@ def test_r7_unpacked_v1_packs_synergy_and_alpha_spending(tmp_path):
     _exercise_wave(tmp_path)
 
 
-def test_r7_builtin_event_delivery_feeds_implementation_lessons_into_memora():
+def test_r7_builtin_event_delivery_feeds_implementation_lessons_into_memora() -> None:
     namespace = ALICE.namespace_id
     revision = d.ProtocolRevision("lesson-study", 1, "measurement", "admission")
     pinned = d.PolicySnapshot(revision)
@@ -654,7 +681,7 @@ def test_r7_builtin_event_delivery_feeds_implementation_lessons_into_memora():
         "acl_policy_id": "default",
     }, study.study_id, 1)
 
-    async def dispatch(registry):
+    async def dispatch(registry: SQLiteBladeRegistry) -> dict[str, BladeDelivery]:
         dispatcher = BladeDispatcher(registry)
         reports = await dispatcher.dispatch(finding, pinned)
         assert reports.allowed and not reports.blocking
@@ -678,7 +705,8 @@ def test_r7_builtin_event_delivery_feeds_implementation_lessons_into_memora():
         assert rows[0]["payload"]["implementation_status"] == "REFUTED_DESIGN_INSTANCE"
 
 
-def test_r8_freehand_bash_stage_dag_resume_and_adopt(lab, tmp_path, monkeypatch):
+def _write_stage_workload(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """Build the Bash workload and its stage manifest for the resume scenario."""
     source = tmp_path / "source"
     source.mkdir()
     counter = tmp_path / "trained"
@@ -698,16 +726,6 @@ ll stage done train --outputs outputs.json
     }
     for name, script in scripts.items():
         (source / f"{name}.sh").write_text(f"set -eu\n{script}\n", encoding="utf-8")
-    _start(lab)
-    monkeypatch.chdir(source)
-    monkeypatch.setenv("LOOPLAB_STATE_DIR", str(tmp_path / "state"))
-    monkeypatch.setenv("PYTHONPATH", str(ROOT))
-    client = LoopLabClient(lab.service, lab.owner)
-    registered = StringIO()
-    assert cli.main(["submit", "study", "--cmd", "bash train.sh", "--idempotency-key", "shell", "--json"],
-                    client=client, stdout=registered) == 0, registered.getvalue()
-    [stage] = json.loads(registered.getvalue())["response"]["stages"]
-    assert stage["spec"]["argv"] == ["bash", "-c", "bash train.sh"]
     manifest = tmp_path / "stages.yaml"
     manifest.write_text("""
 api_version: looplab.stages/v1
@@ -726,13 +744,30 @@ stages:
     inputs: {weights: 'stage:train/weights'}
     outputs: {metrics: metrics.json}
 """, encoding="utf-8")
+    return source, counter, manifest
+
+
+def test_r8_freehand_bash_stage_dag_resume_and_adopt(
+    lab: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source, counter, manifest = _write_stage_workload(tmp_path)
+    _start(lab)
+    monkeypatch.chdir(source)
+    monkeypatch.setenv("LOOPLAB_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("PYTHONPATH", str(ROOT))
+    client = LoopLabClient(lab.service, lab.owner)
+    registered = StringIO()
+    assert cli.main(["submit", "study", "--cmd", "bash train.sh", "--idempotency-key", "shell", "--json"],
+                    client=client, stdout=registered) == 0, registered.getvalue()
+    [stage] = json.loads(registered.getvalue())["response"]["stages"]
+    assert stage["spec"]["argv"] == ["bash", "-c", "bash train.sh"]
     shell = (sys.executable, "-m", "looplab_v2.clients.cli")
     stages = (*shell, "stage", "run", "--stages", str(manifest), "--workspace", str(source),
               "--cache-dir", str(tmp_path / "cache"), "--env", f"COUNTER={counter}",
               "--env", f"FIXTURE_PYTHON={sys.executable}", "--env", f"PYTHONPATH={ROOT}")
 
-    def command_json(args, **kw):
-        return json.loads(subprocess.check_output(args, timeout=20, **kw))
+    def command_json(args: Sequence[str]) -> dict[str, Any]:
+        return json.loads(subprocess.check_output(args, timeout=20))
 
     first = command_json((*stages, "--run-dir", str(tmp_path / "first")))
     resumed = command_json((*stages, "--run-dir", str(tmp_path / "resumed"),
@@ -780,17 +815,20 @@ stages:
     assert "strict" in subprocess.check_output((*shell, "guide", "--guidance", "strict"), text=True, timeout=10).lower()
 
 
-def test_r8_gate0_measures_matched_cpu_work_and_lost_reply(tmp_path, record_property):
+def test_r8_gate0_measures_matched_cpu_work_and_lost_reply(
+    tmp_path: Path, record_property: Callable[[str, object], None],
+) -> None:
     source = tmp_path / "source"
     source.mkdir()
     work = source / "work.sh"
     work.write_text("""set -eu
-"$PYTHON" -c 'import hashlib, sys; print(hashlib.pbkdf2_hmac("sha256", b"fixture", b"input", int(sys.argv[1])).hex())' "$ITERATIONS" > fingerprint
+"$PYTHON" -c 'import hashlib, sys
+print(hashlib.pbkdf2_hmac("sha256", b"fixture", b"input", int(sys.argv[1])).hex())' "$ITERATIONS" > fingerprint
 printf fit >> "$COUNTER"
 """, encoding="utf-8")
 
-    def arm(managed):
-        def run(case, root):
+    def arm(managed: bool) -> Arm:
+        def run(case: Gate0Case, root: Path) -> ArmObservation:
             # One substantive, identical CPU task in both healthy arms. The cheap
             # fault arm exercises a lost reply without adding load to the timing sample.
             iterations = "1000" if case.fault else "4500000"

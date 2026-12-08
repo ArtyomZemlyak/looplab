@@ -4,21 +4,27 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+from enum import StrEnum
 import re
-from typing import Protocol
+from typing import Any, Protocol
 from uuid import uuid4
 
 from looplab_v2.protocol import dto as d
 from looplab_v2.protocol.errors import ErrorCode, ProtocolError
 
+__all__ = [
+    "AUTHORITY_TABLES", "KIND_REGISTRIES", "POSTGRES_DDL", "SQLITE_DDL", "Migration", "Rows", "SQL",
+    "get_meta", "migrations_for", "require_schema", "run_migrations", "set_meta",
+]
+
 
 class Rows(Protocol):
-    def fetchone(self) -> tuple | None: ...
-    def fetchall(self) -> list[tuple]: ...
+    def fetchone(self) -> tuple[Any, ...] | None: ...
+    def fetchall(self) -> list[tuple[Any, ...]]: ...
 
 
 class SQL(Protocol):
-    def execute(self, statement: str, parameters: tuple = ()) -> Rows: ...
+    def execute(self, statement: str, parameters: tuple[object, ...] = (), /) -> Rows: ...
 
 
 _META_DDL = """
@@ -201,11 +207,19 @@ CREATE TABLE attempts (
     parent_attempt_id       TEXT REFERENCES attempts(attempt_id),
     source_digest           TEXT NOT NULL,
     applied_config_digest   TEXT NOT NULL,
-    provenance_level        TEXT NOT NULL CHECK (provenance_level IN ('UNMANAGED_ADOPTED','WRAPPED_OBSERVED','STAGED_VERIFIED','ISOLATED_ATTESTED')),
+    provenance_level        TEXT NOT NULL CHECK (provenance_level IN (
+        'UNMANAGED_ADOPTED','WRAPPED_OBSERVED','STAGED_VERIFIED','ISOLATED_ATTESTED'
+    )),
     execution_outcome       TEXT NOT NULL CHECK (execution_outcome IN ({AttemptState})),
-    measurement_validity    TEXT NOT NULL DEFAULT 'NOT_MEASURED' CHECK (measurement_validity IN ('NOT_MEASURED','UNVERIFIED_SELF_REPORTED','VALID_OBSERVED','VALID_PROTECTED','INVALIDATED')),
-    implementation_status   TEXT NOT NULL DEFAULT 'NOT_CHECKED' CHECK (implementation_status IN ('NOT_CHECKED','CLEAN','INERT_PATH','DEFECTIVE_IMPL','LEAKAGE_DETECTED')),
-    scientific_verdict      TEXT NOT NULL DEFAULT 'PENDING' CHECK (scientific_verdict IN ('PENDING','GO','KILL','INCONCLUSIVE','EXPLORATORY_ONLY','RETRACTED')),
+    measurement_validity    TEXT NOT NULL DEFAULT 'NOT_MEASURED' CHECK (measurement_validity IN (
+        'NOT_MEASURED','UNVERIFIED_SELF_REPORTED','VALID_OBSERVED','VALID_PROTECTED','INVALIDATED'
+    )),
+    implementation_status   TEXT NOT NULL DEFAULT 'NOT_CHECKED' CHECK (implementation_status IN (
+        'NOT_CHECKED','CLEAN','INERT_PATH','DEFECTIVE_IMPL','LEAKAGE_DETECTED'
+    )),
+    scientific_verdict      TEXT NOT NULL DEFAULT 'PENDING' CHECK (scientific_verdict IN (
+        'PENDING','GO','KILL','INCONCLUSIVE','EXPLORATORY_ONLY','RETRACTED'
+    )),
     isolation_attest_json   TEXT NOT NULL,
     metrics_json            TEXT,
     created_at_utc          TEXT NOT NULL,
@@ -288,7 +302,9 @@ CREATE TABLE exposure_tickets (
     tier                TEXT NOT NULL CHECK (tier IN ('CONFIRMATORY_WAVE','FINAL_LOCKBOX')),
     wave_slot           INTEGER,
     alpha_allocated     REAL NOT NULL,
-    state               TEXT NOT NULL CHECK (state IN ('MINTED','PRE_READ_BURNED','SCORED','OUTCOME_UNKNOWN','EMBARGOED')),
+    state               TEXT NOT NULL CHECK (state IN (
+        'MINTED','PRE_READ_BURNED','SCORED','OUTCOME_UNKNOWN','EMBARGOED'
+    )),
     manifest_digest     TEXT NOT NULL,
     burned_at_utc       TEXT,
     settled_at_utc      TEXT
@@ -320,7 +336,9 @@ CREATE TABLE obligations (
     claim_rev           BIGINT NOT NULL DEFAULT 0,
     holder_principal    TEXT,
     lease_expires_utc   TEXT,
-    acceptance_mode     TEXT NOT NULL CHECK (acceptance_mode IN ('kernel_recompute','schema_readback','wave_manifest','human_approval','blade_receipt')),
+    acceptance_mode     TEXT NOT NULL CHECK (acceptance_mode IN (
+        'kernel_recompute','schema_readback','wave_manifest','human_approval','blade_receipt'
+    )),
     blocks_transition   TEXT,
     input_digest        TEXT NOT NULL,
     context_json        TEXT NOT NULL,
@@ -360,7 +378,7 @@ CREATE INDEX idx_outbox_pending ON outbox(namespace_id, committed_seq, action_id
 """
 
 
-def _states(enum: type) -> str:
+def _states(enum: type[StrEnum]) -> str:
     return ", ".join(f"'{state.value}'" for state in enum)
 
 
@@ -445,16 +463,15 @@ def run_migrations(sql: SQL, migrations: tuple[Migration, ...], now: datetime) -
     Verification queries must return exactly one truthy scalar.
     """
     versions = tuple(migration.version for migration in migrations)
-    if not versions or versions != tuple(range(1, len(versions) + 1)):
+    if not versions or any(
+        type(version) is not int or version != index for index, version in enumerate(versions, 1)
+    ):
         raise ValueError("Migrations must be contiguous and start at version 1")
     sql.execute(_META_DDL)
     raw_version = get_meta(sql, "schema_version")
-    if raw_version is None:
-        current = 0
-    elif raw_version in {str(version) for version in versions}:
-        current = int(raw_version)
-    else:
+    if raw_version is not None and raw_version not in {str(version) for version in versions}:
         raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "The authority schema version is incompatible")
+    current = 0 if raw_version is None else int(raw_version)
     if get_meta(sql, "backup_only") == "1":
         raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Open an authority backup through restore")
     if 0 < current < len(migrations):
@@ -467,7 +484,9 @@ def run_migrations(sql: SQL, migrations: tuple[Migration, ...], now: datetime) -
         for statement in migration.verify:
             rows = sql.execute(statement).fetchall()
             if len(rows) != 1 or len(rows[0]) != 1 or not rows[0][0]:
-                raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, f"Authority migration {migration.version} failed verification")
+                raise ProtocolError(
+                    ErrorCode.EXECUTION_UNKNOWN, f"Authority migration {migration.version} failed verification",
+                )
         for statement in migration.switch:
             sql.execute(statement)
         set_meta(sql, "schema_version", str(migration.version))

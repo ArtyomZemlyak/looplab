@@ -10,7 +10,10 @@ import unicodedata
 
 from looplab_v2.protocol.dto import content_digest
 
-_STOP = frozenset("a an and are as at by for from in is it of on or that the to with".split())
+_STOP = frozenset({
+    "a", "an", "and", "are", "as", "at", "by", "for", "from",
+    "in", "is", "it", "of", "on", "or", "that", "the", "to", "with",
+})
 
 
 def tokenize(text: str) -> tuple[str, ...]:

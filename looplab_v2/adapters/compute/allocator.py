@@ -130,6 +130,28 @@ def _prefetch_seconds(seconds: float) -> float:
     return float(seconds)
 
 
+def _match_device_groups(
+    groups: Mapping[tuple[str, str], list[JSONMap]], sizes: tuple[int, ...], anchor: str | None,
+) -> tuple[JSONMap, ...] | None:
+    """Choose distinct groups in inventory order, largest request first."""
+    available = dict(groups)
+    selected: list[JSONMap] = []
+    for index, size in enumerate(sizes):
+        required_node = anchor if index == len(sizes) - 1 else None
+        # Any group that can fill this slot can fill every later slot. If we
+        # still need the anchor, it can take the smallest slot at the end.
+        for key, members in available.items():
+            if len(members) >= size and required_node in (None, key[0]):
+                break
+        else:
+            return None
+        selected.extend(members[:size])
+        del available[key]
+        if key[0] == anchor:
+            anchor = None
+    return tuple(selected)
+
+
 def _device_sets(
     devices: Sequence[JSONMap], requirements: _Requirements, anchor: str | None,
 ) -> Iterator[tuple[JSONMap, ...]]:
@@ -138,9 +160,10 @@ def _device_sets(
     for device in devices:
         compatible[str(device["vendor"]), str(device.get("model", "")),
                    str(device.get("tpu_slice") or "")].append(device)
+    sizes = tuple(sorted(requirements.groups, reverse=True))
     for cohort in compatible.values():
         groups: dict[tuple[str, str], list[JSONMap]] = defaultdict(list)
-        if not requirements.groups:
+        if not sizes:
             for device in cohort:
                 groups[str(device["node"]), ""].append(device)
             for (node, _), members in groups.items():
@@ -149,23 +172,8 @@ def _device_sets(
             continue
         for device in cohort:
             groups[str(device["node"]), str(device.get("group", ""))].append(device)
-        if sum(len(members) >= min(requirements.groups) for members in groups.values()) < len(requirements.groups):
-            continue
-        sizes = sorted(requirements.groups, reverse=True)
-
-        def match(index: int, available: tuple[tuple[str, str], ...], anchored: bool):
-            if index == len(sizes):
-                if anchored or anchor is None:
-                    yield ()
-                return
-            for key in available:
-                if len(groups[key]) >= sizes[index]:
-                    for rest in match(index + 1, tuple(other for other in available if other != key),
-                                      anchored or key[0] == anchor):
-                        yield (*groups[key][:sizes[index]], *rest)
-                        return
-
-        yield from match(0, tuple(groups), False)
+        if (matched := _match_device_groups(groups, sizes, anchor)) is not None:
+            yield matched
 
 
 def _placement(
@@ -247,10 +255,15 @@ class GangResourceAllocator:
         self._clock = clock
         self._store_incarnation = store_incarnation
         self._lock = RLock()
-        self._db = sqlite3.connect(database, isolation_level=None, check_same_thread=False, timeout=15)
-        self._db.row_factory = sqlite3.Row
-        self._db.execute("PRAGMA foreign_keys=ON")
-        self._db.executescript(_SCHEMA)
+        db = sqlite3.connect(database, isolation_level=None, check_same_thread=False, timeout=15)
+        try:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA foreign_keys=ON")
+            db.executescript(_SCHEMA)
+        except sqlite3.Error:
+            db.close()
+            raise
+        self._db = db
 
     def close(self) -> None:
         with self._lock:
@@ -377,11 +390,15 @@ class GangResourceAllocator:
             ):
                 raise ProtocolError(ErrorCode.IDEMPOTENCY_PAYLOAD_MISMATCH, "Queued request changed")
             aged = self._aged(self._queue(db, plan.pool), inventory)
-            protected, ram = self._protection(aged[1], inventory) if aged and aged[0]["id"] != key.action_id else (None, None)
+            protected, ram = (
+                self._protection(aged[1], inventory) if aged and aged[0]["id"] != key.action_id else (None, None)
+            )
             current = _placement(plan.request, inventory, allowed=set(plan.resource_ids),
                                  protected=protected, protected_ram=ram)
             if current != plan:
-                raise ProtocolError(ErrorCode.RESOURCE_BUSY, "Placement requires a fresh available gang", retryable=True)
+                raise ProtocolError(
+                    ErrorCode.RESOURCE_BUSY, "Placement requires a fresh available gang", retryable=True,
+                )
             return self._save(db, plan, key)
 
     def enqueue(self, request: ResourceSpec, pool: PoolRef, key: ActionKey) -> None:

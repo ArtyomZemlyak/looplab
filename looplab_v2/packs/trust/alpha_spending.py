@@ -9,10 +9,10 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from decimal import Decimal
-from math import isfinite
 import os
 from pathlib import Path
 import sqlite3
+from sys import float_info
 
 from looplab_v2.protocol.dto import DatasetRelease, FrozenDTO, content_digest
 from looplab_v2.protocol.errors import ErrorCode, ProtocolError
@@ -55,10 +55,11 @@ class SealedScore:
     p_value: float
 
     def __post_init__(self) -> None:
-        if type(self.score) not in (int, float) or not isfinite(self.score) or (
-            type(self.p_value) not in (int, float) or not 0 <= self.p_value <= 1
+        if (
+            type(self.score) not in (int, float) or not -float_info.max <= self.score <= float_info.max
+            or type(self.p_value) not in (int, float) or not 0 <= self.p_value <= 1
         ):
-            raise ValueError("Invalid sealed score or p-value")
+            raise ValueError("Invalid sealed score or p-value: expected a finite score and a probability in [0, 1]")
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +82,11 @@ class PublicInference(FrozenDTO):
 class PublishedBudget:
     confirmatory_spent: Decimal
     lockbox_spent: Decimal
+
+
+def _score_values(result: SealedScore | None) -> tuple[float | None, float | None]:
+    """Bind finite scores as SQLite REAL values, including integers outside SQLite's integer range."""
+    return (float(result.score), float(result.p_value)) if result is not None else (None, None)
 
 
 def _identities(values: Iterable[str]) -> tuple[str, ...]:
@@ -134,8 +140,8 @@ class AlphaSpendingLedger:
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
         db = sqlite3.connect(self._path, isolation_level=None, timeout=20)
-        db.row_factory = sqlite3.Row
         try:
+            db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys=ON")
             db.execute("PRAGMA synchronous=FULL")
             yield db
@@ -159,7 +165,9 @@ class AlphaSpendingLedger:
         manifest = content_digest((release, kind, members))
         try:
             with self._transaction() as db:
-                previous = db.execute("SELECT manifest_digest FROM releases WHERE id=?", (release.release_id,)).fetchone()
+                previous = db.execute(
+                    "SELECT manifest_digest FROM releases WHERE id=?", (release.release_id,),
+                ).fetchone()
                 if previous is not None:
                     if previous["manifest_digest"] != manifest:
                         raise ValueError("Physical release registration changed")
@@ -187,7 +195,9 @@ class AlphaSpendingLedger:
             if db.execute("SELECT 1 FROM waves WHERE published=0").fetchone():
                 raise ProtocolError(ErrorCode.EMBARGO_ACTIVE, "A confirmatory wave is still embargoed")
             if db.execute("SELECT 1 FROM lockbox").fetchone():
-                raise ProtocolError(ErrorCode.LOCKBOX_EXHAUSTED, "Confirmatory enrollment closed with the final lockbox")
+                raise ProtocolError(
+                    ErrorCode.LOCKBOX_EXHAUSTED, "Confirmatory enrollment closed with the final lockbox",
+                )
             number = db.execute("SELECT count(*) FROM waves").fetchone()[0] + 1
             if number > len(SEQUENTIAL_ALPHA_SPENDING_FULL_SPLIT):
                 raise ProtocolError(ErrorCode.ADMISSION_REFUSED, "Confirmatory alpha is exhausted")
@@ -214,7 +224,7 @@ class AlphaSpendingLedger:
             return SEQUENTIAL_ALPHA_SPENDING_FULL_SPLIT[number - 1]
 
     def _update_slot(self, wave_id: str, arm_id: str, state: str, result: SealedScore | None) -> None:
-        score, p = (result.score, result.p_value) if result is not None else (None, None)
+        score, p = _score_values(result)
         with self._transaction() as db:
             row = db.execute("SELECT * FROM slots WHERE wave_id=? AND arm_id=?", (wave_id, arm_id)).fetchone()
             if row is None:
@@ -240,6 +250,8 @@ class AlphaSpendingLedger:
 
     def settle_slot(self, wave_id: str, arm_id: str, result: SealedScore | None) -> None:
         """Record judge output. A failed scorer contributes no rejection."""
+        if result is not None and not isinstance(result, SealedScore):
+            raise ValueError("Expected a sealed score or a failed scoring attempt")
         self._update_slot(wave_id, arm_id, "SCORED" if result is not None else "FAILED", result)
 
     def retract_slot(self, wave_id: str, arm_id: str) -> None:
@@ -296,7 +308,7 @@ class AlphaSpendingLedger:
         return self.lockbox_view()
 
     def _finish_lockbox(self, state: str, result: SealedScore | None) -> None:
-        score, p = (result.score, result.p_value) if result is not None else (None, None)
+        score, p = _score_values(result)
         with self._transaction() as db:
             db.execute(
                 "UPDATE lockbox SET state=?, score=?, p_value=? WHERE state='PRE_READ_BURNED'", (state, score, p),
@@ -315,4 +327,5 @@ class AlphaSpendingLedger:
             return PublicInference("SEALED")
         score, p = (row["score"], row["p_value"]) if row["state"] == "SCORED" else (None, None)
         rejected = Decimal(str(p)) <= LOCKBOX_ALPHA if p is not None else None
-        return PublicInference("RELEASED", (PublicSlot(row["arm_id"], row["state"], score, p, rejected),), str(LOCKBOX_ALPHA))
+        slot = PublicSlot(row["arm_id"], row["state"], score, p, rejected)
+        return PublicInference("RELEASED", (slot,), str(LOCKBOX_ALPHA))

@@ -13,7 +13,7 @@ import sqlite3
 from looplab_v2.core.ports import Publisher
 from looplab_v2.protocol.dto import (
     AccessContext, ActionKey, ApprovedPublication, ArtifactRef, AuthorityEvent, FrozenDTO, PublicationReceipt,
-    PublicationTarget, canonical_json, content_digest,
+    PublicationTarget, ReadbackReceipt, canonical_json, content_digest,
 )
 from looplab_v2.protocol.errors import ErrorCode, ProtocolError
 
@@ -73,7 +73,9 @@ class PublicationJob(FrozenDTO):
     def plan(self) -> ApprovedPublication:
         if not self.approval_ref:
             raise ProtocolError(ErrorCode.FORBIDDEN_CAPABILITY, "Publication requires human approval")
-        return ApprovedPublication(self.draft.target, self.draft.content_ref, self.approval_ref, self.draft.base_version)
+        return ApprovedPublication(
+            self.draft.target, self.draft.content_ref, self.approval_ref, self.draft.base_version,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,7 +92,7 @@ def _conflict(message: str) -> ProtocolError:
 class PublicationOutbox:
     """One durable job per action key. Human approval binds its exact draft digest."""
 
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path) -> None:
         self.path = str(path)
         with self._transaction() as db:
             db.executescript("""
@@ -113,8 +115,8 @@ class PublicationOutbox:
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
         db = sqlite3.connect(self.path, isolation_level=None)
-        db.row_factory = sqlite3.Row
         try:
+            db.row_factory = sqlite3.Row
             db.execute("BEGIN IMMEDIATE")
             yield db
             db.commit()
@@ -161,11 +163,15 @@ class PublicationOutbox:
 
     def _enqueue(self, db: sqlite3.Connection, draft: PublicationDraft, key: ActionKey) -> PublicationJob:
         namespace = draft.target.namespace_id
-        db.execute("INSERT OR IGNORE INTO publications (namespace, action, draft, status, revision) VALUES (?, ?, ?, ?, 1)",
-                   (namespace, key.action_id, canonical_json(draft).decode(), PublicationStatus.AWAITING_APPROVAL))
+        db.execute(
+            "INSERT OR IGNORE INTO publications (namespace, action, draft, status, revision) VALUES (?, ?, ?, ?, 1)",
+            (namespace, key.action_id, canonical_json(draft).decode(), PublicationStatus.AWAITING_APPROVAL),
+        )
         current = self._get(db, namespace, key)
         if current.draft != draft:
-            raise ProtocolError(ErrorCode.IDEMPOTENCY_PAYLOAD_MISMATCH, "Publication key already binds a different draft")
+            raise ProtocolError(
+                ErrorCode.IDEMPOTENCY_PAYLOAD_MISMATCH, "Publication key already binds a different draft",
+            )
         return current
 
     def schedule_event(
@@ -185,7 +191,9 @@ class PublicationOutbox:
             trigger, phase = "completed", PublicationPhase.POST_RUN
         elif event.event_type in {"attempt.settled", "attempt_adopted"} and every_nodes:
             attempt = event.payload.get("attempt")
-            attempt_id = attempt.get("attempt_id") if isinstance(attempt, Mapping) else getattr(attempt, "attempt_id", None)
+            attempt_id = (
+                attempt.get("attempt_id") if isinstance(attempt, Mapping) else getattr(attempt, "attempt_id", None)
+            )
             if not isinstance(attempt_id, str) or not attempt_id:
                 raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "A publication cadence event lacks an attempt ID")
             trigger, phase = "node:" + attempt_id, PublicationPhase.MID_RUN
@@ -212,7 +220,9 @@ class PublicationOutbox:
                     raise ProtocolError(ErrorCode.INVALID_REQUEST, "Publication draft differs from its trigger scope")
                 destination = (draft.target.connector_id, draft.preview.space, draft.preview.title)
                 if destination in seen:
-                    raise ProtocolError(ErrorCode.INVALID_REQUEST, "A publication trigger contains duplicate destinations")
+                    raise ProtocolError(
+                        ErrorCode.INVALID_REQUEST, "A publication trigger contains duplicate destinations",
+                    )
                 seen.add(destination)
                 key = ActionKey(content_digest(("publication", scope, trigger, destination)))
                 jobs.append(self._enqueue(db, draft, key))
@@ -230,7 +240,9 @@ class PublicationOutbox:
             results = []
             for selection in selections:
                 current = self._get(db, actor.namespace_id, selection.key)
-                stamp = content_digest(("human_approval", actor, current.key, selection.revision, selection.preview_digest))
+                stamp = content_digest((
+                    "human_approval", actor, current.key, selection.revision, selection.preview_digest,
+                ))
                 if current.approval_ref == stamp:
                     results.append(current)
                     continue
@@ -331,7 +343,9 @@ class PublicationOutbox:
                 return self._update(db, job, status, reason=reason)
         except OSError:
             with self._transaction() as db:
-                return self._update(db, job, PublicationStatus.PARTIAL, reason="The remote write could not be confirmed")
+                return self._update(
+                    db, job, PublicationStatus.PARTIAL, reason="The remote write could not be confirmed",
+                )
         return self._verify(publisher, job) if job.status == PublicationStatus.VERIFYING else job
 
     def reconcile_write(self, namespace: str, key: ActionKey, revision: int) -> PublicationJob:
@@ -368,12 +382,14 @@ class FencedPublisher:
         if settled.status == PublicationStatus.CONFLICT:
             raise _conflict(settled.reason or "Publication conflicted with remote revision")
         if settled.status == PublicationStatus.PARTIAL:
-            raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, settled.reason or "Publication readback could not be verified")
+            raise ProtocolError(
+                ErrorCode.EXECUTION_UNKNOWN, settled.reason or "Publication readback could not be verified",
+            )
         if settled.status == PublicationStatus.VERIFYING:
             raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Publication readback is pending", retryable=True)
         if settled.status != PublicationStatus.PUBLISHED or settled.receipt is None:
             raise ProtocolError(ErrorCode.FORBIDDEN_CAPABILITY, settled.reason or "Publication did not settle")
         return settled.receipt
 
-    def readback(self, target: PublicationTarget):
+    def readback(self, target: PublicationTarget) -> ReadbackReceipt:
         return self.inner.readback(target)

@@ -6,10 +6,11 @@ import asyncio
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache
-from math import floor
+import logging
 from time import monotonic
+from typing import TypeVar
 
 from looplab_v2.protocol.dto import (
     AcceptanceReceipt, AuthorityEvent, BladeSelection, FrozenManifest, JSONMap, ObligationState,
@@ -19,7 +20,7 @@ from looplab_v2.protocol.errors import ProtocolError
 
 from .registry import (
     CRON, EVERY_NODES, EVERY_SECONDS, MANUAL, Cron, SQLiteBladeRegistry,
-    compile_enforcement, invalid,
+    _TIMEOUT_REASON, _WORKER_CAPACITY_REASON, compile_enforcement, invalid,
 )
 
 
@@ -66,7 +67,12 @@ class _DeliveryInput:
 
 _compile = lru_cache(maxsize=256)(compile_enforcement)
 _cron = lru_cache(maxsize=256)(Cron.parse)
-_TIMEOUT_REASON = "Blade execution timed out"
+_logger = logging.getLogger(__name__)
+_TIMEOUT_THRESHOLD = 3
+_MINUTE = timedelta(minutes=1)
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_Key = tuple[object, ...]
+_Value = TypeVar("_Value")
 
 
 class BladeDispatcher:
@@ -89,10 +95,11 @@ class BladeDispatcher:
         self._clock = clock
         self._utcnow = utcnow
         self._max_pending = max_pending
-        self._pending: dict[tuple, asyncio.Task] = {}
-        self._completed: OrderedDict[tuple, BladeDelivery] = OrderedDict()
-        self._attempts: OrderedDict[tuple, int] = OrderedDict()
-        self._evidence: OrderedDict[tuple, AcceptanceReceipt] = OrderedDict()
+        self._pending: dict[_Key, asyncio.Task[BladeDelivery]] = {}
+        self._coalescing: dict[_Key, asyncio.Task[BladeDelivery]] = {}
+        self._completed: OrderedDict[_Key, BladeDelivery] = OrderedDict()
+        self._attempts: OrderedDict[_Key, int] = OrderedDict()
+        self._evidence: OrderedDict[_Key, AcceptanceReceipt] = OrderedDict()
         self._circuits: dict[BladeSelection, _Circuit] = {}
 
     async def dispatch(
@@ -105,8 +112,9 @@ class BladeDispatcher:
             event.protocol_rev not in (None, policy.revision.protocol_rev)
         ):
             raise invalid("Authority event does not bind the policy scope and revision")
-        event_type = ("study.completed" if event.event_type == "run_finished" and event.payload.get("outcome") == "COMPLETED"
-                      else event.event_type)
+        event_type = event.event_type
+        if event_type == "run_finished" and event.payload.get("outcome") == "COMPLETED":
+            event_type = "study.completed"
         event = replace(
             event, event_type=event_type, protocol_rev=policy.revision.protocol_rev,
             correlation_id=event.correlation_id or event.event_id,
@@ -159,7 +167,7 @@ class BladeDispatcher:
             return DispatchReport(background=background)
         start = self._clock()
         verdicts = await asyncio.gather(*(asyncio.shield(task) for task in gates))
-        return DispatchReport(tuple(verdicts), background, (self._clock() - start) * 1000)
+        return DispatchReport(tuple(verdicts), background, max(0, (self._clock() - start) * 1000))
 
     @staticmethod
     def _is_gate(manifest: FrozenManifest, context: JSONMap, transition: str | None) -> bool:
@@ -172,14 +180,14 @@ class BladeDispatcher:
         return tuple(dep["blade"] for dep in manifest.manifest["depends_on"])
 
     @staticmethod
-    def _scope(delivered: _DeliveryInput) -> tuple:
+    def _scope(delivered: _DeliveryInput) -> tuple[str, str | None, int]:
         return delivered.event.namespace_id, delivered.event.study_id, delivered.policy.revision.protocol_rev
 
     @staticmethod
     def _selection(manifest: FrozenManifest) -> BladeSelection:
         return BladeSelection(manifest.blade_id, manifest.version)
 
-    def _evidence_key(self, selection: BladeSelection | None, delivered: _DeliveryInput) -> tuple:
+    def _evidence_key(self, selection: BladeSelection, delivered: _DeliveryInput) -> _Key:
         return (*self._scope(delivered), selection, delivered.digest)
 
     def _schedule(
@@ -197,29 +205,41 @@ class BladeDispatcher:
         }
         key = (*self._scope(delivered), selection, manifest.enforcement, gate, event.visibility_class)
         event_key = (*key, "event", event.event_id, delivered.digest)
-        pending_key = event_key
+        if event_key in self._completed:
+            return asyncio.create_task(self._return(self._completed[event_key]))
+        if event_key in self._pending:
+            return self._pending[event_key]
+
+        coalesce_key = None
         if fields and all(field in coalesce_values and coalesce_values[field] is not None for field in fields):
             values = tuple(coalesce_values[field] for field in fields)
             # Gates can coalesce only for the same frozen inputs.
-            pending_key = (*key, "coalesce", content_digest(values), delivered.digest if gate else None)
-        if event_key in self._completed:
-            cached = self._completed[event_key]
-            return asyncio.create_task(self._return(cached))
-        if pending_key in self._pending:
-            return self._pending[pending_key]
+            coalesce_key = (*key, content_digest(values), delivered.digest if gate else None)
+            if coalesce_key in self._coalescing:
+                return self._coalescing[coalesce_key]
         if len(self._pending) >= self._max_pending:
             return asyncio.create_task(self._return(self._fallback(
                 manifest, delivered, ObligationState.NEEDS_BACKFILL, "Dispatcher capacity reached", gate=gate,
             )))
         task = asyncio.create_task(self._deliver(manifest, delivered, dependencies, gate, event_key))
-        self._pending[pending_key] = task
+        self._pending[event_key] = task
+        if coalesce_key is not None:
+            self._coalescing[coalesce_key] = task
 
         def done(finished: asyncio.Task[BladeDelivery]) -> None:
-            self._pending.pop(pending_key, None)
-            if not finished.cancelled() and finished.exception() is None:
-                result = finished.result()
-                if result.state in {ObligationState.SATISFIED, ObligationState.FAILED}:
-                    self._remember(self._completed, event_key, result)
+            self._pending.pop(event_key, None)
+            if coalesce_key is not None:
+                self._coalescing.pop(coalesce_key, None)
+            if finished.cancelled():
+                return
+            error = finished.exception()
+            if error is not None:
+                _logger.error("Delivery failed for blade %s on event %s", selection.blade_id, event.event_id,
+                              exc_info=error)
+                return
+            result = finished.result()
+            if result.state in {ObligationState.SATISFIED, ObligationState.FAILED}:
+                self._remember(self._completed, event_key, result)
 
         task.add_done_callback(done)
         return task
@@ -228,7 +248,7 @@ class BladeDispatcher:
     async def _return(delivery: BladeDelivery) -> BladeDelivery:
         return delivery
 
-    def _remember(self, ledger: OrderedDict, key: tuple, value: object) -> None:
+    def _remember(self, ledger: OrderedDict[_Key, _Value], key: _Key, value: _Value) -> None:
         ledger[key] = value
         ledger.move_to_end(key)
         if len(ledger) > self._max_pending * 16:
@@ -238,8 +258,9 @@ class BladeDispatcher:
         rate = manifest.manifest["delivery"]["rate_limit"]
         now = self._clock()
         state = self._circuits.setdefault(selection, _Circuit(rate["burst"], now))
-        state.tokens = min(rate["burst"], state.tokens + max(0, now - state.updated_at) * rate["per_s"])
-        state.updated_at = now
+        if now > state.updated_at:
+            state.tokens = min(rate["burst"], state.tokens + (now - state.updated_at) * rate["per_s"])
+            state.updated_at = now
         if state.tokens < 1:
             return None
         state.tokens -= 1
@@ -250,40 +271,22 @@ class BladeDispatcher:
         self.registry.resolve(selection)
         circuit = self._circuits.get(selection)
         if circuit is not None:
-            circuit.consecutive_timeouts = 0
+            # Earlier in-flight attempts can still finish against their old circuit.
+            self._circuits[selection] = replace(circuit, consecutive_timeouts=0)
 
     async def _deliver(
         self, manifest: FrozenManifest, delivered: _DeliveryInput,
-        dependencies: tuple[asyncio.Task[BladeDelivery], ...], gate: bool, event_key: tuple,
+        dependencies: tuple[asyncio.Task[BladeDelivery], ...], gate: bool, event_key: _Key,
     ) -> BladeDelivery:
-        event = delivered.event
+        """Check dependencies, admit one attempt, and settle its delivery."""
         selection = self._selection(manifest)
         deadline = self._clock() + manifest.manifest["timeout"]["total_s"]
-        fresh = {}
-        if dependencies:
-            try:
-                results = await asyncio.wait_for(asyncio.gather(*(asyncio.shield(task) for task in dependencies)),
-                                                 max(0, deadline - self._clock()))
-                fresh = {result.selection: result.receipt for result in results}
-            except TimeoutError:
-                return self._fallback(manifest, delivered, ObligationState.NEEDS_BACKFILL,
-                                      "Blade dependency deadline exceeded", gate=gate)
-        needs = self._dependencies(manifest)
-        dependency_receipts = {}
-        if needs:
-            active = {blade.blade_id: self._selection(blade) for blade in self.registry.active(
-                event.namespace_id, delivered.policy,
-            )}
-            for dep in needs:
-                selected = active.get(dep)
-                receipt = self._evidence.get(self._evidence_key(selected, delivered))
-                if receipt is None or selected in fresh and not fresh[selected].accepted:
-                    return self._fallback(manifest, delivered, ObligationState.NEEDS_BACKFILL,
-                                          f"Current dependency evidence is unavailable for {dep}", gate=gate)
-                dependency_receipts[dep] = receipt.evidence_ref
+        evidence = await self._dependency_evidence(manifest, delivered, dependencies, deadline, gate=gate)
+        if isinstance(evidence, BladeDelivery):
+            return evidence
 
         circuit = self._circuits.get(selection)
-        if circuit and circuit.consecutive_timeouts >= 3:
+        if circuit is not None and circuit.consecutive_timeouts >= _TIMEOUT_THRESHOLD:
             return self._fallback(manifest, delivered, ObligationState.NEEDS_BACKFILL,
                                   "Blade circuit is open", gate=gate)
         attempts = self._attempts.get(event_key, 0)
@@ -295,25 +298,14 @@ class BladeDispatcher:
             return self._fallback(manifest, delivered, ObligationState.RETRY_WAIT,
                                   "Blade delivery rate limit reached", gate=gate)
 
-        event_context = {
-            **delivered.trigger.context, "event_id": event.event_id, "event_type": event.event_type,
-            "subject_id": delivered.trigger.subject_id, "namespace_id": event.namespace_id,
-            "study_id": event.study_id, "causation_id": event.causation_id,
-            "correlation_id": event.correlation_id, "hop_depth": event.hop_depth,
-            "dependency_evidence": dependency_receipts, "enforcement": manifest.enforcement,
-            "blade_lifecycle": manifest.manifest["lifecycle"],
-            "execution_limits": {"timeout_s": manifest.manifest["timeout_s"],
-                                 "budget_usd": manifest.manifest["budget_usd"]},
-        }
-        action_id = content_digest((self._scope(delivered), selection, event.event_id, delivered.digest))
-        envelope = TaskEnvelope(f"blade:{action_id}", delivered.digest, delivered.policy.revision.protocol_rev,
-                                manifest.manifest.get("output_schema_ref", manifest.manifest_digest), event_context)
+        envelope = self._envelope(manifest, delivered, evidence)
         start = self._clock()
         remaining = deadline - start
         if remaining <= 0:
             return self._fallback(manifest, delivered, ObligationState.NEEDS_BACKFILL,
                                   "Blade delivery deadline exceeded", gate=gate)
-        self._remember(self._attempts, event_key, attempts + 1)
+        attempt = attempts + 1
+        self._remember(self._attempts, event_key, attempt)
         try:
             receipt = await asyncio.wait_for(
                 asyncio.to_thread(self.registry.execute, manifest, envelope, timeout_s=remaining),
@@ -322,24 +314,94 @@ class BladeDispatcher:
         except TimeoutError:
             receipt = AcceptanceReceipt(False, retryable=True, reason=_TIMEOUT_REASON)
         latency = max(0, (self._clock() - start) * 1000)
-        self.registry._record_utility(selection, f"{envelope.obligation_id}:{attempts + 1}", self._utcnow().timestamp(),
-                                      caught=False, false_alarm=False, labeled=0, latency_ms=latency,
-                                      usd=receipt.payload.get("usd", 0))
-        if receipt.reason == _TIMEOUT_REASON:
-            circuit.consecutive_timeouts += 1
-            if circuit.consecutive_timeouts >= 3:
-                return self._fallback(manifest, delivered, ObligationState.NEEDS_BACKFILL, _TIMEOUT_REASON, gate=gate)
-            return self._fallback(manifest, delivered, ObligationState.RETRY_WAIT, _TIMEOUT_REASON, gate=gate)
-        if circuit.consecutive_timeouts < 3 and receipt.reason != "Blade worker capacity reached":
-            circuit.consecutive_timeouts = 0
-        if receipt.needs_backfill or receipt.retryable:
-            return self._fallback(manifest, delivered,
-                                  ObligationState.NEEDS_BACKFILL if receipt.needs_backfill else ObligationState.RETRY_WAIT,
-                                  receipt.reason, gate=gate)
+        self.registry._record_utility(
+            selection, f"{envelope.obligation_id}:{attempt}", self._utcnow().timestamp(),
+            caught=False, false_alarm=False, labeled=0, latency_ms=latency, usd=receipt.payload.get("usd", 0),
+        )
+        retry_state = self._retry_state(circuit, receipt)
+        if retry_state is not None:
+            return self._fallback(manifest, delivered, retry_state, receipt.reason, gate=gate)
         if gate and receipt.accepted and not receipt.evidence_ref:
             return self._fallback(manifest, delivered, ObligationState.NEEDS_BACKFILL,
                                   "A gate requires accepted evidence", gate=True)
+        return await self._complete_delivery(manifest, delivered, receipt, gate=gate)
 
+    async def _dependency_evidence(
+        self, manifest: FrozenManifest, delivered: _DeliveryInput,
+        dependencies: tuple[asyncio.Task[BladeDelivery], ...], deadline: float, *, gate: bool,
+    ) -> dict[str, str | None] | BladeDelivery:
+        """Collect evidence for the current inputs, or produce a dependency fallback."""
+        needs = self._dependencies(manifest)
+        if not needs:
+            return {}
+        fresh: dict[BladeSelection, AcceptanceReceipt] = {}
+        if dependencies:
+            try:
+                results = await asyncio.wait_for(
+                    asyncio.gather(*(asyncio.shield(task) for task in dependencies)),
+                    max(0, deadline - self._clock()),
+                )
+            except TimeoutError:
+                return self._fallback(manifest, delivered, ObligationState.NEEDS_BACKFILL,
+                                      "Blade dependency deadline exceeded", gate=gate)
+            fresh = {result.selection: result.receipt for result in results}
+        active = {
+            blade.blade_id: self._selection(blade)
+            for blade in self.registry.active(delivered.event.namespace_id, delivered.policy)
+        }
+        evidence = {}
+        for dep in needs:
+            selected = active.get(dep)
+            receipt = self._evidence.get(self._evidence_key(selected, delivered)) if selected is not None else None
+            if receipt is None or selected in fresh and not fresh[selected].accepted:
+                return self._fallback(manifest, delivered, ObligationState.NEEDS_BACKFILL,
+                                      f"Current dependency evidence is unavailable for {dep}", gate=gate)
+            evidence[dep] = receipt.evidence_ref
+        return evidence
+
+    def _envelope(
+        self, manifest: FrozenManifest, delivered: _DeliveryInput, dependency_evidence: Mapping[str, str | None],
+    ) -> TaskEnvelope:
+        """Build the adapter input and its stable action ID for all attempt retries."""
+        event = delivered.event
+        event_context = {
+            **delivered.trigger.context, "event_id": event.event_id, "event_type": event.event_type,
+            "subject_id": delivered.trigger.subject_id, "namespace_id": event.namespace_id,
+            "study_id": event.study_id, "causation_id": event.causation_id,
+            "correlation_id": event.correlation_id, "hop_depth": event.hop_depth,
+            "dependency_evidence": dependency_evidence, "enforcement": manifest.enforcement,
+            "blade_lifecycle": manifest.manifest["lifecycle"],
+            "execution_limits": {"timeout_s": manifest.manifest["timeout_s"],
+                                 "budget_usd": manifest.manifest["budget_usd"]},
+        }
+        action_id = content_digest((
+            self._scope(delivered), self._selection(manifest), event.event_id, delivered.digest,
+        ))
+        return TaskEnvelope(
+            f"blade:{action_id}", delivered.digest, delivered.policy.revision.protocol_rev,
+            manifest.manifest.get("output_schema_ref", manifest.manifest_digest), event_context,
+        )
+
+    @staticmethod
+    def _retry_state(circuit: _Circuit, receipt: AcceptanceReceipt) -> ObligationState | None:
+        """Update the timeout streak and classify recoverable receipts."""
+        if receipt.reason == _TIMEOUT_REASON:
+            circuit.consecutive_timeouts += 1
+            if circuit.consecutive_timeouts >= _TIMEOUT_THRESHOLD:
+                return ObligationState.NEEDS_BACKFILL
+            return ObligationState.RETRY_WAIT
+        if circuit.consecutive_timeouts < _TIMEOUT_THRESHOLD and receipt.reason != _WORKER_CAPACITY_REASON:
+            circuit.consecutive_timeouts = 0
+        if receipt.needs_backfill:
+            return ObligationState.NEEDS_BACKFILL
+        return ObligationState.RETRY_WAIT if receipt.retryable else None
+
+    async def _complete_delivery(
+        self, manifest: FrozenManifest, delivered: _DeliveryInput, receipt: AcceptanceReceipt, *, gate: bool,
+    ) -> BladeDelivery:
+        """Publish current evidence and dispatch validated extension events."""
+        event = delivered.event
+        selection = self._selection(manifest)
         # A shadow outcome can inform telemetry only. It cannot emit live events
         # or satisfy another blade's declared dependency.
         shadow = manifest.manifest["lifecycle"] == "shadow"
@@ -352,11 +414,11 @@ class BladeDispatcher:
             self._remember(self._evidence, evidence_key, receipt)
         else:
             self._evidence.pop(evidence_key, None)
+        child_context = {
+            name: delivered.trigger.context[name]
+            for name in ("preset", "domain", "subject_kind") if name in delivered.trigger.context
+        }
         for child in emitted:
-            child_context = {
-                name: delivered.trigger.context[name]
-                for name in ("preset", "domain", "subject_kind") if name in delivered.trigger.context
-            }
             await self.dispatch(child, delivered.policy, context=child_context)
         return BladeDelivery(selection, event.event_id, event.correlation_id,
                              ObligationState.SATISFIED if receipt.accepted else ObligationState.FAILED,
@@ -433,17 +495,17 @@ class BladeDispatcher:
         if type(settled_nodes) is not int or settled_nodes < 0:
             raise invalid("Settled nodes must be a nonnegative count")
         now = now.astimezone(timezone.utc)
-        elapsed = (now - study_started_at).total_seconds()
-        if elapsed < 0:
+        elapsed = now - study_started_at.astimezone(timezone.utc)
+        if elapsed < timedelta(0):
             return ()
         reports = []
         for manifest in self.registry.active(namespace_id, policy):
             on = manifest.manifest["on"]
             due: dict[str, int] = {}
             if on.get("cron") and _cron(on["cron"]).matches(now):
-                due[CRON] = floor(now.timestamp() / 60)
+                due[CRON] = (now - _EPOCH) // _MINUTE
             if on.get("every_s"):
-                due[EVERY_SECONDS] = floor(elapsed / on["every_s"])
+                due[EVERY_SECONDS] = elapsed // timedelta(seconds=on["every_s"])
             if on.get("every_nodes"):
                 due[EVERY_NODES] = settled_nodes // on["every_nodes"]
             selection = self._selection(manifest)

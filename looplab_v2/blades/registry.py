@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import ast
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import Future
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timezone
 from graphlib import CycleError, TopologicalSorter
 from importlib import metadata
 import json
@@ -16,7 +16,7 @@ from pathlib import Path
 import re
 import sqlite3
 from threading import BoundedSemaphore, RLock, Thread
-from typing import Iterator
+from typing import Any
 
 import yaml
 
@@ -38,7 +38,18 @@ _MODES = frozenset({"off", "async", "advisory", "blocking"})
 _ACTIONS = frozenset({"hold_transition", "degrade_advisory", "skip_recorded"})
 _IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
 _SHA = re.compile(r"(?:sha256:)?[0-9a-f]{64}\Z")
+_CRON_BOUNDS = ((0, 59), (0, 23), (1, 31), (1, 12), (0, 7))
+_MONTH_NAMES = ("JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC")
+_WEEKDAY_NAMES = ("SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT")
+_CRON_ALIASES: tuple[Mapping[str, int], ...] = (
+    {}, {}, {},
+    dict(zip(_MONTH_NAMES, range(1, 13), strict=True)),
+    dict(zip(_WEEKDAY_NAMES, range(7), strict=True)),
+)
+_CRON_ITEM = re.compile(r"(\*|[0-9]+)(?:-([0-9]+))?(?:/([0-9]+))?")
 _MAX_MANIFEST_BYTES = 256 * 1024
+_TIMEOUT_REASON = "Blade execution timed out"
+_WORKER_CAPACITY_REASON = "Blade worker capacity reached"
 Runner = Callable[[TaskEnvelope], AcceptanceReceipt]
 FixtureLoader = Callable[[FixtureRef], Mapping[str, JSONMap]]
 
@@ -54,7 +65,7 @@ def require_owner(actor: OwnerGrant) -> None:
         raise ProtocolError(ErrorCode.FORBIDDEN_CAPABILITY, "An authenticated owner is required")
 
 
-def _mapping(value: object, field: str) -> dict:
+def _mapping(value: object, field: str) -> dict[str, Any]:
     if not isinstance(value, Mapping) or any(type(key) is not str for key in value):
         raise invalid(f"{field} must be a mapping with string keys")
     return dict(value)
@@ -84,7 +95,7 @@ def _integer(value: object, field: str, minimum: int, maximum: int = 2**31 - 1) 
     return value
 
 
-def _items(value: object, field: str) -> tuple:
+def _items(value: object, field: str) -> tuple[object, ...]:
     if not isinstance(value, (list, tuple)):
         raise invalid(f"{field} must be a list")
     return tuple(value)
@@ -145,6 +156,33 @@ def can_block(value: str) -> bool:
     return value == "blocking" or value.startswith("blocking_if(")
 
 
+def _cron_field(field: str, bounds: tuple[int, int], aliases: Mapping[str, int]) -> frozenset[int]:
+    """Resolve aliases and expand a single cron field into its eligible values."""
+    low, high = bounds
+    field = re.sub(r"[A-Z]+", lambda match: str(aliases.get(match[0], match[0])), field.upper())
+    values: set[int] = set()
+    for item in field.split(","):
+        match = _CRON_ITEM.fullmatch(item)
+        if match is None:
+            raise invalid("Invalid cron field")
+        first, last, step = match.groups()
+        stride = int(step) if step else 1
+        if first == "*":
+            if last is not None:
+                raise invalid("Invalid cron range")
+            start, end = low, high
+        else:
+            start = int(first)
+            end = int(last) if last else (high if step else start)
+        if not low <= start <= end <= high or not 1 <= stride <= high - low + 1:
+            raise invalid("Cron field is out of range")
+        values.update(range(start, end + 1, stride))
+    if bounds == (0, 7) and 7 in values:
+        values.remove(7)
+        values.add(0)
+    return frozenset(values)
+
+
 @dataclass(frozen=True, slots=True)
 class Cron:
     """Five UTC cron fields with ranges, steps, and month/weekday aliases."""
@@ -155,40 +193,22 @@ class Cron:
 
     @classmethod
     def parse(cls, expression: str) -> Cron:
-        parts = _text(expression, "on.cron").split()
-        if len(parts) != 5 or len(expression) > 256:
+        expression = _text(expression, "on.cron")
+        if len(expression) > 256:
             raise invalid("Cron requires five fields")
-        fields = []
-        bounds = ((0, 59), (0, 23), (1, 31), (1, 12), (0, 7))
-        month = "JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC".split()
-        weekday = "SUN MON TUE WED THU FRI SAT".split()
-        aliases = ({}, {}, {}, dict(zip(month, range(1, 13))), dict(zip(weekday, range(7))))
-        for field, (low, high), names in zip(parts, bounds, aliases, strict=True):
-            field = re.sub(r"[A-Z]+", lambda match: str(names.get(match[0], match[0])), field.upper())
-            values: set[int] = set()
-            for item in field.split(","):
-                match = re.fullmatch(r"(\*|[0-9]+)(?:-([0-9]+))?(?:/([0-9]+))?", item)
-                if match is None:
-                    raise invalid("Invalid cron field")
-                first, last, step = match.groups()
-                stride = int(step) if step else 1
-                if first == "*" and last is None:
-                    start, end = low, high
-                elif first != "*":
-                    start = int(first)
-                    end = int(last) if last else (high if step else start)
-                else:
-                    raise invalid("Invalid cron range")
-                if not low <= start <= end <= high or not 1 <= stride <= high - low + 1:
-                    raise invalid("Cron field is out of range")
-                values.update(range(start, end + 1, stride))
-            if low == 0 and high == 7 and 7 in values:
-                values.remove(7)
-                values.add(0)
-            fields.append(frozenset(values))
-        return cls(tuple(fields), parts[2].startswith("*"), parts[4].startswith("*"))
+        parts = expression.split()
+        if len(parts) != 5:
+            raise invalid("Cron requires five fields")
+        fields = tuple(
+            _cron_field(field, bounds, aliases)
+            for field, bounds, aliases in zip(parts, _CRON_BOUNDS, _CRON_ALIASES, strict=True)
+        )
+        return cls(fields, parts[2].startswith("*"), parts[4].startswith("*"))
 
     def matches(self, now: datetime) -> bool:
+        """Match the UTC instant, interpreting a naive value as UTC."""
+        if now.utcoffset() is not None:
+            now = now.astimezone(timezone.utc)
         minutes, hours, days, months, weekdays = self.fields
         day = now.day in days
         weekday = (now.weekday() + 1) % 7 in weekdays
@@ -204,17 +224,9 @@ def expected_pass(value: object) -> bool:
     raise invalid("A fixture verdict must be pass or fail")
 
 
-def _normalize(raw: Mapping, code_digest: str | None) -> FrozenManifest:
-    body = _mapping(raw, "Blade manifest")
-    if body.get("api_version", "looplab.blade/v1") != "looplab.blade/v1":
-        raise invalid("Unsupported blade manifest version")
-    body["api_version"] = "looplab.blade/v1"
-    blade_id, version = (_identifier(body.get(key), key) for key in ("id", "version"))
-    kind = body["kind"] = _identifier(body.get("kind", "validator"), "kind")
-    tier = body.setdefault("authority_tier", "non_authority")
-    if tier not in ("authority", "non_authority"):
-        raise invalid("Invalid blade authority tier")
-    implementation = _mapping(body.get("implementation", {}), "implementation")
+def _normalize_implementation(value: object, code_digest: str | None) -> dict[str, Any]:
+    """Bind the implementation descriptor to the verified code digest."""
+    implementation = _mapping(value, "implementation")
     if "adapter" in implementation:
         _identifier(implementation["adapter"], "implementation.adapter")
     if "entry" in implementation:
@@ -223,8 +235,12 @@ def _normalize(raw: Mapping, code_digest: str | None) -> FrozenManifest:
     if "digest" in implementation and _digest(implementation["digest"], "implementation.digest") != digest:
         raise invalid("Implementation and bundle code digests differ")
     implementation["digest"] = digest
-    body["implementation"] = implementation
-    on = _mapping(body.get("on"), "on")
+    return implementation
+
+
+def _normalize_triggers(value: object) -> dict[str, Any]:
+    """Validate event names, timer expressions, and the manual trigger."""
+    on = _mapping(value, "on")
     if on.keys() - {"events", "cron", "every_s", "every_nodes", "manual"}:
         raise invalid("Unknown blade trigger")
     on["events"] = _names(on.get("events", ()), "on.events")
@@ -238,22 +254,12 @@ def _normalize(raw: Mapping, code_digest: str | None) -> FrozenManifest:
     on["manual"] = on.get("manual", False)
     if type(on["manual"]) is not bool or not any(on.values()):
         raise invalid("A blade requires at least one valid trigger")
-    body["on"] = on
-    blocks = body["blocks"] = _names(body.get("blocks", ()), "blocks")
-    enforcement = body.setdefault("enforcement", "off")
-    compile_enforcement(enforcement)
-    if can_block(enforcement) and not blocks:
-        raise invalid("Blocking enforcement requires a transition in blocks")
-    origin = _mapping(body.get("origin"), "origin")
-    _identifier(origin.get("type"), "origin.type")
-    _text(origin.get("ref"), "origin.ref")
-    body["origin"] = origin
-    lifecycle = body.setdefault("lifecycle", "proposed" if origin["type"] == "rsi_proposal" else "advisory")
-    if lifecycle not in ("proposed", "shadow", "advisory", "blocking"):
-        raise invalid("Invalid initial blade lifecycle")
-    if origin["type"] == "rsi_proposal" and lifecycle != "proposed":
-        raise invalid("An RSI blade must enter as a proposal")
-    selftest = _mapping(body.get("selftest"), "selftest")
+    return on
+
+
+def _normalize_selftest(value: object) -> dict[str, Any]:
+    """Require both fixture groups and verify each case's expected verdict."""
+    selftest = _mapping(value, "selftest")
     if set(selftest) != {"positive", "negative"}:
         raise invalid("Selftest requires positive and negative cases")
     for group, expectation in (("positive", False), ("negative", True)):
@@ -268,7 +274,11 @@ def _normalize(raw: Mapping, code_digest: str | None) -> FrozenManifest:
             else:
                 _mapping(case["input"], "fixture input")
         selftest[group] = cases
-    body["selftest"] = selftest
+    return selftest
+
+
+def _normalize_limits(body: dict[str, Any]) -> None:
+    """Resolve execution limits and fallback into their canonical fields."""
     timeout = _mapping(body.get("timeout", {}), "timeout")
     execution = _number(body.get("timeout_s", timeout.get("execution_s", 20)), "timeout_s", 0.001, 3600)
     total = _number(timeout.get("total_s", execution), "timeout.total_s", execution, 3600)
@@ -284,14 +294,67 @@ def _normalize(raw: Mapping, code_digest: str | None) -> FrozenManifest:
     if "reason" in fallback:
         _text(fallback["reason"], "fallback.reason")
     body["fallback"] = fallback
+
+
+def _normalize_dependencies(value: object) -> tuple[dict[str, str], ...]:
+    """Require unique blade dependencies with current evidence."""
     dependencies = []
-    for item in _items(body.get("depends_on", ()), "depends_on"):
+    for item in _items(value, "depends_on"):
         dependency = {"blade": item} if type(item) is str else _mapping(item, "depends_on")
         if dependency.get("require", "current") != "current":
             raise invalid("Blade dependencies must require current evidence")
         dependencies.append({"blade": _identifier(dependency.get("blade"), "depends_on.blade"), "require": "current"})
     _names([item["blade"] for item in dependencies], "depends_on")
-    body["depends_on"] = tuple(dependencies)
+    return tuple(dependencies)
+
+
+def _normalize_delivery(value: object, coalesce_by: object) -> dict[str, Any]:
+    """Resolve concurrency, retry, coalescing, and rate-limit settings."""
+    delivery = _mapping(value, "delivery")
+    rate = _mapping(delivery.get("rate_limit", {}), "delivery.rate_limit")
+    return {
+        **delivery,
+        "concurrency": _integer(delivery.get("concurrency", 4), "delivery.concurrency", 1, 64),
+        "max_attempts": _integer(delivery.get("max_attempts", 3), "delivery.max_attempts", 1, 100),
+        "coalesce_by": _names(delivery.get("coalesce_by", coalesce_by), "coalesce_by"),
+        "rate_limit": {
+            "burst": _integer(rate.get("burst", 60), "rate_limit.burst", 1, 100000),
+            "per_s": _number(rate.get("per_s", 1), "rate_limit.per_s", 0.001),
+        },
+    }
+
+
+def _normalize(raw: object, code_digest: str | None) -> FrozenManifest:
+    """Validate and canonicalize a v1 blade manifest before pinning its digest."""
+    body = _mapping(raw, "Blade manifest")
+    if body.get("api_version", "looplab.blade/v1") != "looplab.blade/v1":
+        raise invalid("Unsupported blade manifest version")
+    body["api_version"] = "looplab.blade/v1"
+    blade_id, version = (_identifier(body.get(key), key) for key in ("id", "version"))
+    kind = body["kind"] = _identifier(body.get("kind", "validator"), "kind")
+    tier = body.setdefault("authority_tier", "non_authority")
+    if tier not in ("authority", "non_authority"):
+        raise invalid("Invalid blade authority tier")
+    implementation = _normalize_implementation(body.get("implementation", {}), code_digest)
+    body["implementation"] = implementation
+    body["on"] = _normalize_triggers(body.get("on"))
+    blocks = body["blocks"] = _names(body.get("blocks", ()), "blocks")
+    enforcement = body.setdefault("enforcement", "off")
+    compile_enforcement(enforcement)
+    if can_block(enforcement) and not blocks:
+        raise invalid("Blocking enforcement requires a transition in blocks")
+    origin = _mapping(body.get("origin"), "origin")
+    _identifier(origin.get("type"), "origin.type")
+    _text(origin.get("ref"), "origin.ref")
+    body["origin"] = origin
+    lifecycle = body.setdefault("lifecycle", "proposed" if origin["type"] == "rsi_proposal" else "advisory")
+    if lifecycle not in ("proposed", "shadow", "advisory", "blocking"):
+        raise invalid("Invalid initial blade lifecycle")
+    if origin["type"] == "rsi_proposal" and lifecycle != "proposed":
+        raise invalid("An RSI blade must enter as a proposal")
+    body["selftest"] = _normalize_selftest(body.get("selftest"))
+    _normalize_limits(body)
+    body["depends_on"] = _normalize_dependencies(body.get("depends_on", ()))
     body["emits"] = _names(body.get("emits", ()), "emits")
     if set(body["emits"]) & _SCHEDULES.keys():
         raise invalid("Blades cannot emit scheduler events")
@@ -299,29 +362,21 @@ def _normalize(raw: Mapping, code_digest: str | None) -> FrozenManifest:
     body["scope"] = {**scope, **{
         key: _names(scope.get(key, ("*",)), f"scope.{key}", wildcard=True) for key in ("domains", "subjects")
     }}
-    delivery = _mapping(body.get("delivery", {}), "delivery")
-    rate = _mapping(delivery.get("rate_limit", {}), "delivery.rate_limit")
-    body["delivery"] = {
-        **delivery,
-        "concurrency": _integer(delivery.get("concurrency", 4), "delivery.concurrency", 1, 64),
-        "max_attempts": _integer(delivery.get("max_attempts", 3), "delivery.max_attempts", 1, 100),
-        "coalesce_by": _names(delivery.get("coalesce_by", body.get("coalesce_by", ())), "coalesce_by"),
-        "rate_limit": {
-            "burst": _integer(rate.get("burst", 60), "rate_limit.burst", 1, 100000),
-            "per_s": _number(rate.get("per_s", 1), "rate_limit.per_s", 0.001),
-        },
-    }
+    body["delivery"] = _normalize_delivery(body.get("delivery", {}), body.get("coalesce_by", ()))
     outputs = _mapping(body.get("outputs", {}), "outputs")
     if "schema" in outputs or "output_schema_ref" in body:
         body["output_schema_ref"] = _text(body.get("output_schema_ref", outputs.get("schema")), "Output schema")
-    return FrozenManifest(blade_id, version, kind, content_digest(json.loads(_json(body))), digest, enforcement, blocks, body)
+    return FrozenManifest(
+        blade_id, version, kind, content_digest(json.loads(_json(body))), implementation["digest"],
+        enforcement, blocks, body,
+    )
 
 
 def parse_manifest(source: str | bytes, *, code_digest: str | None = None) -> FrozenManifest:
     """Load a bounded, alias-free YAML descriptor without executing plugin code."""
-    if len(source if isinstance(source, bytes) else source.encode()) > _MAX_MANIFEST_BYTES:
-        raise invalid("Blade manifest exceeds its size limit")
     try:
+        if len(source if isinstance(source, bytes) else source.encode()) > _MAX_MANIFEST_BYTES:
+            raise invalid("Blade manifest exceeds its size limit")
         if any(isinstance(token, (yaml.tokens.AliasToken, yaml.tokens.AnchorToken)) for token in yaml.scan(source)):
             raise invalid("Blade manifests cannot use YAML anchors or aliases")
         root = yaml.compose(source, Loader=yaml.SafeLoader)
@@ -476,17 +531,20 @@ class SQLiteBladeRegistry:
         self._runners: dict[BladeSelection, Runner] = {}
         self._running: dict[BladeSelection, int] = {}
         self._manifests: dict[BladeSelection, FrozenManifest] = {}
-        self._db = sqlite3.connect(database, isolation_level=None, check_same_thread=False)
-        self._db.row_factory = sqlite3.Row
-        self._db.execute("PRAGMA foreign_keys=ON")
-        self._db.execute("PRAGMA busy_timeout=5000")
-        self._db.execute("PRAGMA journal_mode=WAL")
-        self._db.executescript(_SCHEMA)
-        with self._write() as db:
-            db.executemany("INSERT OR IGNORE INTO blade_registry_kinds VALUES (?, ?, 1, ?)", (
-                (kind, "looplab.blade/v1", int(kind == "validator"))
-                for kind in ("validator", "cognition", "projector", "publisher", "hook")
-            ))
+        with ExitStack() as cleanup:
+            self._db = sqlite3.connect(database, isolation_level=None, check_same_thread=False)
+            cleanup.callback(self._db.close)
+            self._db.row_factory = sqlite3.Row
+            self._db.execute("PRAGMA foreign_keys=ON")
+            self._db.execute("PRAGMA busy_timeout=5000")
+            self._db.execute("PRAGMA journal_mode=WAL")
+            self._db.executescript(_SCHEMA)
+            with self._write() as db:
+                db.executemany("INSERT OR IGNORE INTO blade_registry_kinds VALUES (?, ?, 1, ?)", (
+                    (kind, "looplab.blade/v1", int(kind == "validator"))
+                    for kind in ("validator", "cognition", "projector", "publisher", "hook")
+                ))
+            cleanup.pop_all()
 
     def __enter__(self) -> SQLiteBladeRegistry:
         return self
@@ -528,13 +586,15 @@ class SQLiteBladeRegistry:
         bundle_digest = _digest(bundle.bundle_ref.sha256, "Bundle reference")
         selection = BladeSelection(manifest.blade_id, manifest.version)
         with self._write() as db:
-            old = self._row(selection, required=False)
+            old = self._find_row(selection)
             if old:
                 self._owned(selection, actor)
                 if old["manifest_digest"] != manifest.manifest_digest or old["bundle_sha256"] != bundle_digest:
                     raise ProtocolError(ErrorCode.PROTOCOL_REV_CONFLICT, "Blade revision is already pinned")
                 return self._revision(old)
-            kind = db.execute("SELECT authority_capable FROM blade_registry_kinds WHERE kind_id=?", (manifest.kind,)).fetchone()
+            kind = db.execute(
+                "SELECT authority_capable FROM blade_registry_kinds WHERE kind_id=?", (manifest.kind,),
+            ).fetchone()
             if kind is None or manifest.manifest["authority_tier"] == "authority" and not kind[0]:
                 raise invalid("The blade kind is unavailable or cannot serve as authority")
             installed = tuple(self._manifest(row) for row in db.execute("SELECT * FROM blade_registry_revisions"))
@@ -549,11 +609,17 @@ class SQLiteBladeRegistry:
             )
             return self._revision(self._row(selection))
 
-    def _row(self, selection: BladeSelection, *, required: bool = True) -> sqlite3.Row | None:
-        row = self._db.execute(
-            "SELECT * FROM blade_registry_revisions WHERE blade_id=? AND version=?", (selection.blade_id, selection.version)
+    def _find_row(self, selection: BladeSelection) -> sqlite3.Row | None:
+        """Read a revision that may not be installed yet."""
+        return self._db.execute(
+            "SELECT * FROM blade_registry_revisions WHERE blade_id=? AND version=?",
+            (selection.blade_id, selection.version),
         ).fetchone()
-        if row is None and required:
+
+    def _row(self, selection: BladeSelection) -> sqlite3.Row:
+        """Read an installed revision or raise the protocol error for a missing pin."""
+        row = self._find_row(selection)
+        if row is None:
             raise invalid("Blade revision is unavailable")
         return row
 
@@ -610,7 +676,9 @@ class SQLiteBladeRegistry:
             if latest is not None and latest[0] > protocol_rev:
                 raise ProtocolError(ErrorCode.PROTOCOL_REV_CONFLICT, "Blade activation targets an older protocol")
             if latest is not None and latest[0] == protocol_rev and latest[1] != selection.version:
-                raise ProtocolError(ErrorCode.PROTOCOL_REV_CONFLICT, "Changing a pinned blade version requires a new protocol")
+                raise ProtocolError(
+                    ErrorCode.PROTOCOL_REV_CONFLICT, "Changing a pinned blade version requires a new protocol",
+                )
             if latest is not None and tuple(latest) == (protocol_rev, selection.version, target):
                 return replace(manifest, enforcement=target)
             _assert_acyclic((
@@ -717,8 +785,8 @@ class SQLiteBladeRegistry:
                 trigger.context.get("preset") == "classic-ml-fast"
                 or trigger.context.get("accelerator_count") == 0
             ) and can_block(manifest.enforcement):
-                manifest = replace(manifest, blocks=tuple(block for block in manifest.blocks if block != ACCELERATOR_GATE),
-                                   enforcement=manifest.enforcement if len(manifest.blocks) > 1 else "async")
+                blocks = tuple(block for block in manifest.blocks if block != ACCELERATOR_GATE)
+                manifest = replace(manifest, blocks=blocks, enforcement=manifest.enforcement if blocks else "async")
             matches.append(manifest)
         return tuple(matches)
 
@@ -736,7 +804,9 @@ class SQLiteBladeRegistry:
         if (row["manifest_digest"], row["code_digest"]) != (revision.manifest_digest, revision.code_digest):
             raise invalid("Blade revision does not bind the installed manifest and code")
 
-    def execute(self, manifest: FrozenManifest, envelope: TaskEnvelope, *, timeout_s: float | None = None) -> AcceptanceReceipt:
+    def execute(
+        self, manifest: FrozenManifest, envelope: TaskEnvelope, *, timeout_s: float | None = None,
+    ) -> AcceptanceReceipt:
         """Run an explicit adapter with a bounded wait.
 
         A timed-out callable keeps its worker slot until it exits. Adapters that
@@ -748,10 +818,21 @@ class SQLiteBladeRegistry:
             runner = self._runners.get(selection)
             if runner is None or pinned.manifest_digest != manifest.manifest_digest:
                 return AcceptanceReceipt(False, retryable=True, reason="Blade adapter unavailable")
-            if self._running.get(selection, 0) >= pinned.manifest["delivery"]["concurrency"] or not self._workers.acquire(False):
-                return AcceptanceReceipt(False, retryable=True, reason="Blade worker capacity reached")
-            self._running[selection] = self._running.get(selection, 0) + 1
+            timeout = pinned.manifest["timeout_s"]
+            if timeout_s is not None:
+                timeout = min(timeout, timeout_s)
+            if timeout <= 0:
+                return AcceptanceReceipt(False, retryable=True, reason=_TIMEOUT_REASON)
+            running = self._running.get(selection, 0)
+            if running >= pinned.manifest["delivery"]["concurrency"] or not self._workers.acquire(False):
+                return AcceptanceReceipt(False, retryable=True, reason=_WORKER_CAPACITY_REASON)
+            self._running[selection] = running + 1
         future: Future[AcceptanceReceipt] = Future()
+
+        def release_slot() -> None:
+            with self._lock:
+                self._running[selection] -= 1
+                self._workers.release()
 
         def run() -> None:
             try:
@@ -764,34 +845,33 @@ class SQLiteBladeRegistry:
                 ):
                     result = AcceptanceReceipt(False, retryable=True, reason="Invalid blade receipt")
             except TimeoutError:
-                result = AcceptanceReceipt(False, retryable=True, reason="Blade execution timed out")
+                result = AcceptanceReceipt(False, retryable=True, reason=_TIMEOUT_REASON)
             except BaseException:  # noqa: BLE001 — An adapter cannot terminate the dispatcher or strand a worker slot.
                 result = AcceptanceReceipt(False, retryable=True, reason="Blade adapter failed")
             finally:
-                with self._lock:
-                    self._running[selection] -= 1
-                    self._workers.release()
+                release_slot()
             future.set_result(result)
 
-        worker = Thread(target=run, daemon=True, name=f"blade-{manifest.blade_id}")
         try:
+            worker = Thread(target=run, daemon=True, name=f"blade-{manifest.blade_id}")
             worker.start()
         except RuntimeError:
-            with self._lock:
-                self._running[selection] -= 1
-                self._workers.release()
+            release_slot()
             return AcceptanceReceipt(False, retryable=True, reason="Blade worker unavailable")
         try:
-            result = future.result(min(pinned.manifest["timeout_s"], timeout_s) if timeout_s is not None
-                                   else pinned.manifest["timeout_s"])
+            result = future.result(timeout)
         except TimeoutError:
-            return AcceptanceReceipt(False, retryable=True, reason="Blade execution timed out")
+            return AcceptanceReceipt(False, retryable=True, reason=_TIMEOUT_REASON)
         usd = result.payload.get("usd", 0)
         if type(usd) not in (int, float) or not 0 <= usd <= 1e12:
             return AcceptanceReceipt(False, needs_backfill=True, reason="Invalid blade cost receipt")
         if usd > pinned.manifest["budget_usd"]:
-            return AcceptanceReceipt(False, needs_backfill=True, reason="Blade cost exceeds its budget", payload={"usd": usd})
-        if result.evidence_ref is not None and (type(result.evidence_ref) is not str or not result.evidence_ref.strip()):
+            return AcceptanceReceipt(
+                False, needs_backfill=True, reason="Blade cost exceeds its budget", payload={"usd": usd},
+            )
+        if result.evidence_ref is not None and (
+            type(result.evidence_ref) is not str or not result.evidence_ref.strip()
+        ):
             return AcceptanceReceipt(False, retryable=True, reason="Invalid blade evidence reference")
         return result
 
@@ -878,8 +958,10 @@ class SQLiteBladeRegistry:
         row = self._owned(selection, actor)
         if row["lifecycle"] != current:
             raise ProtocolError(ErrorCode.PROTOCOL_REV_CONFLICT, "Blade lifecycle changed during review")
-        self._db.execute("UPDATE blade_registry_revisions SET lifecycle=?, state_since=? WHERE blade_id=? AND version=?",
-                         (str(target), now, selection.blade_id, selection.version))
+        self._db.execute(
+            "UPDATE blade_registry_revisions SET lifecycle=?, state_since=? WHERE blade_id=? AND version=?",
+            (str(target), now, selection.blade_id, selection.version),
+        )
         return self._revision(self._row(selection))
 
     def _require_fresh_replay(
@@ -914,8 +996,8 @@ class SQLiteBladeRegistry:
     def _retirement_candidates(self, actor: OwnerGrant, cutoff: float) -> tuple[BladeSelection, ...]:
         with self._lock:
             return tuple(BladeSelection(*row) for row in self._db.execute(
-                """SELECT blade_id, version FROM blade_registry_revisions WHERE owner_namespace=? AND lifecycle='blocking'
-                   AND state_since <= ? ORDER BY blade_id, version""",
+                """SELECT blade_id, version FROM blade_registry_revisions
+                   WHERE owner_namespace=? AND lifecycle='blocking' AND state_since <= ? ORDER BY blade_id, version""",
                 (actor.access.namespace_id, cutoff),
             ))
 
@@ -923,6 +1005,7 @@ class SQLiteBladeRegistry:
         with self._lock:
             return tuple(self._db.execute(
                 """SELECT caught, false_alarm, labeled, latency_ms, usd FROM blade_registry_utility
-                   WHERE blade_id=? AND version=? AND observed_at BETWEEN ? AND ?""",
+                   WHERE blade_id=? AND version=? AND observed_at BETWEEN ? AND ?
+                   ORDER BY observed_at, evidence_ref""",
                 (selection.blade_id, selection.version, since, until),
             ))

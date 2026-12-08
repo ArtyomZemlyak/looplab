@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from hmac import compare_digest
 from ipaddress import ip_address
 import os
 from pathlib import Path
 import socket
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from fastapi import FastAPI, Request
 from starlette.concurrency import run_in_threadpool
+from starlette.requests import ClientDisconnect
 from starlette.responses import Response
 
 from looplab_v2.clients.sdk import (
@@ -60,12 +61,15 @@ def json_response(body: object, status: int = 200) -> Response:
                     headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
 
 
-async def read_arguments(request: Request) -> dict:
+async def read_arguments(request: Request) -> dict[str, Any]:
     body = bytearray()
-    async for chunk in request.stream():
-        if len(body) + len(chunk) > MAX_COMMAND_BYTES:
-            raise ProtocolError(ErrorCode.INVALID_REQUEST, "Request exceeds the command size limit")
-        body.extend(chunk)
+    try:
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > MAX_COMMAND_BYTES:
+                raise ProtocolError(ErrorCode.INVALID_REQUEST, "Request exceeds the command size limit")
+            body.extend(chunk)
+    except ClientDisconnect as error:
+        raise ProtocolError(ErrorCode.INVALID_REQUEST, "Request body was interrupted") from error
     return json_object(bytes(body))
 
 
@@ -79,7 +83,7 @@ def create_app(service: KernelService, *, auth: HeaderAuth | None = None) -> Fas
         reply = Reply.refusal(error)
         return json_response(reply.body, reply.status)
 
-    def bind(verb: str):
+    def bind(verb: str) -> Callable[[Request], Awaitable[Response]]:
         async def route(request: Request) -> Response:
             access = app.state.auth(request)
             arguments = await read_arguments(request)
@@ -127,12 +131,20 @@ def serve(
             listener.bind(str(path))
         finally:
             os.umask(previous)
-        identity = path.stat()
+        identity = path.lstat()
         try:
             listener.listen(128)
             config = uvicorn.Config(app, host=host, port=port, loop="asyncio")
             uvicorn.Server(config).run(sockets=[listener])
         finally:
-            current = path.stat() if path.exists() else None
-            if current and (current.st_dev, current.st_ino) == (identity.st_dev, identity.st_ino):
-                path.unlink()
+            _unlink_socket(path, identity)
+
+
+def _unlink_socket(path: Path, identity: os.stat_result) -> None:
+    """Unlink the listener path if it still names the socket we bound."""
+    try:
+        current = path.lstat()
+        if (current.st_dev, current.st_ino) == (identity.st_dev, identity.st_ino):
+            path.unlink()
+    except FileNotFoundError:
+        return

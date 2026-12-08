@@ -144,7 +144,9 @@ class RSILifecycle:
             raise invalid("Replay requires distinct events with both positive and negative verdicts")
         if any(case.event.namespace_id != actor.access.namespace_id or
                case.event.visibility_class != "normal" for case in fixtures):
-            raise ProtocolError(ErrorCode.FORBIDDEN_CAPABILITY, "Replay requires visible events in the owner's namespace")
+            raise ProtocolError(
+                ErrorCode.FORBIDDEN_CAPABILITY, "Replay requires visible events in the owner's namespace",
+            )
         # Payload fingerprints also prevent recycling fixtures under new event IDs.
         inputs = tuple(f"input:{content_digest(case.event.payload)}" for case in fixtures)
         if len(set(inputs)) != len(inputs):
@@ -154,7 +156,9 @@ class RSILifecycle:
         observations = []
         for case in fixtures:
             event = case.event
-            digest = content_digest((revision.manifest_digest, target, event.event_id, event.payload, event.protocol_rev))
+            digest = content_digest((
+                revision.manifest_digest, target, event.event_id, event.payload, event.protocol_rev,
+            ))
             envelope = TaskEnvelope(
                 f"blade-replay:{digest}", digest, event.protocol_rev or 0,
                 manifest.manifest.get("output_schema_ref", manifest.manifest_digest),
@@ -175,7 +179,9 @@ class RSILifecycle:
             )
         passed = all(verdict for _, verdict in observations)
         evidence = f"blade-replay:{content_digest(sorted(observations))}"
-        self.registry._save_replay(selection, actor, current, target, inputs, ids, corpus_ref, evidence, passed, self._now())
+        self.registry._save_replay(
+            selection, actor, current, target, inputs, ids, corpus_ref, evidence, passed, self._now(),
+        )
         return TestReport(passed, outcomes.count(False), outcomes.count(True), evidence)
 
     def _now(self) -> float:

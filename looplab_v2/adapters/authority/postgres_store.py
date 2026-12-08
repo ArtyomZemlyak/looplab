@@ -10,9 +10,12 @@ from time import sleep
 from typing import Protocol, TypeVar
 
 from looplab_v2.protocol import dto as d
+from looplab_v2.protocol.errors import ErrorCode, ProtocolError
 
 from .migrations import Rows, SQL
 from .sqlite_store import _SQLAuthorityStore, _mark_restored, _require_incarnation
+
+__all__ = ["PostgresAuthorityStore", "PostgresConnection", "PostgresCursor"]
 
 _T = TypeVar("_T")
 _RETRYABLE = frozenset({"40001", "40P01"})
@@ -21,7 +24,7 @@ _MIGRATION_LOCK = 0x4C4F4F504C414232
 
 
 class PostgresCursor(Rows, Protocol):
-    def execute(self, statement: str, parameters: tuple = ()) -> object: ...
+    def execute(self, statement: str, parameters: tuple[object, ...] = (), /) -> object: ...
     def close(self) -> None: ...
 
 
@@ -30,6 +33,21 @@ class PostgresConnection(Protocol):
     def commit(self) -> None: ...
     def rollback(self) -> None: ...
     def close(self) -> None: ...
+
+
+_PostgresResource = TypeVar("_PostgresResource", PostgresConnection, PostgresCursor)
+
+
+@contextmanager
+def _closing_postgres(resource: _PostgresResource) -> Iterator[_PostgresResource]:
+    """Keep cleanup errors out of SQLSTATE-based transaction retries."""
+    try:
+        yield resource
+    finally:
+        try:
+            resource.close()
+        except Exception as error:  # noqa: BLE001 — DBAPI drivers need not share an exception hierarchy.
+            raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "PostgreSQL authority resource cleanup failed") from error
 
 
 class _PostgresSQL:
@@ -42,7 +60,7 @@ class _PostgresSQL:
     def __init__(self, cursor: PostgresCursor) -> None:
         self._cursor = cursor
 
-    def execute(self, statement: str, parameters: tuple = ()) -> Rows:
+    def execute(self, statement: str, parameters: tuple[object, ...] = ()) -> Rows:
         if parameters:
             self._cursor.execute(statement.replace("%", "%%").replace("?", "%s"), parameters)
         else:
@@ -92,7 +110,8 @@ class PostgresAuthorityStore(_SQLAuthorityStore):
         if self._clock is not None:
             return super()._now(sql)
         row = sql.execute("SELECT clock_timestamp()").fetchone()
-        assert row is not None
+        if not row or not isinstance(row[0], datetime):
+            raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "PostgreSQL authority clock returned an invalid timestamp")
         return row[0].astimezone(timezone.utc)
 
     def capabilities(self) -> dict[str, bool]:
@@ -114,35 +133,18 @@ class PostgresAuthorityStore(_SQLAuthorityStore):
 
     @contextmanager
     def _transaction(self, *, write: bool, migration: bool = False, dry_run: bool = False) -> Iterator[SQL]:
-        connection = self._connect()
-        try:
-            cursor = connection.cursor()
+        with _closing_postgres(self._connect()) as connection, _closing_postgres(connection.cursor()) as cursor:
+            sql = _PostgresSQL(cursor)
             try:
-                sql = _PostgresSQL(cursor)
-                if migration:
-                    sql.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-                    sql.execute("SELECT pg_advisory_xact_lock(?)", (_MIGRATION_LOCK,))
-                else:
-                    sql.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE" + ("" if write else " READ ONLY"))
-                    if write:
-                        # Serialize writers before any callback reads. The row version forces
-                        # overlapping SERIALIZABLE snapshots to retry, so journal sequence
-                        # order cannot get ahead of commit visibility.
-                        sql.execute("UPDATE schema_meta SET value = value WHERE key = ?", ("store_incarnation_id",))
-                if write:
-                    sql.execute("SET LOCAL synchronous_commit = 'on'")
+                _configure_transaction(sql, write=write, migration=migration)
                 yield sql
-                if dry_run:
-                    connection.rollback()
-                else:
+                if not dry_run:
                     connection.commit()
-            except BaseException:  # noqa: BLE001 — Roll back and preserve the original error for retry classification.
-                connection.rollback()
+            except BaseException:  # noqa: BLE001 — Roll back even if a callback is interrupted.
+                _rollback(connection)
                 raise
-            finally:
-                cursor.close()
-        finally:
-            connection.close()
+            if dry_run:
+                _rollback(connection)
 
     def _run(self, operation: Callable[[SQL], _T], *, write: bool = False) -> _T:
         for attempt in range(self._max_retries + 1):
@@ -154,3 +156,25 @@ class PostgresAuthorityStore(_SQLAuthorityStore):
                 if self._retry_delay_s:
                     sleep(min(0.25, self._retry_delay_s * 2 ** min(attempt, 8)))
         raise AssertionError("PostgreSQL retry loop exhausted without an outcome")
+
+
+def _configure_transaction(sql: SQL, *, write: bool, migration: bool) -> None:
+    """Acquire the migration or writer fence before reading authority state."""
+    if migration:
+        sql.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        sql.execute("SELECT pg_advisory_xact_lock(?)", (_MIGRATION_LOCK,))
+    else:
+        sql.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE" + ("" if write else " READ ONLY"))
+        if write:
+            # Bump the row version so overlapping snapshots retry before allocating journal sequences.
+            sql.execute("UPDATE schema_meta SET value = value WHERE key = ?", ("store_incarnation_id",))
+    if write:
+        sql.execute("SET LOCAL synchronous_commit = 'on'")
+
+
+def _rollback(connection: PostgresConnection) -> None:
+    """Only allow transaction retries after rollback succeeds."""
+    try:
+        connection.rollback()
+    except Exception as error:  # noqa: BLE001 — DBAPI drivers need not share an exception hierarchy.
+        raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "PostgreSQL authority rollback failed") from error

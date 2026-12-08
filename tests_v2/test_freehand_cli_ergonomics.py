@@ -355,7 +355,7 @@ def test_guide_formats_guidance_and_file_output(tmp_path, format_name, dial):
     assert inline.returncode == 0, inline.stderr
     if format_name == "hooks":
         hooks = json.loads(inline.stdout)["hooks"]
-        assert {key for key in hooks} == {"PreToolUse", "Stop"}
+        assert set(hooks) == {"PreToolUse", "Stop"}
         assert "--guidance strict" in hooks["PreToolUse"][0]["hooks"][0]["command"]
     else:
         assert 200 <= len(inline.stdout.split()) <= 350

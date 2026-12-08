@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from hashlib import sha256
 import json
 import os
@@ -40,9 +40,11 @@ def file_chunks(source: BinaryIO) -> Iterator[bytes]:
 @contextmanager
 def open_regular(path: Path) -> Iterator[BinaryIO]:
     """Open one regular file without following its final component or blocking on a FIFO."""
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as source:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+    def open_no_follow(name: str, flags: int) -> int:
+        return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+
+    with open(path, "rb", opener=open_no_follow) as source:
+        if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
             raise ArtifactIntegrityError(f"Expected a regular file: {path.name}")
         yield source
 
@@ -72,18 +74,20 @@ def ensure_directory(path: Path) -> None:
 def atomic_file(path: Path, chunks: Iterable[bytes], mode: int = 0o444) -> None:
     """Publish a complete file exclusively. A concurrent winner is never replaced."""
     ensure_directory(path.parent)
-    with NamedTemporaryFile(dir=path.parent, delete=False) as target:
-        temp = Path(target.name)
-        try:
+    temp = None
+    try:
+        with NamedTemporaryFile(dir=path.parent, delete=False) as target:
+            temp = Path(target.name)
             for chunk in chunks:
                 target.write(chunk)
             target.flush()
             os.fchmod(target.fileno(), mode)
             os.fsync(target.fileno())
-            os.link(temp, path)
-            sync_directory(path.parent)
-        finally:
+        os.link(temp, path)
+    finally:
+        if temp is not None:
             temp.unlink(missing_ok=True)
+    sync_directory(path.parent)
 
 
 class BinaryCAS:
@@ -109,10 +113,9 @@ class BinaryCAS:
 
     def publish(self, digest: str, source: BinaryIO) -> None:
         path = self._checked_path(digest, create=True)
-        try:
+        # Verify the concurrent or pre-existing blob before acknowledging it.
+        with suppress(FileExistsError):
             self.materialize(digest, source, path)
-        except FileExistsError:
-            pass  # Verify the concurrent or pre-existing blob before acknowledging it.
         with self.open(digest):
             return
 
@@ -177,10 +180,8 @@ class LocalCASArtifactStore:
             return source.read()
 
     def _write_metadata(self, key: str, data: bytes) -> None:
-        try:
+        with suppress(FileExistsError):
             atomic_file(self.cas.root / key, (data,))
-        except FileExistsError:
-            return
 
     def _metadata(self, ref: ArtifactRef, access: AccessContext) -> ArtifactMetadata:
         try:

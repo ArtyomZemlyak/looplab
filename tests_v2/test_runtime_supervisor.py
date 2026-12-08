@@ -1,9 +1,13 @@
 """Integration tests for the live authority consumer and its restart boundaries."""
 
+from collections.abc import Callable, Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import json
+from pathlib import Path
 from threading import Event
 from time import monotonic
+from typing import Never
 
 import pytest
 import yaml
@@ -15,7 +19,7 @@ from looplab_v2.adapters.delivery.outbox_publisher import (
 )
 from looplab_v2.blades import parse_manifest
 from looplab_v2.blades.registry import CRON, EVERY_NODES, EVERY_SECONDS
-from looplab_v2.bootstrap import build_local_runtime
+from looplab_v2.bootstrap import LocalRuntime, build_local_runtime
 from looplab_v2.protocol import commands as c, dto as d
 from looplab_v2.runtime import RuntimeSupervisor, SupervisorTickReport
 
@@ -30,7 +34,7 @@ POLL = Event()
 
 
 @pytest.fixture
-def local(tmp_path):
+def local(tmp_path: Path) -> Iterator[LocalRuntime]:
     inventory = LocalInventoryProvider(CPUProvider(core_count=2, ram_mib=1024), accelerators=())
     with build_local_runtime(tmp_path / "state", volatile_demo=True, inventory_provider=inventory) as runtime:
         runtime.authority._clock = lambda: UTC
@@ -38,7 +42,7 @@ def local(tmp_path):
 
 
 @pytest.fixture
-def supervisor(local):
+def supervisor(local: LocalRuntime) -> Iterator[RuntimeSupervisor]:
     runtime = RuntimeSupervisor.from_runtime(local, RUNNER, utcnow=lambda: UTC, poll_interval_s=0.01)
     try:
         yield runtime
@@ -46,7 +50,7 @@ def supervisor(local):
         assert runtime.stop(timeout_s=10)
 
 
-def _start(local):
+def _start(local: LocalRuntime) -> d.PolicySnapshot:
     receipt = local.service.start(c.StartCommand(
         create_spec=c.CreateStudySpec("study", "task"), domain="recsys",
         protocol=c.ProtocolSpec(eval_contracts=(CONTRACT,)),
@@ -55,7 +59,7 @@ def _start(local):
     return d.PolicySnapshot(local.authority.snapshot(d.AuthorityQuery("local"), OWNER).revisions[0])
 
 
-def _submit(local, cwd, *steps):
+def _submit(local: LocalRuntime, cwd: Path, *steps: tuple[str, str]) -> tuple[d.StageRun, ...]:
     stages = tuple(d.StageSpec(
         name, "fit", ("bash", "-c", script), str(cwd), (steps[index - 1][0],) if index else (),
     ) for index, (name, script) in enumerate(steps))
@@ -66,15 +70,15 @@ def _submit(local, cwd, *steps):
     return receipt.response["stages"]
 
 
-def _snapshot(local):
+def _snapshot(local: LocalRuntime) -> d.AuthoritySnapshot:
     return local.authority.snapshot(d.AuthorityQuery("local", "study"), OWNER)
 
 
-def _outbox(local):
+def _outbox(local: LocalRuntime) -> tuple[d.OutboxItem, ...]:
     return local.authority.pending_outbox(OWNER, expected_incarnation=local.authority.health().store_incarnation_id)
 
 
-def _until(predicate, *, tick=None):
+def _until(predicate: Callable[[], bool], *, tick: Callable[[], SupervisorTickReport] | None = None) -> None:
     until = monotonic() + 10
     while monotonic() < until:
         if tick is not None:
@@ -86,7 +90,10 @@ def _until(predicate, *, tick=None):
     pytest.fail("The runtime did not reach the expected state")
 
 
-def _add_blade(local, policy, run, *, on):
+def _add_blade(
+    local: LocalRuntime, policy: d.PolicySnapshot, run: Callable[[d.TaskEnvelope], d.AcceptanceReceipt],
+    *, on: Mapping[str, object],
+) -> None:
     manifest = parse_manifest(yaml.safe_dump({
         "api_version": "looplab.blade/v1", "id": "runtime.observer", "version": "1.0.0", "kind": "validator",
         "on": on, "blocks": [], "enforcement": "async",
@@ -101,7 +108,7 @@ def _add_blade(local, policy, run, *, on):
     local.blades.activate(revision.selection, policy, actor)
 
 
-def test_monotonic_paged_projection_and_mlflow_delivery_survive_restart(local, tmp_path):
+def test_monotonic_paged_projection_and_mlflow_delivery_survive_restart(local: LocalRuntime, tmp_path: Path) -> None:
     _start(local)
     grant = d.AuthorityEvent("knowledge-read-grant", "local", "knowledge.acl_granted", OWNER.principal_id, {
         "acl_grant": {"acl_policy_id": "default", "principal_pattern": OWNER.principal_id, "permission": "read"},
@@ -144,13 +151,13 @@ def test_monotonic_paged_projection_and_mlflow_delivery_survive_restart(local, t
     assert {row["event_type"] for row in tracked} == {"study.started", "knowledge.acl_granted", "problem.recorded"}
 
 
-def test_async_blades_do_not_gate_bash_and_timers_fire_once(local, tmp_path):
+def test_async_blades_do_not_gate_bash_and_timers_fire_once(local: LocalRuntime, tmp_path: Path) -> None:
     policy = _start(local)
     entered, unblock, finished = Event(), Event(), Event()
     seen = []
     clock = [UTC]
 
-    def observer(envelope):
+    def observer(envelope: d.TaskEnvelope) -> d.AcceptanceReceipt:
         kind = envelope.context["event_type"]
         seen.append((kind, envelope.context.get("settled_nodes")))
         if kind == "study.started":
@@ -190,7 +197,9 @@ def test_async_blades_do_not_gate_bash_and_timers_fire_once(local, tmp_path):
     assert sum(kind == "study.started" for kind, _ in seen) == 1
 
 
-def test_stage_dag_launches_in_order_and_releases_each_reservation(local, supervisor, tmp_path):
+def test_stage_dag_launches_in_order_and_releases_each_reservation(
+    local: LocalRuntime, supervisor: RuntimeSupervisor, tmp_path: Path,
+) -> None:
     _start(local)
     _submit(local, tmp_path, ("prep", "printf first > result"), ("train", "printf second >> result"))
     assert [row.kind for row in _outbox(local) if row.kind != "project_knowledge"] == ["place_stage"]
@@ -209,7 +218,9 @@ def test_stage_dag_launches_in_order_and_releases_each_reservation(local, superv
 
 
 @pytest.mark.parametrize("already_launched", [True, False])
-def test_abort_cancels_or_suppresses_launch_and_releases(local, supervisor, tmp_path, already_launched):
+def test_abort_cancels_or_suppresses_launch_and_releases(
+    local: LocalRuntime, supervisor: RuntimeSupervisor, tmp_path: Path, already_launched: bool,
+) -> None:
     _start(local)
     _submit(local, tmp_path, ("train", "printf live > started; exec sleep 60"))
     assert not supervisor.tick().errors
@@ -229,12 +240,14 @@ def test_abort_cancels_or_suppresses_launch_and_releases(local, supervisor, tmp_
     assert (tmp_path / "started").exists() is already_launched
 
 
-def test_cancelled_placement_replays_teardown_when_acknowledgement_is_lost(local, supervisor, monkeypatch, tmp_path):
+def test_cancelled_placement_replays_teardown_when_acknowledgement_is_lost(
+    local: LocalRuntime, supervisor: RuntimeSupervisor, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     _start(local)
     _submit(local, tmp_path, ("train", "printf unexpected > spawned"))
     placement = next(row for row in _outbox(local) if row.kind == "place_stage")
 
-    def interrupt_grant(request, access):
+    def interrupt_grant(request: d.StagePlacement, access: d.AccessContext) -> Never:
         raise OSError("Grant was interrupted before commit")
 
     monkeypatch.setattr(local.service, "grant_stage", interrupt_grant)
@@ -246,7 +259,7 @@ def test_cancelled_placement_replays_teardown_when_acknowledgement_is_lost(local
 
     acknowledge = local.authority.acknowledge_outbox
 
-    def interrupt_ack(access, key, *, expected_incarnation):
+    def interrupt_ack(access: d.AccessContext, key: d.ActionKey, *, expected_incarnation: str) -> bool:
         if key == placement.key:
             raise OSError("Placement acknowledgement was lost")
         return acknowledge(access, key, expected_incarnation=expected_incarnation)
@@ -260,13 +273,15 @@ def test_cancelled_placement_replays_teardown_when_acknowledgement_is_lost(local
     assert not (tmp_path / "spawned").exists()
 
 
-def test_interrupted_launch_reconciles_without_spawning_twice(local, monkeypatch, tmp_path):
+def test_interrupted_launch_reconciles_without_spawning_twice(
+    local: LocalRuntime, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     _start(local)
     _submit(local, tmp_path, ("train", "printf once >> invocations"))
     original = local.compute.launch
     calls = []
 
-    def lost_reply(grant):
+    def lost_reply(grant: d.ExecutionGrant) -> Never:
         calls.append(grant.invocation_key)
         original(grant)
         raise OSError("Lost launch reply")
@@ -295,12 +310,14 @@ def test_interrupted_launch_reconciles_without_spawning_twice(local, monkeypatch
     assert (tmp_path / "invocations").read_text() == "once"
 
 
-def test_unproven_launch_failure_holds_occupancy_until_reconciliation(local, monkeypatch, tmp_path):
+def test_unproven_launch_failure_holds_occupancy_until_reconciliation(
+    local: LocalRuntime, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     _start(local)
     _submit(local, tmp_path, ("train", "printf unexpected > spawned"))
     calls = []
 
-    def interrupted(grant):
+    def interrupted(grant: d.ExecutionGrant) -> Never:
         calls.append(grant.invocation_key)
         raise OSError("Unconfirmed submission")
 
@@ -327,7 +344,9 @@ def test_unproven_launch_failure_holds_occupancy_until_reconciliation(local, mon
     assert not (tmp_path / "spawned").exists()
 
 
-def test_isolated_stage_requires_a_compute_backend_that_uses_the_boundary(local, supervisor, monkeypatch, tmp_path):
+def test_isolated_stage_requires_a_compute_backend_that_uses_the_boundary(
+    local: LocalRuntime, supervisor: RuntimeSupervisor, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     contour = d.IsolationContour.L1
     monkeypatch.setattr(local.isolation, "probe", lambda request: d.IsolationCapabilities((contour,)))
     receipt = local.service.start(c.StartCommand(
@@ -344,7 +363,9 @@ def test_isolated_stage_requires_a_compute_backend_that_uses_the_boundary(local,
     assert not (tmp_path / "spawned").exists()
 
 
-def test_publication_requires_approval_and_remote_readback(local, supervisor, tmp_path):
+def test_publication_requires_approval_and_remote_readback(
+    local: LocalRuntime, supervisor: RuntimeSupervisor, tmp_path: Path,
+) -> None:
     _start(local)
     key = d.ActionKey("design")
     draft = PublicationDraft(d.PublicationTarget("test", "design-page", "local"),
@@ -359,17 +380,17 @@ def test_publication_requires_approval_and_remote_readback(local, supervisor, tm
     publishing, unblock = Event(), Event()
 
     class Publisher:
-        def __init__(self):
-            self.writes = []
-            self.reads = []
+        def __init__(self) -> None:
+            self.writes: list[tuple[d.ApprovedPublication, d.ActionKey]] = []
+            self.reads: list[d.PublicationTarget] = []
 
-        def publish(self, plan, action):
+        def publish(self, plan: d.ApprovedPublication, action: d.ActionKey) -> d.PublicationReceipt:
             self.writes.append((plan, action))
             publishing.set()
             assert unblock.wait(10)
             return d.PublicationReceipt(plan.target, "1", plan.content_ref.sha256)
 
-        def readback(self, target):
+        def readback(self, target: d.PublicationTarget) -> d.ReadbackReceipt:
             self.reads.append(target)
             return d.ReadbackReceipt(target, "1", draft.content_ref.sha256, verified=True)
 
@@ -394,7 +415,7 @@ def test_publication_requires_approval_and_remote_readback(local, supervisor, tm
     assert local.publications.get("local", key).status == PublicationStatus.PUBLISHED
 
 
-def test_daemon_start_stop_and_restart(local, supervisor, tmp_path):
+def test_daemon_start_stop_and_restart(local: LocalRuntime, supervisor: RuntimeSupervisor, tmp_path: Path) -> None:
     _start(local)
     _submit(local, tmp_path, ("train", "printf done > daemon"))
     supervisor.start()
@@ -412,11 +433,55 @@ def test_daemon_start_stop_and_restart(local, supervisor, tmp_path):
     assert supervisor.stop(timeout_s=10)
 
 
-def test_final_node_cadence_is_offered_when_study_finishes_between_ticks(local, supervisor):
+def test_stop_drains_admitted_ticks_and_rejects_reentrant_stop(
+    supervisor: RuntimeSupervisor, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entered, queued, unblock = Event(), Event(), Event()
+    step = supervisor._step
+    tick = supervisor._tick
+    calls = 0
+
+    def blocked_step() -> tuple[SupervisorTickReport, d.AuthoritySnapshot | None, tuple[d.AuthorityEvent, ...]]:
+        if not entered.is_set():
+            with pytest.raises(RuntimeError, match="callback cannot synchronously stop"):
+                supervisor.stop(timeout_s=0)
+            entered.set()
+            assert unblock.wait(10)
+        return step()
+
+    async def signal_tick() -> SupervisorTickReport:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            queued.set()
+        return await tick()
+
+    monkeypatch.setattr(supervisor, "_step", blocked_step)
+    monkeypatch.setattr(supervisor, "_tick", signal_tick)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(supervisor.tick)
+        try:
+            assert entered.wait(10)
+            second = pool.submit(supervisor.tick)
+            assert queued.wait(10)
+            assert not supervisor.stop(timeout_s=0)
+            with pytest.raises(RuntimeError, match="supervisor is stopping"):
+                supervisor.tick()
+        finally:
+            unblock.set()
+        assert not first.result(timeout=10).errors
+        assert not second.result(timeout=10).errors
+    assert supervisor.stop(timeout_s=10)
+    assert not supervisor.tick().errors
+
+
+def test_final_node_cadence_is_offered_when_study_finishes_between_ticks(
+    local: LocalRuntime, supervisor: RuntimeSupervisor,
+) -> None:
     policy = _start(local)
     seen = []
 
-    def observe(envelope):
+    def observe(envelope: d.TaskEnvelope) -> d.AcceptanceReceipt:
         seen.append((envelope.context["event_type"], envelope.context["settled_nodes"]))
         return d.AcceptanceReceipt(True, "cadence-evidence")
 

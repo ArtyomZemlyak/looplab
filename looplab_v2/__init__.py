@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from typing import TYPE_CHECKING
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from looplab_v2.bootstrap import LocalRuntime
     from looplab_v2.core.ports import (
         AgentBackend, ArtifactStore, AuthorityStore, BladeRegistry, ComputeBackend,
         EventSink, IsolationProvider, KnowledgeStore, KnowledgeSync, Publisher,
@@ -37,7 +39,7 @@ def create_kernel(
     )
 
 
-def build_local_runtime(state_dir, **kwargs):
+def build_local_runtime(state_dir: str | Path, **kwargs: Any) -> LocalRuntime:
     """Build a default local runtime wired with concrete durable adapters."""
     from looplab_v2.bootstrap import build_local_runtime as _build
 

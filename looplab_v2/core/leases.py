@@ -54,7 +54,11 @@ def issue_claim(obligation: Obligation, actor: AccessContext, time: AuthorityTim
 
 
 def live_claim(claim: ClaimToken | None, time: AuthorityTime) -> bool:
-    return claim is not None and claim.store_incarnation_id == time.store_incarnation_id and time.now < claim.expires_at_utc
+    return (
+        claim is not None
+        and claim.store_incarnation_id == time.store_incarnation_id
+        and time.now < claim.expires_at_utc
+    )
 
 
 def require_claim(obligation: Obligation, revision: int, actor: AccessContext, time: AuthorityTime) -> None:

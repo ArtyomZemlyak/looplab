@@ -95,11 +95,15 @@ def _comparison_scope(row: ComparisonInput) -> tuple[object, ...]:
             attempt.seed)
 
 
-def select_comparison_pairs(
-    records: Iterable[ComparisonInput], k: int | None = None,
-    *, exclude: Iterable[tuple[str, str]] = (),
-) -> tuple[ComparisonPair, ...]:
-    """Use matched controls or lineage and stratify limited samples by observed outcome."""
+def _can_compare(row: ComparisonInput) -> bool:
+    """Require a measured observation backed by evidence and free of trust flags."""
+    return not row.trust_flags and bool(row.attempt.evidence_refs) and _valid_measurement(row.attempt)
+
+
+def _index_comparisons(
+    records: Iterable[ComparisonInput],
+) -> tuple[dict[str, ComparisonInput], dict[str, list[ComparisonInput]]]:
+    """Validate identities and index usable controls newest first within each experiment."""
     rows: dict[str, ComparisonInput] = {}
     controls: dict[str, list[ComparisonInput]] = {}
     for row in records:
@@ -111,59 +115,63 @@ def select_comparison_pairs(
         if attempt.attempt_id in rows:
             raise ValueError("Duplicate comparison attempt")
         rows[attempt.attempt_id] = row
-        if not row.trust_flags and attempt.evidence_refs and _valid_measurement(attempt):
+        if _can_compare(row):
             controls.setdefault(exp.experiment_id, []).append(row)
     for candidates in controls.values():
         candidates.sort(key=lambda row: (-row.attempt.attempt_no, row.attempt.attempt_id))
+    return rows, controls
 
-    skipped = set(exclude)
-    strata: dict[PairOutcome, deque[ComparisonPair]] = {outcome: deque() for outcome in (
-        PairOutcome.NULL, PairOutcome.TIE, PairOutcome.DEBUG, PairOutcome.GAIN, PairOutcome.REGRESSION,
-    )}
-    for candidate in sorted(rows.values(), key=lambda row: row.attempt.attempt_id):
-        child, exp = candidate.attempt, candidate.experiment
-        if candidate.trust_flags or not child.evidence_refs or not _valid_measurement(child):
-            continue
-        parent = rows.get(child.parent_attempt_id or "")
-        if exp.control_exp_id and (parent is None or parent.experiment.experiment_id != exp.control_exp_id):
-            parent = next((row for row in controls.get(exp.control_exp_id, ())
-                           if _comparison_scope(row) == _comparison_scope(candidate)), None)
-        if parent is None or parent.trust_flags or not parent.attempt.evidence_refs:
-            continue
-        if _comparison_scope(candidate) != _comparison_scope(parent):
-            continue
-        control = parent.attempt
-        pair_key = (child.attempt_id, control.attempt_id)
-        if pair_key in skipped or child.attempt_id == control.attempt_id:
-            continue
-        invalid_impl = {
-            ImplementationAssessment.DEFECTIVE_IMPL, ImplementationAssessment.INERT_PATH,
-            ImplementationAssessment.LEAKAGE_DETECTED,
-        }
-        if child.implementation_assessment in invalid_impl:
-            continue
-        direction = exp.eval_contract.direction
-        if direction not in {"min", "max"}:
-            raise ValueError("Invalid metric direction")
-        endpoint = exp.eval_contract.endpoint
-        left, right = child.metrics.get(endpoint), control.metrics.get(endpoint)
-        left_valid = type(left) in {int, float} and isfinite(left)
-        right_valid = type(right) in {int, float} and isfinite(right)
-        delta = None
-        if control.state in {AttemptState.FAILED, AttemptState.CRASHED} and left_valid:
-            outcome = PairOutcome.DEBUG
-        elif not _valid_measurement(control) or control.implementation_assessment in invalid_impl:
-            continue
-        elif not (left_valid and right_valid):
-            outcome = PairOutcome.NULL
-        else:
-            delta = left - right if direction == "max" else right - left
-            if not isfinite(delta):
-                continue
-            outcome = PairOutcome.GAIN if delta > 0 else PairOutcome.REGRESSION if delta < 0 else PairOutcome.TIE
-        refs = tuple(dict.fromkeys((*child.evidence_refs, *control.evidence_refs)))
-        strata[outcome].append(ComparisonPair(*pair_key, outcome, delta, refs))
 
+def _matched_control(
+    candidate: ComparisonInput, rows: dict[str, ComparisonInput], controls: dict[str, list[ComparisonInput]],
+) -> Attempt | None:
+    """Use lineage when compatible with the designated control experiment."""
+    scope = _comparison_scope(candidate)
+    parent = rows.get(candidate.attempt.parent_attempt_id or "")
+    control_id = candidate.experiment.control_exp_id
+    if control_id and (parent is None or parent.experiment.experiment_id != control_id):
+        parent = next(
+            (row for row in controls.get(control_id, ()) if _comparison_scope(row) == scope),
+            None,
+        )
+    if (
+        parent is not None and not parent.trust_flags and parent.attempt.evidence_refs
+        and _comparison_scope(parent) == scope
+    ):
+        return parent.attempt
+    return None
+
+
+def _comparison_pair(candidate: ComparisonInput, control: Attempt) -> ComparisonPair | None:
+    """Classify a matched pair from the observed endpoint and implementation evidence."""
+    child = candidate.attempt
+    if child.implementation_assessment in _FAILED_IMPL:
+        return None
+    contract = candidate.experiment.eval_contract
+    if contract.direction not in {"min", "max"}:
+        raise ValueError("Invalid metric direction")
+    left, right = child.metrics.get(contract.endpoint), control.metrics.get(contract.endpoint)
+    left_valid = type(left) in {int, float} and isfinite(left)
+    delta = None
+    if control.state in {AttemptState.FAILED, AttemptState.CRASHED} and left_valid:
+        outcome = PairOutcome.DEBUG
+    elif not _valid_measurement(control) or control.implementation_assessment in _FAILED_IMPL:
+        return None
+    elif not left_valid or type(right) not in {int, float} or not isfinite(right):
+        outcome = PairOutcome.NULL
+    else:
+        delta = left - right if contract.direction == "max" else right - left
+        if not isfinite(delta):
+            return None
+        outcome = PairOutcome.GAIN if delta > 0 else PairOutcome.REGRESSION if delta < 0 else PairOutcome.TIE
+    refs = tuple(dict.fromkeys((*child.evidence_refs, *control.evidence_refs)))
+    return ComparisonPair(child.attempt_id, control.attempt_id, outcome, delta, refs)
+
+
+def _sample_strata(
+    strata: dict[PairOutcome, deque[ComparisonPair]], k: int | None,
+) -> tuple[ComparisonPair, ...]:
+    """Take one pair per outcome in each pass until the sample is full."""
     result = []
     remaining = sum(map(len, strata.values())) if k is None else max(0, k)
     while remaining and strata:
@@ -177,6 +185,28 @@ def select_comparison_pairs(
             if not remaining:
                 break
     return tuple(result)
+
+
+def select_comparison_pairs(
+    records: Iterable[ComparisonInput], k: int | None = None,
+    *, exclude: Iterable[tuple[str, str]] = (),
+) -> tuple[ComparisonPair, ...]:
+    """Use matched controls or lineage and stratify limited samples by observed outcome."""
+    rows, controls = _index_comparisons(records)
+    skipped = set(exclude)
+    strata: dict[PairOutcome, deque[ComparisonPair]] = {outcome: deque() for outcome in (
+        PairOutcome.NULL, PairOutcome.TIE, PairOutcome.DEBUG, PairOutcome.GAIN, PairOutcome.REGRESSION,
+    )}
+    for candidate_id, candidate in sorted(rows.items()):
+        if not _can_compare(candidate):
+            continue
+        control = _matched_control(candidate, rows, controls)
+        if control is None or candidate_id == control.attempt_id or (candidate_id, control.attempt_id) in skipped:
+            continue
+        pair = _comparison_pair(candidate, control)
+        if pair is not None:
+            strata[pair.outcome].append(pair)
+    return _sample_strata(strata, k)
 
 
 class DirectionAssessment(StrEnum):

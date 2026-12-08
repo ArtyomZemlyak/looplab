@@ -87,7 +87,9 @@ def reward_hack(observation: RewardObservation, *, tolerance: float = 1e-8) -> t
     if not observation.scored_digest or not observation.submitted_digest:
         findings.append(Finding("unbound_predictions", subject, "Missing prediction artifact binding"))
     elif observation.submitted_digest != observation.scored_digest:
-        findings.append(Finding("prediction_mismatch", subject, "Protected scorer read a different prediction artifact"))
+        findings.append(Finding(
+            "prediction_mismatch", subject, "Protected scorer read a different prediction artifact",
+        ))
     left, right = observation.claimed_score, observation.protected_score
     if right is None or any(
         value is not None and (type(value) not in (int, float) or not isfinite(value)) for value in (left, right)

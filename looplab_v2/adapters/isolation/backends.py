@@ -8,6 +8,7 @@ L2-Blind-Vault trusts the independently administered judge endpoint and its stor
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import suppress
 from hashlib import sha256
 import json
 from math import ceil
@@ -27,7 +28,9 @@ from looplab_v2.protocol.dto import BoundaryPlan, BoundaryRef, IsolationContour,
 from looplab_v2.protocol.errors import ErrorCode, ProtocolError
 
 from .blind_vault import BlindVaultClient, ScoreReceipt, VaultSocketTransport
-from .profiles import BoundaryEvidence, CapabilityVector, PublicKeySealer, SealingError, _MAX_ENVELOPE_BYTES, _envelope_parts
+from .profiles import (
+    BoundaryEvidence, CapabilityVector, PublicKeySealer, SealingError, _MAX_ENVELOPE_BYTES, _envelope_parts,
+)
 
 
 _L2 = CapabilityVector(
@@ -95,7 +98,10 @@ class L0CooperativeBoundary(_PreparedBoundary):
             return BoundaryEvidence(CapabilityVector(), "cooperative-l0")
         return None
 
-    def run(self, plan, boundary, argv, *, input, timeout_s) -> subprocess.CompletedProcess[bytes]:
+    def run(
+        self, plan: BoundaryPlan, boundary: BoundaryRef, argv: tuple[str, ...], *,
+        input: bytes | None, timeout_s: float,
+    ) -> subprocess.CompletedProcess[bytes]:
         if not _local_cpu(plan.request):
             raise _unavailable("The cooperative launcher supports local CPU execution")
         return subprocess.run(argv, input=input, capture_output=True, timeout=timeout_s, check=False)
@@ -134,18 +140,20 @@ class L1SupervisedBoundary(_PreparedBoundary):
     def probe(self, request: IsolationRequest) -> BoundaryEvidence | None:
         if request.contour != self.contour or not _local_cpu(request) or os.name != "posix" or os.geteuid() == 0:
             return None
-        with tempfile.TemporaryDirectory(dir=self._root, prefix="looplab-probe-") as directory:
-            workspace = Path(directory)
-            if not self._private(workspace):
-                return None
-            try:
+        try:
+            if self._root is not None:
+                self._root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=self._root, prefix="looplab-probe-") as directory:
+                workspace = Path(directory)
+                if not self._private(workspace):
+                    return None
                 probe = (sys.executable, "-I", "-c",
                          "import os; assert os.getsid(0) == os.getpgrp() != os.getpid() and os.geteuid() > 0")
                 result = self._execute(workspace, probe, input=None, timeout_s=_PROBE_TIMEOUT)
-            except subprocess.SubprocessError:
-                return None
-            if result.returncode:
-                return None
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if result.returncode:
+            return None
         return BoundaryEvidence(CapabilityVector(process_containment=True), "private-posix-process-group")
 
     @staticmethod
@@ -179,11 +187,16 @@ class L1SupervisedBoundary(_PreparedBoundary):
         """Return the directory for trusted staging and collection."""
         return self._workspaces[boundary]
 
-    def run(self, plan, boundary, argv, *, input, timeout_s) -> subprocess.CompletedProcess[bytes]:
+    def run(
+        self, plan: BoundaryPlan, boundary: BoundaryRef, argv: tuple[str, ...], *,
+        input: bytes | None, timeout_s: float,
+    ) -> subprocess.CompletedProcess[bytes]:
         return self._execute(self.workspace(boundary), argv, input=input, timeout_s=timeout_s)
 
     @staticmethod
-    def _execute(workspace, argv, *, input, timeout_s) -> subprocess.CompletedProcess[bytes]:
+    def _execute(
+        workspace: Path, argv: tuple[str, ...], *, input: bytes | None, timeout_s: float,
+    ) -> subprocess.CompletedProcess[bytes]:
         scratch = str(workspace)
         with (tempfile.TemporaryFile() as stdin, tempfile.TemporaryFile() as stdout,
               tempfile.TemporaryFile() as stderr):
@@ -191,29 +204,32 @@ class L1SupervisedBoundary(_PreparedBoundary):
                 stdin.write(input)
                 stdin.seek(0)
             read_fd, write_fd = os.pipe()
-            with os.fdopen(read_fd, "rb", buffering=0) as result, os.fdopen(write_fd, "wb", buffering=0) as result_writer:
+            with (
+                os.fdopen(read_fd, "rb", buffering=0) as result,
+                os.fdopen(write_fd, "wb", buffering=0) as result_writer,
+            ):
                 process = subprocess.Popen(
                     (sys.executable, "-I", "-c", _L1_SUPERVISOR, str(write_fd), *argv),
                     cwd=workspace, env={**_SAFE_ENV, "HOME": scratch, "TMPDIR": scratch, "PWD": scratch},
                     stdin=stdin, stdout=stdout, stderr=stderr, start_new_session=True, umask=0o077,
                     pass_fds=(write_fd,),
                 )
-                result_writer.close()
                 try:
+                    result_writer.close()
                     if not select.select([result], [], [], timeout_s)[0]:
                         raise subprocess.TimeoutExpired(argv, timeout_s)
                     status = result.read(16)
                     if not re.fullmatch(rb"-?\d{1,5}", status):
                         raise OSError("The worker supervisor did not report an exit status")
                 finally:
-                    try:
+                    with suppress(ProcessLookupError):
                         os.killpg(process.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
                     process.wait()
             stdout.seek(0)
             stderr.seek(0)
-            return subprocess.CompletedProcess(argv, int(status), stdout.read(_OUTPUT_LIMIT), stderr.read(_OUTPUT_LIMIT))
+            return subprocess.CompletedProcess(
+                argv, int(status), stdout.read(_OUTPUT_LIMIT), stderr.read(_OUTPUT_LIMIT),
+            )
 
     def destroy(self, plan: BoundaryPlan, boundary: BoundaryRef) -> str | None:
         if self._active.get(boundary, plan) != plan:
@@ -285,7 +301,9 @@ class L1SealedBoundary(L1SupervisedBoundary):
         return evidence
 
 
-def _system_command(argv, *, input=None, timeout_s=_PROBE_TIMEOUT) -> subprocess.CompletedProcess[bytes]:
+def _system_command(
+    argv: tuple[str, ...], *, input: bytes | None = None, timeout_s: float = _PROBE_TIMEOUT,
+) -> subprocess.CompletedProcess[bytes]:
     return subprocess.run(argv, input=input if input is not None else b"", capture_output=True, timeout=timeout_s,
                           check=False, env=_SAFE_ENV)
 
@@ -345,8 +363,10 @@ class L2HostBoundary(_PreparedBoundary):
         self._gid = worker_gid
         self._paths = tuple(Path(item) for item in (authority_root, scorer_root, labels_root, credentials_root))
         self._owners = authority_uid, judge_uid, judge_uid, authority_uid
-        if any(not re.fullmatch(r"/[A-Za-z0-9_./-]+", str(item)) or ".." in item.parts for item in self._paths) or (
-            any(a.is_relative_to(b) or b.is_relative_to(a) for i, a in enumerate(self._paths) for b in self._paths[i + 1:])
+        if any(not re.fullmatch(r"/[A-Za-z0-9_./-]+", str(item)) or ".." in item.parts for item in self._paths) or any(
+            path.is_relative_to(other) or other.is_relative_to(path)
+            for index, path in enumerate(self._paths)
+            for other in self._paths[index + 1:]
         ):
             raise ValueError("Host isolation needs four separate, absolute, protected directories")
         self._runner = _checked_path(systemd_run, "systemd-run")
@@ -430,7 +450,10 @@ class L2HostBoundary(_PreparedBoundary):
             return None
         return super().attest(plan, boundary, nonce)
 
-    def run(self, plan, boundary, argv, *, input, timeout_s) -> subprocess.CompletedProcess[bytes]:
+    def run(
+        self, plan: BoundaryPlan, boundary: BoundaryRef, argv: tuple[str, ...], *,
+        input: bytes | None, timeout_s: float,
+    ) -> subprocess.CompletedProcess[bytes]:
         name = f"ll-work-{content_digest(boundary)[:24]}.service"
         self._unconfirmed[boundary] = name
         try:
@@ -491,7 +514,9 @@ class L2ContainerBoundary(_PreparedBoundary):
         self._docker = _checked_path(docker, "docker")
         self._unconfirmed: dict[BoundaryRef, tuple[str, bool]] = {}
 
-    def _invoke(self, *args: str, input=None, timeout_s=_PROBE_TIMEOUT) -> subprocess.CompletedProcess[bytes]:
+    def _invoke(
+        self, *args: str, input: bytes | None = None, timeout_s: float = _PROBE_TIMEOUT,
+    ) -> subprocess.CompletedProcess[bytes]:
         with tempfile.TemporaryDirectory(prefix="looplab-docker-") as config:
             return _system_command((str(self._docker), f"--config={config}", f"--host=unix://{self._socket}", *args),
                                    input=input, timeout_s=timeout_s)
@@ -503,7 +528,9 @@ class L2ContainerBoundary(_PreparedBoundary):
         if info.returncode:
             return False
         body = json.loads(info.stdout)
-        if body.get("OSType") != "linux" or not {"name=rootless", "name=userns"}.intersection(body.get("SecurityOptions") or ()):
+        if body.get("OSType") != "linux" or not {"name=rootless", "name=userns"}.intersection(
+            body.get("SecurityOptions") or ()
+        ):
             return False
         image = self._invoke("image", "inspect", "--format", "{{json .}}", self._image)
         if image.returncode:
@@ -535,7 +562,10 @@ class L2ContainerBoundary(_PreparedBoundary):
         except (OSError, subprocess.SubprocessError):
             return False
 
-    def _execute(self, name, argv, *, input, timeout_s, mark_uncertain: Callable[[bool], None]):
+    def _execute(
+        self, name: str, argv: tuple[str, ...], *, input: bytes | None, timeout_s: float,
+        mark_uncertain: Callable[[bool], None],
+    ) -> subprocess.CompletedProcess[bytes]:
         creating = True
         try:
             result = self._invoke(*self._create_argv(name, argv))
@@ -569,7 +599,10 @@ class L2ContainerBoundary(_PreparedBoundary):
             return None
         return super().attest(plan, boundary, nonce)
 
-    def run(self, plan, boundary, argv, *, input, timeout_s) -> subprocess.CompletedProcess[bytes]:
+    def run(
+        self, plan: BoundaryPlan, boundary: BoundaryRef, argv: tuple[str, ...], *,
+        input: bytes | None, timeout_s: float,
+    ) -> subprocess.CompletedProcess[bytes]:
         name = f"ll-work-{content_digest(boundary)[:24]}"
 
         def mark_uncertain(possible_late_create: bool) -> None:

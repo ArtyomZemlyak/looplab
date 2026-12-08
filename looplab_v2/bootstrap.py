@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from contextlib import suppress
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -105,19 +105,51 @@ class LocalRuntime:
         )
 
     def close(self) -> None:
-        with suppress(Exception):  # noqa: BLE001 — stop background supervisor before closing SQLite handles
-            self.supervisor.stop(timeout_s=2.0)
-        for resource in (self.knowledge_sync, self.knowledge, self.allocator, self.blades):
-            close = getattr(resource, "close", None)
-            if callable(close):
-                with suppress(Exception):  # noqa: BLE001 — close all remaining durable handles
-                    close()
+        """Stop background work before closing every persistent adapter handle."""
+        if not self.supervisor.stop(timeout_s=2.0):
+            raise TimeoutError("The runtime supervisor is still draining; call close again after it stops")
+        with ExitStack() as cleanup:
+            cleanup.callback(self.blades.close)
+            cleanup.callback(self.allocator.close)
+            cleanup.callback(self.knowledge.close)
+            cleanup.callback(self.knowledge_sync.close)
 
     def __enter__(self) -> LocalRuntime:
+        """Return the constructed runtime for use in a context manager."""
         return self
 
     def __exit__(self, *_exc: object) -> None:
         self.close()
+
+
+def _build_knowledge(
+    root: Path, owner: d.AccessContext, wiki_dir: str | Path | None, cleanup: ExitStack,
+) -> tuple[SQLiteKnowledgeStore, MarkdownWikiKnowledgeSync]:
+    """Open the knowledge store and its wiki journal, registering both for rollback."""
+    knowledge = SQLiteKnowledgeStore(root / "knowledge.sqlite")
+    cleanup.callback(knowledge.close)
+    knowledge.grant_access(owner.namespace_id, owner.principal_id)
+    sync = MarkdownWikiKnowledgeSync(
+        wiki_dir if wiki_dir is not None else root / "wiki",
+        knowledge, owner, state_path=root / "wiki_sync.sqlite",
+    )
+    cleanup.callback(sync.close)
+    return knowledge, sync
+
+
+def _build_isolation(
+    root: Path, overrides: Mapping[d.IsolationContour, BoundaryBackend] | None,
+) -> ProfileIsolationProvider:
+    """Create the standard local contours and apply operator-supplied backends."""
+    isolation_dir = root / "isolation"
+    isolation_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    boundaries: dict[d.IsolationContour, BoundaryBackend] = {
+        d.IsolationContour.L0: L0CooperativeBoundary(),
+        d.IsolationContour.L1: L1SupervisedBoundary(root=isolation_dir),
+    }
+    if overrides:
+        boundaries.update(overrides)
+    return ProfileIsolationProvider(boundaries)
 
 
 def build_local_runtime(
@@ -136,100 +168,61 @@ def build_local_runtime(
     root = Path(state_dir).resolve()
     root.mkdir(parents=True, exist_ok=True)
 
-    allocator_ref: list[GangResourceAllocator] = []
+    allocator: GangResourceAllocator | None = None
 
     def lookup_reservation(ref: d.ReservationRef) -> d.ReservationReceipt | None:
-        return allocator_ref[0].lookup_reservation(ref) if allocator_ref else None
+        return allocator.lookup_reservation(ref) if allocator is not None else None
+
+    def incarnation() -> str:
+        return authority.health().store_incarnation_id
 
     authority = SQLiteAuthorityStore(
         root / "authority.sqlite", volatile_demo=volatile_demo, reservation_lookup=lookup_reservation,
     )
-    incarnation = lambda: authority.health().store_incarnation_id  # noqa: E731
-
     default_owner = d.AccessContext(owner_principal, namespace_id, owner_principal, "owner")
-    knowledge = SQLiteKnowledgeStore(root / "knowledge.sqlite")
-    knowledge.grant_access(namespace_id, owner_principal)
-    knowledge_sync = MarkdownWikiKnowledgeSync(
-        wiki_dir if wiki_dir is not None else root / "wiki",
-        knowledge,
-        default_owner,
-        state_path=root / "wiki_sync.sqlite",
-    )
-    artifacts = LocalCASArtifactStore(root / "artifacts")
     effective_prefetch = (
         prefetch_depth if prefetch_depth is not None
         else (PRESETS[preset].prefetch_depth if preset in PRESETS else 0)
     )
-    allocator = GangResourceAllocator(
-        inventory_provider if inventory_provider is not None else LocalInventoryProvider(),
-        database=root / "allocator.sqlite",
-        prefetch_depth=effective_prefetch,
-        store_incarnation=incarnation,
-    )
-    allocator_ref.append(allocator)
-    compute = LocalProcessBackend(root / "processes", allocator=allocator, store_incarnation=incarnation)
-    isolation_dir = root / "isolation"
-    isolation_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    boundaries: dict[d.IsolationContour, BoundaryBackend] = {
-        d.IsolationContour.L0: L0CooperativeBoundary(),
-        d.IsolationContour.L1: L1SupervisedBoundary(root=isolation_dir),
-    }
-    if isolation_backends:
-        boundaries.update(isolation_backends)
-    isolation = ProfileIsolationProvider(boundaries)
-    agent = ExecBackend(agent_registry)
-    waves = WorkerPool(agent, provider_limits=provider_limits)
-    event_sink = MLflowSink(root / "mlflow_spool")
-    publications = PublicationOutbox(root / "publications.sqlite")
-    blades = SQLiteBladeRegistry(root / "blades.sqlite", fixture_loader=fixture_loader)
-    if install_packs and preset is not None:
-        install_builtin_packs(blades, preset=preset, actor=d.OwnerGrant(default_owner))
-    dispatcher = BladeDispatcher(blades)
 
-    verifiers = {d.AcceptanceMode.HUMAN_APPROVAL: human_acceptance, **(accept or {})}
-    service = create_kernel(
-        authority,
-        knowledge=knowledge,
-        knowledge_sync=knowledge_sync,
-        artifacts=artifacts,
-        compute=compute,
-        allocator=allocator,
-        isolation=isolation,
-        agent=agent,
-        waves=waves,
-        event_sink=event_sink,
-        publisher=publisher,
-        blades=blades,
-        accept=verifiers,
-        wait_for_change=wait_for_change,
-    )
-    supervisor = RuntimeSupervisor(
-        service,
-        default_owner,
-        state_path=root / "supervisor.sqlite",
-        dispatcher=dispatcher,
-        publications=publications,
-    )
-    return LocalRuntime(
-        state_dir=root,
-        namespace_id=namespace_id,
-        owner=default_owner,
-        authority=authority,
-        knowledge=knowledge,
-        knowledge_sync=knowledge_sync,
-        artifacts=artifacts,
-        allocator=allocator,
-        compute=compute,
-        isolation=isolation,
-        agent=agent,
-        waves=waves,
-        event_sink=event_sink,
-        publications=publications,
-        blades=blades,
-        dispatcher=dispatcher,
-        supervisor=supervisor,
-        service=service,
-    )
+    with ExitStack() as cleanup:
+        knowledge, knowledge_sync = _build_knowledge(root, default_owner, wiki_dir, cleanup)
+        artifacts = LocalCASArtifactStore(root / "artifacts")
+        allocator = GangResourceAllocator(
+            inventory_provider if inventory_provider is not None else LocalInventoryProvider(),
+            database=root / "allocator.sqlite", prefetch_depth=effective_prefetch, store_incarnation=incarnation,
+        )
+        cleanup.callback(allocator.close)
+        compute = LocalProcessBackend(root / "processes", allocator=allocator, store_incarnation=incarnation)
+        isolation = _build_isolation(root, isolation_backends)
+        agent = ExecBackend(agent_registry)
+        waves = WorkerPool(agent, provider_limits=provider_limits)
+        event_sink = MLflowSink(root / "mlflow_spool")
+        publications = PublicationOutbox(root / "publications.sqlite")
+        blades = SQLiteBladeRegistry(root / "blades.sqlite", fixture_loader=fixture_loader)
+        cleanup.callback(blades.close)
+        if install_packs and preset is not None:
+            install_builtin_packs(blades, preset=preset, actor=d.OwnerGrant(default_owner))
+        dispatcher = BladeDispatcher(blades)
+
+        verifiers = {d.AcceptanceMode.HUMAN_APPROVAL: human_acceptance, **(accept or {})}
+        service = create_kernel(
+            authority, knowledge=knowledge, knowledge_sync=knowledge_sync, artifacts=artifacts, compute=compute,
+            allocator=allocator, isolation=isolation, agent=agent, waves=waves, event_sink=event_sink,
+            publisher=publisher, blades=blades, accept=verifiers, wait_for_change=wait_for_change,
+        )
+        supervisor = RuntimeSupervisor(
+            service, default_owner, state_path=root / "supervisor.sqlite",
+            dispatcher=dispatcher, publications=publications,
+        )
+        runtime = LocalRuntime(
+            state_dir=root, namespace_id=namespace_id, owner=default_owner, authority=authority, knowledge=knowledge,
+            knowledge_sync=knowledge_sync, artifacts=artifacts, allocator=allocator, compute=compute,
+            isolation=isolation, agent=agent, waves=waves, event_sink=event_sink, publications=publications,
+            blades=blades, dispatcher=dispatcher, supervisor=supervisor, service=service,
+        )
+        cleanup.pop_all()
+        return runtime
 
 
 __all__ = ["LocalRuntime", "build_local_runtime"]

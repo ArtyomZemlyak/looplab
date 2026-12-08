@@ -17,7 +17,7 @@ from looplab_v2.protocol.errors import HTTP_STATUS
 _DRAFT = "https://json-schema.org/draft/2020-12/schema"
 
 
-def _schema(model: object) -> dict:
+def _schema(model: object) -> dict[str, object]:
     origin, args = get_origin(model), get_args(model)
     if origin is Annotated:
         return {**_schema(args[0]), **dict(args[1:])}
@@ -48,7 +48,10 @@ def _schema(model: object) -> dict:
             result["required"] = required
         if model is StartCommand:
             result["oneOf"] = [
-                {"required": ["study_id"], "properties": {"study_id": {"type": "string"}, "create_spec": {"type": "null"}}},
+                {
+                    "required": ["study_id"],
+                    "properties": {"study_id": {"type": "string"}, "create_spec": {"type": "null"}},
+                },
                 {
                     "required": ["create_spec", "domain"],
                     "properties": {
@@ -60,11 +63,11 @@ def _schema(model: object) -> dict:
     return {"type": {str: "string", int: "integer", float: "number", bool: "boolean", type(None): "null"}[model]}
 
 
-def command_schema(verb: str) -> dict:
+def command_schema(verb: str) -> dict[str, object]:
     return {"$schema": _DRAFT, "title": verb, **_schema(verb_spec(verb).request)}
 
 
-def json_schema() -> dict:
+def json_schema() -> dict[str, object]:
     """A discriminated command envelope suitable for golden transport fixtures."""
     return {
         "$schema": _DRAFT,
@@ -81,7 +84,7 @@ def json_schema() -> dict:
     }
 
 
-def openapi_schema() -> dict:
+def openapi_schema() -> dict[str, object]:
     responses = {"200": {"description": "Command receipt or read projection"}}
     for status in sorted(set(HTTP_STATUS.values())):
         responses[str(status)] = {
@@ -96,7 +99,10 @@ def openapi_schema() -> dict:
                 "post": {
                     "operationId": verb,
                     "description": spec.description,
-                    "requestBody": {"required": True, "content": {"application/json": {"schema": _schema(spec.request)}}},
+                    "requestBody": {
+                        "required": True,
+                        "content": {"application/json": {"schema": _schema(spec.request)}},
+                    },
                     "responses": deepcopy(responses),
                 },
             }
@@ -117,7 +123,7 @@ def openapi_schema() -> dict:
     }
 
 
-def mcp_tools() -> list[dict]:
+def mcp_tools() -> list[dict[str, object]]:
     # MCP requires an object at the root even when it contains a discriminated union.
     return [
         {"name": verb, "description": spec.description,

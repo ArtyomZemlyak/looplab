@@ -1,5 +1,6 @@
 """Filesystem, Bash, and Git contract coverage for the local runtime."""
 
+from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from hashlib import sha256
@@ -19,6 +20,7 @@ import pytest
 from looplab_v2.adapters.artifacts import (
     ArtifactIntegrityError, LocalCASArtifactStore, NFSArtifactStore, S3ParquetArtifactStore,
 )
+from looplab_v2.adapters.artifacts.local_cas import atomic_file
 from looplab_v2.adapters.artifacts.parquet_store import ParquetStore
 from looplab_v2.protocol.dto import (
     AccessContext, BlobPut, ByteRange, ExecutionProvenance, MaterializationTarget,
@@ -27,7 +29,7 @@ from looplab_v2.protocol.dto import (
 from looplab_v2.protocol.errors import ProtocolError
 from looplab_v2.runtime.bash_reconcile import adopt_run, run_command, wrap_command
 from looplab_v2.runtime.stage_dag import StageDAG
-from looplab_v2.runtime.workspace import export_bundle, export_patch, materialize_workspace
+from looplab_v2.runtime.workspace import export_bundle, export_patch, materialize_workspace, snapshot_tree
 
 OWNER = AccessContext("tester", "tests", role="owner")
 OUTSIDER = AccessContext("tester", "unrelated", role="owner")
@@ -121,6 +123,42 @@ def test_local_cas_atomic_concurrent_put_and_tamper_detection(tmp_path: Path) ->
     with pytest.raises(ArtifactIntegrityError):
         store.materialize(ref, MaterializationTarget(str(tmp_path / "damaged")), OWNER)
     assert not (tmp_path / "damaged").exists()
+
+
+def test_atomic_file_cleans_temporary_files_on_failure_and_collision(tmp_path: Path) -> None:
+    destination = tmp_path / "artifact"
+
+    def broken_chunks() -> Iterator[bytes]:
+        yield b"partial"
+        raise OSError("source interrupted")
+
+    with pytest.raises(OSError, match="source interrupted"):
+        atomic_file(destination, broken_chunks())
+    assert not list(tmp_path.iterdir())
+
+    atomic_file(destination, (b"original",))
+    with pytest.raises(FileExistsError):
+        atomic_file(destination, (b"replacement",))
+    assert list(tmp_path.iterdir()) == [destination]
+    assert destination.read_bytes() == b"original"
+
+
+def test_nested_snapshot_can_retry_after_a_partial_copy(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "data").write_bytes(b"snapshot")
+    link = source / "unsupported"
+    link.symlink_to(source / "data")
+    destination = source / "snapshot"
+
+    with pytest.raises(ProtocolError, match="Unsupported snapshot entry"):
+        snapshot_tree(source, destination)
+    assert not destination.exists()
+
+    link.unlink()
+    nested_digest = snapshot_tree(source, destination)
+    assert nested_digest == snapshot_tree(source, tmp_path / "independent", excluded=frozenset({destination}))
+    assert list(destination.iterdir()) == [destination / "data"]
 
 
 def test_remote_tamper_is_detected_before_projection(tmp_path: Path) -> None:
@@ -235,7 +273,7 @@ def test_score_only_resume_never_retrains_and_verifies_producer(tmp_path: Path) 
     dag = StageDAG.from_yaml(spec, cache_dir=tmp_path / "cache")
     env = {"COUNTER": str(counter), "RUN_VALUE": "0.91"}
     first = dag.run(source, tmp_path / "first", env=env)
-    assert set(run.state for run in first.values()) == {StageState.SUCCEEDED}
+    assert {run.state for run in first.values()} == {StageState.SUCCEEDED}
     assert (tmp_path / "first/stages/post/work/summary.txt").read_text() == "0.91"
     resumed = dag.run(source, tmp_path / "score-retry", resume_from="eval", env=env)
     assert [run.state for run in resumed.values()] == [
@@ -289,7 +327,10 @@ def test_cache_requires_attested_runtime_and_hashes_full_source_bytes(tmp_path: 
     with pytest.raises(ProtocolError, match="contained executor"):
         dag.run(source, tmp_path / "open-workspace", hermetic=True, runtime_digest="shell-image")
 
-    def executor(argv, cwd, env, stdout, stderr, *, timeout_s=None):
+    def executor(
+        argv: Sequence[str], cwd: Path, env: Mapping[str, str], stdout: Path, stderr: Path,
+        *, timeout_s: float | None = None,
+    ) -> tuple[int, bool]:
         # This test double exercises cache admission without claiming a real isolation boundary.
         return run_command(argv, cwd, env, stdout, stderr, timeout_s=timeout_s)
 
@@ -426,7 +467,7 @@ def test_adopt_live_pid_ready_folder_and_bad_evidence_without_writes(tmp_path: P
     malformed = adopt_run(root, store=store, access=OWNER)
     assert not malformed.metrics and malformed.diagnostics
     assert adopt_run(root / "absent", store=store, access=OWNER).diagnostics
-    assert set(path.name for path in root.iterdir()) == {"metrics.json", "prediction", "escape"}
+    assert {path.name for path in root.iterdir()} == {"metrics.json", "prediction", "escape"}
 
 
 def test_wrap_missing_executable_records_observation(tmp_path: Path) -> None:

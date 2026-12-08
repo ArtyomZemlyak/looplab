@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from contextlib import suppress
+from dataclasses import dataclass, field
 import json
 from math import isfinite
 import os
@@ -193,6 +194,38 @@ class StageExecutor(Protocol):
     ) -> tuple[int, bool]: ...
 
 
+@dataclass(frozen=True, slots=True)
+class _Attempt:
+    root: Path
+    attempt_id: str
+    snapshot_digest: str
+    commands: Mapping[str, tuple[str, ...]]
+    env: Mapping[str, str]
+    input_artifacts: Mapping[str, ArtifactRef]
+    code_digest: str | Mapping[str, str] | None
+    runtime_digest: str
+    measurement_digest: str
+    execute: StageExecutor
+    producers: dict[str, _Producer] = field(default_factory=dict)
+
+    @property
+    def source(self) -> Path:
+        return self.root / "source"
+
+
+@dataclass(frozen=True, slots=True)
+class _StagePlan:
+    key: str
+    inputs: Mapping[str, OutputTree]
+
+
+@dataclass(frozen=True, slots=True)
+class _Checkpoint:
+    ref: ArtifactRef
+    tree: OutputTree
+    store: ArtifactStore
+
+
 class StageDAG:
     """Execute local, staged commands in fresh workspaces.
 
@@ -242,7 +275,11 @@ class StageDAG:
                 row = yaml.safe_load(source)
             except (yaml.YAMLError, RecursionError) as exc:
                 raise _invalid("Malformed stage YAML") from exc
-        if not isinstance(row, dict) or row.get("api_version") != "looplab.stages/v1" or not isinstance(row.get("stages"), list):
+        if (
+            not isinstance(row, dict)
+            or row.get("api_version") != "looplab.stages/v1"
+            or not isinstance(row.get("stages"), list)
+        ):
             raise _invalid("Expected a looplab.stages/v1 manifest with a stage list")
         stages = []
         for raw in row["stages"]:
@@ -343,11 +380,159 @@ class StageDAG:
         data = (canonical_json({"manifest": ref.sha256}),)
         atomic_file(self.index / "attempts" / attempt / f"{stage.stage_id}.json", data)
         if stage.cache != "disabled":
-            try:
+            # The first verified producer remains the default explicit reuse source.
+            with suppress(FileExistsError):
                 atomic_file(self.index / "keys" / f"{key}.json", data)
-            except FileExistsError:
-                pass  # The first verified producer remains the default explicit reuse source.
         return _Producer(attempt, ref, outputs, key)
+
+    def _bind_commands(
+        self, names: set[str], evaluator: Callable[[str], Sequence[str]] | None,
+    ) -> dict[str, tuple[str, ...]]:
+        """Validate all commands needed to execute or prove reuse."""
+        commands: dict[str, tuple[str, ...]] = {}
+        for name in self.order:
+            if name not in names:
+                continue
+            stage = self._by_id[name]
+            command = evaluator(stage.evaluator_ref) if stage.evaluator_ref and evaluator else stage.argv
+            if (
+                isinstance(command, str) or not command
+                or any(not isinstance(arg, str) or "\0" in arg for arg in command)
+            ):
+                raise _invalid(f"Stage {name} has no valid bound command")
+            commands[name] = tuple(command)
+        return commands
+
+    def _stage_plan(self, stage: StageSpec, attempt: _Attempt) -> _StagePlan:
+        """Bind a cache key to the inputs and verified prerequisite outputs."""
+        trees = self._inputs(stage, attempt.source, attempt.producers, attempt.input_artifacts)
+        code = attempt.code_digest
+        if isinstance(code, Mapping):
+            code = code.get(stage.stage_id, attempt.snapshot_digest)
+        dependencies = {
+            parent: (attempt.producers[parent].key, attempt.producers[parent].outputs)
+            for parent in stage.needs
+        }
+        key = content_digest((
+            stage, attempt.commands[stage.stage_id], trees, dependencies, attempt.env,
+            code or attempt.snapshot_digest, attempt.runtime_digest, attempt.measurement_digest,
+        ))
+        return _StagePlan(key, trees)
+
+    def _record_reuse(self, name: str, attempt: _Attempt, producer: _Producer) -> StageResult:
+        """Attach an existing verified producer to the current attempt."""
+        atomic_file(
+            self.index / "attempts" / attempt.attempt_id / f"{name}.json",
+            (canonical_json({"manifest": producer.ref.sha256}),),
+        )
+        attempt.producers[name] = producer
+        return StageResult(name, StageState.REUSED, producer.key, producer.ref, producer.attempt_id)
+
+    def _verify_prerequisites(
+        self, attempt: _Attempt, reuse: set[str], previous: str | None, resume_from: str | None,
+    ) -> dict[str, StageResult]:
+        """Verify the entire skipped frontier before dispatching any command."""
+        results: dict[str, StageResult] = {}
+        for name in self.order:
+            if name not in reuse:
+                continue
+            key = self._stage_plan(self._by_id[name], attempt).key
+            path = (self.index / "attempts" / previous / f"{name}.json" if previous
+                    else self.index / "keys" / f"{key}.json")
+            try:
+                producer = self._producer(path, name, key, explicit=previous is not None)
+                if previous is not None and producer.attempt_id != previous:
+                    # A previous resume may point directly to the original immutable producer.
+                    original = self.index / "attempts" / producer.attempt_id / f"{name}.json"
+                    if read_json(original) != {"manifest": producer.ref.sha256}:
+                        raise ArtifactIntegrityError("Stage reuse is missing its original producer receipt")
+                results[name] = self._record_reuse(name, attempt, producer)
+            except (OSError, ValueError, ProtocolError) as exc:
+                message = f"Cannot resume {resume_from}: no verified producer for {name}"
+                raise ArtifactIntegrityError(message) from exc
+        return results
+
+    def _stage_environment(
+        self, stage_dir: Path, cwd: Path, stage: StageSpec, attempt: _Attempt, plan: _StagePlan,
+    ) -> dict[str, str]:
+        """Project the verified inputs and expose the stage's scoped paths."""
+        input_paths: dict[str, str] = {}
+        for label, tree in plan.inputs.items():
+            target = stage_dir / "inputs" / label
+            _project(tree, target, self.store, self.access)
+            input_paths[label] = str(target)
+        return {
+            **attempt.env,
+            "LOOPLAB_RUN_DIR": str(attempt.root),
+            "LOOPLAB_STAGE_DIR": str(stage_dir),
+            "LOOPLAB_STAGE_ID": stage.stage_id,
+            "LOOPLAB_STAGE_CACHE_KEY": plan.key,
+            "LOOPLAB_METRICS_PATH": str(stage_dir / "metrics.json"),
+            "LOOPLAB_OUT_DIR": str(cwd),
+            "LOOPLAB_STAGE_INPUTS": canonical_json(input_paths).decode(),
+        }
+
+    def _execute_stage(
+        self, stage: StageSpec, attempt: _Attempt, plan: _StagePlan, checkpoint: _Checkpoint | None,
+    ) -> StageResult:
+        """Prepare a fresh stage and record its command outcome and outputs."""
+        name = stage.stage_id
+        stage_dir = attempt.root / "stages" / name
+        stage_dir.mkdir(parents=True)
+        work = stage_dir / "work"
+        shutil.copytree(attempt.source, work)
+        cwd = contained_path(work, stage.cwd)
+        stage_env = self._stage_environment(stage_dir, cwd, stage, attempt, plan)
+        key = plan.key
+        if checkpoint is not None:
+            target = stage_dir / "resume-checkpoint"
+            _project(checkpoint.tree, target, checkpoint.store, _LOCAL_ACCESS)
+            stage_env["LOOPLAB_RESUME_FROM_CHECKPOINT"] = str(target)
+            key = content_digest((key, checkpoint.ref.sha256))
+
+        stdout, stderr = stage_dir / "stdout.log", stage_dir / "stderr.log"
+        exit_code, detail = None, None
+        producer = None
+        try:
+            if any(_select_path(cwd, path).exists() for path in stage.outputs.values()):
+                raise _invalid("Declared output already exists in the fresh stage workspace")
+            exit_code, timed_out = attempt.execute(
+                attempt.commands[name], cwd, stage_env, stdout, stderr, timeout_s=stage.timeout_s,
+            )
+            if timed_out or exit_code:
+                detail = "Stage exceeded its deadline" if timed_out else f"Command exited with {exit_code}"
+            else:
+                outputs = _capture_outputs(stage.outputs, cwd, self.store, self.access)
+                producer = self._record(stage, key, plan.key, attempt.attempt_id, outputs)
+                attempt.producers[name] = producer
+        except (OSError, ValueError, RecursionError, ProtocolError) as exc:
+            detail = str(exc)
+        return StageResult(
+            name, StageState.SUCCEEDED if producer else StageState.FAILED, key,
+            producer.ref if producer else None, exit_code=exit_code,
+            stdout_path=stdout, stderr_path=stderr, detail=detail,
+        )
+
+    def _run_stage(
+        self, stage: StageSpec, attempt: _Attempt, *, allow_cache: bool,
+        plan: _StagePlan | None = None, checkpoint: _Checkpoint | None = None,
+    ) -> StageResult:
+        """Select verified reuse or dispatch once all prerequisites succeed."""
+        name = stage.stage_id
+        if any(parent not in attempt.producers for parent in stage.needs):
+            return StageResult(name, StageState.SKIPPED, detail="A prerequisite did not succeed")
+        if plan is None:
+            plan = self._stage_plan(stage, attempt)
+        if allow_cache and stage.cache == "hermetic":
+            path = self.index / "keys" / f"{plan.key}.json"
+            try:
+                producer = self._producer(path, name, plan.key, explicit=False)
+            except FileNotFoundError:
+                # A missing producer pointer is a cache miss. Receipt write failures still propagate.
+                pass
+            else:
+                return self._record_reuse(name, attempt, producer)
+        return self._execute_stage(stage, attempt, plan, checkpoint)
 
     def run(
         self, workspace: str | os.PathLike[str], run_dir: str | os.PathLike[str], *,
@@ -358,141 +543,53 @@ class StageDAG:
         measurement_digest: str = "", hermetic: bool = False,
         evaluator: Callable[[str], Sequence[str]] | None = None, executor: StageExecutor | None = None,
     ) -> dict[str, StageResult]:
+        """Execute the DAG or resume its descendants from verified evidence."""
         if (resume_of is not None or resume_from_checkpoint is not None) and resume_from is None:
             raise _invalid("A resume source requires a target stage")
         if hermetic and (not runtime_digest or executor is None or executor is run_command):
             raise _invalid("Hermetic caching requires a pinned runtime identity and a contained executor")
-        execute = executor if executor is not None else run_command
         run, reuse = self._plan(resume_from)
         source = Path(workspace).resolve(strict=True)
-        root = Path(run_dir).absolute()
-        if root.resolve() == source or any(part.lower() == ".git" for part in root.resolve().parts):
+        requested_root = Path(run_dir).absolute()
+        root = requested_root.resolve()
+        if root == source or any(part.lower() == ".git" for part in root.parts):
             raise _invalid("Run state must be separate from source and Git metadata")
-        attempt = _identifier(attempt_id or root.name)
+        attempt_name = _identifier(attempt_id or requested_root.name)
         previous = _identifier(resume_of) if resume_of is not None else None
         command_env = {"PATH": os.defpath, **(env or {})}
         if any(name.startswith("LOOPLAB_") for name in command_env):
             raise _invalid("LoopLab stage environment variables are reserved")
-        bound_commands: dict[str, tuple[str, ...]] = {}
-        for name in self.order:
-            if name not in run | reuse:
-                continue
-            stage = self._by_id[name]
-            command = evaluator(stage.evaluator_ref) if stage.evaluator_ref and evaluator else stage.argv
-            if isinstance(command, str) or not command or any(not isinstance(arg, str) or "\0" in arg for arg in command):
-                raise _invalid(f"Stage {name} has no valid bound command")
-            bound_commands[name] = tuple(command)
-        root.mkdir(parents=True, exist_ok=False)
-        self.index.joinpath("attempts", attempt).mkdir(parents=True, exist_ok=False)
-        root = root.resolve()
-        exclusions = frozenset({root, self.cache_dir})
-        frozen = root / "source"
-        snapshot_digest = snapshot_tree(source, frozen, excluded=exclusions)
-        producers: dict[str, _Producer] = {}
+        commands = self._bind_commands(run | reuse, evaluator)
+
+        requested_root.mkdir(parents=True, exist_ok=False)
+        self.index.joinpath("attempts", attempt_name).mkdir(parents=True, exist_ok=False)
+        root = requested_root.resolve()
+        snapshot_digest = snapshot_tree(source, root / "source", excluded=frozenset({root, self.cache_dir}))
+        attempt = _Attempt(
+            root, attempt_name, snapshot_digest, commands, command_env, input_artifacts or {},
+            code_digest, runtime_digest, measurement_digest, executor if executor is not None else run_command,
+        )
+
+        reused = self._verify_prerequisites(attempt, reuse, previous, resume_from)
+        checkpoint_plan, checkpoint = None, None
+        if resume_from_checkpoint is not None and resume_from is not None:
+            checkpoint_plan = self._stage_plan(self._by_id[resume_from], attempt)
+            checkpoint = _load_checkpoint(Path(resume_from_checkpoint), resume_from, checkpoint_plan.key)
+
         results: dict[str, StageResult] = {}
-        plans: dict[str, tuple[str, dict[str, OutputTree]]] = {}
-
-        def plan(name: str) -> tuple[str, dict[str, OutputTree]]:
-            stage = self._by_id[name]
-            trees = self._inputs(stage, frozen, producers, input_artifacts or {})
-            code = code_digest.get(name, snapshot_digest) if isinstance(code_digest, Mapping) else code_digest
-            # Include prerequisite keys and output bytes, independent of attempt IDs.
-            dependencies = {parent: (results[parent].cache_key, producers[parent].outputs)
-                            for parent in stage.needs}
-            key = content_digest((stage, bound_commands[name], trees, dependencies, command_env,
-                                  code or snapshot_digest, runtime_digest, measurement_digest))
-            return key, trees
-
-        def reuse_stage(name: str, key: str, path: Path) -> StageResult:
-            producer = self._producer(path, name, key, explicit=previous is not None and name in reuse)
-            if previous is not None and name in reuse and producer.attempt_id != previous:
-                # A previous resume may refer directly to the original immutable producer.
-                original = self.index / "attempts" / producer.attempt_id / f"{name}.json"
-                if read_json(original) != {"manifest": producer.ref.sha256}:
-                    raise ArtifactIntegrityError("Stage reuse is missing its original producer receipt")
-            producers[name] = producer
-            atomic_file(self.index / "attempts" / attempt / f"{name}.json",
-                        (canonical_json({"manifest": producer.ref.sha256}),))
-            return StageResult(name, StageState.REUSED, producer.key, producer.ref, producer.attempt_id)
-
-        # Verify the full skipped frontier before dispatching any command.
         for name in self.order:
-            if name in reuse:
-                key, _ = plan(name)
-                path = (self.index / "attempts" / previous / f"{name}.json" if previous
-                        else self.index / "keys" / f"{key}.json")
-                try:
-                    results[name] = reuse_stage(name, key, path)
-                except (OSError, ValueError, ProtocolError) as exc:
-                    raise ArtifactIntegrityError(f"Cannot resume {resume_from}: no verified producer for {name}") from exc
-        if resume_from_checkpoint is not None:
-            plans[resume_from] = plan(resume_from)
-            checkpoint = _load_checkpoint(Path(resume_from_checkpoint), resume_from, plans[resume_from][0])
-        else:
-            checkpoint = None
-
-        for name in self.order:
-            if name not in run:
-                if name not in reuse:
-                    results[name] = StageResult(name, StageState.SKIPPED)
-                continue
-            stage = self._by_id[name]
-            if any(parent not in producers for parent in stage.needs):
-                results[name] = StageResult(name, StageState.SKIPPED, detail="A prerequisite did not succeed")
-                continue
-            key, trees = plans[name] if name in plans else plan(name)
-            if resume_from is None and hermetic and stage.cache == "hermetic":
-                try:
-                    results[name] = reuse_stage(name, key, self.index / "keys" / f"{key}.json")
-                except FileNotFoundError:
-                    pass
-                else:
-                    continue
-            stage_dir = root / "stages" / name
-            stage_dir.mkdir(parents=True)
-            work = stage_dir / "work"
-            shutil.copytree(frozen, work)
-            cwd = contained_path(work, stage.cwd)
-            stage_env = {**command_env, "LOOPLAB_RUN_DIR": str(root), "LOOPLAB_STAGE_DIR": str(stage_dir),
-                         "LOOPLAB_STAGE_ID": name, "LOOPLAB_STAGE_CACHE_KEY": key,
-                         "LOOPLAB_METRICS_PATH": str(stage_dir / "metrics.json"),
-                         "LOOPLAB_OUT_DIR": str(cwd)}
-            input_paths = {}
-            for label, tree in trees.items():
-                target = stage_dir / "inputs" / label
-                _project(tree, target, self.store, self.access)
-                input_paths[label] = str(target)
-            stage_env["LOOPLAB_STAGE_INPUTS"] = canonical_json(input_paths).decode()
-            base_key = key
-            if name == resume_from and checkpoint is not None:
-                checkpoint_ref, tree, checkpoint_store = checkpoint
-                checkpoint_path = stage_dir / "resume-checkpoint"
-                _project(tree, checkpoint_path, checkpoint_store, _LOCAL_ACCESS)
-                stage_env["LOOPLAB_RESUME_FROM_CHECKPOINT"] = str(checkpoint_path)
-                key = content_digest((key, checkpoint_ref.sha256))
-            stdout, stderr = stage_dir / "stdout.log", stage_dir / "stderr.log"
-            exit_code, detail = None, None
-            try:
-                if any(_select_path(cwd, path).exists() for path in stage.outputs.values()):
-                    raise _invalid("Declared output already exists in the fresh stage workspace")
-                exit_code, timed_out = execute(bound_commands[name], cwd, stage_env, stdout, stderr,
-                                               timeout_s=stage.timeout_s)
-                if timed_out or exit_code:
-                    detail = "Stage exceeded its deadline" if timed_out else f"Command exited with {exit_code}"
-                else:
-                    outputs = _capture_outputs(stage.outputs, cwd, self.store, self.access)
-                    producers[name] = self._record(stage, key, base_key, attempt, outputs)
-            except (OSError, ValueError, RecursionError, ProtocolError) as exc:
-                detail = str(exc)
-            producer = producers.get(name)
-            results[name] = StageResult(
-                name, StageState.SUCCEEDED if producer else StageState.FAILED, key,
-                producer.ref if producer else None, exit_code=exit_code,
-                stdout_path=stdout, stderr_path=stderr, detail=detail,
-            )
-        ordered = {name: results[name] for name in self.order}
-        atomic_file(root / "stages.json", (canonical_json({name: row.wire() for name, row in ordered.items()}),))
-        return ordered
+            if name in run:
+                results[name] = self._run_stage(
+                    self._by_id[name], attempt, allow_cache=resume_from is None and hermetic,
+                    plan=checkpoint_plan if name == resume_from else None,
+                    checkpoint=checkpoint if name == resume_from else None,
+                )
+            elif name in reused:
+                results[name] = reused[name]
+            else:
+                results[name] = StageResult(name, StageState.SKIPPED)
+        atomic_file(root / "stages.json", (canonical_json({name: row.wire() for name, row in results.items()}),))
+        return results
 
 
 def _marker_root(stage_id: str) -> Path:
@@ -569,9 +666,7 @@ def stage_checkpoint(
     return ref
 
 
-def _load_checkpoint(
-    path: Path, stage_id: str, key: str,
-) -> tuple[ArtifactRef, OutputTree, ArtifactStore]:
+def _load_checkpoint(path: Path, stage_id: str, key: str) -> _Checkpoint:
     pointer = read_json(path)
     if not isinstance(pointer, dict) or not isinstance(pointer.get("manifest"), str):
         raise _invalid("Resume checkpoint must be a stage checkpoint receipt")
@@ -582,7 +677,7 @@ def _load_checkpoint(
         raise ArtifactIntegrityError("Checkpoint does not match this stage identity")
     tree = OutputTree.from_wire(row.get("checkpoint", {}))
     _verify_tree(tree, store, _LOCAL_ACCESS)
-    return ref, tree, store
+    return _Checkpoint(ref, tree, store)
 
 
 def stage_done(stage_id: str, *, outputs: Mapping[str, object] | str | os.PathLike[str]) -> dict[str, str]:

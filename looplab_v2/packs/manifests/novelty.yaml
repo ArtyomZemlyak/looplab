@@ -2,7 +2,7 @@
 ---
 api_version: looplab.blade/v1
 id: graded-novelty
-version: 1.0.0
+version: 1.0.1
 pack: pack:novelty
 kind: validator
 implementation:
@@ -65,7 +65,7 @@ fallback:
 ---
 api_version: looplab.blade/v1
 id: lock-in-monitor
-version: 1.0.0
+version: 1.0.1
 pack: pack:novelty
 kind: cognition
 implementation:
@@ -144,7 +144,7 @@ fallback:
 ---
 api_version: looplab.blade/v1
 id: qd-archive-update
-version: 1.0.0
+version: 1.0.1
 pack: pack:novelty
 kind: projector
 implementation:

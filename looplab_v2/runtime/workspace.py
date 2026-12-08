@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 import os
@@ -51,33 +52,56 @@ def tree_entries(root: Path, *, excluded: frozenset[Path] = frozenset()) -> Iter
             raise ProtocolError(ErrorCode.INVALID_REQUEST, f"Unsupported snapshot entry: {item.name}")
 
 
+@contextmanager
+def _new_workspace(path: Path) -> Iterator[None]:
+    """Reserve a fresh directory and clean it up if preparation fails."""
+    path.mkdir(parents=True, exist_ok=False)
+    try:
+        yield
+    except BaseException as error:
+        try:
+            shutil.rmtree(path)
+        except OSError as cleanup_error:
+            error.add_note(f"Could not remove partial workspace {path}: {cleanup_error}")
+        raise
+
+
+def _snapshot_file(path: Path, target: Path, name: str) -> tuple[str, str, bool]:
+    """Copy and hash one source file, checking that it stayed stable."""
+    hashed = sha256()
+    with open_regular(path) as old, target.open("xb") as new:
+        before = os.fstat(old.fileno())
+        executable = bool(before.st_mode & stat.S_IXUSR)
+        for chunk in file_chunks(old):
+            hashed.update(chunk)
+            new.write(chunk)
+        after = os.fstat(old.fileno())
+        if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+            after.st_size, after.st_mtime_ns, after.st_ctime_ns
+        ):
+            raise OSError(f"Source changed while taking a snapshot: {name}")
+    target.chmod(0o755 if executable else 0o644)
+    return name, hashed.hexdigest(), executable
+
+
 def snapshot_tree(source: Path, destination: Path, *, excluded: frozenset[Path] = frozenset()) -> str:
     """Copy a stable tree into a new directory and return its full-byte identity."""
+    source_root = source.resolve()
+    destination_root = destination.resolve()
+    if destination_root.is_relative_to(source_root):
+        excluded |= {source / destination_root.relative_to(source_root)}
     entries = tree_entries(source, excluded=excluded | {source / ".git", source / ".looplab"})
-    destination.mkdir(parents=True, exist_ok=False)
     identity: list[tuple[str, str, bool]] = []
-    for path, is_dir in entries:
-        name = path.relative_to(source).as_posix()
-        target = destination / name
-        if is_dir:
-            target.mkdir()
-            identity.append((name, "directory", False))
-            continue
-        hashed = sha256()
-        with open_regular(path) as old, target.open("xb") as new:
-            before = os.fstat(old.fileno())
-            executable = bool(before.st_mode & stat.S_IXUSR)
-            for chunk in file_chunks(old):
-                hashed.update(chunk)
-                new.write(chunk)
-            after = os.fstat(old.fileno())
-            if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
-                after.st_size, after.st_mtime_ns, after.st_ctime_ns
-            ):
-                raise OSError(f"Source changed while taking a snapshot: {name}")
-        target.chmod(0o755 if executable else 0o644)
-        identity.append((name, hashed.hexdigest(), executable))
-    return content_digest(identity)
+    with _new_workspace(destination):
+        for path, is_dir in entries:
+            name = path.relative_to(source).as_posix()
+            target = destination / name
+            if is_dir:
+                target.mkdir()
+                identity.append((name, "directory", False))
+            else:
+                identity.append(_snapshot_file(path, target, name))
+        return content_digest(identity)
 
 
 def _git(
@@ -159,8 +183,7 @@ def materialize_workspace(
             raise ProtocolError(ErrorCode.INVALID_REQUEST, "In-repository workspace path must be ignored")
     listed = _git(source, "ls-files", "--cached", "--others", "--exclude-standard", "-z", read_only=True)
     destination = managed / name
-    destination.mkdir(parents=True, exist_ok=False)
-    try:
+    with _new_workspace(destination):
         for encoded in sorted(set(listed.split(b"\0")) - {b""}):
             member = os.fsdecode(encoded)
             if any(part.lower() in {".git", ".looplab"} for part in relative_path(member).parts):
@@ -176,9 +199,6 @@ def materialize_workspace(
         tree = _index_tree(destination, destination / ".git" / "index")
         base = _git(destination, "commit-tree", tree, "-m", "LoopLab source snapshot").decode().strip()
         _git(destination, "update-ref", "refs/heads/looplab-private", base)
-    except (OSError, ValueError, ProtocolError):
-        shutil.rmtree(destination)
-        raise
     return PrivateWorkspace(source, destination, base)
 
 
@@ -187,7 +207,9 @@ def _promotion_target(workspace: PrivateWorkspace, destination: str | os.PathLik
     parent = path.parent.resolve()
     if (parent.is_relative_to(workspace.source) and not parent.is_relative_to(workspace.source / ".looplab")
             or any(part.lower() == ".git" for part in (*parent.parts, path.name.lower()))):
-        raise ProtocolError(ErrorCode.INVALID_REQUEST, "Export destination must be outside the source checkout or in .looplab")
+        raise ProtocolError(
+            ErrorCode.INVALID_REQUEST, "Export destination must be outside the source checkout or in .looplab",
+        )
     return parent / path.name
 
 

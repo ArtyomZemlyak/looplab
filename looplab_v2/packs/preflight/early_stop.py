@@ -39,14 +39,18 @@ def loss_trajectory(
     recent = points[-window:]
     if any(not isfinite(point.progress) or point.progress < 0 or not isfinite(point.loss) for point in recent):
         return LossTrajectory("unknown", len(recent), True)
-    if any(left.progress >= right.progress for left, right in zip(recent, recent[1:])):
+    if any(left.progress >= right.progress for left, right in zip(recent[:-1], recent[1:], strict=True)):
         return LossTrajectory("unknown", len(recent), True)
     if len(recent) < 4:
         return LossTrajectory("unknown", len(recent), False)
     first, last = recent[0].loss, recent[-1].loss
     scale = max(abs(first), abs(last), 1e-12)
     change = last / scale - first / scale
-    deltas = [right.loss > left.loss for left, right in zip(recent, recent[1:]) if right.loss != left.loss]
+    deltas = [
+        right.loss > left.loss
+        for left, right in zip(recent[:-1], recent[1:], strict=True)
+        if right.loss != left.loss
+    ]
     if change < -min_relative_change and deltas and sum(deltas) <= len(deltas) / 3:
         trend = "descending"
     elif change > min_relative_change and deltas and sum(deltas) >= 2 * len(deltas) / 3:

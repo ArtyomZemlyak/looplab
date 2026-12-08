@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import MISSING, dataclass, field, fields
+from dataclasses import MISSING, Field, dataclass, field, fields
 from enum import StrEnum
 from math import isfinite
 from types import MappingProxyType, UnionType
@@ -271,12 +271,16 @@ class CommandSpec(NamedTuple):
 COMMANDS = MappingProxyType({
     "start": CommandSpec(StartCommand, "Create or join an explicit study and acquire its driver seat.", True),
     "submit": CommandSpec(
-        SubmitCommand, "Submit a card, artifact, experiment, evaluation, amendment, adoption, problem, or lesson.", True,
+        SubmitCommand,
+        "Submit a card, artifact, experiment, evaluation, amendment, adoption, problem, or lesson.",
+        True,
     ),
     "ack": CommandSpec(AckCommand, "Acknowledge a claimed obligation with acceptance evidence.", True),
     "finish": CommandSpec(FinishCommand, "Request study completion or abort.", True),
     "status": CommandSpec(StatusCommand, "Read the compact meter or a full projection.", False),
-    "next": CommandSpec(NextCommand | WaitCommand, "Peek or claim an obligation, or wait for targets to settle.", False),
+    "next": CommandSpec(
+        NextCommand | WaitCommand, "Peek or claim an obligation, or wait for targets to settle.", False,
+    ),
 })
 
 
@@ -289,7 +293,7 @@ def verb_spec(verb: str) -> CommandSpec:
         raise ProtocolError(ErrorCode.INVALID_REQUEST, "Unknown command verb") from None
 
 
-def request_fields(model: type[FrozenDTO]) -> list[tuple]:
+def request_fields(model: type[FrozenDTO]) -> list[tuple[Field[object], object, bool]]:
     hints = get_type_hints(model, include_extras=True)
     return [
         (item, hints[item.name], item.default is MISSING and item.default_factory is MISSING

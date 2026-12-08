@@ -1,7 +1,9 @@
 """Pure entity transitions. Callers supply evidence and authority state."""
 
 from dataclasses import replace
+from enum import StrEnum
 from graphlib import CycleError, TopologicalSorter
+from typing import TypeVar
 
 from looplab_v2.protocol.dto import (
     Attempt, AttemptState, AuthoritySnapshot, Card, CardState, DirectionAssessment, ExecutionOutcome,
@@ -14,8 +16,8 @@ S = StudyState
 C = CardState
 A = AttemptState
 G = StageState
-O = ObligationState
 P = ProblemState
+_State = TypeVar("_State", bound=StrEnum)
 
 STUDY_TRANSITIONS = {
     S.OPEN: {S.PAUSED, S.DRAINING, S.ABORTING, S.FAILED_ADMIN},
@@ -50,11 +52,16 @@ STAGE_TRANSITIONS = {
     G.UNKNOWN: {G.RUNNING, G.EXITED, G.CRASHED},
 }
 OBLIGATION_TRANSITIONS = {
-    O.PENDING: {O.CLAIMED, O.SUPERSEDED, O.CANCELLED},
-    O.CLAIMED: {O.RUNNING, O.PENDING, O.SUPERSEDED, O.CANCELLED},
-    O.RUNNING: {O.SATISFIED, O.RETRY_WAIT, O.NEEDS_BACKFILL, O.FAILED, O.PENDING, O.SUPERSEDED, O.CANCELLED},
-    O.RETRY_WAIT: {O.PENDING, O.SUPERSEDED, O.CANCELLED},
-    O.NEEDS_BACKFILL: {O.PENDING, O.SUPERSEDED, O.CANCELLED},
+    ObligationState.PENDING: {ObligationState.CLAIMED, ObligationState.SUPERSEDED, ObligationState.CANCELLED},
+    ObligationState.CLAIMED: {
+        ObligationState.RUNNING, ObligationState.PENDING, ObligationState.SUPERSEDED, ObligationState.CANCELLED,
+    },
+    ObligationState.RUNNING: {
+        ObligationState.SATISFIED, ObligationState.RETRY_WAIT, ObligationState.NEEDS_BACKFILL,
+        ObligationState.FAILED, ObligationState.PENDING, ObligationState.SUPERSEDED, ObligationState.CANCELLED,
+    },
+    ObligationState.RETRY_WAIT: {ObligationState.PENDING, ObligationState.SUPERSEDED, ObligationState.CANCELLED},
+    ObligationState.NEEDS_BACKFILL: {ObligationState.PENDING, ObligationState.SUPERSEDED, ObligationState.CANCELLED},
 }
 PROBLEM_TRANSITIONS = {
     P.SUSPECTED: {P.PROVEN, P.DISMISSED},
@@ -66,11 +73,11 @@ PROBLEM_TRANSITIONS = {
 
 TERMINAL_ATTEMPTS = frozenset(A) - ATTEMPT_TRANSITIONS.keys()
 TERMINAL_STAGES = frozenset(G) - STAGE_TRANSITIONS.keys()
-TERMINAL_OBLIGATIONS = frozenset(O) - OBLIGATION_TRANSITIONS.keys()
+TERMINAL_OBLIGATIONS = frozenset(ObligationState) - OBLIGATION_TRANSITIONS.keys()
 TERMINAL_STUDIES = frozenset(S) - STUDY_TRANSITIONS.keys()
 
 
-def _allow(transitions: dict, current, target) -> None:
+def _allow(transitions: dict[_State, set[_State]], current: _State, target: _State) -> None:
     if type(current) is not type(target) or target not in transitions.get(current, ()):
         raise ProtocolError(ErrorCode.INVALID_REQUEST, f"Illegal transition from {current} to {target}")
 
@@ -116,16 +123,16 @@ def transition_stage(
 
 def transition_obligation(obligation: Obligation, target: ObligationState) -> Obligation:
     _allow(OBLIGATION_TRANSITIONS, obligation.state, target)
-    if target == O.SATISFIED and (obligation.receipt is None or not obligation.receipt.accepted):
+    if target == ObligationState.SATISFIED and (obligation.receipt is None or not obligation.receipt.accepted):
         raise ProtocolError(ErrorCode.INVALID_REQUEST, "Obligation satisfaction requires accepted evidence")
-    if target == O.CLAIMED and (
+    if target == ObligationState.CLAIMED and (
         obligation.claim is None or obligation.claim.claim_rev != obligation.claim_rev + 1
         or obligation.claim.obligation_id != obligation.obligation_id
     ):
         raise ProtocolError(ErrorCode.STALE_CLAIM_REV, "A claim must advance the obligation revision")
-    if target == O.CLAIMED:
+    if target == ObligationState.CLAIMED:
         return replace(obligation, state=target, claim_rev=obligation.claim.claim_rev)
-    keep_claim = target == O.RUNNING
+    keep_claim = target == ObligationState.RUNNING
     return replace(obligation, state=target, claim=obligation.claim if keep_claim else None)
 
 
@@ -213,6 +220,6 @@ def completion_blockers(snapshot: AuthoritySnapshot, study: Study, *, abort: boo
         blockers.extend(ob.obligation_id for ob in snapshot.obligations if ob.study_id == study.study_id and (
             ob.priority_class == PriorityClass.MUST or ob.blocks_transition == "run_finish"
             or ob.kind == "publish" and revision is not None and revision.publication_barrier
-        ) and ob.state not in {O.SATISFIED, O.SUPERSEDED, O.CANCELLED})
+        ) and ob.state not in {ObligationState.SATISFIED, ObligationState.SUPERSEDED, ObligationState.CANCELLED})
         blockers.extend(sorted(set(study.required_evidence) - set(snapshot.fact_refs)))
     return tuple(dict.fromkeys(blockers))

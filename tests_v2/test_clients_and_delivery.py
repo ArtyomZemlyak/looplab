@@ -1,5 +1,6 @@
 """Lane 9 contract, delivery, and web tests against the frozen kernel."""
 
+from contextlib import nullcontext
 from dataclasses import replace
 from hashlib import sha256
 from io import StringIO
@@ -124,7 +125,8 @@ def test_sdk_retries_lost_reply_and_fences_old_driver(lab):
 
     # A different principal takes a fresh seat after explicit owner handoff.
     driver = LoopLabClient(transport=lost_once, backoff_s=0, key_factory=lambda: "lost-reply-key")
-    assert driver.start(study_id="ranking", takeover=True, idempotency_key="takeover")["response"]["driver"]["driver_term"] == 2
+    takeover = driver.start(study_id="ranking", takeover=True, idempotency_key="takeover")
+    assert takeover["response"]["driver"]["driver_term"] == 2
     request = _submit("lost")
     for field in ("protocol_rev", "driver_term", "idempotency_key"):
         request.pop(field)
@@ -216,6 +218,29 @@ def test_stdlib_stdio_framing_and_schema(lab):
     assert unknown_tool["error"]["code"] == -32602
 
 
+def test_mcp_keeps_serving_after_an_unencodable_tool_result() -> None:
+    server = MCPServer(LoopLabClient(transport=lambda _verb, _args: Reply(200, {"value": float("nan")})))
+    output = StringIO()
+    server.serve(StringIO(
+        '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"status"}}\n'
+        '{"jsonrpc":"2.0","id":2,"method":"ping"}\n',
+    ), output)
+    failed, ping = map(json.loads, output.getvalue().splitlines())
+    assert failed == {
+        "jsonrpc": "2.0", "id": 1, "error": {"code": -32603, "message": "Tool response could not be encoded"},
+    }
+    assert ping == {"jsonrpc": "2.0", "id": 2, "result": {}}
+
+
+def test_sdk_uses_http_status_for_retry_when_refusal_fields_are_malformed() -> None:
+    body = {"code": "INVALID_REQUEST", "message": "bad reply", "retryable": "true"}
+    error = Reply(400, body).error()
+    assert error is not None and error.code == ErrorCode.EXECUTION_UNKNOWN and not error.detail.retryable
+    unavailable = Reply(503, body).error()
+    assert unavailable is not None and unavailable.code == ErrorCode.EXECUTION_UNKNOWN
+    assert unavailable.detail.retryable
+
+
 def test_stdlib_mcp_starts_without_site_packages():
     request = '{"jsonrpc":"2.0","id":9,"method":"tools/list"}\n'
     process = subprocess.run(
@@ -237,7 +262,7 @@ def test_sdk_http_endpoint_roundtrip(lab, monkeypatch):
         def getresponse(self):
             from types import SimpleNamespace
 
-            return SimpleNamespace(status=self.result.status_code, read=lambda: self.result.content)
+            return nullcontext(SimpleNamespace(status=self.result.status_code, read=lambda: self.result.content))
 
         def close(self):
             return None
@@ -468,7 +493,8 @@ def test_fastapi_ui_screens_and_controls(lab, tmp_path):
         assert overview["meter"]["state"] == "COMPLETED"
         group = overview["graph"]["bands"][0]["groups"][0]
         assert group["collapsed"] and len(group["attempts"]) == 3
-        assert not http.get("/api/overview?collapse=false", headers=_OWNER).json()["graph"]["bands"][0]["groups"][0]["collapsed"]
+        expanded = http.get("/api/overview?collapse=false", headers=_OWNER).json()
+        assert not expanded["graph"]["bands"][0]["groups"][0]["collapsed"]
         attempt = http.get("/api/attempts/cluster-0", headers=_OWNER).json()
         assert attempt["badges"]["science"] == "EXPLORATORY_ONLY" and attempt["diff"] == "source"
         pipeline = http.get("/api/pipeline", headers=_OWNER).json()
@@ -482,7 +508,8 @@ def test_fastapi_ui_screens_and_controls(lab, tmp_path):
         assert inbox["publications"][0]["job"]["draft"]["preview"]["space"] == "712"
         selection = {"action_id": job.key.action_id, "revision": job.revision,
                      "preview_digest": inbox["publications"][0]["preview_digest"]}
-        assert http.post("/api/approvals/publications", headers=_OWNER, json={"selections": [selection]}).status_code == 200
+        approved = http.post("/api/approvals/publications", headers=_OWNER, json={"selections": [selection]})
+        assert approved.status_code == 200
         assert outbox.get("ns", job.key).status == PublicationStatus.APPROVED
         row = inbox["obligations"][0]
         assert http.post("/api/approvals/obligations/lockbox", headers=_OWNER, json={
@@ -623,7 +650,8 @@ implementation: {adapter: python-pure, entry: 'local:run', digest: '""" + "a" * 
             assert row["on"]["every_nodes"] == 3 and row["origin"]["ref"] == "issue:9"
             assert {"caught", "false_alarms", "p95_ms", "usd"} <= row["telemetry_30d"].keys()
             route = "/api/pipeline/audit/enforcement"
-            assert http.post(route, json={"enforcement": "async"}, headers={WORKER_HEADER: "worker-key"}).status_code == 403
+            denied = http.post(route, json={"enforcement": "async"}, headers={WORKER_HEADER: "worker-key"})
+            assert denied.status_code == 403
             changed = http.post(route, json={"enforcement": "async"}, headers=_OWNER)
             assert changed.status_code == 200 and changed.json()["enforcement"] == "async"
             after = http.get("/api/pipeline", headers=_OWNER).json()
@@ -763,13 +791,14 @@ def test_durable_publish_approval_and_live_knowledge_explorer(tmp_path):
         ))
         with TestClient(runtime.create_web_app(auth=auth)) as http:
             for domain in ("search", "embeddings"):
-                items = http.get("/api/knowledge", headers=_OWNER, params={"kind": "Concept", "domain": domain}).json()["items"]
+                concepts = http.get("/api/knowledge", headers=_OWNER, params={"kind": "Concept", "domain": domain})
+                items = concepts.json()["items"]
                 assert [row["entity_id"] for row in items] == ["shared"]
             problems = http.get("/api/knowledge?kind=Problem&proven=true&domain=search", headers=_OWNER).json()["items"]
             assert [(row["entity_id"], row["payload"]["state"]) for row in problems] == [("leak", "PROVEN")]
             assert http.get("/api/knowledge?kind=Problem&domain=embeddings", headers=_OWNER).json()["items"] == []
-            guards = http.get("/api/knowledge?kind=Kill-List&scope=ranking&domain=search", headers=_OWNER).json()["items"]
-            assert [(row["scope_key"], row["strikes"]) for row in guards] == [("ranking", 3)]
+            guards = http.get("/api/knowledge?kind=Kill-List&scope=ranking&domain=search", headers=_OWNER).json()
+            assert [(row["scope_key"], row["strikes"]) for row in guards["items"]] == [("ranking", 3)]
             assert http.get("/api/knowledge?kind=Kill-List&scope=other", headers=_OWNER).json()["items"] == []
 
             row, = http.get("/api/approvals", headers=_OWNER).json()["publications"]
