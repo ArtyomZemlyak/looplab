@@ -6,6 +6,7 @@ import argparse
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import datetime
+import fcntl
 from hashlib import sha256
 from importlib import import_module
 import json
@@ -19,6 +20,7 @@ from threading import Event
 from typing import TYPE_CHECKING, Protocol
 from urllib.parse import quote, urlencode
 
+from looplab_v2.adapters.artifacts.local_cas import sync_directory
 from looplab_v2.clients.sdk import HTTPTransport
 from looplab_v2.protocol.dto import (
     AccessContext, ActionKey, ArtifactRef, AuthorityEvent, Cursor, DeliveryBatch, DeliveryReceipt,
@@ -83,6 +85,7 @@ class FileTracker:
                 file.flush()
                 os.fsync(file.fileno())
             os.replace(staging, target)
+            sync_directory(self.path)
         finally:
             if staging is not None:
                 staging.unlink(missing_ok=True)
@@ -177,7 +180,10 @@ class MLflowSink:
         row = db.execute("SELECT digest, delivered FROM batches WHERE action = ?", (key.action_id,)).fetchone()
         if row["digest"] != digest:
             raise ProtocolError(ErrorCode.IDEMPOTENCY_PAYLOAD_MISMATCH, "Delivery key already binds a different batch")
-        return DeliveryReceipt(Cursor(cursor if row["delivered"] is not None else 0), row["delivered"] or 0)
+        return DeliveryReceipt(
+            Cursor(cursor if row["delivered"] is not None else 0), row["delivered"] or 0,
+            durably_queued=row["delivered"] is None,
+        )
 
     def deliver(self, batch: DeliveryBatch, key: ActionKey) -> DeliveryReceipt:
         """Queue safe events. A zero cursor and count indicate delivery has not completed."""
@@ -186,7 +192,12 @@ class MLflowSink:
             return self._enqueue(db, [to_wire(event) for event in batch.events], batch.cursor.seq, key)
 
     def drain(self, tracker: Tracker, *, limit: int = 100) -> int:
-        """Deliver pending batches. Run one draining process per spool."""
+        """Serialize external writes per spool. Remote feeds are at-least-once."""
+        with open(self.spool + ".drain.lock", "a", encoding="utf-8") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            return self._drain(tracker, limit)
+
+    def _drain(self, tracker: Tracker, limit: int) -> int:
         with self._db() as db:
             rows = db.execute(
                 "SELECT * FROM batches WHERE delivered IS NULL ORDER BY rowid LIMIT ?", (limit,),

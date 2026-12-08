@@ -6,13 +6,16 @@ from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
+import os
+import stat
 from typing import TYPE_CHECKING
 
 from looplab_v2 import create_kernel
 from looplab_v2.adapters.agents.exec_backend import BackendRegistry, ExecBackend
 from looplab_v2.adapters.agents.worker_pool import WorkerPool
 from looplab_v2.adapters.artifacts.local_cas import LocalCASArtifactStore
-from looplab_v2.adapters.authority.sqlite_store import SQLiteAuthorityStore
+from looplab_v2.adapters.artifacts.parquet_store import ParquetStore
+from looplab_v2.adapters.authority.sqlite_store import SQLiteAuthorityStore, check_local_filesystem
 from looplab_v2.adapters.compute.accelerators import InventoryProvider, LocalInventoryProvider
 from looplab_v2.adapters.compute.allocator import GangResourceAllocator
 from looplab_v2.adapters.compute.local_process import LocalProcessBackend
@@ -29,6 +32,8 @@ from looplab_v2.core.ports import Publisher
 from looplab_v2.core.service import KernelService
 from looplab_v2.packs.builtin_blades import apply_preset, install_builtin_packs
 from looplab_v2.protocol import dto as d
+from looplab_v2.runtime.managed_stage import ManagedStageFiles
+from looplab_v2.runtime.paired_comparison import LocalComparison
 from looplab_v2.runtime.supervisor import RuntimeSupervisor, SupervisorTickReport
 from looplab_v2.web.approval_controls import human_acceptance
 
@@ -123,10 +128,12 @@ class LocalRuntime:
 
 
 def _build_knowledge(
-    root: Path, owner: d.AccessContext, wiki_dir: str | Path | None, cleanup: ExitStack,
+    root: Path, owner: d.AccessContext, wiki_dir: str | Path | None, cleanup: ExitStack, incarnation: str,
 ) -> tuple[SQLiteKnowledgeStore, MarkdownWikiKnowledgeSync]:
     """Open the knowledge store and its wiki journal, registering both for rollback."""
-    knowledge = SQLiteKnowledgeStore(root / "knowledge.sqlite")
+    # A restored journal can reuse sequence numbers with different content.
+    # Preserve the old projection and rebuild into the current generation.
+    knowledge = SQLiteKnowledgeStore(root / f"knowledge-{incarnation}.sqlite")
     cleanup.callback(knowledge.close)
     knowledge.grant_access(owner.namespace_id, owner.principal_id)
     sync = MarkdownWikiKnowledgeSync(
@@ -156,16 +163,18 @@ def build_local_runtime(
     state_dir: str | Path, *, namespace_id: str = "local", owner_principal: str = "local-owner",
     preset: str | None = "classic-ml-fast", install_packs: bool = True,
     volatile_demo: bool = False, inventory_provider: InventoryProvider | None = None,
-    prefetch_depth: int | None = None,
+    prefetch_depth: int | None = None, allocator_path: str | Path | None = None,
     isolation_backends: Mapping[d.IsolationContour, BoundaryBackend] | None = None,
     agent_registry: BackendRegistry | None = None, provider_limits: Mapping[str, int] | None = None,
     publisher: Publisher | None = None, wiki_dir: str | Path | None = None,
     fixture_loader: FixtureLoader | None = None,
     accept: Mapping[d.AcceptanceMode, Callable[[d.Obligation, d.JSONMap], d.AcceptanceReceipt]] | None = None,
+    protected_execution: Callable[[d.Attempt, tuple[d.StageSpec, ...], d.AccessContext], None] | None = None,
     wait_for_change: Callable[[d.Cursor, float, d.AccessContext], None] | None = None,
 ) -> LocalRuntime:
     """Wire all concrete local adapters and return a runnable LocalRuntime."""
     root = Path(state_dir).resolve()
+    check_local_filesystem(root, volatile_demo=volatile_demo)
     root.mkdir(parents=True, exist_ok=True)
 
     allocator: GangResourceAllocator | None = None
@@ -186,16 +195,28 @@ def build_local_runtime(
     )
 
     with ExitStack() as cleanup:
-        knowledge, knowledge_sync = _build_knowledge(root, default_owner, wiki_dir, cleanup)
+        knowledge, knowledge_sync = _build_knowledge(root, default_owner, wiki_dir, cleanup, incarnation())
         artifacts = LocalCASArtifactStore(root / "artifacts")
+        if allocator_path is None:
+            if inventory_provider is not None or volatile_demo:
+                allocator_path = root / "allocator.sqlite"
+            else:
+                host_state = Path("/tmp") / f"looplab-v2-allocator-{os.getuid()}"
+                host_state.mkdir(mode=0o700, exist_ok=True)
+                info = host_state.lstat()
+                if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                    raise PermissionError("The host allocator directory must be private and owner-controlled")
+                allocator_path = host_state / "allocator.sqlite"
+        inventory = inventory_provider
+        if inventory is None:
+            inventory = LocalInventoryProvider(accelerators=() if volatile_demo else None)
         allocator = GangResourceAllocator(
-            inventory_provider if inventory_provider is not None else LocalInventoryProvider(),
-            database=root / "allocator.sqlite", prefetch_depth=effective_prefetch, store_incarnation=incarnation,
+            inventory, database=allocator_path, prefetch_depth=effective_prefetch, store_incarnation=incarnation,
         )
         cleanup.callback(allocator.close)
         compute = LocalProcessBackend(root / "processes", allocator=allocator, store_incarnation=incarnation)
         isolation = _build_isolation(root, isolation_backends)
-        agent = ExecBackend(agent_registry)
+        agent = ExecBackend(agent_registry, state_path=root / "agent_invocations.sqlite")
         waves = WorkerPool(agent, provider_limits=provider_limits)
         event_sink = MLflowSink(root / "mlflow_spool")
         publications = PublicationOutbox(root / "publications.sqlite")
@@ -204,16 +225,27 @@ def build_local_runtime(
         if install_packs and preset is not None:
             install_builtin_packs(blades, preset=preset, actor=d.OwnerGrant(default_owner))
         dispatcher = BladeDispatcher(blades)
+        stage_files = ManagedStageFiles(root / "stage-work", artifacts, protected_execution=protected_execution)
+        resolve_blades = (
+            (lambda study: apply_preset(blades, study.preset_id if study.preset_id in PRESETS else "classic-ml-fast",
+                                        actor=d.OwnerGrant(default_owner)))
+            if install_packs and preset is not None else None
+        )
 
-        verifiers = {d.AcceptanceMode.HUMAN_APPROVAL: human_acceptance, **(accept or {})}
+        verifiers = {
+            d.AcceptanceMode.HUMAN_APPROVAL: human_acceptance,
+            d.AcceptanceMode.KERNEL_RECOMPUTE: LocalComparison(authority, ParquetStore(artifacts), default_owner),
+            **(accept or {}),
+        }
         service = create_kernel(
             authority, knowledge=knowledge, knowledge_sync=knowledge_sync, artifacts=artifacts, compute=compute,
             allocator=allocator, isolation=isolation, agent=agent, waves=waves, event_sink=event_sink,
             publisher=publisher, blades=blades, accept=verifiers, wait_for_change=wait_for_change,
+            validate_execution=stage_files.validate, resolve_blades=resolve_blades,
         )
         supervisor = RuntimeSupervisor(
             service, default_owner, state_path=root / "supervisor.sqlite",
-            dispatcher=dispatcher, publications=publications,
+            dispatcher=dispatcher, publications=publications, stage_files=stage_files,
         )
         runtime = LocalRuntime(
             state_dir=root, namespace_id=namespace_id, owner=default_owner, authority=authority, knowledge=knowledge,

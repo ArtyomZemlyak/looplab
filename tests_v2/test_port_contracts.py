@@ -258,11 +258,11 @@ def test_protocol_surface_and_optional_checks_are_reported() -> None:
     assert missing.cases[-1].component == "Publisher"
     assert "Missing publish, readback" in missing.summary
     optional = run_port_tests("ArtifactStore", MemoryArtifacts(), namespace="lane-10")
-    assert optional.passed
+    assert not optional.passed and optional.verdict == "INCOMPLETE"
     assert optional.cases[-1].status == "skip"
     assert "Supply corrupt_blob fixture" in optional.summary
     pair = run_port_tests("KnowledgeStore+KnowledgeSync", (MemoryKnowledge(), MemorySync()), namespace="lane-10")
-    assert pair.passed and pair.port == "knowledge"
+    assert pair.verdict == "INCOMPLETE" and pair.port == "knowledge"
     with pytest.raises(ValueError, match="Unknown port"):
         run_port_tests("nonexistent", object())
 

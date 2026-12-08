@@ -205,7 +205,7 @@ def completion_blockers(snapshot: AuthoritySnapshot, study: Study, *, abort: boo
     blockers.extend(
         stage.invocation_key for stage in snapshot.stages
         if stage.attempt_id in attempt_ids and (
-            stage.state not in TERMINAL_STAGES
+            stage.state not in TERMINAL_STAGES or stage.release_pending
             or stage.execution_fence is not None and not stage.termination_confirmed
         )
     )

@@ -97,6 +97,15 @@ class SDistWithUI(_sdist):
         self.distribution._looplab_ui_dist = _production_ui_dist()
         super().run()
 
+    def make_release_tree(self, base_dir: str, files: list[str]) -> None:
+        super().make_release_tree(base_dir, files)
+        # LOOPLAB_UI_PREBUILT can point outside the source tree and therefore
+        # never appears in MANIFEST.in. Archive the same verified bundle anyway.
+        destination = Path(base_dir) / "ui" / "dist"
+        if destination.exists():
+            shutil.rmtree(destination)
+        shutil.copytree(Path(self.distribution._looplab_ui_dist), destination)
+
 
 setup(cmdclass={
     "build_py": BuildPyWithUI,

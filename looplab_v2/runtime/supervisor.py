@@ -19,6 +19,7 @@ from threading import Lock, Thread, current_thread
 from typing import TYPE_CHECKING, Protocol, TypedDict, Unpack
 from uuid import uuid4
 
+from looplab_v2.adapters.compute.local_process import LocalProcessBackend
 from looplab_v2.adapters.delivery.outbox_publisher import (
     PublicationDraft, PublicationOutbox, PublicationPhase, PublicationPreview, PublicationStatus,
 )
@@ -27,12 +28,13 @@ from looplab_v2.blades.dispatcher import BladeDispatcher, DispatchReport
 from looplab_v2.core import leases
 from looplab_v2.core.ports import AuthorityStore, ComputeBackend, IsolationProvider, ResourceAllocator
 from looplab_v2.core.state_machine import TERMINAL_ATTEMPTS, TERMINAL_STAGES
-from looplab_v2.protocol import dto as d
+from looplab_v2.protocol import commands as c, dto as d
 from looplab_v2.protocol.errors import ErrorCode, ProtocolError
 
 if TYPE_CHECKING:
     from looplab_v2.bootstrap import LocalRuntime
     from looplab_v2.core.service import KernelService
+    from looplab_v2.runtime.managed_stage import ManagedStageFiles
 
 _LOG = logging.getLogger(__name__)
 _STAGE_EFFECTS = ("release_stage", "cancel_stage", "place_stage", "launch_stage")
@@ -157,6 +159,7 @@ class RuntimeSupervisor:
         page_size: int = 100, poll_interval_s: float = 0.25, pool: d.PoolRef = _LOCAL_POOL,
         utcnow: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         stage_evidence: Callable[[d.ExecutionObservation], d.StageEvidence] | None = None,
+        stage_files: ManagedStageFiles | None = None,
     ) -> None:
         if type(page_size) is not int or page_size < 1:
             raise ValueError("Supervisor page size must be a positive integer")
@@ -174,6 +177,7 @@ class RuntimeSupervisor:
         self._interval = poll_interval_s
         self._utcnow = utcnow
         self._evidence = stage_evidence
+        self._stage_files = stage_files
         self._lifecycle = Lock()
         self._thread: Thread | None = None
         self._closing = False
@@ -346,14 +350,14 @@ class RuntimeSupervisor:
         events = self._events(after)
         if not events:
             return 0
-        end = events[-1].seq
-        key = d.ActionKey(d.content_digest(("event-sink", incarnation, self.access.namespace_id, after, end)))
-        receipt = self.service.event_sink.deliver(d.DeliveryBatch(events, d.Cursor(end)), key)
-        if receipt.cursor not in (d.Cursor(), d.Cursor(end)) or not 0 <= receipt.delivered <= len(events):
-            raise _unknown("Event sink did not acknowledge the submitted batch")
-        # MLflowSink durably spools the batch before returning. Its delivery
-        # receipt may stay at zero until the separate tracker process runs.
-        self._journal.advance("sink", end)
+        for event in events:
+            key = d.ActionKey(d.content_digest(("event-sink", self.access.namespace_id, event.event_id)))
+            cursor = d.Cursor(event.seq)
+            receipt = self.service.event_sink.deliver(d.DeliveryBatch((event,), cursor), key)
+            if not (receipt.cursor == cursor and receipt.delivered == 1 or
+                    receipt.durably_queued and receipt.cursor == d.Cursor() and receipt.delivered == 0):
+                raise _unknown("Event sink did not acknowledge the submitted event")
+            self._journal.advance("sink", event.seq)
         return len(events)
 
     async def _tick(self) -> SupervisorTickReport:
@@ -390,7 +394,8 @@ class RuntimeSupervisor:
     def _step(self) -> tuple[SupervisorTickReport, d.AuthoritySnapshot | None, tuple[d.AuthorityEvent, ...]]:
         ns = self.access.namespace_id
         knowledge = self.service.knowledge
-        watermark = knowledge.watermark(ns) if knowledge is not None else d.ProjectionWatermark(ns)
+        watermark = d.ProjectionWatermark(ns)
+        errors: list[str] = []
         health = self.authority.health()
         incarnation = health.store_incarnation_id
         if not health.healthy or health.reconciliation_required or not incarnation:
@@ -398,15 +403,14 @@ class RuntimeSupervisor:
             return report, None, ()
         self._journal.remember("authority", "", incarnation)
         if self._journal.get("authority") != incarnation:
-            report = SupervisorTickReport(
-                watermark, errors=("Supervisor state belongs to another authority incarnation",),
-            )
-            return report, None, ()
+            # Incarnation denotes a committed restore fence. Keep old consumer receipts for audit.
+            self._journal = _Journal(self._journal.path, d.content_digest((ns, incarnation)))
+            self._journal.remember("authority", "", incarnation)
 
-        errors: list[str] = []
         projected = queued = 0
         if knowledge is not None:
             try:
+                watermark = knowledge.watermark(ns)
                 projection = self._project(watermark)
                 watermark, projected = projection.watermark, projection.applied
             except Exception as error:  # noqa: BLE001 — isolate projection failure from physical work
@@ -536,7 +540,9 @@ class RuntimeSupervisor:
         if item.kind == "project_knowledge":
             return self.service.knowledge is not None and watermark.last_authority_seq >= snapshot.cursor.seq
         if item.kind == "obligation_available":
-            # Availability is already committed and exposed by next/wait.
+            obligation = next((row for row in snapshot.obligations if row.obligation_id == item.subject_id), None)
+            if obligation is not None and obligation.kind == "paired_comparison":
+                return self._compare(obligation)
             return True
         if item.kind in {"publish", "deliver_publication"}:
             return self._publish(item, snapshot)
@@ -559,6 +565,36 @@ class RuntimeSupervisor:
         if item.kind == "cancel_stage":
             return self._cancel(stage)
         return self._release(item, scoped, stage)
+
+    def _compare(self, obligation: d.Obligation) -> bool:
+        if obligation.state in {d.ObligationState.SATISFIED, d.ObligationState.FAILED,
+                                d.ObligationState.SUPERSEDED, d.ObligationState.CANCELLED,
+                                d.ObligationState.NEEDS_BACKFILL}:
+            return True
+        if d.AcceptanceMode.KERNEL_RECOMPUTE not in self.service._accept:
+            return False
+        token = obligation.claim
+        if token is None or token.expires_at_utc <= self._utcnow():
+            receipt = self.service.next(c.NextCommand(
+                study_id=obligation.study_id, kinds=(obligation.kind,), claim=True,
+                idempotency_key=f"supervisor:claim:{obligation.obligation_id}:{obligation.claim_rev}",
+            ), self.access)
+            if not isinstance(receipt, d.CommandReceipt):
+                return False
+            _require_receipt(receipt)
+            claimed = receipt.response["obligation"]
+            # next() may choose another pending pair. Settle the one it claimed
+            # and leave this outbox item available for the next pass.
+            accepted = self._compare(claimed)
+            return accepted and claimed.obligation_id == obligation.obligation_id
+        if (token.holder_principal, token.holder_session_id) != (self.access.principal_id, self.access.session_id):
+            return False
+        receipt = self.service.ack(c.AckCommand(
+            obligation.obligation_id, token.claim_rev, "ok", obligation.envelope,
+            idempotency_key=f"supervisor:compare:{obligation.obligation_id}:{token.claim_rev}",
+        ), self.access)
+        _require_receipt(receipt)
+        return True
 
     @staticmethod
     def _boundary_plan(snapshot: d.AuthoritySnapshot, stage: d.StageRun, fence: d.ExecutionFence) -> d.BoundaryPlan:
@@ -604,6 +640,9 @@ class RuntimeSupervisor:
         saved = self._journal.get("placement", key)
         terminal = stage.state in TERMINAL_STAGES
         if terminal and saved is None:
+            withdraw = getattr(self.service.allocator, "withdraw", None)
+            if callable(withdraw):
+                withdraw(item.key)
             return True
         if not terminal and (
             stage.state != d.StageState.READY or study.state not in {d.StudyState.OPEN, d.StudyState.DRAINING}
@@ -643,6 +682,9 @@ class RuntimeSupervisor:
         """Persist the allocation plan before asking the allocator for custody."""
         key = action.action_id
         if saved is None:
+            enqueue = getattr(allocator, "enqueue", None)
+            if callable(enqueue):
+                enqueue(resources, self.pool, action)
             plan = allocator.plan(resources, allocator.inventory(self.pool))
             if isinstance(plan, d.NoPlacement):
                 if not plan.retryable:
@@ -699,8 +741,21 @@ class RuntimeSupervisor:
             return False  # The cancel outbox action owns cancellation and suppression.
         compute = self._compute_for(snapshot, self._boundary_plan(snapshot, stage, grant.fence))
         if stage.state == d.StageState.GRANTED and self._launch_state(stage, "started"):
+            prepared = None
+            if self._stage_files is not None:
+                try:
+                    prepared = self._stage_files.prepare(snapshot, stage, self.access)
+                except (OSError, ValueError, ProtocolError):
+                    failed = d.ExecutionObservation(
+                        stage.invocation_key, grant.fence, d.StageState.FAILED,
+                        release_proof=self._no_spawn_proof(stage, grant.fence, "stage-preparation"),
+                    )
+                    self._accept_observation(stage, failed)
+                    return True
             try:
-                launch = compute.launch(grant)
+                launch = (compute.launch_prepared(grant, *prepared)
+                          if prepared is not None and isinstance(compute, LocalProcessBackend)
+                          else compute.launch(grant))
                 if (launch.fence != grant.fence or launch.ref.invocation_key != grant.invocation_key
                         or launch.state not in {d.StageState.STARTING, d.StageState.RUNNING}
                         or not launch.ref.native_id or not launch.ref.boot_id):
@@ -742,6 +797,11 @@ class RuntimeSupervisor:
         if lookup.native_ref is None:
             return False
         cancel = self.service.compute.cancel(lookup.native_ref, lookup.fence)
+        if cancel.requested and cancel.delivered:
+            _require_receipt(self.service.record_stage_custody(d.StageCustodyUpdate(
+                current.invocation_key, lookup.fence, "supervisor:cancel:" + current.invocation_key,
+                cancellation=replace(cancel, termination_confirmed=False),
+            ), self.access))
         current, _ = self._reconcile(current)
         return current.state in TERMINAL_STAGES or cancel.requested and cancel.delivered
 
@@ -753,9 +813,15 @@ class RuntimeSupervisor:
             raise _unknown("Release requires confirmed stage termination and custody")
         leases.require_release_proof(stage, proof, snapshot.store_incarnation_id)
         plan = self._boundary_plan(snapshot, stage, proof.fence)
-        return self._teardown(plan, stage.boundary) and self._free(
-            stage.reservation_ref, proof, bind=self._journal.get("launch", stage.invocation_key) == "suppressed",
-        )
+        if not (self._teardown(plan, stage.boundary) and self._free(
+            stage.reservation_ref, proof, bind=proof.never_spawned,
+        )):
+            return False
+        if stage.release_pending:
+            _require_receipt(self.service.record_stage_custody(d.StageCustodyUpdate(
+                stage.invocation_key, proof.fence, "supervisor:release:" + item.key.action_id, release=proof,
+            ), self.access))
+        return True
 
     def _teardown(self, plan: d.BoundaryPlan, boundary: d.BoundaryRef) -> bool:
         isolation = self.service.isolation
@@ -788,8 +854,16 @@ class RuntimeSupervisor:
 
     def _observe(self, stage: d.StageRun, observed: d.ExecutionObservation) -> d.StageRun:
         evidence = d.StageEvidence()
+        artifacts = ()
+        if self._stage_files is not None:
+            observed, artifacts = self._stage_files.settle(stage, observed, self.access)
         if observed.state in TERMINAL_STAGES and self._evidence is not None:
             evidence = self._evidence(observed)
+        if artifacts:
+            evidence = replace(evidence, artifact_refs=(*evidence.artifact_refs, *artifacts))
+        if observed.state in TERMINAL_STAGES and observed.elapsed_s is not None and stage.spec is not None:
+            hours = observed.elapsed_s * stage.spec.resources.accelerator_count / 3600
+            evidence = replace(evidence, device_hours_spent=max(evidence.device_hours_spent, hours))
         # A runner may legitimately cross RUNNING → UNKNOWN → RUNNING more
         # than once. Each observed transition gets its own authority receipt.
         receipt = self.service.observe_stage(d.StageUpdate(observed, "supervisor:observe:" + uuid4().hex, evidence),
@@ -826,6 +900,24 @@ class RuntimeSupervisor:
         if compute is None:
             raise _unknown("Execution reconciliation requires a compute backend")
         return self._accept_observation(stage, compute.reconcile(self._lookup(stage)))
+
+    def recover_local_execution(self, invocation_key: str, *, cancel: bool = False) -> d.StageRun:
+        """Reconcile one invocation while the local listener is stopped."""
+        snapshot = self._snapshot()
+        stage = next((row for row in snapshot.stages if row.invocation_key == invocation_key), None)
+        if (snapshot.reconciliation_required or stage is None or stage.execution_fence is None
+                or stage.execution_fence.store_incarnation_id != snapshot.store_incarnation_id):
+            raise _unknown("No recovery target in the current authority incarnation")
+        if stage.state in TERMINAL_STAGES:
+            return stage
+        compute = self.service.compute
+        if not isinstance(compute, LocalProcessBackend):
+            raise _unknown("Recovery needs the local process custody journal")
+        lookup = self._lookup(stage)
+        if cancel and lookup.native_ref is not None:
+            compute.cancel(lookup.native_ref, lookup.fence)
+        recovered, _ = self._reconcile(stage)
+        return recovered
 
     def _observe_active(self, incarnation: str, errors: list[str]) -> int:
         snapshot = self._snapshot()

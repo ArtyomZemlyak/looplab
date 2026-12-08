@@ -36,7 +36,9 @@ POLL = Event()
 @pytest.fixture
 def local(tmp_path: Path) -> Iterator[LocalRuntime]:
     inventory = LocalInventoryProvider(CPUProvider(core_count=2, ram_mib=1024), accelerators=())
-    with build_local_runtime(tmp_path / "state", volatile_demo=True, inventory_provider=inventory) as runtime:
+    with build_local_runtime(
+        tmp_path / "state", volatile_demo=True, inventory_provider=inventory, install_packs=False,
+    ) as runtime:
         runtime.authority._clock = lambda: UTC
         yield runtime
 

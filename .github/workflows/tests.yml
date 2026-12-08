@@ -51,6 +51,21 @@ jobs:
       - run: pip install -e ".[dev,ui]"
       - run: python -m pytest --splits 4 --group ${{ matrix.group }} --splitting-algorithm least_duration
 
+  pytest-v2:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CUDA_VISIBLE_DEVICES: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: python -m pip install -e ".[dev]"
+      - run: python -m pytest tests_v2 -ra
+      - run: ruff check looplab_v2 tests_v2
+
   ui:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -90,6 +105,22 @@ jobs:
         working-directory: ui
       - run: python -m pip install build
       - run: python -m build
+      - name: Smoke-test the installed LoopLab 2.0 wheel
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+        run: |
+          python -m venv "${RUNNER_TEMP}/wheel-venv"
+          "${RUNNER_TEMP}/wheel-venv/bin/pip" install dist/*.whl
+          cd "${RUNNER_TEMP}"
+          "${RUNNER_TEMP}/wheel-venv/bin/python" - <<'PYTHON'
+          from tempfile import TemporaryDirectory
+          from looplab_v2.bootstrap import build_local_runtime
+          with TemporaryDirectory() as root, build_local_runtime(root, volatile_demo=True) as runtime:
+              assert runtime.authority.health().healthy
+          PYTHON
+          "${RUNNER_TEMP}/wheel-venv/bin/ll" guide
+          "${RUNNER_TEMP}/wheel-venv/bin/ll" serve --help
+          "${RUNNER_TEMP}/wheel-venv/bin/ll" ui --help
       - name: Prove the sdist builds a wheel without Node dependencies
         run: |
           mkdir clean-dist

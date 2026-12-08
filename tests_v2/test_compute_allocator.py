@@ -349,11 +349,13 @@ def test_vendor_neutral_specs_and_environment(
 
 def test_native_inventory_parsing_and_cpu_ram_partition(monkeypatch: pytest.MonkeyPatch) -> None:
     stdout = {
-        "nvidia-smi": "GPU-123, NVIDIA H200, 143360\n",
+        "nvidia-smi": "0, GPU-123, NVIDIA H200, 143360\n",
         "rocm-smi": json.dumps({"card7": {"Unique ID": "unique-id", "Card Series": "MI300X",
                                           "VRAM Total Memory (B)": 192 * 2**30}}),
     }
-    monkeypatch.setattr(accelerators, "_query", lambda argv: stdout[argv[0]])
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.delenv("NVIDIA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setattr(accelerators, "_query", lambda argv, **_: "" if "gpu_uuid" in argv[1] else stdout[argv[0]])
     providers = (NvidiaGPUProvider(), AMDRocmProvider(), GoogleTPUProvider("v5e", "slice", ("2", "3")))
     rows = LocalInventoryProvider(accelerators=providers).resources(POOL)
     assert {row["vendor"] for row in rows} == set(AcceleratorVendor)

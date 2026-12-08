@@ -293,6 +293,20 @@ class StageDAG:
                 options["stage_id"] = options.pop("id")
             if not isinstance(command, dict) or command.keys() - {"argv", "cwd"} or command.keys() & options.keys():
                 raise _invalid("Stage run must contain an argument vector and optional cwd")
+            resources = options.get("resources")
+            if isinstance(resources, dict) and "accelerators" in resources:
+                resources = dict(resources)
+                accelerators = resources.pop("accelerators")
+                aliases = {"vendor": "accelerator_vendor", "count": "accelerator_count",
+                           "memory_mib": "accelerator_memory_mib", "gang": "gang"}
+                if not isinstance(accelerators, dict) or accelerators.keys() - aliases.keys():
+                    raise _invalid("Invalid accelerator resource declaration")
+                for name, value in accelerators.items():
+                    field = aliases[name]
+                    if field in resources:
+                        raise _invalid("Accelerator resources cannot be declared twice")
+                    resources[field] = value
+                options["resources"] = resources
             stages.append(decode_value(StageSpec, {**options, **command}))
         return cls(stages, cache_dir=cache_dir, store=store, access=access)
 
@@ -430,9 +444,9 @@ class StageDAG:
 
     def _verify_prerequisites(
         self, attempt: _Attempt, reuse: set[str], previous: str | None, resume_from: str | None,
-    ) -> dict[str, StageResult]:
+    ) -> dict[str, _Producer]:
         """Verify the entire skipped frontier before dispatching any command."""
-        results: dict[str, StageResult] = {}
+        results: dict[str, _Producer] = {}
         for name in self.order:
             if name not in reuse:
                 continue
@@ -446,7 +460,8 @@ class StageDAG:
                     original = self.index / "attempts" / producer.attempt_id / f"{name}.json"
                     if read_json(original) != {"manifest": producer.ref.sha256}:
                         raise ArtifactIntegrityError("Stage reuse is missing its original producer receipt")
-                results[name] = self._record_reuse(name, attempt, producer)
+                attempt.producers[name] = producer
+                results[name] = producer
             except (OSError, ValueError, ProtocolError) as exc:
                 message = f"Cannot resume {resume_from}: no verified producer for {name}"
                 raise ArtifactIntegrityError(message) from exc
@@ -562,7 +577,6 @@ class StageDAG:
         commands = self._bind_commands(run | reuse, evaluator)
 
         requested_root.mkdir(parents=True, exist_ok=False)
-        self.index.joinpath("attempts", attempt_name).mkdir(parents=True, exist_ok=False)
         root = requested_root.resolve()
         snapshot_digest = snapshot_tree(source, root / "source", excluded=frozenset({root, self.cache_dir}))
         attempt = _Attempt(
@@ -576,6 +590,7 @@ class StageDAG:
             checkpoint_plan = self._stage_plan(self._by_id[resume_from], attempt)
             checkpoint = _load_checkpoint(Path(resume_from_checkpoint), resume_from, checkpoint_plan.key)
 
+        self.index.joinpath("attempts", attempt_name).mkdir(parents=True, exist_ok=False)
         results: dict[str, StageResult] = {}
         for name in self.order:
             if name in run:
@@ -585,7 +600,7 @@ class StageDAG:
                     checkpoint=checkpoint if name == resume_from else None,
                 )
             elif name in reused:
-                results[name] = reused[name]
+                results[name] = self._record_reuse(name, attempt, reused[name])
             else:
                 results[name] = StageResult(name, StageState.SKIPPED)
         atomic_file(root / "stages.json", (canonical_json({name: row.wire() for name, row in results.items()}),))

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, closing, contextmanager, suppress
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from enum import StrEnum
 from hashlib import sha256
@@ -47,12 +47,27 @@ class TicketState(StrEnum):
 
 
 @dataclass(frozen=True, slots=True)
+class ScoringBinding:
+    store_incarnation_id: str
+    attempt_id: str
+    closure_sha256: str
+    row_ids_sha256: str
+
+    def __post_init__(self) -> None:
+        if not self.store_incarnation_id or not self.attempt_id or not all(
+            _HEX_DIGEST.fullmatch(value) for value in (self.closure_sha256, self.row_ids_sha256)
+        ):
+            raise ValueError("Invalid authority scoring binding")
+
+
+@dataclass(frozen=True, slots=True)
 class LockboxManifest:
     namespace_id: str
     study_id: str
     release_id: str
     release_digest: str
     row_count: int
+    binding: ScoringBinding | None = None
 
     def __post_init__(self) -> None:
         if not all(isinstance(item, str) and 0 < len(item) <= 128
@@ -111,6 +126,15 @@ CREATE INDEX IF NOT EXISTS score_nonce_expiry ON score_nonce(expires_at);
 """
 
 
+_FENCE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS authority_fence (
+    namespace_id TEXT PRIMARY KEY, incarnation TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ticket_binding (
+    ticket_id TEXT PRIMARY KEY REFERENCES lockbox_ticket(ticket_id), binding BLOB NOT NULL
+);
+"""
+
 def _exhausted() -> ProtocolError:
     return ProtocolError(ErrorCode.LOCKBOX_EXHAUSTED, "The Lockbox ticket has already been consumed")
 
@@ -151,6 +175,30 @@ class LockboxLedger:
             ).fetchone()[0] != 2:
                 raise RuntimeError("The vault ledger schema or durability mode is unavailable")
 
+            db.executescript("BEGIN IMMEDIATE;\n" + _FENCE_SCHEMA + "\nCOMMIT;")
+
+    def fence_authority(self, namespace: str, expected: str | None, incarnation: str) -> tuple[str, ...]:
+        """Advance the vault-local fence and atomically read back consumed tickets."""
+        if not namespace or not incarnation:
+            raise ValueError("An authority fence requires a namespace and incarnation")
+        with self._write() as db:
+            row = db.execute("SELECT incarnation FROM authority_fence WHERE namespace_id=?", (namespace,)).fetchone()
+            current = row[0] if row else None
+            if current not in (expected, incarnation):
+                raise _unknown()
+            db.execute("INSERT INTO authority_fence VALUES (?, ?) ON CONFLICT(namespace_id) "
+                       "DO UPDATE SET incarnation=excluded.incarnation", (namespace, incarnation))
+            return tuple(row[0] for row in db.execute(
+                "SELECT ticket_id FROM lockbox_ticket WHERE namespace_id=? AND state <> 'MINTED' ORDER BY ticket_id",
+                (namespace,),
+            ))
+
+    @staticmethod
+    def _require_fence(db: sqlite3.Connection, namespace: str, binding: ScoringBinding | None) -> None:
+        row = db.execute("SELECT incarnation FROM authority_fence WHERE namespace_id=?", (namespace,)).fetchone()
+        if (row[0] if row else None) != (binding.store_incarnation_id if binding else None):
+            raise _unknown()
+
     def _connect(self) -> sqlite3.Connection:
         db = sqlite3.connect(f"{self.path.as_uri()}?mode=rw", uri=True, timeout=5, isolation_level=None)
         try:
@@ -187,6 +235,7 @@ class LockboxLedger:
             raise ValueError("A Lockbox ticket requires a worker identity and a valid ticket ID")
         try:
             with self._write() as db:
+                self._require_fence(db, manifest.namespace_id, manifest.binding)
                 db.execute(
                     """INSERT INTO lockbox_ticket
                        (ticket_id, principal_id, namespace_id, study_id, release_id, release_digest, row_count, state)
@@ -194,6 +243,9 @@ class LockboxLedger:
                     (ticket_id, principal_id, manifest.namespace_id, manifest.study_id, manifest.release_id,
                      manifest.release_digest, manifest.row_count),
                 )
+                if manifest.binding is not None:
+                    db.execute("INSERT INTO ticket_binding VALUES (?, ?)",
+                               (ticket_id, canonical_json(manifest.binding)))
         except sqlite3.IntegrityError:
             raise ProtocolError(ErrorCode.LOCKBOX_EXHAUSTED, "A ticket or release is already registered") from None
 
@@ -232,10 +284,23 @@ class LockboxLedger:
                 raise ProtocolError(ErrorCode.FORBIDDEN_CAPABILITY, "Vault request nonce was already used") from None
             if row[4] != TicketState.MINTED:
                 raise _exhausted()
-        return LockboxManifest(namespace, row[0], row[1], row[2], row[3])
+            record = db.execute("SELECT binding FROM ticket_binding WHERE ticket_id=?", (ticket_id,)).fetchone()
+            binding = ScoringBinding(**json.loads(record[0])) if record else None
+            self._require_fence(db, namespace, binding)
+        return LockboxManifest(namespace, row[0], row[1], row[2], row[3], binding)
 
-    def _burn(self, ticket_id: str, prediction_digest: str) -> None:
+    def _burn(self, ticket_id: str, prediction_digest: str, manifest: LockboxManifest | None = None) -> None:
         with self._write() as db:
+            if manifest is None:
+                ticket = db.execute(
+                    "SELECT namespace_id FROM lockbox_ticket WHERE ticket_id=? "
+                    "AND ticket_id NOT IN (SELECT ticket_id FROM ticket_binding)", (ticket_id,),
+                ).fetchone()
+                if ticket is None:
+                    raise _unknown()
+                self._require_fence(db, ticket[0], None)
+            else:
+                self._require_fence(db, manifest.namespace_id, manifest.binding)
             changed = db.execute(
                 """UPDATE lockbox_ticket SET state = 'PRE_READ_BURNED', burned_at = ?, prediction_digest = ?
                    WHERE ticket_id = ? AND state = 'MINTED'""", (_utc_now(), prediction_digest, ticket_id),
@@ -264,7 +329,7 @@ def _invalid_predictions() -> ProtocolError:
     return ProtocolError(ErrorCode.INVALID_REQUEST, "Expected bounded, aligned numeric Parquet predictions")
 
 
-def _read_predictions(payload: bytes, row_count: int) -> list[float]:
+def _read_predictions(payload: bytes, row_count: int, binding: ScoringBinding | None = None) -> list[float]:
     # The wire format accepts a single flat table and forbids embedded Arrow schemas,
     # extension types, external column paths, and compressed pages.
     if len(payload) < 12 or payload[:4] != b"PAR1" or payload[-4:] != b"PAR1":
@@ -288,8 +353,9 @@ def _read_predictions(payload: bytes, row_count: int) -> list[float]:
         ) as file:
             metadata = file.metadata
             schema = metadata.schema
+            expected = {b"looplab.binding": canonical_json(binding)} if binding else {}
             if (
-                metadata.metadata or metadata.num_rows != row_count
+                (metadata.metadata or {}) != expected or metadata.num_rows != row_count
                 or not 1 <= metadata.num_row_groups <= _MAX_ROW_GROUPS
                 or schema.names != ["row_index", "prediction"] or len(schema) != 2
             ):
@@ -331,7 +397,7 @@ def _read_predictions(payload: bytes, row_count: int) -> list[float]:
     return predictions
 
 
-def encode_predictions(values: Sequence[float]) -> bytes:
+def encode_predictions(values: Sequence[float], *, binding: ScoringBinding | None = None) -> bytes:
     """Encode a numeric vector as the vault's bounded, data-only Parquet format."""
     if not 1 <= len(values) <= MAX_PREDICTION_ROWS or not all(map(_bounded_number, values)):
         raise _invalid_predictions()
@@ -341,8 +407,11 @@ def encode_predictions(values: Sequence[float]) -> bytes:
     table = pa.table({"row_index": pa.array(range(len(values)), type=pa.int64()),
                       "prediction": pa.array(values, type=pa.float64())})
     with pa.BufferOutputStream() as sink:
-        pq.write_table(table, sink, compression="NONE", use_dictionary=False, store_schema=False,
-                       write_statistics=False, write_page_checksum=True)
+        with pq.ParquetWriter(sink, table.schema, compression="NONE", use_dictionary=False, store_schema=False,
+                              write_statistics=False, write_page_checksum=True) as writer:
+            if binding is not None:
+                writer.add_key_value_metadata({b"looplab.binding": canonical_json(binding)})
+            writer.write_table(table)
         return sink.getvalue().to_pybytes()
 
 
@@ -377,11 +446,11 @@ class BlindVaultService:
                 ticket_id, principal.access.namespace_id, principal.access.principal_id, nonce, principal.expires_at,
                 self.authenticator.credential_time(),
             )
-            values = _read_predictions(predictions, manifest.row_count)
+            values = _read_predictions(predictions, manifest.row_count, manifest.binding)
             self.authenticator.verify_token(token, audience=VAULT_AUDIENCE, scope=ticket_id)
             digest = sha256(predictions).hexdigest()
             # SQLite FULL commits this transaction before control reaches the label reader.
-            self.ledger._burn(ticket_id, digest)
+            self.ledger._burn(ticket_id, digest, manifest)
         except sqlite3.Error:
             raise _unknown() from None
         try:
@@ -389,7 +458,10 @@ class BlindVaultService:
             if len(labels) != manifest.row_count or not all(map(_bounded_number, labels)):
                 raise ValueError("Protected release failed validation")
             score = fsum(abs(value - label) / manifest.row_count for value, label in zip(values, labels, strict=True))
-            unsigned = ScoreReceipt(ticket_id, nonce, content_digest(manifest), digest, score, "")
+            manifest_record = asdict(manifest)
+            if manifest.binding is None:
+                del manifest_record["binding"]
+            unsigned = ScoreReceipt(ticket_id, nonce, content_digest(manifest_record), digest, score, "")
             receipt = replace(unsigned, signature=_score_signature(self._signing_key, unsigned))
         except Exception:  # noqa: BLE001 — contain label-reader failures without disclosing protected data.
             try:

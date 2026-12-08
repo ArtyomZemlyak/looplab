@@ -24,7 +24,7 @@ import psutil
 
 from looplab_v2.protocol.dto import (
     BoundaryRef, CancelReceipt, ComputeCapabilities, ExecutionFence, ExecutionGrant,
-    ExecutionLookup, ExecutionObservation, ExecutionRef, JSONMap, LaunchReceipt, ReleaseProof,
+    ExecutionLookup, ExecutionObservation, ExecutionRef, JSONMap, LaunchReceipt, PoolRef, ReleaseProof,
     ReservationRef, ResourceSpec, StageSpec, StageState, canonical_json, content_digest,
 )
 from looplab_v2.protocol.errors import ErrorCode, ProtocolError
@@ -265,14 +265,15 @@ def _supervised_tree(
     return live
 
 
-def _reap_adopted() -> None:
+def _reap_adopted() -> bool:
+    """Return whether the kernel confirms there are no remaining children."""
     while True:
         try:
             pid, _ = os.waitpid(-1, os.WNOHANG)
         except ChildProcessError:
-            return
+            return True
         if not pid:
-            return
+            return False
 
 
 def _wait_for_stage(
@@ -311,6 +312,10 @@ def _drain_stage(
     child: subprocess.Popen[bytes], parent: psutil.Process, tracked: dict[int, float], grace: float,
 ) -> int:
     """Terminate remaining descendants and reap the stage and adopted children."""
+    if sys.platform == "linux" and child.poll() is not None and _reap_adopted():
+        # The subreaper now has no children, so a host-wide process scan
+        # adds no evidence. Retain the slower fenced path for detached work.
+        return child.wait()
     settle_at = time.monotonic() + grace
     sent: set[tuple[int, float]] = set()
     try:
@@ -363,11 +368,13 @@ def _supervise() -> None:
         _write(result_path, {"state": StageState.FAILED, "never_spawned": True})
         print(f"Stage could not start: {exc}", file=sys.stderr)
         return
+    launched_at = time.monotonic()
     try:
         outcome, timed_out = _wait_for_stage(child, parent, tracked, result_path, config["timeout_s"], stopping)
     finally:
         code = _drain_stage(child, parent, tracked, config["grace_s"])
-    _write(result_path, {"state": outcome, "exit_code": code, "timed_out": timed_out})
+    _write(result_path, {"state": outcome, "exit_code": code, "timed_out": timed_out,
+                         "elapsed_s": time.monotonic() - launched_at})
 
 
 @dataclass(frozen=True, slots=True)
@@ -404,8 +411,13 @@ class LocalProcessBackend:
         features = ("process_session", "durable_custody", "timeout", "telemetry")
         if sys.platform == "linux":
             features += ("subreaper",)
-        vendors = tuple(AcceleratorVendor) if self._allocator is not None else (AcceleratorVendor.CPU,)
-        return ComputeCapabilities(("local-process",), vendors, features)
+        vendors = {AcceleratorVendor.CPU}
+        if self._allocator is not None:
+            providers = self._allocator.provider
+            for device in providers.resources(PoolRef("local")):
+                if device["kind"] == "accelerator" and device["node"] == "local":
+                    vendors.add(AcceleratorVendor(device["vendor"]))
+        return ComputeCapabilities(("local-process",), tuple(sorted(vendors)), features)
 
     def _validate_fence(self, invocation: str, fence: ExecutionFence) -> None:
         if self._store_incarnation is not None and fence.store_incarnation_id != self._store_incarnation():
@@ -416,9 +428,14 @@ class LocalProcessBackend:
     def launch(self, grant: ExecutionGrant) -> LaunchReceipt:
         return self._launch(grant)
 
+    def launch_prepared(self, grant: ExecutionGrant, cwd: Path, environment: dict[str, str]) -> LaunchReceipt:
+        """Launch from the runtime-owned workspace while retaining the original grant."""
+        return self._launch(grant, prepared=(cwd, environment))
+
     def _launch(
         self, grant: ExecutionGrant, *, assigned_devices: tuple[JSONMap, ...] | None = None,
         rank_environment: dict[str, str] | None = None,
+        prepared: tuple[Path, dict[str, str]] | None = None,
     ) -> LaunchReceipt:
         # Remote coordinators use native scheduler bindings under their own custody.
         if self._allocator is not None and assigned_devices is not None:
@@ -427,7 +444,8 @@ class LocalProcessBackend:
         self._validate_fence(grant.invocation_key, grant.fence)
         with self._custody.locked(grant.invocation_key) as path:
             previous = _read(path)
-            digest = content_digest(grant if assigned_devices is None else (grant, assigned_devices, rank_environment))
+            digest = content_digest(grant if assigned_devices is None and prepared is None else
+                                    (grant, assigned_devices, rank_environment, str(prepared[0]) if prepared else None))
             if previous is not None:
                 if previous["grant_digest"] != digest or previous["boot_id"] != self._boot or not previous.get("ref"):
                     raise _unknown("Stored invocation requires reconciliation before launch")
@@ -459,15 +477,19 @@ class LocalProcessBackend:
                         (sys.executable, "-c", _BOOTSTRAP, str(Path(__file__).resolve().parents[3]),
                          str(path.with_suffix(".result"))),
                         stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
-                        env={**accelerator_environment(devices), **(rank_environment or {})},
+                        env={**accelerator_environment(devices, {
+                            key: value for key, value in os.environ.items()
+                            if key in {"PATH", "LANG", "LC_ALL", "TZ"}
+                        }), **(rank_environment or {}), **(prepared[1] if prepared else {})},
                     )
-                    native = self._open_launch_gate(runner, path, record, grant)
+                    native = self._open_launch_gate(runner, path, record, grant, cwd=prepared[0] if prepared else None)
             except OSError as exc:
                 raise _unknown("The supervisor could not start") from exc
             return LaunchReceipt(native, grant.fence)
 
     def _open_launch_gate(
         self, runner: subprocess.Popen[bytes], path: Path, record: dict[str, object], grant: ExecutionGrant,
+        *, cwd: Path | None = None,
     ) -> ExecutionRef:
         """Start reaping and persist supervisor identity before sending the stage."""
         reaping = False
@@ -483,7 +505,7 @@ class LocalProcessBackend:
                 native = ExecutionRef(grant.invocation_key, f"{runner.pid}:{started!r}", self._boot)
                 _write(path, {**record, "pid": runner.pid, "started": started, "ref": native})
                 config: _StageConfig = {
-                    "argv": grant.stage.argv, "cwd": grant.stage.cwd,
+                    "argv": grant.stage.argv, "cwd": str(cwd) if cwd is not None else grant.stage.cwd,
                     "timeout_s": grant.stage.timeout_s, "grace_s": self._term_grace_s,
                 }
                 gate.write(canonical_json(config) + b"\n")
@@ -547,7 +569,8 @@ class LocalProcessBackend:
         proof = ReleaseProof(lookup.invocation_key, lookup.fence, evidence,
                              tree_terminated=not absent, never_spawned=absent)
         return ExecutionObservation(lookup.invocation_key, lookup.fence, state, ref,
-                                    exit_code=result.get("exit_code"), release_proof=proof)
+                                    exit_code=result.get("exit_code"), release_proof=proof,
+                                    elapsed_s=result.get("elapsed_s"))
 
     def _observe(
         self, path: Path, lookup: ExecutionLookup, record: dict | None, *, announce_unknown: bool = True,

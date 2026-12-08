@@ -65,6 +65,8 @@ def check_local_filesystem(path: str | os.PathLike[str], *, volatile_demo: bool 
     """Refuse remote, FUSE, volatile and unidentified authority storage."""
     if volatile_demo:
         return
+    if sqlite3.sqlite_version_info < (3, 45):
+        raise ProtocolError(E.ISOLATION_UNENFORCEABLE, "Persistent authority requires SQLite 3.45 or newer")
     remediation = "Place authority.sqlite and its WAL on a persistent local disk"
     try:
         resolved = Path(path).resolve()
@@ -371,14 +373,20 @@ class _AuthorityView:
         if public:
             where += " AND visibility_class = 'normal'"
         facts = self.sql.execute(
-            f"SELECT DISTINCT fact_ref FROM journal_events WHERE {where} AND fact_ref IS NOT NULL ORDER BY fact_ref",
+            f"SELECT DISTINCT study_id, fact_ref FROM journal_events WHERE {where} "
+            "AND fact_ref IS NOT NULL ORDER BY fact_ref",
             parameters,
         ).fetchall()
+        scoped_facts: dict[str, list[str]] = {}
+        for study_id, ref in facts:
+            if study_id is not None:
+                scoped_facts.setdefault(study_id, []).append(ref)
         return d.AuthoritySnapshot(
             namespace_id=self.namespace, cursor=self.cursor(public=public),
             store_incarnation_id=self.health.store_incarnation_id,
             reconciliation_required=self.health.reconciliation_required,
-            fact_refs=tuple(ref for (ref,) in facts), **updates,
+            fact_refs=tuple(sorted({ref for _, ref in facts})),
+            study_fact_refs={key: tuple(refs) for key, refs in scoped_facts.items()}, **updates,
         )
 
     def get_receipt(self, key: d.CommandKey) -> d.CommandReceipt | None:
@@ -1072,6 +1080,9 @@ def _sqlite_lock_errors() -> Iterator[None]:
         code = getattr(error, "sqlite_errorcode", 0) & 0xFF
         if code in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
             raise ProtocolError(E.RESOURCE_BUSY, "SQLite authority lock is busy", retryable=True) from error
+        if code in {sqlite3.SQLITE_FULL, sqlite3.SQLITE_IOERR}:
+            raise ProtocolError(E.EXECUTION_UNKNOWN, "SQLite write confirmation is unavailable; read back the receipt",
+                                retryable=True) from error
         raise
 
 
@@ -1141,7 +1152,8 @@ class SQLiteAuthorityStore(_SQLAuthorityStore):
                     connection.rollback()
 
     def capabilities(self) -> dict[str, bool]:
-        return {**super().capabilities(), "online_backup": True, "restore_fencing": True}
+        return {**super().capabilities(), "online_backup": True, "restore_fencing": True,
+                "physical_release_confirmation": self._reservation_lookup is not None}
 
     def backup(self, destination: str | os.PathLike[str]) -> Path:
         """Take an online snapshot in a separate process and publish it durably."""
@@ -1152,7 +1164,7 @@ class SQLiteAuthorityStore(_SQLAuthorityStore):
             result = subprocess.run(
                 [sys.executable, "-m", "looplab_v2.adapters.authority._sqlite_backup",
                  str(self.path), str(temporary), str(self._busy_timeout)],
-                capture_output=True, check=False,
+                capture_output=True, check=False, timeout=max(30, self._busy_timeout / 1000),
             )
             if result.returncode:
                 raise ProtocolError(E.EXECUTION_UNKNOWN, "The SQLite authority backup worker could not take a snapshot")

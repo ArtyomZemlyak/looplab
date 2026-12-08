@@ -99,10 +99,11 @@ class WorkerPool:
             raise ValueError("Invalid worker pool capacity")
         if not (0 < initial_backoff_s <= max_backoff_s < float("inf") and 0 < arbiter_timeout_s < float("inf")):
             raise ValueError("Invalid worker pool timing")
-        providers = backend.capabilities().providers
-        limits = dict.fromkeys(providers, 6)
+        capabilities = backend.capabilities()
+        providers = set(capabilities.providers) - set(capabilities.unavailable_providers)
+        limits = dict.fromkeys(sorted(providers), 6)
         limits.update(provider_limits or {})
-        if not limits or any(type(limit) is not int or limit < 1 for limit in limits.values()):
+        if any(type(limit) is not int or limit < 1 for limit in limits.values()):
             raise ValueError("Provider limits must be positive integers")
         if min_families is not None and (type(min_families) is not int or min_families < 1):
             raise ValueError("Required provider-family count must be positive")
@@ -116,6 +117,7 @@ class WorkerPool:
         self._floor, self._memory_per_worker = memory_floor_bytes, worker_memory_bytes
         self._available = available_memory or (lambda: psutil.virtual_memory().available)
         self._reserved = 0
+        self._unconfirmed: dict[d.AgentInvocationRef, _Provider] = {}
         self._min_families = min_families
         self._arbiter, self._arbiter_timeout = arbiter, arbiter_timeout_s
         self._finish_on_quorum = finish_on_quorum
@@ -294,8 +296,27 @@ class WorkerPool:
             return WaveMember(slot, request.provider, family, request.model, 0,
                               d.AgentObservation(ref, "FAILED", {"reason": "agent_adapter_failed"}))
 
+    def _release_capacity(self, provider: _Provider) -> None:
+        self._reserved -= self._memory_per_worker
+        self._workers.release()
+        provider.capacity.release()
+
+    def _reconcile_capacity(self) -> None:
+        with self._lock:
+            pending = tuple(self._unconfirmed)
+        for ref in pending:
+            try:
+                observation = self._backend.observe(ref)
+            except (KeyError, OSError, ProtocolError):
+                continue
+            if observation.state in TERMINAL_AGENT_STATES:
+                with self._lock:
+                    if (provider := self._unconfirmed.pop(ref, None)) is not None:
+                        self._release_capacity(provider)
+
     def _admit(self, provider: _Provider, stop: Event, deadline: float) -> bool:
         while not stop.is_set() and (remaining := deadline - monotonic()) > 0:
+            self._reconcile_capacity()
             with self._lock:
                 cooldown = provider.resume_at - monotonic()
             if cooldown > 0:
@@ -356,9 +377,10 @@ class WorkerPool:
                     break
             finally:
                 with self._lock:
-                    self._reserved -= self._memory_per_worker
-                self._workers.release()
-                provider.capacity.release()
+                    if observation.state == "UNKNOWN":
+                        self._unconfirmed[observation.ref] = provider
+                    else:
+                        self._release_capacity(provider)
         return WaveMember(slot, request.provider, family, request.model, attempts, observation)
 
     def _execute(

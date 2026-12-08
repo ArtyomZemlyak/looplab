@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Mapping, Sequence
 from contextlib import suppress
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 import json
 from math import isfinite
@@ -172,7 +172,7 @@ def run_command(
     argv: Sequence[str], cwd: Path, env: Mapping[str, str], stdout: Path, stderr: Path,
     *, timeout_s: float | None = None,
 ) -> tuple[int, bool]:
-    """Run argv directly and capture both streams. Kill the process group on interruption."""
+    """Run a detached stage with process-group cleanup."""
     with (
         stdout.open("xb") as out,
         stderr.open("xb") as err,
@@ -180,13 +180,47 @@ def run_command(
     ):
         try:
             return process.wait(timeout=timeout_s), False
-        except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
-            with suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGKILL)
-            exit_code = process.wait()
-            if isinstance(exc, KeyboardInterrupt):
+        except subprocess.TimeoutExpired:
+            return _kill_group(process), True
+        except KeyboardInterrupt:
+            _kill_group(process)
+            raise
+
+
+def _kill_group(process: subprocess.Popen) -> int:
+    with suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGKILL)
+    return process.wait()
+
+
+def _run_supervised_command(
+    argv: Sequence[str], cwd: Path, env: Mapping[str, str], stdout: Path, stderr: Path,
+    *, timeout_s: float | None = None,
+) -> tuple[int, bool]:
+    """Run a command under native process-tree custody before collecting its output."""
+    from tempfile import TemporaryDirectory
+    from looplab_v2.adapters.compute.local_process import _BOOTSTRAP
+
+    with TemporaryDirectory(prefix="looplab-wrap-") as directory, stdout.open("xb") as out, stderr.open("xb") as err:
+        result = Path(directory) / "stage.result"
+        bootstrap = Path(__file__).resolve().parents[2]
+        config = {"argv": tuple(argv), "cwd": str(cwd), "timeout_s": timeout_s, "grace_s": 0.2}
+        with subprocess.Popen(
+            (sys.executable, "-c", _BOOTSTRAP, str(bootstrap), str(result)),
+            env=env, stdin=subprocess.PIPE, stdout=out, stderr=err, start_new_session=True,
+        ) as process:
+            try:
+                process.communicate(canonical_json(config) + b"\n")
+            except KeyboardInterrupt:
+                result.with_suffix(".cancel").touch()
+                process.wait()
                 raise
-            return exit_code, True
+        if not result.is_file():
+            raise OSError("The process supervisor did not confirm termination")
+        outcome = json.loads(result.read_bytes())
+        if outcome.get("never_spawned"):
+            raise OSError("The command did not start")
+        return int(outcome.get("exit_code", 1)), bool(outcome.get("timed_out", False))
 
 
 def wrap_command(
@@ -215,8 +249,9 @@ def wrap_command(
                        LOOPLAB_METRICS_PATH=str(root / "metrics.json"))
     diagnostics: list[str] = []
     try:
-        exit_code, timed_out = run_command(argv, Path(cwd or Path.cwd()), command_env, stdout, stderr,
-                                           timeout_s=timeout_s)
+        exit_code, timed_out = _run_supervised_command(
+            argv, Path(cwd or Path.cwd()), command_env, stdout, stderr, timeout_s=timeout_s,
+        )
         if timed_out:
             diagnostics.append("Command exceeded its deadline")
     except OSError as exc:

@@ -116,8 +116,9 @@ class BinaryCAS:
         # Verify the concurrent or pre-existing blob before acknowledging it.
         with suppress(FileExistsError):
             self.materialize(digest, source, path)
-        with self.open(digest):
-            return
+        with self.open(digest) as verified:
+            os.fsync(verified.fileno())
+        sync_directory(path.parent)
 
     @contextmanager
     def open(self, digest: str) -> Iterator[BinaryIO]:
@@ -180,8 +181,13 @@ class LocalCASArtifactStore:
             return source.read()
 
     def _write_metadata(self, key: str, data: bytes) -> None:
-        with suppress(FileExistsError):
-            atomic_file(self.cas.root / key, (data,))
+        path = self.cas.root / key
+        try:
+            atomic_file(path, (data,))
+        except FileExistsError:
+            with open_regular(path) as verified:
+                os.fsync(verified.fileno())
+            sync_directory(path.parent)
 
     def _metadata(self, ref: ArtifactRef, access: AccessContext) -> ArtifactMetadata:
         try:

@@ -1,6 +1,7 @@
 """Owner-configured CLI agents started with argv, isolated env, and process custody."""
 
 from collections.abc import Mapping, Sequence
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from importlib.metadata import entry_points
@@ -10,6 +11,8 @@ import os
 from pathlib import Path
 import re
 import selectors
+import shutil
+import sqlite3
 import signal
 from string import Formatter
 import subprocess
@@ -24,6 +27,7 @@ import yaml
 
 from looplab_v2.protocol import dto as d
 from looplab_v2.protocol.errors import ErrorCode, ProtocolError
+from looplab_v2.protocol.commands import decode_value
 
 TERMINAL_AGENT_STATES: Final = frozenset({"SUCCEEDED", "FAILED", "CANCELLED", "TIMED_OUT", "RATE_LIMITED"})
 _FIELDS = {"prompt", "model", "request_json", "budget_usd"}
@@ -214,7 +218,10 @@ def validate_invocation(request: d.AgentInvocation) -> float:
 class ExecBackend:
     """AgentBackend implementation for unprivileged POSIX process groups."""
 
-    def __init__(self, registry: BackendRegistry | None = None, *, max_output_bytes: int = 1024 * 1024) -> None:
+    def __init__(
+        self, registry: BackendRegistry | None = None, *, max_output_bytes: int = 1024 * 1024,
+        state_path: Path | None = None,
+    ) -> None:
         if os.name != "posix" or not hasattr(os, "waitid"):
             raise ProtocolError(ErrorCode.ISOLATION_UNENFORCEABLE, "CLI agent process-group custody requires POSIX")
         if max_output_bytes < 1:
@@ -223,12 +230,33 @@ class ExecBackend:
         self._max_output = max_output_bytes
         self._lock = Lock()
         self._invocations: dict[d.AgentInvocationRef, _Invocation] = {}
+        self._state_path = state_path
+        if state_path is not None:
+            with closing(self._connect()) as db, db:
+                db.execute("PRAGMA journal_mode=WAL")
+                db.execute("CREATE TABLE IF NOT EXISTS invocations "
+                           "(action TEXT PRIMARY KEY, digest TEXT, receipt BLOB)")
+
+    def _connect(self) -> sqlite3.Connection:
+        assert self._state_path is not None
+        db = sqlite3.connect(self._state_path)
+        db.execute("PRAGMA synchronous=FULL")
+        return db
+
+    @staticmethod
+    def _recovered(ref: d.AgentInvocationRef, raw: bytes | None) -> d.AgentObservation:
+        if raw is None:
+            return d.AgentObservation(ref, "UNKNOWN", {"reason": "invocation_custody_unconfirmed"})
+        return decode_value(d.AgentObservation, json.loads(raw))
 
     def capabilities(self) -> d.AgentCapabilities:
+        providers = self.registry.backends
+        unavailable = tuple(sorted(name for name, spec in providers.items()
+                                   if not shutil.which(spec.command[0], path=os.defpath)))
         return d.AgentCapabilities(
-            tuple(sorted(self.registry.backends)),
-            tuple(sorted({model for spec in self.registry.backends.values() for model in spec.models})),
-            ("argv", "cancel", "isolated_env", "process_group", "rate_limit_signal"),
+            tuple(sorted(providers)),
+            tuple(sorted({model for spec in providers.values() for model in spec.models})),
+            ("argv", "cancel", "isolated_env", "process_group", "rate_limit_signal"), unavailable,
         )
 
     def family(self, provider: str) -> str:
@@ -250,6 +278,16 @@ class ExecBackend:
             if spec.models and request.model not in spec.models:
                 raise ProtocolError(ErrorCode.INVALID_REQUEST, "Model is unavailable for this backend")
             observation = d.AgentObservation(ref, "RUNNING")
+            if self._state_path is not None:
+                with closing(self._connect()) as db, db:
+                    inserted = db.execute("INSERT OR IGNORE INTO invocations VALUES (?, ?, NULL)",
+                                          (key.action_id, digest)).rowcount
+                    if not inserted:
+                        old, raw = db.execute("SELECT digest, receipt FROM invocations WHERE action=?",
+                                              (key.action_id,)).fetchone()
+                        if old != digest:
+                            raise ProtocolError(ErrorCode.IDEMPOTENCY_PAYLOAD_MISMATCH, "Agent invocation changed")
+                        return self._recovered(ref, raw)
             invocation = self._invocations[ref] = _Invocation(digest, request.claim, observation)
             try:
                 Thread(target=self._execute, args=(invocation, request, spec, timeout), daemon=True).start()
@@ -260,12 +298,20 @@ class ExecBackend:
 
     def observe(self, ref: d.AgentInvocationRef) -> d.AgentObservation:
         with self._lock:
-            return self._invocations[ref].observation
+            if invocation := self._invocations.get(ref):
+                return invocation.observation
+            if self._state_path is not None:
+                with closing(self._connect()) as db:
+                    row = db.execute("SELECT receipt FROM invocations WHERE action=?", (ref.invocation_id,)).fetchone()
+                    if row:
+                        return self._recovered(ref, row[0])
+            raise KeyError(ref)
 
     def wait(self, ref: d.AgentInvocationRef, timeout: float | None = None) -> d.AgentObservation:
         with self._lock:
-            complete = self._invocations[ref].completed
-        complete.wait(timeout)
+            invocation = self._invocations.get(ref)
+        if invocation is not None:
+            invocation.completed.wait(timeout)
         return self.observe(ref)
 
     def cancel(self, ref: d.AgentInvocationRef, claim: d.ClaimToken) -> d.CancelReceipt:
@@ -290,7 +336,15 @@ class ExecBackend:
             state, output = "FAILED", {"reason": "cli_execution_failed"}
         evidence = "agent:" + d.content_digest((ref, invocation.digest, state, output))
         with self._lock:
-            invocation.observation = d.AgentObservation(ref, state, output, evidence)
+            receipt = d.AgentObservation(ref, state, output, evidence)
+            if self._state_path is not None:
+                try:
+                    with closing(self._connect()) as db, db:
+                        db.execute("UPDATE invocations SET receipt=? WHERE action=?",
+                                   (d.canonical_json(receipt), ref.invocation_id))
+                except sqlite3.Error:
+                    receipt = self._recovered(ref, None)
+            invocation.observation = receipt
             invocation.completed.set()
 
     def _run(

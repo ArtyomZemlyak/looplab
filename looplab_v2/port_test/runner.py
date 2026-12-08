@@ -13,6 +13,8 @@ from tempfile import TemporaryDirectory
 from typing import Literal
 from uuid import uuid4
 
+from looplab_v2.protocol.errors import ProtocolError
+
 from . import builtin_fixtures as builtins
 from .builtin_fixtures import AdapterFixture
 from .contracts import CONTRACTS, CaseContext, Component, ContractFixtures
@@ -51,16 +53,21 @@ class PortTestReport:
 
     @property
     def passed(self) -> bool:
-        return bool(self.cases) and any(case.status == "pass" for case in self.cases) and all(
-            case.status != "fail" for case in self.cases
-        )
+        return self.verdict == "PASS"
+
+    @property
+    def verdict(self) -> str:
+        if any(case.status == "fail" for case in self.cases):
+            return "FAIL"
+        if not self.cases or any(case.status == "skip" for case in self.cases):
+            return "INCOMPLETE"
+        return "PASS"
 
     @property
     def summary(self) -> str:
         counts = ", ".join(f"{sum(case.status == status for case in self.cases)} {status}"
                            for status in ("pass", "fail", "skip"))
-        verdict = "PASS" if self.passed else "FAIL"
-        lines = [f"{self.port}: {verdict} ({counts})"]
+        lines = [f"{self.port}: {self.verdict} ({counts})"]
         if self.environment:
             lines.append(f"  Fixture environment — {self.environment}")
         lines.extend(f"  {case.status.upper()} {case.component} / {case.name} — {case.detail}"
@@ -194,7 +201,7 @@ def run_adapter_tests(port_name: str, spec: str, *, namespace: str | None = None
             root = Path(cleanup.enter_context(TemporaryDirectory(prefix="looplab-adapter-")))
             work = builtins.FixtureWorkspace(root, namespace or f"port-test-{uuid4().hex}", cleanup)
             report = run_port_tests(factory.port, factory.build(work), namespace=work.namespace)
-            return replace(report, port=port)
+            return report
     test_port, adapter = _load_adapter(port_name, spec)
     return run_port_tests(test_port, adapter, namespace=namespace)
 
@@ -210,11 +217,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("port", help="Port family or Protocol name")
     parser.add_argument("adapter", help="Built-in adapter, installed entry point or explicit module:factory")
     parser.add_argument("--namespace", help="Pre-provisioned test namespace")
+    parser.add_argument("--live", action="store_true", help="Require a live adapter instead of an offline model")
     args = parser.parse_args(argv)
     try:
         report = run_adapter_tests(args.port, args.adapter, namespace=args.namespace)
+    except ProtocolError as error:
+        print(PortTestReport(args.port, (CaseResult(args.port, "deployment", "skip", str(error)),)).summary)
+        return 1
     except (AttributeError, ImportError, OSError, TypeError, ValueError) as error:
         parser.exit(2, f"{parser.prog}: {error}\n")
+    if args.live and "offline" in report.environment.lower():
+        report = replace(report, cases=(*report.cases, CaseResult(report.port, "live deployment", "skip",
+                                                                  "An offline model cannot establish live parity")))
     print(report.summary)
     return 0 if report.passed else 1
 

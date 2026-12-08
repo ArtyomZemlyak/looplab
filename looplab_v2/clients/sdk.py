@@ -72,6 +72,37 @@ class Reply:
                                  retryable=self.status in {502, 503, 504})
 
 
+
+def _validate_reply(verb: str, arguments: Mapping, reply: Reply) -> Reply:
+    body = reply.body
+    problem = ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "The command reply is incomplete or inconsistent",
+                            retryable=True)
+    if "key" in body:
+        key = body["key"]
+        digest = body.get("request_digest")
+        seq = body.get("committed_seq")
+        if (not isinstance(key, Mapping) or not all(isinstance(key.get(name), str) and key[name]
+                for name in ("principal_id", "scope_id", "command_id"))
+                or arguments.get("idempotency_key") not in (None, key["command_id"])
+                or not isinstance(digest, str) or len(digest) != 64
+                or type(seq) is not int or seq < 0 or body.get("http_status") != reply.status
+                or not isinstance(body.get("response"), dict) or (body.get("error") is None) != (reply.status < 400)):
+            return Reply.refusal(problem)
+    elif 200 <= reply.status < 300:
+        if verb == "status":
+            valid = ("cursor" in body and isinstance(body.get("studies"), list)
+                     if arguments.get("detail") == "full" else
+                     "study" in body and ("state" in body or body["study"] is None))
+        elif verb == "next" and "targets" in arguments:
+            valid = type(body.get("timed_out")) is bool and isinstance(body.get("pending"), list) and "cursor" in body
+        elif verb == "next":
+            valid = "obligation" in body and "cursor" in body
+        else:
+            valid = False
+        if not valid:
+            return Reply.refusal(problem)
+    return reply
+
 def dispatch(service: KernelService, access: AccessContext, verb: str, arguments: Mapping) -> Reply:
     """Preserve both committed refusal receipts and pre-dispatch protocol errors."""
     try:
@@ -198,6 +229,7 @@ class LoopLabClient:
                 reply = Reply.refusal(ProtocolError(
                     ErrorCode.EXECUTION_UNKNOWN, "No reply arrived from the control plane", retryable=True,
                 ))
+            reply = _validate_reply(verb, arguments, reply)
             error = reply.error()
             # A committed refusal is a final verdict for its key.
             if index == retries or error is None or not error.detail.retryable or "key" in reply.body:

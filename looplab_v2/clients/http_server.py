@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
+from contextlib import contextmanager
 from hmac import compare_digest
 from ipaddress import ip_address
+import errno
+import fcntl
 import os
+import stat
+import struct
 from pathlib import Path
 import socket
 from typing import TYPE_CHECKING, Any
 
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 from starlette.responses import Response
@@ -83,6 +89,10 @@ def create_app(service: KernelService, *, auth: HeaderAuth | None = None) -> Fas
         reply = Reply.refusal(error)
         return json_response(reply.body, reply.status)
 
+    @app.exception_handler(RequestValidationError)
+    async def invalid_parameters(request: Request, error: RequestValidationError) -> Response:
+        return await protocol_error(request, ProtocolError(ErrorCode.INVALID_REQUEST, "Invalid request parameters"))
+
     def bind(verb: str) -> Callable[[Request], Awaitable[Response]]:
         async def route(request: Request) -> Response:
             access = app.state.auth(request)
@@ -119,12 +129,32 @@ def serve(
     if not unix_socket:
         if not ip_address(host).is_loopback:
             raise ValueError("The control plane only binds to loopback or a Unix socket")
+        if certificate is None:
+            raise ValueError("A TCP listener requires TLS. Use a Unix socket for local connections.")
         uvicorn.run(app, host=host, port=port, ssl_certfile=certificate, ssl_keyfile=private_key)
         return
     if certificate:
         raise ValueError("Use TLS with the loopback listener")
+    from uvicorn.protocols.http.h11_impl import H11Protocol
+
+    if not hasattr(socket, "SO_PEERCRED"):
+        raise ValueError("This host does not support Unix peer credentials")
+
+    class OwnerPeerProtocol(H11Protocol):
+        def connection_made(self, transport) -> None:
+            super().connection_made(transport)
+            peer = transport.get_extra_info("socket")
+            try:
+                credentials = peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+                _, uid, _ = struct.unpack("3i", credentials)
+            except (OSError, AttributeError, struct.error):
+                transport.close()
+            else:
+                if uid != os.getuid():
+                    transport.close()
+
     path = Path(unix_socket)
-    with socket.socket(socket.AF_UNIX) as listener:
+    with _socket_lock(path), socket.socket(socket.AF_UNIX) as listener:
         # Bind with restrictive permissions from the first moment the path is visible.
         previous = os.umask(0o177)
         try:
@@ -134,10 +164,38 @@ def serve(
         identity = path.lstat()
         try:
             listener.listen(128)
-            config = uvicorn.Config(app, host=host, port=port, loop="asyncio")
+            config = uvicorn.Config(app, host=host, port=port, loop="asyncio", http=OwnerPeerProtocol)
             uvicorn.Server(config).run(sockets=[listener])
         finally:
             _unlink_socket(path, identity)
+
+
+@contextmanager
+def _socket_lock(path: Path) -> Iterator[None]:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path.with_name(path.name + ".lock"), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            identity = path.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            if identity.st_uid != os.getuid() or not stat.S_ISSOCK(identity.st_mode):
+                raise ValueError("Refusing to replace a non-owned Unix socket")
+            with socket.socket(socket.AF_UNIX) as client:
+                client.settimeout(0.5)
+                try:
+                    client.connect(str(path))
+                except OSError as error:
+                    if error.errno != errno.ECONNREFUSED:
+                        raise
+                    _unlink_socket(path, identity)
+                else:
+                    raise ValueError("The Unix socket already has a live listener")
+        yield
+    finally:
+        os.close(fd)
 
 
 def _unlink_socket(path: Path, identity: os.stat_result) -> None:

@@ -139,7 +139,7 @@ def test_all_concrete_adapters_pass_port_contracts(tmp_path: Path) -> None:
     owner = d.AccessContext("port-test-owner", ns, ns, "owner")
 
     # Port 1: AuthorityStore (SQLiteAuthorityStore)
-    authority = SQLiteAuthorityStore(tmp_path / "authority.sqlite")
+    authority = SQLiteAuthorityStore(tmp_path / "authority.sqlite", volatile_demo=True)
     auth_report = run_port_tests("authority", authority, namespace=ns)
     assert auth_report.passed, auth_report.summary
     assert all(case.status == "pass" for case in auth_report.cases)
@@ -304,7 +304,10 @@ def test_all_concrete_adapters_pass_port_contracts(tmp_path: Path) -> None:
 def test_local_runtime_preserves_handles_until_the_supervisor_stops(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    with build_local_runtime(tmp_path / "runtime", install_packs=False) as runtime, monkeypatch.context() as patch:
+    with (
+        build_local_runtime(tmp_path / "runtime", install_packs=False, volatile_demo=True) as runtime,
+        monkeypatch.context() as patch,
+    ):
         patch.setattr(runtime.supervisor, "stop", lambda **_kwargs: False)
         with pytest.raises(TimeoutError, match="still draining"):
             runtime.close()
@@ -337,7 +340,8 @@ def test_e2e_wired_study_lifecycle_and_git_untouched(tmp_path: Path) -> None:
     owner_hdr = {OWNER_HEADER: "tok-owner"}
     worker_hdr = {WORKER_HEADER: "tok-worker"}
 
-    with build_local_runtime(state_dir, namespace_id=ns, owner_principal="alice") as runtime:
+    with build_local_runtime(state_dir, namespace_id=ns, owner_principal="alice", volatile_demo=True,
+                             install_packs=False, protected_execution=lambda *_: None) as runtime:
         client = LoopLabClient(runtime.service, owner)
         mcp = MCPServer(client)
         auth = http_server.HeaderAuth(owners={"tok-owner": owner}, workers={"tok-worker": worker})
@@ -491,6 +495,10 @@ def test_e2e_wired_study_lifecycle_and_git_untouched(tmp_path: Path) -> None:
                 )
                 assert obs.error is None
                 assert runtime.isolation.destroy(boundary.ref, fence).destroyed
+                confirmation = runtime.service.record_stage_custody(
+                    d.StageCustodyUpdate(inv_key, fence, f"release-{idx}", release=observed.release_proof), owner,
+                )
+                assert confirmation.error is None
 
             # 3. Raw out-of-band bash adopted via adopt_run (UNMANAGED_ADOPTED) + submitted.
             raw_dir = tmp_path / "raw-bash-run"
@@ -654,7 +662,7 @@ def test_cli_serve_wires_full_local_runtime(tmp_path: Path, monkeypatch: pytest.
 
     monkeypatch.setenv("LOOPLAB_OWNER_TOKEN", "secret-owner")
     monkeypatch.setattr(http_server, "serve", fake_serve)
-    rc = cli.main(["ui", "--state-dir", str(tmp_path / "cli-state"), "--namespace", "cli-ns"])
+    rc = cli.main(["ui", "--volatile-demo", "--state-dir", str(tmp_path / "cli-state"), "--namespace", "cli-ns"])
     assert rc == 0
     assert captured["overview"] == 200
     assert [s["name"] for s in captured["pipeline"]["shelves"]] == [
@@ -694,6 +702,7 @@ def test_e2e_heavy_gpu_ddp_supervisor_packs_and_waves(tmp_path: Path) -> None:
         owner_principal="alice",
         preset="heavy-gpu-ddp",
         inventory_provider=gpu_provider,
+        volatile_demo=True,
         agent_registry=agent_registry,
         provider_limits={"codex": 3, "kimi": 3},
     ) as runtime:

@@ -54,7 +54,7 @@ class Authority:
             return snapshot
         attempts = tuple(row for row in snapshot.attempts if row.study_id == query.study_id)
         return replace(
-            snapshot, attempts=attempts,
+            snapshot, attempts=attempts, fact_refs=snapshot.study_fact_refs.get(query.study_id, ()),
             stages=tuple(row for row in snapshot.stages if any(a.attempt_id == row.attempt_id for a in attempts)),
             **{name: tuple(row for row in getattr(snapshot, name) if row.study_id == query.study_id)
                for name in ("studies", "revisions", "drivers", "cards", "experiments", "obligations", "occurrences")},
@@ -82,12 +82,18 @@ class Authority:
                     merged.update((_entity_key(row), row) for row in getattr(plan.changes, field.name))
                     updates[field.name] = tuple(merged.values())
                 facts = set(snapshot.fact_refs)
+                study_facts = {name: set(refs) for name, refs in snapshot.study_fact_refs.items()}
                 for event in plan.events:
                     seq = len(self.journal) + 1
                     self.journal.append(replace(event, seq=seq))
                     if ref := event.payload.get("fact_ref"):
                         facts.add(ref)
-                self.rows[scopes.namespace_id] = replace(snapshot, fact_refs=tuple(sorted(facts)), **updates)
+                        if event.study_id:
+                            study_facts.setdefault(event.study_id, set()).add(ref)
+                self.rows[scopes.namespace_id] = replace(
+                    snapshot, fact_refs=tuple(sorted(facts)),
+                    study_fact_refs={name: tuple(sorted(refs)) for name, refs in study_facts.items()}, **updates,
+                )
                 self.outbox.update((row.key, row) for row in plan.outbox)
                 head = d.Cursor(len(self.journal))
             receipt = replace(plan.receipt, committed_seq=head.seq) if plan.receipt else None

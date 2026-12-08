@@ -21,7 +21,7 @@ from looplab_v2.core.ports import BladeRegistry
 from looplab_v2.core.service import KernelService
 from looplab_v2.core.state_machine import TERMINAL_ATTEMPTS, TERMINAL_OBLIGATIONS, TERMINAL_STUDIES
 from looplab_v2.protocol import dto as d
-from looplab_v2.protocol.commands import StatusCommand
+from looplab_v2.protocol.commands import AmendPayload, StatusCommand, SubmitAmend
 from looplab_v2.protocol.errors import ErrorCode, ProtocolError
 from looplab_v2.web.approval_controls import decide, human_acceptance
 from looplab_v2.web.attempt_evidence import read_evidence
@@ -70,7 +70,17 @@ class RegistryDirector:
         policy = self._policy(access, study_id)
         if policy is None:
             raise _refuse("Select a study to configure its pipeline")
-        return set_enforcement(self.registry, policy, blade_id, enforcement, d.OwnerGrant(access))
+        if not policy.revision.blade_manifests:
+            return set_enforcement(self.registry, policy, blade_id, enforcement, d.OwnerGrant(access))
+        receipt = self.service.submit(SubmitAmend(
+            policy.revision.study_id,
+            AmendPayload("Director blade enforcement", blade_enforcement={blade_id: enforcement}),
+            protocol_rev=policy.revision.protocol_rev,
+        ), access)
+        if error := receipt.error:
+            raise ProtocolError(error.code, error.message, retryable=error.retryable)
+        revision = receipt.response["protocol"]
+        return {"blade_id": blade_id, "enforcement": enforcement, "protocol_rev": revision.protocol_rev}
 
 
 def _empty_pipeline() -> dict:

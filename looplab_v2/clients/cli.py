@@ -18,7 +18,7 @@ from looplab_v2.clients import guide
 from looplab_v2.clients.sdk import LoopLabClient, Reply, json_object
 from looplab_v2.protocol.commands import COMMANDS, verb_spec
 from looplab_v2.protocol.dto import (
-    AccessContext, ActionKey, AgentGuidanceDial, BlobPut, BoundaryPlan, BoundaryReceipt, ExecutionFence,
+    AccessContext, ArtifactRef, ActionKey, AgentGuidanceDial, BlobPut, BoundaryPlan, BoundaryReceipt, ExecutionFence,
     IsolationContour, IsolationRequest, StageSpec, StageState, canonical_json, content_digest,
 )
 from looplab_v2.protocol.errors import ErrorCode, ProtocolError
@@ -43,8 +43,10 @@ def _stage_flags(parser: argparse.ArgumentParser) -> None:
 
 
 def client_from_environment() -> LoopLabClient:
-    return LoopLabClient(url=os.getenv("LOOPLAB_URL", "http://127.0.0.1:8765"),
-                         unix_socket=os.getenv("LOOPLAB_SOCKET"), owner_token=os.getenv("LOOPLAB_OWNER_TOKEN"),
+    url = os.getenv("LOOPLAB_URL")
+    unix_socket = os.getenv("LOOPLAB_SOCKET") or (None if url else str(_state_dir() / "control.sock"))
+    return LoopLabClient(url=url or "http://127.0.0.1:8765",
+                         unix_socket=unix_socket, owner_token=os.getenv("LOOPLAB_OWNER_TOKEN"),
                          worker_token=os.getenv("LOOPLAB_WORKER_TOKEN"))
 
 
@@ -101,9 +103,12 @@ def _parser() -> argparse.ArgumentParser:
     pipeline.add_argument("operation", choices=["show", "set"], default="show", nargs="?")
     pipeline.add_argument("blade_id", nargs="?")
     pipeline.add_argument("enforcement", choices=["off", "async", "advisory", "blocking"], nargs="?")
-    run = verbs.add_parser("run", help="Execute a local Stage DAG for an existing study")
+    run = verbs.add_parser("run", help="Submit and wait for an authority-managed Stage DAG")
     _stage_flags(run)
     run.add_argument("--study-id", required=True)
+    run.add_argument("--detached", action="store_true", help="Run a local DAG outside the study ledger")
+    run.add_argument("--idempotency-key")
+    run.add_argument("--eval-contract-id")
     run.add_argument("--isolated", action="store_true", help="Require a physically enforced boundary")
     run.add_argument("--profile", choices=[profile.value for profile in IsolationContour])
     run.add_argument("--workspace", type=Path, default=Path.cwd())
@@ -136,12 +141,22 @@ def _parser() -> argparse.ArgumentParser:
         serve = verbs.add_parser(verb, help=f"Start the local {'web UI' if verb == 'ui' else 'control plane'}")
         serve.add_argument("--factory", default=os.getenv("LOOPLAB_SERVICE_FACTORY"), metavar="MODULE:CALLABLE")
         serve.add_argument("--state-dir", type=Path, default=_state_dir())
+        serve.add_argument("--agent-registry", type=Path, action="append", default=[],
+                           help="Owner-managed YAML descriptions of trusted agent launchers")
+        serve.add_argument("--volatile-demo", action="store_true", help="Use ephemeral local state for a CPU demo")
         serve.add_argument("--socket", default=os.getenv("LOOPLAB_SOCKET"))
         serve.add_argument("--host", default="127.0.0.1")
         serve.add_argument("--port", type=int, default=8765)
         serve.add_argument("--cert")
         serve.add_argument("--key")
         serve.add_argument("--namespace", default=os.getenv("LOOPLAB_NAMESPACE", "local"))
+    recover = verbs.add_parser("recover-local", help="Reconcile an exact local invocation with the listener stopped")
+    recover.add_argument("invocation")
+    recover.add_argument("--cancel", action="store_true", help="Request cancellation before reconciliation")
+    recover.add_argument("--state-dir", type=Path, default=_state_dir())
+    recover.add_argument("--namespace", default=os.getenv("LOOPLAB_NAMESPACE", "local"))
+    recover.add_argument("--socket", default=os.getenv("LOOPLAB_SOCKET"))
+    recover.add_argument("--volatile-demo", action="store_true")
     verbs.add_parser("mcp", help="Start a stdlib MCP server on stdin and stdout")
     return parser
 
@@ -237,12 +252,13 @@ def _fences(study: Mapping) -> dict:
     return {name: study[name] for name in ("protocol_rev", "driver_term")}
 
 
-def _source_digest(workspace: Path) -> str:
-    from looplab_v2.runtime.workspace import snapshot_tree
+def _source_reference(workspace: Path, namespace: str) -> ArtifactRef:
+    from looplab_v2.adapters.artifacts.local_cas import LocalCASArtifactStore
+    from looplab_v2.runtime.managed_stage import capture_source
 
-    with TemporaryDirectory(prefix="looplab-source-") as directory:
-        return snapshot_tree(workspace, Path(directory) / "source",
-                             excluded=frozenset({workspace / ".venv", _state_dir().resolve()}))
+    store = LocalCASArtifactStore(_outside_git(_state_dir() / "artifacts"))
+    access = AccessContext("local-runtime", namespace, role="owner")
+    return capture_source(workspace, store, access, excluded={workspace / ".venv", _state_dir().resolve()})
 
 
 def _staged_arguments(arguments: dict, options: argparse.Namespace, stages: tuple[StageSpec, ...],
@@ -250,15 +266,16 @@ def _staged_arguments(arguments: dict, options: argparse.Namespace, stages: tupl
     study_id = arguments.get("study_id") or os.getenv("LOOPLAB_STUDY_ID")
     if not study_id or arguments.get("kind", "experiment") != "experiment":
         raise ValueError("Provide a study ID or an explicit experiment or eval payload")
-    _, study, revision = _study_context(client, study_id)
+    snapshot, study, revision = _study_context(client, study_id)
     contract = _contract_id(revision, options.eval_contract_id)
     attempt = arguments.get("idempotency_key") or uuid4().hex
     experiment = os.getenv("LOOPLAB_EXPERIMENT_ID") or attempt
+    source = _source_reference(getattr(options, "workspace", Path.cwd()).resolve(), snapshot["namespace_id"])
     return {**_fences(study), **arguments, "study_id": study_id, "kind": "experiment",
             "idempotency_key": attempt, "payload": {
         "eval_contract_id": contract,
-        "source_digest": os.getenv("LOOPLAB_SOURCE_DIGEST") or _source_digest(Path.cwd().resolve()),
-        "applied_config_digest": os.getenv("LOOPLAB_APPLIED_CONFIG_DIGEST") or content_digest(stages),
+        "source_digest": source.sha256, "source_ref": source,
+        "applied_config_digest": content_digest(stages), "stages": stages,
         "experiment_id": experiment, "attempt_id": attempt,
         "arm_name": os.getenv("LOOPLAB_ARM_NAME") or experiment,
     }}
@@ -334,7 +351,7 @@ def _observe_bash(options: argparse.Namespace, client: LoopLabClient | None, out
         result = int(observation.run_dir is None or not observation.run_dir.is_dir())
 
     body = observation.wire()
-    observed = observation.exit_code is not None if wraps else not result
+    observed = observation.exit_code is not None if wraps else not result or observation.pid is not None
     if active is not None and observed:
         try:
             receipt = _submit_observation(active, study, contract, store, access, observation)
@@ -372,10 +389,14 @@ def _submit_observation(client: LoopLabClient, study: Mapping, contract: str, st
         **_fences(study),
         "payload": {
             "experiment_id": "observed-exp-" + identity, "attempt_id": "observed-" + identity,
-            "arm_name": observation.run_dir.name or "shell observation", "eval_contract_id": contract,
+            "arm_name": observation.run_dir.name if observation.run_dir else f"PID {observation.pid}",
+            "eval_contract_id": contract,
             "source_digest": source, "applied_config_digest": content_digest(observation.argv),
             "artifacts": (*observation.artifacts.values(), recorded.ref),
             "self_reported_metrics": observation.metrics,
+            "observed_exit_code": observation.exit_code,
+            "wrapped": observation.provenance_level == "wrapped_observed",
+            "observe_only": observation.observe_only and observation.pid is not None,
         },
     })
 
@@ -580,7 +601,9 @@ def _run_stages(options: argparse.Namespace, client: LoopLabClient) -> Reply:
             source, run_dir, resume_of=options.resume_of, resume_from=options.resume_from,
             resume_from_checkpoint=options.resume_from_checkpoint, executor=execution,
             evaluator=_protected_evaluator(revision, resolve_evaluator if isolated else None),
-            env={"PATH": os.getenv("PATH", os.defpath)}, measurement_digest=revision["measurement_digest"],
+            env={name: os.environ[name] for name in ("PATH", "CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES",
+                                                     "ROCR_VISIBLE_DEVICES") if name in os.environ},
+            measurement_digest=revision["measurement_digest"],
             runtime_digest=content_digest((scope, contour, required, os.getenv("LOOPLAB_ISOLATION_FACTORY"))),
         )
     if execution.refusal is not None:
@@ -589,6 +612,30 @@ def _run_stages(options: argparse.Namespace, client: LoopLabClient) -> Reply:
         "study_id": options.study_id, "attempt_id": run_dir.name, "profile": contour,
         "run_dir": str(run_dir), "stages": {name: result.wire() for name, result in runs.items()},
     })
+
+
+def _run_managed(options: argparse.Namespace, client: LoopLabClient) -> Reply:
+    if options.isolated or options.profile not in (None, "L0"):
+        raise _isolated_refusal("Use a service configured with an isolated compute backend")
+    if any((options.run_dir, options.cache_dir, options.resume_of, options.resume_from,
+            options.resume_from_checkpoint)):
+        raise ProtocolError(ErrorCode.INVALID_REQUEST, "Local cache and resume options require --detached")
+    dag = _stage_dag(options, cache_dir=_state_dir() / "stage-cache")
+    arguments = _staged_arguments(
+        {"study_id": options.study_id, "idempotency_key": options.idempotency_key}, options, dag.stages, client,
+    )
+    submitted = client.invoke("submit", arguments)
+    if submitted.status >= 400:
+        return submitted
+    attempt = submitted.body["response"]["attempt"]["attempt_id"]
+    wait = client.invoke("wait", {"targets": [attempt]})
+    if wait.status >= 400:
+        return wait
+    if wait.body["timed_out"]:
+        raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, f"Attempt {attempt} is still pending", retryable=True)
+    snapshot, _, _ = _study_context(client, options.study_id)
+    rows = {row["stage_id"]: row for row in snapshot["stages"] if row["attempt_id"] == attempt}
+    return Reply(200, {"study_id": options.study_id, "attempt_id": attempt, "stages": rows})
 
 
 def _shadow_compare(path: Path) -> dict:
@@ -643,6 +690,7 @@ def _migrate(options: argparse.Namespace, out: TextIO) -> int:
 def _serve(options: argparse.Namespace) -> int:
     from fastapi import FastAPI
 
+    from looplab_v2.adapters.agents.exec_backend import BackendRegistry
     from looplab_v2.bootstrap import LocalRuntime, build_local_runtime
     from looplab_v2.clients.http_server import HeaderAuth, create_app, serve
     from looplab_v2.web.app import create_app as create_web_app
@@ -659,7 +707,11 @@ def _serve(options: argparse.Namespace) -> int:
         else:
             service = target
     else:
-        runtime = build_local_runtime(options.state_dir, namespace_id=options.namespace)
+        registry = BackendRegistry.from_yaml(options.agent_registry) if options.agent_registry else None
+        runtime = build_local_runtime(
+            options.state_dir, namespace_id=options.namespace, volatile_demo=options.volatile_demo,
+            agent_registry=registry,
+        )
         service = runtime.service
     try:
         if isinstance(service, FastAPI):
@@ -682,12 +734,27 @@ def _serve(options: argparse.Namespace) -> int:
                 app = create_app(service, auth=auth)
         if runtime is not None:
             runtime.supervisor.start()
-        serve(app, host=options.host, port=options.port, unix_socket=options.socket,
+        unix_socket = options.socket or (str(options.state_dir / "control.sock") if not options.cert else None)
+        serve(app, host=options.host, port=options.port, unix_socket=unix_socket,
               certificate=options.cert, private_key=options.key)
         return 0
     finally:
         if runtime is not None:
             runtime.close()
+
+
+def _recover_local(options: argparse.Namespace) -> Reply:
+    from looplab_v2.bootstrap import build_local_runtime
+    from looplab_v2.clients.http_server import _socket_lock
+
+    address = Path(options.socket) if options.socket else options.state_dir / "control.sock"
+    with (
+        _socket_lock(address),
+        build_local_runtime(options.state_dir, namespace_id=options.namespace,
+                            volatile_demo=options.volatile_demo) as runtime,
+    ):
+        stage = runtime.supervisor.recover_local_execution(options.invocation, cancel=options.cancel)
+        return Reply(200, {"stage": json_object(canonical_json(stage))})
 
 
 def _pipeline(options: argparse.Namespace, client: LoopLabClient) -> Reply:
@@ -744,6 +811,8 @@ def main(
             return _migrate(options, target)
         if verb in {"serve", "ui"}:
             return _serve(options)
+        if verb == "recover-local":
+            return _print_reply(verb, _recover_local(options), as_json=options.as_json, out=target)
         active = client or client_from_environment()
         if verb == "mcp":
             from looplab_v2.clients.stdlib_mcp import MCPServer
@@ -753,10 +822,11 @@ def main(
         if verb == "pipeline":
             reply = _pipeline(options, active)
         elif verb == "run":
-            reply = _run_stages(options, active)
+            reply = _run_stages(options, active) if options.detached else _run_managed(options, active)
             if reply.status < 400:
                 _print_reply(verb, reply, as_json=options.as_json, out=target)
-                return int(any(row["state"] == StageState.FAILED for row in reply.body["stages"].values()))
+                return int(any(row["state"] not in {StageState.SUCCEEDED, StageState.REUSED}
+                               for row in reply.body["stages"].values()))
         else:
             reply = active.invoke(verb, _command_arguments(verb, options, source, active))
     except ProtocolError as error:

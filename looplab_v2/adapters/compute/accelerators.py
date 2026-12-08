@@ -80,24 +80,42 @@ class InventoryProvider(Protocol):
     def resources(self, pool: PoolRef) -> tuple[JSONMap, ...]: ...
 
 
-def _query(argv: Sequence[str]) -> str:
+def _query(argv: Sequence[str], *, missing: str | None = "") -> str | None:
     try:
         result = subprocess.run(argv, capture_output=True, text=True, timeout=5, check=True)
     except (OSError, subprocess.SubprocessError):
-        return ""
+        return missing
     return result.stdout
 
 
 class NvidiaGPUProvider:
     def devices(self) -> tuple[AcceleratorDevice, ...]:
-        output = _query(("nvidia-smi", "--query-gpu=uuid,name,memory.total",
+        mask = os.environ.get("CUDA_VISIBLE_DEVICES")
+        container_mask = os.environ.get("NVIDIA_VISIBLE_DEVICES")
+        if mask == "" or container_mask in {"", "none", "void"}:
+            return ()
+        output = _query(("nvidia-smi", "--query-gpu=index,uuid,name,memory.total",
                          "--format=csv,noheader,nounits"))
+        if not output:
+            return ()
+        occupied = _query(("nvidia-smi", "--query-compute-apps=gpu_uuid", "--format=csv,noheader"),
+                          missing=None)
+        if occupied is None:
+            return ()  # Absence of occupancy evidence is not evidence of availability.
+        busy = {line.strip() for line in occupied.splitlines()}
+        if any(not uid.startswith("GPU-") for uid in busy):
+            return ()
+        masks = [set(item.split(",")) for item in (mask, container_mask) if item not in (None, "all")]
         devices = []
         for row in csv.reader(output.splitlines(), skipinitialspace=True):
-            if len(row) == 3 and row[0].startswith("GPU-") and row[2].strip().isdigit():
-                uid, model, memory = (field.strip() for field in row)
-                devices.append(AcceleratorDevice(f"nvidia:{uid}", AcceleratorVendor.NVIDIA_GPU,
-                                                 model, uid, int(memory)))
+            if len(row) != 4:
+                continue
+            index, uid, model, memory = (field.strip() for field in row)
+            if (not uid.startswith("GPU-") or uid in busy or not memory.isdigit()
+                    or any(index not in allowed and uid not in allowed for allowed in masks)):
+                continue
+            devices.append(AcceleratorDevice(f"nvidia:{uid}", AcceleratorVendor.NVIDIA_GPU,
+                                             model, uid, int(memory)))
         return tuple(devices)
 
 

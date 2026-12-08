@@ -386,7 +386,7 @@ def test_r4_hexagonal_8_ports_and_contract_test_kit(tmp_path: Path) -> None:
                         (isinstance(node.func, ast.Attribute) and node.func.attr == "eval"))
                        for node in ast.walk(ast.parse(source))), path.name
     paths = [tmp_path / f"{name}.sqlite" for name in ("authority", "knowledge", "blades")]
-    SQLiteAuthorityStore(paths[0])
+    SQLiteAuthorityStore(paths[0], volatile_demo=True)
     with SQLiteKnowledgeStore(paths[1]), SQLiteBladeRegistry(paths[2]):
         for path in paths:
             with closing(sqlite3.connect(path)) as db:

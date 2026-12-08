@@ -91,6 +91,7 @@ class ExperimentPayload(FrozenDTO):
     estimated_usd: NonNegative = 0.0
     inferential_tier: InferentialTier = InferentialTier.EXPLORATORY
     wave_id: Identifier | None = None
+    source_ref: ArtifactRef | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +111,7 @@ class AmendPayload(FrozenDTO):
     protocol: ProtocolSpec | None = None
     preset: Identifier | None = None
     guidance: AgentGuidanceDial | None = None
+    blade_enforcement: Mapping[str, Literal["off", "async", "advisory", "blocking"]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,6 +124,9 @@ class AdoptPayload(FrozenDTO):
     applied_config_digest: Identifier
     artifacts: tuple[ArtifactRef, ...] = ()
     self_reported_metrics: JSONMap = field(default_factory=dict)
+    observed_exit_code: int | None = None
+    wrapped: bool = False
+    observe_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)

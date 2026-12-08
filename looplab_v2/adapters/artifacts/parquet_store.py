@@ -178,6 +178,23 @@ class ParquetStore:
         return self._read(ref, "per_query", expected_row_ids, release_id, scorer_closure_sha256,
                           attempt_id, access, expected_cohorts)
 
+    def read_registered_per_query(
+        self, ref: ArtifactRef, *, release_id: str, scorer_closure_sha256: str,
+        attempt_id: str, access: AccessContext,
+    ) -> pa.Table:
+        """Verify an attached producer manifest and its ordered row commitment."""
+        manifest = self.manifest(ref, access)
+        if (manifest.kind, manifest.release_id, manifest.scorer_closure_sha256, manifest.attempt_id) != (
+            "per_query", release_id, scorer_closure_sha256, attempt_id,
+        ):
+            raise ArtifactIntegrityError("Per-query evidence belongs to another contract or attempt")
+        with self.artifacts.open(manifest.artifact, None, access) as stream, pq.ParquetFile(stream) as parquet:
+            if parquet.metadata.num_rows != manifest.row_count:
+                raise ArtifactIntegrityError("Per-query row count differs from the producer manifest")
+            row_ids = parquet.read(columns=["query_id"])["query_id"].to_pylist()
+        return self.read_per_query(ref, expected_row_ids=row_ids, release_id=release_id,
+                                   scorer_closure_sha256=scorer_closure_sha256, attempt_id=attempt_id, access=access)
+
     def read_predictions(
         self, ref: ArtifactRef, *, expected_row_ids: Sequence[str], release_id: str,
         scorer_closure_sha256: str, attempt_id: str, access: AccessContext,

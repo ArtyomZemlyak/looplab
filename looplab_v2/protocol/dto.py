@@ -419,6 +419,7 @@ class ProtocolRevision(FrozenDTO):
     author_principal: str = ""
     reason: str = ""
     manifest_blob_ref: str | None = None
+    blade_manifests: tuple[FrozenManifest, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -528,6 +529,7 @@ class Attempt(FrozenDTO):
     estimated_usd: float = 0.0
     device_hours_spent: float = 0.0
     usd_spent: float = 0.0
+    source_ref: ArtifactRef | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -566,6 +568,7 @@ class StageRun(FrozenDTO):
     cancel_requested: bool = False
     cancel_delivered: bool = False
     termination_confirmed: bool = False
+    release_pending: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -697,6 +700,7 @@ class AuthoritySnapshot(AuthorityChanges):
     store_incarnation_id: str = ""
     reconciliation_required: bool = False
     fact_refs: tuple[str, ...] = ()
+    study_fact_refs: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     resource_meter: JSONMap = field(default_factory=dict)
     # Public ledger projection. Omit unknown or embargoed values.
     science_meter: JSONMap = field(default_factory=dict)
@@ -1044,6 +1048,7 @@ class ExecutionObservation(FrozenDTO):
     exit_code: int | None = None
     output_manifest_ref: str | None = None
     release_proof: ReleaseProof | None = None
+    elapsed_s: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1066,6 +1071,7 @@ class AgentCapabilities(FrozenDTO):
     providers: tuple[str, ...] = ()
     models: tuple[str, ...] = ()
     features: tuple[str, ...] = ()
+    unavailable_providers: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1122,6 +1128,7 @@ class DeliveryBatch(FrozenDTO):
 class DeliveryReceipt(FrozenDTO):
     cursor: Cursor
     delivered: int
+    durably_queued: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1217,6 +1224,15 @@ class StagePlacement(FrozenDTO):
     attestation: IsolationAttestation
     store_incarnation_id: str
     idempotency_key: str
+
+
+@dataclass(frozen=True, slots=True)
+class StageCustodyUpdate(FrozenDTO):
+    invocation_key: str
+    fence: ExecutionFence
+    idempotency_key: str
+    release: ReleaseProof | None = None
+    cancellation: CancelReceipt | None = None
 
 
 @dataclass(frozen=True, slots=True)

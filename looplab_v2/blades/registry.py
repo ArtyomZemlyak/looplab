@@ -751,6 +751,9 @@ class SQLiteBladeRegistry:
         self, namespace_id: str, policy: PolicySnapshot, *, include_off: bool = False,
     ) -> tuple[FrozenManifest, ...]:
         with self._lock:
+            if policy.revision.blade_manifests:
+                pinned = policy.revision.blade_manifests
+                return tuple(row for row in pinned if include_off or row.enforcement != "off")
             result = []
             for row, mode in self._active_rows(namespace_id, policy):
                 if row["lifecycle"] == "retired":

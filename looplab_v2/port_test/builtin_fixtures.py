@@ -53,7 +53,7 @@ class BuiltinFactory:
 def sqlite_authority(work: FixtureWorkspace) -> AdapterFixture:
     from looplab_v2.adapters.authority.sqlite_store import SQLiteAuthorityStore
 
-    store = SQLiteAuthorityStore(work.root / "authority.sqlite")
+    store = SQLiteAuthorityStore(work.root / "authority.sqlite", volatile_demo=True)
     return AdapterFixture(store, ContractFixtures())
 
 

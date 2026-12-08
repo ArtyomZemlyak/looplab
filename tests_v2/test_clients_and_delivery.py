@@ -219,7 +219,9 @@ def test_stdlib_stdio_framing_and_schema(lab):
 
 
 def test_mcp_keeps_serving_after_an_unencodable_tool_result() -> None:
-    server = MCPServer(LoopLabClient(transport=lambda _verb, _args: Reply(200, {"value": float("nan")})))
+    server = MCPServer(LoopLabClient(transport=lambda _verb, _args: Reply(
+        200, {"study": "trial", "state": "OPEN", "value": float("nan")},
+    )))
     output = StringIO()
     server.serve(StringIO(
         '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"status"}}\n'
@@ -766,7 +768,7 @@ def test_durable_publish_approval_and_live_knowledge_explorer(tmp_path):
 
     owner = d.AccessContext("owner", "ns", "web-session", "owner")
     auth = http_server.HeaderAuth(owners={"owner-key": owner})
-    with build_local_runtime(tmp_path / "runtime", namespace_id="ns") as runtime:
+    with build_local_runtime(tmp_path / "runtime", namespace_id="ns", volatile_demo=True) as runtime:
         client = LoopLabClient(runtime.service, owner)
         client.start(_START)
         job = _publication(runtime.publications, PublicationPhase.PRE_RUN, "design")

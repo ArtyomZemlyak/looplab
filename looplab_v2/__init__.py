@@ -6,15 +6,19 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from looplab_v2.core.ports import (
+    AgentBackend, ArtifactStore, AuthorityStore, BladeRegistry, ComputeBackend,
+    EventSink, IsolationProvider, KnowledgeStore, KnowledgeSync, Publisher,
+    ResourceAllocator, WaveExecutor,
+)
+from looplab_v2.core.service import KernelService
+from looplab_v2.protocol.dto import (
+    AcceptanceMode, AcceptanceReceipt, AccessContext, Attempt, Cursor, FrozenManifest, JSONMap, Obligation,
+    StageSpec, Study,
+)
+
 if TYPE_CHECKING:
     from looplab_v2.bootstrap import LocalRuntime
-    from looplab_v2.core.ports import (
-        AgentBackend, ArtifactStore, AuthorityStore, BladeRegistry, ComputeBackend,
-        EventSink, IsolationProvider, KnowledgeStore, KnowledgeSync, Publisher,
-        ResourceAllocator, WaveExecutor,
-    )
-    from looplab_v2.core.service import KernelService
-    from looplab_v2.protocol.dto import AcceptanceMode, AcceptanceReceipt, AccessContext, Cursor, JSONMap, Obligation
 
 
 def create_kernel(
@@ -26,6 +30,8 @@ def create_kernel(
     publisher: Publisher | None = None, blades: BladeRegistry | None = None,
     accept: Mapping[AcceptanceMode, Callable[[Obligation, JSONMap], AcceptanceReceipt]] | None = None,
     wait_for_change: Callable[[Cursor, float, AccessContext], None] | None = None,
+    validate_execution: Callable[[Attempt, tuple[StageSpec, ...], AccessContext], None] | None = None,
+    resolve_blades: Callable[[Study], tuple[FrozenManifest, ...]] | None = None,
 ) -> KernelService:
     """Compose the kernel with the frozen rules and the application's port adapters."""
     from looplab_v2.core import leases, meter, policy, state_machine
@@ -36,6 +42,7 @@ def create_kernel(
         knowledge_sync=knowledge_sync, artifacts=artifacts, compute=compute, allocator=allocator,
         isolation=isolation, agent=agent, waves=waves, event_sink=event_sink, publisher=publisher,
         blades=blades, accept=accept, wait_for_change=wait_for_change,
+        validate_execution=validate_execution, resolve_blades=resolve_blades,
     )
 
 

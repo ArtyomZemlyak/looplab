@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Iterator, Mapping
-from hashlib import sha256
 import json
 from math import isfinite
 from pathlib import Path, PurePosixPath
@@ -80,61 +79,28 @@ def _stage_files(
         return
 
 
-def _cohorts(store: ArtifactStore, ref: d.ArtifactRef, actor: d.AccessContext,
-             attempt: d.Attempt, contract: d.EvalContract | None, *, is_parquet: bool) -> list[dict]:
-    from pyarrow import ArrowException
-    import pyarrow.parquet as pq
+def _cohorts(
+    store: ArtifactStore, ref: d.ArtifactRef, actor: d.AccessContext,
+    attempt: d.Attempt, contract: d.EvalContract,
+) -> list[dict]:
+    from looplab_v2.adapters.artifacts.parquet_store import ParquetStore
 
-    from looplab_v2.adapters.artifacts.parquet_store import PER_QUERY_SCHEMA
-
-    if contract is None:
-        return []
-    manifest = None
-    if not is_parquet:
-        manifest = _manifest(store, ref, actor)
-        digest = manifest.get("parquet_sha256")
-        if manifest.get("kind") != "per_query" or not _digest(digest):
-            return []
-        ref = d.ArtifactRef(digest)
-
+    table = ParquetStore(store).read_registered_per_query(
+        ref, release_id=contract.release_id, scorer_closure_sha256=contract.closure_sha256,
+        attempt_id=attempt.attempt_id, access=actor,
+    )
     totals = defaultdict(lambda: [0, 0, 0.0, 0.0, 0.0, 0.0])
-    try:
-        with store.open(ref, None, actor) as source, pq.ParquetFile(source) as parquet:
-            schema = parquet.schema_arrow
-            columns = schema.remove_metadata()
-            if not columns.equals(PER_QUERY_SCHEMA):
-                return []
-            binding = json.loads((schema.metadata or {}).get(b"looplab.parquet/v1", b"{}"))
-            if not isinstance(binding, dict) or any(binding.get(key) != value for key, value in {
-                "kind": "per_query", "attempt_id": attempt.attempt_id, "release_id": contract.release_id,
-                "scorer_closure_sha256": contract.closure_sha256, "row_count": parquet.metadata.num_rows,
-            }.items()):
-                return []
-            if manifest is not None and (
-                any(manifest.get(key) != value for key, value in binding.items())
-                or manifest.get("schema_hash") != sha256(columns.serialize().to_pybytes()).hexdigest()
-            ):
-                return []
-            for batch in parquet.iter_batches(columns=["cohort", "metric_name", "eligible", "weight", "value",
-                                                        "baseline_value"]):
-                for record in batch.to_pylist():
-                    cohort, metric = record["cohort"], record["metric_name"]
-                    weight, value, baseline = record["weight"], record["value"], record["baseline_value"]
-                    if (not cohort or not metric or type(record["eligible"]) is not bool
-                        or weight is None or value is None or weight < 0
-                        or not all(isfinite(x) for x in (weight, value, baseline if baseline is not None else 0))):
-                        return []
-                    total = totals[cohort, metric]
-                    total[0] += 1
-                    if record["eligible"]:
-                        total[1] += 1
-                        total[2] += weight
-                        total[3] += weight * value
-                        if baseline is not None:
-                            total[4] += weight
-                            total[5] += weight * baseline
-    except (ArrowException, ProtocolError, OSError, TypeError, ValueError, RecursionError):
-        return []
+    for record in table.to_pylist():
+        total = totals[record["cohort"], record["metric_name"]]
+        total[0] += 1
+        if record["eligible"]:
+            weight, baseline = record["weight"], record["baseline_value"]
+            total[1] += 1
+            total[2] += weight
+            total[3] += weight * record["value"]
+            if baseline is not None:
+                total[4] += weight
+                total[5] += weight * baseline
     return [
         {"cohort": cohort, "metric": metric, "rows": count, "eligible_rows": eligible, "weight": weight,
          "mean": total / weight if weight else None, "baseline_mean": base_total / base_weight if base_weight else None,
@@ -194,13 +160,14 @@ def read_evidence(
     """Read comparison metadata and any logs and cohort evidence the actor may access."""
     diff = _attempt_diff(full, attempt, experiment)
     if actor.role != "owner" and "read:attempt_evidence" not in actor.capabilities:
-        return {"diff": diff, "logs": [], "cohorts": []}
+        return {"diff": diff, "logs": [], "cohorts": [], "cohort_status": "unavailable"}
 
     logs = [log for stage in stages if (log := _local_log(service.compute, stage))]
     cohort_rows = {}
+    invalid_cohorts = False
     store = service.artifacts
     if store is None:
-        return {"diff": diff, "logs": logs, "cohorts": []}
+        return {"diff": diff, "logs": logs, "cohorts": [], "cohort_status": "unavailable"}
 
     attached = {ref.sha256: ref for ref in attempt.artifact_refs}
     named = {}
@@ -229,11 +196,18 @@ def read_evidence(
                 diff.update(patch=raw[:_LOG_BYTES].decode("utf-8", "replace"), artifact=ref,
                             truncated=len(raw) > _LOG_BYTES)
             else:
-                is_parquet = meta.media_type == "application/vnd.apache.parquet" or filename.endswith(".parquet")
-                if not is_parquet and meta.size_bytes > _MANIFEST_BYTES:
+                if contract is None or meta.size_bytes > _MANIFEST_BYTES or meta.media_type != "application/json":
                     continue
-                for row in _cohorts(store, ref, actor, attempt, contract, is_parquet=is_parquet):
-                    cohort_rows[row["artifact"], row["cohort"], row["metric"]] = row
+                if _manifest(store, ref, actor).get("kind") != "per_query":
+                    continue
+                try:
+                    from pyarrow import ArrowException
+
+                    for row in _cohorts(store, ref, actor, attempt, contract):
+                        cohort_rows[row["artifact"], row["cohort"], row["metric"]] = row
+                except (OSError, ValueError, TypeError, KeyError, ProtocolError, ArrowException):
+                    invalid_cohorts = True
         except (OSError, KeyError, ImportError, ProtocolError):
             continue
-    return {"diff": diff, "logs": logs, "cohorts": list(cohort_rows.values())}
+    return {"diff": diff, "logs": logs, "cohorts": list(cohort_rows.values()),
+            "cohort_status": "invalid" if invalid_cohorts else "available" if cohort_rows else "empty"}

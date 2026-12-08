@@ -47,7 +47,7 @@ def study(tmp_path, monkeypatch):
                    "ARM_NAME", "ISOLATION_FACTORY"):
         monkeypatch.delenv("LOOPLAB_" + suffix, raising=False)
     access = AccessContext("owner", "freehand", "owner-session", "owner")
-    with build_local_runtime(state, namespace_id=access.namespace_id) as runtime:
+    with build_local_runtime(state, namespace_id=access.namespace_id, volatile_demo=True) as runtime:
         client = LoopLabClient(runtime.service, access)
         client.start(create_spec={"study_id": "trial", "task_key": "toy"}, domain="tabular",
                      protocol={"eval_contracts": [{"eval_contract_id": "quality", "closure_sha256": "scorer",
@@ -91,9 +91,10 @@ stages:
     needs: [train]
     evaluator_ref: contract:quality
 """)
-    phases = _main(client, "submit", "--study-id", "trial", "--stages-file", str(manifest))["response"]["stages"]
-    assert phases[-1]["spec"]["evaluator_ref"] == "contract:quality"
-    assert phases[-1]["spec"]["argv"] == []
+    refused = _main(client, "submit", "--study-id", "trial", "--stages-file", str(manifest), expected=1)
+    assert refused["error"]["code"] == "ISOLATION_UNENFORCEABLE"
+    assert "scorer" in refused["error"]["message"]
+
 
 
 @pytest.mark.parametrize("flags", [
@@ -116,17 +117,17 @@ def test_run_bash_uses_private_workspace_and_supports_custom_inline_graph(study)
     marker.write_text("keep this")
     Path(".venv").mkdir()
     Path(".venv/python").symlink_to(sys.executable)
-    receipt = _main(client, "run", "--study-id", "trial", "--profile", "L0",
+    receipt = _main(client, "run", "--detached", "--study-id", "trial", "--profile", "L0",
                     "--cmd", "test ! -e .git && test ! -e .venv && bash train.sh", "--stage", "audit=printf checked")
     assert receipt["profile"] == "L0"
     assert all(row["state"] == "SUCCEEDED" for row in receipt["stages"].values())
     assert Path(receipt["stages"]["train"]["stdout_path"]).read_text() == "training"
-    resumed = _main(client, "run", "--study-id", "trial", "--resume-from", "audit",
+    resumed = _main(client, "run", "--detached", "--study-id", "trial", "--resume-from", "audit",
                     "--cmd", "test ! -e .git && test ! -e .venv && bash train.sh", "--stage", "audit=printf checked")
     assert resumed["stages"]["train"]["state"] == "REUSED"
     assert not Path("weights").exists()
     assert marker.read_text() == "keep this"
-    failed = _main(client, "run", "--study-id", "trial", "--cmd", "exit 12",
+    failed = _main(client, "run", "--detached", "--study-id", "trial", "--cmd", "exit 12",
                    "--stage", "eval=printf forbidden", expected=1)
     assert failed["stages"]["train"]["exit_code"] == 12
     assert failed["stages"]["eval"]["state"] == "SKIPPED"
@@ -150,7 +151,7 @@ stages:
     inputs: {predictions: 'stage:train/predictions'}
 """)
     Path("score.sh").write_text('case "$LOOPLAB_STAGE_INPUTS" in *predictions*) printf scored;; *) exit 1;; esac')
-    flags = ("run", "--study-id", "trial", "--stages-file", str(stages))
+    flags = ("run", "--detached", "--study-id", "trial", "--stages-file", str(stages))
     first = _main(client, *flags)
     resumed = _main(client, *flags, "--resume-from", "eval", "--resume-of", first["attempt_id"])
     assert resumed["stages"]["train"]["state"] == "REUSED"
@@ -165,7 +166,7 @@ stages:
 @pytest.mark.parametrize("profile", [None, "L0", "L1", "L1-Sealed", "L2-Host", "L2-Container", "L2-Blind-Vault"])
 def test_isolated_run_refuses_412_and_never_launches_without_physical_boundary(tmp_path, profile):
     marker = tmp_path / "spawned"
-    result = _process("run", "--study-id", "trial", "--isolated", "--cmd", "touch spawned",
+    result = _process("run", "--detached", "--study-id", "trial", "--isolated", "--cmd", "touch spawned",
                       *(("--profile", profile) if profile else ()), cwd=tmp_path)
     assert result.returncode == 1
     body = json.loads(result.stdout)
@@ -215,7 +216,7 @@ def test_isolated_run_uses_the_prepared_boundary_and_never_falls_back(study, mon
     for protected in ("eval", "Lockbox"):
         Path(protected).mkdir()
         (Path(protected) / "protected").write_text("private fixture")
-    body = _main(client, "run", "--study-id", "trial", "--isolated", "--profile", "L1",
+    body = _main(client, "run", "--detached", "--study-id", "trial", "--isolated", "--profile", "L1",
                  "--cmd", "touch spawned", expected=0 if attested else 1)
     if attested:
         assert Path(body["stages"]["train"]["stdout_path"]).read_text() == "simulated boundary output"
@@ -309,7 +310,7 @@ def test_stage_markers_from_inside_bash(study):
         "printf '{\"weights\":\"checkpoint\"}' > outputs.json\n"
         f"{ll} stage done train --outputs outputs.json\n"
     )
-    result = _main(client, "run", "--study-id", "trial", "--cmd", "bash train.sh")
+    result = _main(client, "run", "--detached", "--study-id", "trial", "--cmd", "bash train.sh")
     output = Path(result["stages"]["train"]["stdout_path"]).read_text().splitlines()
     begin, checkpoint, done = map(json.loads, output)
     markers = Path(result["run_dir"]) / "stages" / "train" / "markers" / "train"
