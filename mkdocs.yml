@@ -168,6 +168,7 @@ nav:
       - Tracing: 08-tracing-architecture.md
   - Design records:
       - Index: 00-INDEX.md
+      - "LoopLab 2.0 Master Architecture Specification & 10-Worker Build Contract (2026-12-08)": 92-looplab-2-master-architecture-2026-12-08.md
       - "Opus adversarial review, import-graph audit and Q1-Q3 strategy (2026-12-03)": 91-opus-adversarial-review-and-strategy-2026-12-03.md
       - "Master Blueprint v2: Authority Kernel and Ideal LoopLab 2.0 (2026-12-03)": 90-authority-kernel-and-ideal-looplab-v2-blueprint-2026-12-03.md
       - "RTS Vox follow-up field audit and OPEN-89 (2026-12-03)": 89-rts-vox-looplab-followup-field-audit-2026-12-03.md
