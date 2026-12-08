@@ -1,0 +1,222 @@
+# Built-in deterministic blade definitions. The loader binds the installed code digest.
+---
+api_version: looplab.blade/v1
+id: graded-novelty
+version: 1.0.1
+pack: pack:novelty
+kind: validator
+implementation:
+  adapter: python-pure
+  entry: looplab.packs.builtin_blades:graded_novelty_check
+'on':
+  events:
+  - attempt.snapshot_frozen
+  - lockbox.reveal_requested
+blocks:
+- accelerator_lease_grant
+- lockbox_reveal
+enforcement: advisory
+authority_tier: authority
+preset_enforcement:
+  heavy-gpu-ddp: blocking
+origin:
+  type: user_request
+  ref: docs/92-looplab-2-master-architecture-2026-12-08.md#91-built-in-module-packs
+selftest:
+  positive:
+  - input:
+      candidate:
+        experiment_id: new-arm
+        scope_key: rerank
+        code_closure_digest: source
+        applied_config_digest: config
+        params:
+          layers: 1
+      novelty_history:
+      - experiment_id: old-arm
+        scope_key: rerank
+        code_closure_digest: source
+        applied_config_digest: config
+        params:
+          layers: 1
+    expected: fail
+  negative:
+  - input:
+      candidate:
+        experiment_id: new-arm
+        scope_key: rerank
+        code_closure_digest: new-source
+        applied_config_digest: config
+        params:
+          layers: 1
+      novelty_history:
+      - experiment_id: old-arm
+        scope_key: rerank
+        code_closure_digest: source
+        applied_config_digest: config
+        params:
+          layers: 1
+    expected: pass
+timeout_s: 2
+budget_usd: 0.0
+fallback:
+  action: hold_transition
+  reason: Required evidence unavailable
+---
+api_version: looplab.blade/v1
+id: lock-in-monitor
+version: 1.0.1
+pack: pack:novelty
+kind: cognition
+implementation:
+  adapter: python-pure
+  entry: looplab.packs.builtin_blades:lock_in_monitor
+'on':
+  events:
+  - attempt.settled
+blocks: []
+enforcement: async
+emits:
+- novelty.research_wave_requested
+origin:
+  type: user_request
+  ref: docs/92-looplab-2-master-architecture-2026-12-08.md#91-built-in-module-packs
+selftest:
+  positive:
+  - input:
+      namespace_id: lab
+      study_id: study
+      study:
+        study_id: study
+        namespace_id: lab
+        domain_id: search
+        task_key: rerank
+      niche_visits:
+      - experiment_id: arm-1
+        niche_ids:
+        - one-niche
+        evidence_ref: evidence-1
+      - experiment_id: arm-2
+        niche_ids:
+        - one-niche
+        evidence_ref: evidence-2
+      - experiment_id: arm-3
+        niche_ids:
+        - one-niche
+        evidence_ref: evidence-3
+      - experiment_id: arm-4
+        niche_ids:
+        - one-niche
+        evidence_ref: evidence-4
+    expected: fail
+  negative:
+  - input:
+      namespace_id: lab
+      study_id: study
+      study:
+        study_id: study
+        namespace_id: lab
+        domain_id: search
+        task_key: rerank
+      niche_visits:
+      - experiment_id: arm-1
+        niche_ids:
+        - arm-1
+        evidence_ref: evidence-1
+      - experiment_id: arm-2
+        niche_ids:
+        - arm-2
+        evidence_ref: evidence-2
+      - experiment_id: arm-3
+        niche_ids:
+        - arm-3
+        evidence_ref: evidence-3
+      - experiment_id: arm-4
+        niche_ids:
+        - arm-4
+        evidence_ref: evidence-4
+    expected: pass
+timeout_s: 2
+budget_usd: 0.0
+fallback:
+  action: skip_recorded
+  reason: Current input unavailable
+---
+api_version: looplab.blade/v1
+id: qd-archive-update
+version: 1.0.1
+pack: pack:novelty
+kind: projector
+implementation:
+  adapter: python-pure
+  entry: looplab.packs.builtin_blades:qd_archive_update
+'on':
+  events:
+  - attempt.settled
+blocks: []
+enforcement: async
+origin:
+  type: user_request
+  ref: docs/92-looplab-2-master-architecture-2026-12-08.md#91-built-in-module-packs
+selftest:
+  positive:
+  - input:
+      archive:
+        ruler: rerank
+        endpoint: ndcg
+        direction: max
+        dimensions:
+        - method
+      archive_entries:
+      - attempt:
+          attempt_id: try-1
+          experiment_id: arm-1
+          study_id: study
+          attempt_no: 1
+          protocol_rev: 1
+          source_digest: source
+          applied_config_digest: config
+          state: SUCCEEDED
+          implementation_assessment: CLEAN
+          evidence_refs:
+          - evidence-1
+          metrics:
+            ndcg: 0.8
+          measurement_validity: VALID_PROTECTED
+        ruler: other
+        descriptors:
+          method: linear
+    expected: fail
+  negative:
+  - input:
+      archive:
+        ruler: rerank
+        endpoint: ndcg
+        direction: max
+        dimensions:
+        - method
+      archive_entries:
+      - attempt:
+          attempt_id: try-1
+          experiment_id: arm-1
+          study_id: study
+          attempt_no: 1
+          protocol_rev: 1
+          source_digest: source
+          applied_config_digest: config
+          state: SUCCEEDED
+          implementation_assessment: CLEAN
+          evidence_refs:
+          - evidence-1
+          metrics:
+            ndcg: 0.8
+          measurement_validity: VALID_PROTECTED
+        ruler: rerank
+        descriptors:
+          method: linear
+    expected: pass
+timeout_s: 2
+budget_usd: 0.0
+fallback:
+  action: skip_recorded
+  reason: Current input unavailable

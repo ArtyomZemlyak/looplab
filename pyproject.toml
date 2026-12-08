@@ -1,153 +1,92 @@
 [project]
 name = "looplab"
-version = "0.1.0"
-description = "LoopLab — autonomous ML/DS research engine"
+version = "2.0.0"
+description = "LoopLab scientific execution and evidence authority"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 authors = [{ name = "Artyom Zemlyak", email = "artyom.zemlyak@gmail.com" }]
 dependencies = [
-    "pydantic>=2.6",
-    "pydantic-settings>=2.0",
-    "orjson>=3.9",
-    "anyio>=4.0",
-    "typer>=0.12",
-    "pyyaml>=6.0",   # human-friendly YAML run configs (input only; snapshots stay canonical JSON)
-    # Live LLM transport: OpenAICompatibleClient runs on the openai SDK over an httpx client (reliable
-    # per-read timeouts that bound a stalled stream). core.llm imports both, and core.config imports a
-    # constant from core.llm, so these back the whole package import — they must be declared here, not
-    # in an extra. The import is still GUARDED (see core/llm.py) so a --no-deps/offline install can load
-    # the engine for replay without them; only constructing the live client then needs them.
-    "openai>=1.40",
-    "httpx>=0.27",
-    # The installed `ll` entry points use these adapters on their default paths.
     "fastapi>=0.110",
-    "uvicorn>=0.27",
+    "numpy>=1.26",
     "psutil>=5.9",
     "pyarrow>=16.0",
-    "numpy>=1.26",
+    "pyyaml>=6.0",
+    "uvicorn>=0.27",
 ]
 
 [project.optional-dependencies]
-dev = [
-    "pytest>=8.0",
-    "httpx>=0.27",       # FastAPI's TestClient transport.
-    "fastapi>=0.110",    # server/assistant tests import TestClient and app helpers directly.
-    "uvicorn>=0.27",     # keep the dev test environment aligned with the runnable UI server.
-    "pytest-split>=0.10", # deterministic CI shards keep portability gates bounded.
-    "ruff>=0.6",          # the BLE001 census only (`[tool.ruff]` below); no style rule is enabled.
-    "mcp>=1.20",         # remote harness tests are part of the offline dev/CI suite.
-]
-# Documentation site (MkDocs + Material). `mkdocs serve` for a live preview; CI builds & deploys it.
-docs = ["mkdocs-material>=9.5,<10", "pymdown-extensions>=10"]
-proc = ["psutil>=5.9"]
-# Live React UI server (ADR-18: a separate read/control process, never imported by the engine).
-# It carries the MCP SDK too (doc 82 Р4): `pip install -e ".[ui]"` is the whole install for both
-# beginner entries — the UI Assistant and an external agent over `looplab harness-mcp`.
-ui = ["fastapi>=0.110", "uvicorn>=0.27", "mcp>=1.20", "httpx>=0.27"]
-# Stdio MCP server alone, for a remote coding client that talks to a UI on another machine. The
-# server proxies the same HTTP control plane used by the UI.
-harness = ["mcp>=1.20", "httpx>=0.27"]
-# Run LoopLab as an auto-launched, proxied app INSIDE a JupyterHub single-user server. Pulls
-# jupyter-server-proxy (so the entry point below registers a Launcher tile + auto-launches the UI on
-# a free port) and psutil (the reliable cross-platform process-tree kill for spawned engines/evals).
-jupyterhub = ["jupyter-server-proxy>=4.1", "fastapi>=0.110", "uvicorn>=0.27", "psutil>=5.9"]
-# Real OpenTelemetry export. Without these, tracing still works fully into spans.jsonl
-# (files-as-truth, zero-dep); installing them + setting OTEL_* env sends the SAME spans to any
-# OTLP collector (Jaeger / Tempo / Honeycomb / …) with no code change.
-otel = [
-    "opentelemetry-api>=1.20",
-    "opentelemetry-sdk>=1.20",
-    "opentelemetry-exporter-otlp>=1.20",
-]
+dev = ["httpx>=0.27", "pytest>=8.0", "ruff>=0.6"]
+postgres = ["psycopg>=3.1"]
+reporting = ["Pillow>=10"]
 
 [project.scripts]
-looplab = "looplab.cli:app"
-LoopLab = "looplab.cli:app"   # backwards-compatible alias
-ll = "looplab_v2.clients.cli:main"
+looplab = "looplab.clients.cli:main"
+ll = "looplab.clients.cli:main"
 
-# jupyter-server-proxy discovers LoopLab here: with `pip install looplab[jupyterhub]` in a JH
-# single-user server, the UI gets a Launcher tile that auto-launches it on a free port and proxies
-# it at /user/<name>/proxy/<port>/ — no terminal, no hand-typed URL. See looplab/serve/jupyter.py.
-[project.entry-points."jupyter_serverproxy_servers"]
-looplab = "looplab.serve.jupyter:setup_looplab"
+[project.entry-points."looplab.packs"]
+samokat-ut1 = "looplab.packs.samokat_ut1:install"
 
-[project.entry-points."looplab_v2.authority_store"]
-sqlite = "looplab_v2.adapters.authority.sqlite_store:SQLiteAuthorityStore"
-postgres = "looplab_v2.adapters.authority.postgres_store:PostgresAuthorityStore"
+[project.entry-points."looplab.agent_backend"]
+exec = "looplab.adapters.agents.exec_backend:ExecBackend"
 
-[project.entry-points."looplab_v2.knowledge_store"]
-sqlite = "looplab_v2.adapters.knowledge.sqlite_kg:SQLiteKnowledgeStore"
+[project.entry-points."looplab.authority_store"]
+sqlite = "looplab.adapters.authority.sqlite_store:SQLiteAuthorityStore"
+postgres = "looplab.adapters.authority.postgres_store:PostgresAuthorityStore"
 
-[project.entry-points."looplab_v2.knowledge_sync"]
-markdown = "looplab_v2.adapters.knowledge.sync_connectors:MarkdownWikiKnowledgeSync"
-confluence = "looplab_v2.adapters.knowledge.sync_connectors:ConfluenceKnowledgeSync"
+[project.entry-points."looplab.knowledge_store"]
+sqlite = "looplab.adapters.knowledge.sqlite_kg:SQLiteKnowledgeStore"
 
-[project.entry-points."looplab_v2.artifact_store"]
-local-cas = "looplab_v2.adapters.artifacts.local_cas:LocalCASArtifactStore"
-parquet = "looplab_v2.adapters.artifacts.parquet_store:ParquetStore"
+[project.entry-points."looplab.knowledge_sync"]
+markdown = "looplab.adapters.knowledge.sync_connectors:MarkdownWikiKnowledgeSync"
+confluence = "looplab.adapters.knowledge.sync_connectors:ConfluenceKnowledgeSync"
 
-[project.entry-points."looplab_v2.compute_backend"]
-local = "looplab_v2.adapters.compute.local_process:LocalProcessBackend"
-slurm = "looplab_v2.adapters.compute.cluster_adapters:SlurmComputeBackend"
-k8s = "looplab_v2.adapters.compute.cluster_adapters:KubernetesComputeBackend"
-ray = "looplab_v2.adapters.compute.cluster_adapters:RayComputeBackend"
-ssh = "looplab_v2.adapters.compute.cluster_adapters:SSHComputeBackend"
+[project.entry-points."looplab.artifact_store"]
+local-cas = "looplab.adapters.artifacts.local_cas:LocalCASArtifactStore"
 
-[project.entry-points."looplab_v2.resource_allocator"]
-gang = "looplab_v2.adapters.compute.allocator:GangResourceAllocator"
+[project.entry-points."looplab.compute_backend"]
+local = "looplab.adapters.compute.local_process:LocalProcessBackend"
+slurm = "looplab.adapters.compute.cluster_adapters:SlurmComputeBackend"
+k8s = "looplab.adapters.compute.cluster_adapters:KubernetesComputeBackend"
+ray = "looplab.adapters.compute.cluster_adapters:RayComputeBackend"
+ssh = "looplab.adapters.compute.cluster_adapters:SSHComputeBackend"
 
-[project.entry-points."looplab_v2.isolation_provider"]
-profiles = "looplab_v2.adapters.isolation.profiles:ProfileIsolationProvider"
+[project.entry-points."looplab.resource_allocator"]
+gang = "looplab.adapters.compute.allocator:GangResourceAllocator"
 
-[project.entry-points."looplab_v2.wave_executor"]
-pool = "looplab_v2.adapters.agents.worker_pool:WorkerPool"
+[project.entry-points."looplab.isolation_provider"]
+profiles = "looplab.adapters.isolation.profiles:ProfileIsolationProvider"
 
-[project.entry-points."looplab_v2.event_sink"]
-mlflow = "looplab_v2.adapters.delivery.mlflow_sink:MLflowSink"
+[project.entry-points."looplab.wave_executor"]
+pool = "looplab.adapters.agents.worker_pool:WorkerPool"
 
-[project.entry-points."looplab_v2.publisher"]
-outbox = "looplab_v2.adapters.delivery.outbox_publisher:FencedPublisher"
-confluence = "looplab_v2.adapters.delivery.confluence_plugin:ConfluencePublisher"
+[project.entry-points."looplab.event_sink"]
+mlflow = "looplab.adapters.delivery.mlflow_sink:MLflowSink"
 
-[project.entry-points."looplab_v2.blade_registry"]
-sqlite = "looplab_v2.blades.registry:SQLiteBladeRegistry"
+[project.entry-points."looplab.publisher"]
+outbox = "looplab.adapters.delivery.outbox_publisher:FencedPublisher"
+confluence = "looplab.adapters.delivery.confluence_plugin:ConfluencePublisher"
 
-[project.entry-points."looplab_v2.blades"]
-builtin-packs = "looplab_v2.packs.builtin_blades:load_builtin_manifests"
+[project.entry-points."looplab.blade_registry"]
+sqlite = "looplab.blades.registry:SQLiteBladeRegistry"
+
+[project.entry-points."looplab.blades"]
+builtin-packs = "looplab.packs.builtin_blades:load_builtin_manifests"
 
 [build-system]
 requires = ["setuptools>=75", "wheel>=0.43"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
-include = ["looplab*", "looplab_v2*"]
+include = ["looplab", "looplab.*"]
+namespaces = true
 
 [tool.setuptools.package-data]
-looplab = [
-    "build-stamp.json",
-    "serve/*.json",
-    "harness/*.md",
-    "serve/ui_dist/*",
-    "serve/ui_dist/assets/*",
-    "serve/ui_dist/.vite/*",
-]
-looplab_v2 = [
-    "packs/manifests/*.yaml",
-]
+looplab = ["packs/manifests/*.yaml", "packs/samokat_ut1/skills/*.md", "packs/samokat_ut1/prompts/*.md"]
 
-# The ONE lint rule this tree runs, and it is a CENSUS rather than a style: `BLE001` (a blind
-# `except Exception` / `except BaseException` / bare `except`) — doc 52 row 14 / doc 50 XP-03.
-# 675 such handlers exist under `looplab/` and containment is the house style, so the rule is not
-# "do not write one"; it is "every one carries `# noqa: BLE001 — <why this is safe to contain>`",
-# which turns the annotations from cargo into a reviewed allow-list. `tests/test_containment_census.py`
-# re-derives the same census by AST (no `ruff` needed to run the suite) and refuses a new blind
-# handler that states no reason; `python -m ruff check looplab` is the command-line twin.
-# No formatter and no other rule: "match the style of surrounding code" (CLAUDE.md) stays the rule.
 [tool.ruff]
 target-version = "py311"
 line-length = 120
-extend-exclude = ["ui", "runs", "docs", "examples", "build", "dist"]
 
 [tool.ruff.lint]
 select = ["BLE"]
@@ -155,12 +94,3 @@ select = ["BLE"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
-# Selection-only markers (`-m "not live"` / `-m "not docker"`); the module-level skipif gates in
-# the test files remain the enforcement — a marked test still auto-skips when its backend is absent.
-markers = [
-    "landlock_refusal: the one test that asserts the confined probe FAILS CLOSED where Landlock is absent (tests/test_dev_probe.py)",
-    "live: needs a reachable LLM endpoint (auto-skipped offline)",
-    "corpus: reads the live bench corpus under /var/tmp/looplab-bench -- correct and SLOW. A real read of 150 probe trees is what catches a drift no fixture can, and five such anchors cost 675 s of one selection on 2026-09-09 while the sixth-slowest test took 6.5 s (§379). Use -m 'not corpus' for a fast neighbour run; the full suite still runs them.",
-    "docker: needs a Docker daemon",
-    "posix_only(mechanism): the test's SUBJECT is a POSIX-only mechanism, named in the argument (a bash harness, fork, killpg, flock, CPU affinity, mode bits...); tests/conftest.py skips it where os.name != 'posix' and refuses a gate that names no mechanism. Named gates live in tests/_posix_gates.py",
-]

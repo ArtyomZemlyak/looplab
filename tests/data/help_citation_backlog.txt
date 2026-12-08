@@ -1,4 +1,0 @@
-# Commands whose `--help` still cites an internal document or module (doc 75 UX-11).
-# SHRINK-ONLY, and EMPTY since 2026-10-10: every maintainer command now shows a one-line summary and
-# keeps its full provenance after Click's `\f` marker, which `--help` does not print. A command
-# listed here would be one whose help cites again; rewrite it instead of adding a row.

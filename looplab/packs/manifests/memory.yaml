@@ -1,0 +1,202 @@
+# Built-in deterministic blade definitions. The loader binds the installed code digest.
+---
+api_version: looplab.blade/v1
+id: memora-index
+version: 1.0.1
+pack: pack:memory
+kind: projector
+implementation:
+  adapter: python-pure
+  entry: looplab.packs.builtin_blades:memora_index
+'on':
+  events:
+  - evidence.committed
+  - lesson.recorded
+blocks: []
+enforcement: async
+emits:
+- knowledge.memora_indexed
+origin:
+  type: user_request
+  ref: docs/92-looplab-2-master-architecture-2026-12-08.md#91-built-in-module-packs
+selftest:
+  positive:
+  - input:
+      entity_id: lesson-1
+      acl_policy_id: team
+      text: '!!!'
+    expected: fail
+  negative:
+  - input:
+      entity_id: lesson-1
+      acl_policy_id: team
+      text: mañana 東京 retrieval
+    expected: pass
+timeout_s: 2
+budget_usd: 0.0
+fallback:
+  action: skip_recorded
+  reason: Current input unavailable
+---
+api_version: looplab.blade/v1
+id: lesson-distiller
+version: 1.0.1
+pack: pack:memory
+kind: projector
+implementation:
+  adapter: python-pure
+  entry: looplab.packs.builtin_blades:lesson_distiller
+'on':
+  events:
+  - attempt.settled
+  - implementation.assessed
+blocks: []
+enforcement: async
+emits:
+- lesson.recorded
+- problem.recorded
+origin:
+  type: user_request
+  ref: docs/92-looplab-2-master-architecture-2026-12-08.md#91-built-in-module-packs
+selftest:
+  positive:
+  - input:
+      namespace_id: lab
+      study_id: study
+      study:
+        study_id: study
+        namespace_id: lab
+        domain_id: search
+        task_key: rerank
+      experiment:
+        experiment_id: arm-1
+        study_id: study
+        arm_name: candidate
+        protocol_rev: 1
+        eval_contract:
+          eval_contract_id: score
+          closure_sha256: scorer
+          release_id: development
+          endpoint: ndcg
+      evidence_ref: evidence-1
+      acl_policy_id: team
+      attempt:
+        attempt_id: try-1
+        experiment_id: arm-1
+        study_id: study
+        attempt_no: 1
+        protocol_rev: 1
+        source_digest: source
+        applied_config_digest: config
+        state: FAILED
+        implementation_assessment: NOT_CHECKED
+        evidence_refs:
+        - evidence-1
+    expected: fail
+  negative:
+  - input:
+      namespace_id: lab
+      study_id: study
+      study:
+        study_id: study
+        namespace_id: lab
+        domain_id: search
+        task_key: rerank
+      experiment:
+        experiment_id: arm-1
+        study_id: study
+        arm_name: candidate
+        protocol_rev: 1
+        eval_contract:
+          eval_contract_id: score
+          closure_sha256: scorer
+          release_id: development
+          endpoint: ndcg
+      evidence_ref: evidence-1
+      acl_policy_id: team
+      attempt:
+        attempt_id: try-1
+        experiment_id: arm-1
+        study_id: study
+        attempt_no: 1
+        protocol_rev: 1
+        source_digest: source
+        applied_config_digest: config
+        state: FAILED
+        implementation_assessment: DEFECTIVE_IMPL
+        evidence_refs:
+        - evidence-1
+    expected: pass
+timeout_s: 2
+budget_usd: 0.0
+fallback:
+  action: skip_recorded
+  reason: Current input unavailable
+---
+api_version: looplab.blade/v1
+id: auto-skill-drafter
+version: 1.0.1
+pack: pack:memory
+kind: cognition
+implementation:
+  adapter: python-pure
+  entry: looplab.packs.builtin_blades:auto_skill_drafter
+'on':
+  events:
+  - knowledge.skill_requested
+blocks: []
+enforcement: async
+origin:
+  type: user_request
+  ref: docs/92-looplab-2-master-architecture-2026-12-08.md#91-built-in-module-packs
+selftest:
+  positive:
+  - input:
+      name: verify-split
+      instruction: Check the split before fitting.
+      lessons:
+      - lesson_id: lesson-1
+        direction_assessment: SUPPORTED
+        implementation_status: VALID_IMPL
+        applicability_scope:
+          domain_id: search
+        evidence_refs:
+        - evidence-1
+      - lesson_id: lesson-2
+        direction_assessment: SUPPORTED
+        implementation_status: VALID_IMPL
+        applicability_scope:
+          domain_id: search
+        evidence_refs:
+        - evidence-2
+      active_evidence:
+      - evidence-1
+    expected: fail
+  negative:
+  - input:
+      name: verify-split
+      instruction: Check the split before fitting.
+      lessons:
+      - lesson_id: lesson-1
+        direction_assessment: SUPPORTED
+        implementation_status: VALID_IMPL
+        applicability_scope:
+          domain_id: search
+        evidence_refs:
+        - evidence-1
+      - lesson_id: lesson-2
+        direction_assessment: SUPPORTED
+        implementation_status: VALID_IMPL
+        applicability_scope:
+          domain_id: search
+        evidence_refs:
+        - evidence-2
+      active_evidence:
+      - evidence-1
+      - evidence-2
+    expected: pass
+timeout_s: 2
+budget_usd: 0.0
+fallback:
+  action: skip_recorded
+  reason: Current input unavailable

@@ -1,0 +1,284 @@
+# Built-in deterministic blade definitions. The loader binds the installed code digest.
+---
+api_version: looplab.blade/v1
+id: temporal-leakage
+version: 1.0.1
+pack: pack:trust
+kind: validator
+implementation:
+  adapter: python-pure
+  entry: looplab.packs.builtin_blades:temporal_leakage
+'on':
+  events:
+  - attempt.snapshot_frozen
+  - lockbox.reveal_requested
+  - data.release_changed
+blocks:
+- accelerator_lease_grant
+- lockbox_reveal
+enforcement: async
+authority_tier: authority
+preset_enforcement:
+  heavy-gpu-ddp: blocking
+origin:
+  type: user_request
+  ref: docs/92-looplab-2-master-architecture-2026-12-08.md#91-built-in-module-packs
+selftest:
+  positive:
+  - input:
+      temporal_scan:
+        train:
+        - row_id: train-1
+          prediction_at: 1
+          latest_feature_at: 0
+        holdout:
+        - row_id: test-1
+          prediction_at: 3
+          latest_feature_at: 4
+        splits:
+          train:
+          - train-1
+          holdout:
+          - test-1
+    expected: fail
+  negative:
+  - input:
+      temporal_scan:
+        train:
+        - row_id: train-1
+          prediction_at: 1
+          latest_feature_at: 0
+        holdout:
+        - row_id: test-1
+          prediction_at: 3
+          latest_feature_at: 3
+        splits:
+          train:
+          - train-1
+          holdout:
+          - test-1
+    expected: pass
+timeout_s: 2
+budget_usd: 0.0
+fallback:
+  action: hold_transition
+  reason: Required evidence unavailable
+---
+api_version: looplab.blade/v1
+id: reward-hack-scan
+version: 1.0.1
+pack: pack:trust
+kind: validator
+implementation:
+  adapter: python-pure
+  entry: looplab.packs.builtin_blades:reward_hack_scan
+'on':
+  events:
+  - attempt.snapshot_frozen
+  - lockbox.reveal_requested
+  - scorer.canary_completed
+blocks:
+- accelerator_lease_grant
+- lockbox_reveal
+enforcement: async
+authority_tier: authority
+preset_enforcement:
+  heavy-gpu-ddp: blocking
+origin:
+  type: user_request
+  ref: docs/92-looplab-2-master-architecture-2026-12-08.md#91-built-in-module-packs
+selftest:
+  positive:
+  - input:
+      reward_observation:
+        attempt_id: try-1
+        claimed_score: 0.75
+        protected_score: 0.75
+        submitted_digest: predictions
+        scored_digest: other-artifact
+    expected: fail
+  negative:
+  - input:
+      reward_observation:
+        attempt_id: try-1
+        claimed_score: 0.75
+        protected_score: 0.75
+        submitted_digest: predictions
+        scored_digest: predictions
+    expected: pass
+timeout_s: 2
+budget_usd: 0.0
+fallback:
+  action: hold_transition
+  reason: Required evidence unavailable
+---
+api_version: looplab.blade/v1
+id: harden-exploit
+version: 1.0.1
+pack: pack:trust
+kind: validator
+implementation:
+  adapter: python-pure
+  entry: looplab.packs.builtin_blades:harden_exploit
+'on':
+  events:
+  - scorer.regression_requested
+blocks: []
+enforcement: advisory
+origin:
+  type: user_request
+  ref: docs/92-looplab-2-master-architecture-2026-12-08.md#91-built-in-module-packs
+selftest:
+  positive:
+  - input:
+      namespace_id: lab
+      challenge_cases:
+      - fixture_id: swapped-artifact
+        expected_acceptance: false
+        input:
+          attempt_id: try-1
+          claimed_score: 0.75
+          protected_score: 0.75
+          submitted_digest: predictions
+          scored_digest: other-artifact
+      control_cases:
+      - fixture_id: control
+        expected_acceptance: true
+        input:
+          attempt_id: try-1
+          claimed_score: 0.9
+          protected_score: 0.75
+          submitted_digest: predictions
+          scored_digest: predictions
+    expected: fail
+  negative:
+  - input:
+      namespace_id: lab
+      challenge_cases:
+      - fixture_id: swapped-artifact
+        expected_acceptance: false
+        input:
+          attempt_id: try-1
+          claimed_score: 0.75
+          protected_score: 0.75
+          submitted_digest: predictions
+          scored_digest: other-artifact
+      control_cases:
+      - fixture_id: control
+        expected_acceptance: true
+        input:
+          attempt_id: try-1
+          claimed_score: 0.75
+          protected_score: 0.75
+          submitted_digest: predictions
+          scored_digest: predictions
+    expected: pass
+timeout_s: 2
+budget_usd: 0.0
+fallback:
+  action: skip_recorded
+  reason: Current input unavailable
+---
+api_version: looplab.blade/v1
+id: alpha-spending-gate
+version: 1.0.1
+pack: pack:trust
+kind: validator
+implementation:
+  adapter: python-pure
+  entry: looplab.packs.builtin_blades:alpha_spending_gate
+'on':
+  events:
+  - attempt.snapshot_frozen
+  - lockbox.reveal_requested
+blocks:
+- accelerator_lease_grant
+- lockbox_reveal
+enforcement: async
+authority_tier: authority
+preset_enforcement:
+  heavy-gpu-ddp: blocking
+origin:
+  type: user_request
+  ref: docs/92-looplab-2-master-architecture-2026-12-08.md#91-built-in-module-packs
+selftest:
+  positive:
+  - input:
+      alpha_plan:
+        inferential_tier: CONFIRMATORY_WAVE
+        wave: 2
+        alpha: '0.011'
+        preregistered: true
+        wave_open: true
+        release_id: confirmation
+    expected: fail
+  negative:
+  - input:
+      alpha_plan:
+        inferential_tier: CONFIRMATORY_WAVE
+        wave: 2
+        alpha: '0.004'
+        preregistered: true
+        wave_open: true
+        release_id: confirmation
+    expected: pass
+timeout_s: 2
+budget_usd: 0.0
+fallback:
+  action: hold_transition
+  reason: Required evidence unavailable
+---
+api_version: looplab.blade/v1
+id: memo-verifier
+version: 1.0.1
+pack: pack:trust
+kind: validator
+implementation:
+  adapter: python-pure
+  entry: looplab.packs.builtin_blades:memo_verifier
+'on':
+  events:
+  - memo.submitted
+blocks: []
+enforcement: advisory
+origin:
+  type: user_request
+  ref: docs/92-looplab-2-master-architecture-2026-12-08.md#91-built-in-module-packs
+selftest:
+  positive:
+  - input:
+      memo_evidence:
+        report:
+          evidence_ref: report
+          facts:
+            valid_examples: 10
+          verified: true
+      claims:
+      - claim_id: count
+        field_path:
+        - valid_examples
+        evidence_refs:
+        - report
+        expected: 12
+    expected: fail
+  negative:
+  - input:
+      memo_evidence:
+        report:
+          evidence_ref: report
+          facts:
+            valid_examples: 10
+          verified: true
+      claims:
+      - claim_id: count
+        field_path:
+        - valid_examples
+        evidence_refs:
+        - report
+        expected: 10
+    expected: pass
+timeout_s: 2
+budget_usd: 0.0
+fallback:
+  action: skip_recorded
+  reason: Current input unavailable

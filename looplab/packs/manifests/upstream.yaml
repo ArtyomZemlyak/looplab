@@ -1,0 +1,79 @@
+# Built-in deterministic blade definitions. The loader binds the installed code digest.
+---
+api_version: looplab.blade/v1
+id: checkpoint-tracker
+version: 1.0.1
+pack: pack:upstream
+kind: hook
+implementation:
+  adapter: python-pure
+  entry: looplab.packs.builtin_blades:checkpoint_tracker
+'on':
+  events:
+  - stage.checkpoint_registered
+blocks: []
+enforcement: async
+emits:
+- upstream.checkpoint_tracked
+origin:
+  type: user_request
+  ref: docs/92-looplab-2-master-architecture-2026-12-08.md#91-built-in-module-packs
+selftest:
+  positive:
+  - input:
+      invocation_key: invocation
+      checkpoint_ref: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+      step: -1
+    expected: fail
+  negative:
+  - input:
+      invocation_key: invocation
+      checkpoint_ref: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+      step: 100
+    expected: pass
+timeout_s: 2
+budget_usd: 0.0
+fallback:
+  action: skip_recorded
+  reason: Current input unavailable
+---
+api_version: looplab.blade/v1
+id: base-promoter
+version: 1.0.1
+pack: pack:upstream
+kind: hook
+implementation:
+  adapter: python-pure
+  entry: looplab.packs.builtin_blades:base_promoter
+'on':
+  events:
+  - base.promoted
+blocks: []
+enforcement: async
+emits:
+- upstream.base_available
+origin:
+  type: user_request
+  ref: docs/92-looplab-2-master-architecture-2026-12-08.md#91-built-in-module-packs
+selftest:
+  positive:
+  - input:
+      attempt_id: try-new
+      source_ref: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+      stale_cards:
+      - card-1
+      previous_base_attempt_id: try-new
+    expected: fail
+  negative:
+  - input:
+      attempt_id: try-new
+      source_ref: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+      stale_cards:
+      - card-1
+      previous_base_attempt_id: try-old
+    expected: pass
+timeout_s: 2
+budget_usd: 0.0
+fallback:
+  action: skip_recorded
+  reason: Current input unavailable

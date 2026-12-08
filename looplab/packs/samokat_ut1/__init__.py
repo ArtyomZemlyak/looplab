@@ -1,0 +1,113 @@
+"""Opt-in pack for the chronological Unified-OneRec research pipeline."""
+
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from hashlib import sha256
+from pathlib import Path
+
+from looplab.blades.registry import SQLiteBladeRegistry, parse_manifest
+from looplab.protocol import dto as d
+from looplab.protocol.errors import ErrorCode, ProtocolError
+
+from . import ml_pipeline, reporting_governance, research_redteam
+
+Runner = Callable[[d.TaskEnvelope], d.AcceptanceReceipt]
+PACK = "samokat-ut1"
+BLADE_GUARD = "ut1-cpu-guards"
+
+
+@dataclass(frozen=True, slots=True)
+class Services:
+    """Owner-bound runners. Each returns a verified result from its private execution environment."""
+
+    read_cpu_evidence: Callable[[str], Mapping | None]
+    redteam: Runner
+    literature: Runner
+    reporting: Runner
+
+
+def guard_verifier(services: Services) -> Callable[[d.Obligation, d.JSONMap], d.AcceptanceReceipt]:
+    """Resolve staged guard evidence by frozen envelope identity, independently of the worker ACK."""
+    def verify(obligation: d.Obligation, payload: d.JSONMap) -> d.AcceptanceReceipt:
+        envelope = obligation.envelope
+        if envelope.context.get("blade_id") != BLADE_GUARD or payload.get("input_digest") != envelope.input_digest:
+            return d.AcceptanceReceipt(False, reason="Guard receipt does not bind this frozen stage")
+        evidence = services.read_cpu_evidence(envelope.input_digest)
+        if evidence is None or evidence.get("input_digest") != envelope.input_digest:
+            return d.AcceptanceReceipt(False, retryable=True, reason="Current CPU evidence is unavailable")
+        return ml_pipeline.cpu_guards(evidence)
+    return verify
+
+
+def _cpu_runner(envelope: d.TaskEnvelope) -> d.AcceptanceReceipt:
+    return ml_pipeline.cpu_guards(envelope.context)
+
+
+def _selftest_context() -> d.JSONMap:
+    digest = "frozen"
+    baseline = dict.fromkeys(("features", "candidates", "order", "prediction"), "before")
+    cases = ("late_event", "future_label", "future_catalog", "future_join", "test_popularity", "gt_filter")
+    tensor_names = [f"tensor-{index}" for index in range(465)]
+    return {
+        "step_0": {"examples": ["a"], "max_abs": 0.0, "input_parity": True},
+        "gloo_ranks": [
+            {"rank": rank, "exit": 0, "samples": [rank], "weights_digest": digest, "gradient_digest": digest}
+            for rank in range(2)
+        ],
+        "ddp_backend": "gloo", "frozen_steps": [dict.fromkeys(tensor_names, digest)] * 4,
+        "frozen_tensor_names": tensor_names, "optimizer_tensors": ["updated"], "frozen_gradients": [],
+        "shared_storage": [], "head_intersections": [], "composition_case": True,
+        "cart_cases": [{"before_size": 33, "after_size": 32, "future_hits": 0, "truncated_hits": 0}],
+        "banned_cases": [{"eligible": 1, "banned": ["x"], "top5": ["y"]}],
+        "causal_cases": [
+            {"case": case, "cutoff": 1, "baseline": baseline, "future_mutated": baseline,
+             "input_before": "original", "input_after": "intervention",
+             "features": [{"event_time": 0, "available_time": 1, "scope": "allowed", "target_derived": False}]}
+            for case in cases
+        ],
+    }
+
+
+def install(
+    registry: SQLiteBladeRegistry, policy: d.PolicySnapshot, actor: d.OwnerGrant, *, services: Services,
+) -> tuple[d.FrozenManifest, ...]:
+    """Install, run fixtures and activate the pack on one explicitly selected study revision."""
+    source = Path(__file__).parent
+    code_digest = d.content_digest([
+        (path.relative_to(source).as_posix(), sha256(path.read_bytes()).hexdigest())
+        for path in sorted(source.rglob("*")) if path.is_file() and path.suffix in {".py", ".md"}
+    ])
+    bindings = (
+        (BLADE_GUARD, "validator", {"events": ["attempt.snapshot_frozen"]}, _cpu_runner),
+        ("ut1-redteam", "cognition", {"cron": research_redteam.CRON, "manual": True}, services.redteam),
+        ("ut1-deep-research", "cognition", {"manual": True}, services.literature),
+        ("ut1-reporting", "projector", {"manual": True}, services.reporting),
+    )
+    installed = []
+    for blade_id, kind, triggers, runner in bindings:
+        blocking = blade_id == BLADE_GUARD
+        positive = _selftest_context() if blocking else {"selftest": "positive"}
+        negative = {**positive, "ddp_backend": "wrong"} if blocking else {"selftest": "negative"}
+        manifest = parse_manifest(d.canonical_json({
+            "api_version": "looplab.blade/v1", "id": blade_id, "version": "2.0.0",
+            "authority_tier": "authority" if blocking else "non_authority",
+            "pack": f"pack:{PACK}", "kind": kind, "implementation": {"adapter": "python-pure", "entry": blade_id},
+            "on": triggers, "blocks": ["accelerator_lease_grant"] if blocking else [],
+            "enforcement": 'blocking_if("accelerator_count > 0")' if blocking else "async",
+            "origin": {"type": "user_request", "ref": "docs/samokat-pipeline.md"},
+            "selftest": {"positive": [{"input": negative, "expected": "fail"}],
+                         "negative": [{"input": positive, "expected": "pass"}]},
+            "timeout_s": 60, "budget_usd": 0.0,
+            "fallback": {"action": "hold_transition" if blocking else "skip_recorded",
+                         "reason": "Evidence unavailable"},
+        }), code_digest=code_digest)
+        ref = d.ArtifactRef(manifest.manifest_digest)
+        revision = registry.install(d.VerifiedBundle(manifest, ref), actor)
+        registry.bind_runner(revision, runner, actor)
+        if not registry.selftest(revision, d.FixtureRef(ref)).passed:
+            raise ProtocolError(ErrorCode.INVALID_REQUEST, f"Pack selftest failed for {blade_id}")
+        installed.append(registry.activate(revision.selection, policy, actor))
+    return tuple(installed)
+
+
+__all__ = ["Services", "guard_verifier", "install", "ml_pipeline", "reporting_governance", "research_redteam"]

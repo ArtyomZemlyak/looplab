@@ -1,7 +1,7 @@
 # 92. LoopLab 2.0 — Master Architecture Specification & 10-Worker Build Contract (2026-12-08)
 
-- **Status:** Canonical, implementation-ready Stage A Master Specification for LoopLab 2.0 (`looplab_v2/`). Synthesizes all eight independent Stage A holistic architecture reviews (`3× gpt-6.1-sol`, `3× gpt-6.2-sol`, `1× gpt-6-astra`, `1× gpt-6.2-astra`), prior repository blueprints ([doc 90](90-authority-kernel-and-ideal-looplab-v2-blueprint-2026-12-03.md), [doc 91](91-opus-adversarial-review-and-strategy-2026-12-03.md)), external `v5.3` architectural references, and direct AST/SQL verification against repository baseline `906d20a07` (donor v1 code `a55923370`).
-- **Scope:** Authoritative design contract for Stage B parallel implementation by 10 coding agents without merge conflicts. Covers requirements `R1–R8` end-to-end. Legacy `looplab/` runtime is not modified by this document.
+- **Status:** Canonical architecture specification for LoopLab 2.0 in the root `looplab/` package.
+- **Scope:** Requirements `R1–R8`, the scientific and resource authority, the protocol, adapter ports and acceptance gates.
 - **Core Thesis:**
   > **LoopLab 2.0 is a harness-agnostic scientific ML laboratory & DS Swiss-Army knife — a tiny, LLM-free deterministic Authority Microkernel surrounded by 8 swappable hexagonal ports, event/cron-driven scientific blades, and a FreeHand-native shell execution spectrum.** Use any coding agent (`Codex`, `Claude Code`, `Kimi`, `pi`, `dsh`, `Antigravity`, or raw `bash`) to think and write code; use LoopLab so every result is reproducible, resource-arbited, scientifically auditable, and resilient across agent, session, and harness swaps.
 
@@ -37,7 +37,7 @@ The single most important architectural law validated across all eight reviews: 
 | **C9** | **"Mandatory or Nonexistent" Too Coarse for CPU Probes** (`sol61_3`, `sol62_1`) | Doc 91 risked forcing heavy LLM cognition onto every 10-second CPU probe | Replace with **3-tier discipline**: (1) mandatory minimal accounting (identity, outcome, cost, artifact refs), (2) policy-selected scientific gates (`off | async | advisory | blocking | blocking_if`), (3) optional async cognitive assistance. |
 | **C10** | **Historical `aborted` Reinterpretation Rejected** (`sol61_2`, `sol61_3`, `sol62_2`, `sol62_3`) | Docs 90/91 proposed reinterpreting v1 `aborted` runs with `report_generated` as `completed` | **Never silently rewrite history.** Keep `recorded_outcome = aborted` immutable; allow an explicit separate `historical_annotation = suspected_v1_finish_misclassification` only when corroborated. For v2, add positive intent `run_finish → run_finished(outcome=COMPLETED)`. |
 | **C11** | **Reproduced v1 Code Bugs Not to Inherit** (`sol61_2`, `sol61_3`, `sol62_1`) | Verified in live repo: `trust/verifier_routing.py::route_after_verification(None)` returns `action='finalize', spent='clean', ran=False`; `search/graded_novelty.py::grade_novelty` rejects matching params before checking code; `tools/memora.py` ASCII-only tokenizer `[a-z0-9]+`; `search/archive.py` retains trust-flagged nodes | Fix all four cleanly in v2 packs: (1) distinct `NOT_RUN / PARTIAL / ABSTAINED / FAILED / CLEAN`; (2) novelty key binds `(code_closure_digest, applied_config_digest, semantic_intent)`; (3) Unicode-aware FTS5/Memora indexing with ACL lineage; (4) separate audit archive from certified breeding elite pool. |
-| **C12** | **Kernel Scope: LLM-Free ≠ Overprivileged Monolith** (`astra62_1`, `sol61_2`, `sol61_3`) | Doc 90 still put NVIDIA discovery, CAS, sandbox, stats inside kernel | `looplab_v2.core` imports **stdlib + generated protocol DTOs ONLY** (checked for direct, transitive, AND function-local imports — catching v1 `eval_stages.py:1877` `agentic_text`!). NVIDIA/ROCm/TPU discovery, SQLite/Postgres, CAS, Landlock, stats packs, and publishers live behind the **8 Hexagonal Ports**. |
+| **C12** | **Kernel Scope: LLM-Free ≠ Overprivileged Monolith** (`astra62_1`, `sol61_2`, `sol61_3`) | Doc 90 still put NVIDIA discovery, CAS, sandbox, stats inside kernel | `looplab.core` imports **stdlib + generated protocol DTOs ONLY** (checked for direct, transitive, AND function-local imports — catching v1 `eval_stages.py:1877` `agentic_text`!). NVIDIA/ROCm/TPU discovery, SQLite/Postgres, CAS, Landlock, stats packs, and publishers live behind the **8 Hexagonal Ports**. |
 | **C13** | **Knowledge Graph is Not Autopilot-Only** (`sol61_2`) | Doc 91 moved all Concepts/Claims into legacy Autopilot | External agents and FreeHand bash users need Concepts, Problems, Hypotheses, Lessons, Skills, and Novelty. Split: **Identity & accepted transitions → Core**; **Persistence/Retrieval → `KnowledgeStore` adapter**; **Tagging/Synthesis → Blade workers**. |
 | **C14** | **SQLite WAL-Reset Bug & `/dev/shm` Hazard** (`sol61_3`, `astra6_1`) | Guide suggested `/dev/shm` for hot-path; old SQLite versions had WAL-reset corruption | Require **SQLite ≥ 3.45.x** (prefer ≥ 3.46+), local non-volatile SSD/NVMe (`synchronous=FULL`), reject FUSE/NFS/object-store/tmpfs for durable `AuthorityStore` hot-path unless caller opts into explicit `volatile_demo` mode. |
 
@@ -158,9 +158,9 @@ To eliminate GPU/TPU idle gaps while agents ideate without repeating v1's unmeas
 
 ### 3.1 One Canonical Schema → Four Parity-Tested Transports
 
-All client surfaces are **generated from one canonical versioned schema** (`looplab_v2/protocol/commands.py` → OpenAPI / JSON Schema):
+All client surfaces are **generated from one canonical versioned schema** (`looplab/protocol/commands.py` → OpenAPI / JSON Schema):
 1. **CLI (`ll`)** — primary ergonomic interface for agents in bash and humans (`--json` flag for machine output, compact human+meter output by default).
-2. **Python SDK (`looplab_v2.clients.sdk`)** — primary interface for scripted experiment drivers (`run-*.py`), automatically handling retries, idempotency keys, and `driver_term` fencing invisibly.
+2. **Python SDK (`looplab.clients.sdk`)** — primary interface for scripted experiment drivers (`run-*.py`), automatically handling retries, idempotency keys, and `driver_term` fencing invisibly.
 3. **Zero-dep Stdlib MCP Server (`ll mcp`)** — exposes the exact same 6 verbs over JSON-RPC 2.0 stdio with zero external SDK dependencies (solving v1's `mcp` import failure).
 4. **Local HTTP Control Plane (`ll serve`)** — peer-authenticated Unix socket / loopback TLS HTTP API backing UI, remote workers, and out-of-process extensions.
 
@@ -292,11 +292,11 @@ stages:
 
 ## 5. Hexagonal 8-Port SPI, Discovery & Contract Test Kit
 
-`looplab_v2.core` imports **ONLY Python stdlib and generated immutable DTOs from `looplab_v2.protocol`** (enforced by CI AST check covering top-level, transitive, AND function-local imports, plus importing the installed core wheel in a clean virtualenv lacking LLM SDKs, FastAPI, NumPy, PyArrow, or SQLAlchemy).
+`looplab.core` imports **ONLY Python stdlib and generated immutable DTOs from `looplab.protocol`** (enforced by CI AST check covering top-level, transitive, AND function-local imports, plus importing the installed core wheel in a clean virtualenv lacking LLM SDKs, FastAPI, NumPy, PyArrow, or SQLAlchemy).
 
 All 8 Ports are **capability families** with narrow, composable `Protocol` interfaces, typed `capabilities()` negotiation, and zero leaked DB connections, ORM sessions, vendor SDK objects, or untrusted callbacks.
 
-### 5.1 Canonical Python `Protocol` Definitions (`looplab_v2/core/ports.py`)
+### 5.1 Canonical Python `Protocol` Definitions (`looplab/core/ports.py`)
 
 ```python
 from __future__ import annotations
@@ -304,7 +304,7 @@ from collections.abc import AsyncIterator, Callable, Iterable
 from contextlib import AbstractContextManager
 from typing import BinaryIO, Protocol, TypeVar
 
-from looplab_v2.protocol.dto import (
+from looplab.protocol.dto import (
     AccessContext, ActionKey, AgentCapabilities, AgentInvocation, AgentInvocationRef,
     AgentObservation, AllocationPlan, AllocationRef, AllocationSnapshot, ApprovedPublication,
     ArtifactMetadata, ArtifactReceipt, ArtifactRef, AuthorityEvent, AuthorityQuery,
@@ -417,13 +417,13 @@ class BladeRegistry(Protocol):
 ### 5.2 Plugin Discovery, Security Boundary & Contract Test Kit (`ll port-test`)
 
 - **Safe Discovery (zero untrusted import during discovery):**
-  - Discovers descriptors from Python `importlib.metadata.entry_points(group="looplab_v2.<port>")`, installed manifest descriptors, and local YAML/Python module manifests.
+  - Discovers descriptors from Python `importlib.metadata.entry_points(group="looplab.<port>")`, installed manifest descriptors, and local YAML/Python module manifests.
   - **Manifest metadata is parsed declaratively WITHOUT importing candidate Python code** until capability policy authorizes loading.
 - **Two-Tier Extension Security (non-authority vs authority):**
   - **Non-Authority Extensions** (`EventSink`, `Publisher`, `KnowledgeSync`, `ComputeBackend` remote workers, `AgentBackend`/`WaveExecutor` workers): run **out-of-process** via public API with narrow scoped tokens (`read_events`, `ack:publish`, `claim:compute`, `claim:wave`). An agent can write & attach one in minutes with **0 kernel edits**.
   - **Authority Plugins** (in-process pure-function `validators`, `host_scorer`, `rulepacks`): installed **only by `owner`** outside any agent-writable workspace tree, pinned by `SHA-256` inside `ProtocolRevision.measurement_digest` / `admission_digest`, and required to pass `selftest` (positive + negative cases).
 - **Contract Test Kit (`ll port-test <port> <adapter>`):**
-  - Ships as a dedicated package `looplab_v2/port_test/` with deterministic conformance & fault-injection suites for ALL 8 ports:
+  - Ships as a dedicated package `looplab/port_test/` with deterministic conformance & fault-injection suites for ALL 8 ports:
     - `AuthorityStore`: idempotent retry under same `CommandKey`, mismatch refusal (`409`), serialization-failure retry (Postgres parity), restore-incarnation fencing, zero-FUSE hot-path enforcement, crash-between-commit-and-outbox recovery.
     - `KnowledgeStore` / `KnowledgeSync`: monotonic watermark guard (rejects backwards watermark!), pre-retrieval ACL enforcement (private alias/count leak test), global concept cross-domain join, optimistic push conflict + readback verification.
     - `ArtifactStore`: full-byte SHA-256 verification, corrupted-blob refusal, private non-writable materialization (cannot mutate CAS through hardlink), Parquet `per_query` row alignment check.
@@ -1090,11 +1090,11 @@ Isolation is attested as an **explicit capability vector** (`label_confidentiali
 
 ---
 
-## 9. Synergy Architecture for Unpacked LoopLab 1.0 Gems & Thin 3-Screen UI
+## 9. Optional research modules and thin web UI
 
 LoopLab 1.0's proven innovations are unpacked from the monolith into **five composable, optional Module Packs** (plus `judgebench`) — fixing every verified v1 defect along the way and distinguishing **operational blades** from **offline diagnostic instruments**.
 
-### 9.1 Donor-to-v2 Module Pack Map (with Mandatory v1 Defect Fixes)
+### 9.1 Built-in module packs
 
 | Pack | Donor v1 Modules (`looplab/`) | Role in v2 | Mandatory v1 Fixes During Port |
 |---|---|---|---|
@@ -1128,28 +1128,29 @@ flowchart LR
 - **Synergy Loop 2 (Implementation Bugs Never Poison Good Ideas):** When `pack:preflight` (`activation` / `critic`) or `pack:trust` (`leakage` / `reward_hack`) flags a broken implementation, `pack:memory` logs `REFUTED_DESIGN_INSTANCE` + opens a first-class `Problem` node (without adding a direction strike to `Kill-List`), feeding future `foresight` predictions.
 - **Synergy Loop 3 (Self-Hardening Verifiers):** `pack:trust` (`harden` hacker–fixer–solver) converts reproduced exploits into `Problem` nodes and positive/negative `selftest` fixtures; `judgebench` evaluates every proposed RSI blade on held-back fixtures before the Director promotes `shadow → advisory → blocking`.
 
-### 9.3 Thin 3-Screen Built-In UI (`looplab_v2/web/`)
+### 9.3 Thin 3-Screen Built-In UI (`looplab/web/`)
 
-Replace v1's 88k-LOC monolith (dropping `CardBoard.jsx` 2,255 LOC, `ConceptView.jsx` 1,542 LOC, `AssistantBar.jsx` 4,224 LOC from default UI) with **3 crisp screens + 2 focused drawers**:
-1. **Screen 1 — `Overview / Graph / Attempt`:** Live study meter, Banded Grid-Pack + Auto-Collapse graph ([GRAPH_GROUPING_REDESIGN](GRAPH_GROUPING_REDESIGN.md)) that collapses `artifact → N×fit → multi-view eval` clusters across studies, orthogonal result badges, and single-click diff/logs/Parquet cohort breakdown.
+The UI exposes three screens and two drawers.
+1. **Screen 1 — `Overview / Graph / Attempt`:** Live study meter, Banded Grid-Pack + Auto-Collapse graph  that collapses `artifact → N×fit → multi-view eval` clusters across studies, orthogonal result badges, and single-click diff/logs/Parquet cohort breakdown.
 2. **Screen 2 — `Pipeline` (3-Shelf Director View):** *Blocking Gates* / *Advisory* / *Parallel Background & Cron* shelves showing `on`, `blocks`, `enforcement`, `origin`, 30-day utility telemetry (`caught`, `false_alarms`, `p95_ms`, `usd`), and 1-click toggle/reconfigure.
 3. **Screen 3 — `Approvals & Knowledge`:** Pending `human_approval` obligations (Confluence multi-page preview with exact `space + title/pageId` before Approve, Lockbox reveal approval, RSI blade promotion approval) + Global `Problem` / `Concept` / `Kill-List` explorer.
 
 ---
 
-## 10. Exact `looplab_v2/` Package Layout & 10-Worker Parallel Build Plan
+## 10. Exact `looplab/` Package Layout & 10-Worker Parallel Build Plan
 
-### 10.1 Clean Sibling Package `looplab_v2/` (Zero Impact on Legacy `looplab/` Tests)
+### 10.1 Root package layout
 
-`tests/test_package_layout.py` strictly enforces `_LAYOUT` across `looplab/` subpackages. Therefore, LoopLab 2.0 lives in a **clean sibling top-level package `looplab_v2/`** alongside `looplab/`, exposing the new CLI entry point `ll = "looplab_v2.clients.cli:main"` in `pyproject.toml` while leaving `looplab = "looplab.cli:app"` and all existing v1 tests 100% intact.
+LoopLab 2.0 ships as the root `looplab/` Python package. Both `looplab` and
+`ll` resolve to `looplab.clients.cli:main`. Acceptance tests live in `tests/`.
 
-**Programmatic Zero-LLM Kernel Gate (`tests_v2/test_kernel_purity.py`):**
-- Walks every `.py` file under `looplab_v2/protocol/` and `looplab_v2/core/` with `ast.walk()` (catching **top-level, conditional, AND function-local** `import` / `ImportFrom` statements!).
-- Hard-forbids importing `openai`, `anthropic`, `httpx`, `fastapi`, `uvicorn`, `numpy`, `pyarrow`, `sqlalchemy`, `psycopg`, `mlflow`, `looplab` (v1), `looplab_v2.adapters`, `looplab_v2.packs`, `looplab_v2.workers`, or `looplab_v2.web`.
+**Programmatic Zero-LLM Kernel Gate (`tests/test_kernel_purity.py`):**
+- Walks every `.py` file under `looplab/protocol/` and `looplab/core/` with `ast.walk()` (catching **top-level, conditional, AND function-local** `import` / `ImportFrom` statements!).
+- Hard-forbids importing `openai`, `anthropic`, `httpx`, `fastapi`, `uvicorn`, `numpy`, `pyarrow`, `sqlalchemy`, `psycopg`, `mlflow`, `looplab.adapters`, `looplab.packs`, `looplab.workers`, or `looplab.web`.
 - Verified in CI inside a clean stdlib-only virtualenv.
 
 ```text
-looplab_v2/
+looplab/
 ├── protocol/                       # [Lane 1] Canonical schemas, immutable DTOs, error codes, OpenAPI/MCP schema gen
 │   ├── __init__.py
 │   ├── dto.py                      # Closed versioned dataclasses (Study, ProtocolRevision, Obligation, TaskEnvelope, ...)
@@ -1201,7 +1202,7 @@ looplab_v2/
 │   ├── dispatcher.py               # Event/cron/cadence dispatcher + cycle/storm/hop-depth protection + coalescing
 │   ├── pipeline_view.py            # 3-shelf Director governance (Blocking Gates / Advisory / Background & Cron)
 │   └── rsi_lifecycle.py            # shadow -> advisory -> blocking -> retired + replay + 30d utility telemetry
-├── packs/                          # [Lane 8] Unpacked & Synergized v1 Module Packs
+├── packs/                          # [Lane 8] Optional module packs
 │   ├── memory/                     # Memora (Unicode+ACL), hybrid retrieval, CASE, 2-axis M6 lessons, auto-skills
 │   ├── novelty/                    # Fixed graded_novelty, lock_in, audit-vs-breeding QD archive, concept analytics
 │   ├── preflight/                  # FOREAGENT foresight, activation+sensitivity, surrogate, loss/ASHA monitors
@@ -1214,30 +1215,28 @@ looplab_v2/
 │   ├── http_server.py              # Local HTTP control plane (Unix socket / loopback)
 │   └── guide.py                    # Concise ~250-word `ll guide` & harness SKILL.md / hook generators
 ├── web/                            # [Lane 9] Thin 3-Screen Built-In UI (Overview/Graph/Attempt, Pipeline, Approvals)
-├── compat_v1/                      # [Lane 10] Read-only v1 events/sidecar importer & shadow comparator
 └── port_test/                      # [Lane 10] Contract Test Kit (`ll port-test <port> <adapter>`) + Fault Drivers
 
-tests_v2/                           # Isolated v2 test tree (never collides with legacy tests/)
+tests/                           # LoopLab 2.0 test suite
 ```
 
 ### 10.2 Ten Non-Overlapping Worker Ownership Slices (Parallel Stage B Execution)
 
 **Zero-Conflict Integration Protocol:**
-- **Step 0 (Contract Freeze):** Lane 1 lands `looplab_v2/protocol/` + `looplab_v2/core/ports.py` first (`M0`). All other 9 lanes code strictly against those frozen DTOs and `Protocol`s using in-memory reference fakes before wiring concrete adapters.
-- **Exclusive Ownership:** No two workers edit the same directory. Schema changes go exclusively through Lane 1 PRs with versioned golden fixtures. **Zero lanes touch legacy `looplab/`!**
+- **Step 0 (Contract Freeze):** Lane 1 lands `looplab/protocol/` + `looplab/core/ports.py` first (`M0`). All other 9 lanes code strictly against those frozen DTOs and `Protocol`s using in-memory reference fakes before wiring concrete adapters.
+- **Exclusive Ownership:** No two workers edit the same directory. Schema changes go exclusively through Lane 1 PRs with versioned golden fixtures.
 
 | Worker Lane | Exclusive Directory Ownership | Core Deliverables & Key Invariants Owned | Independent Acceptance Proof |
 |---|---|---|---|
-| **Lane 1: Protocol & Microkernel** | `looplab_v2/protocol/`, `looplab_v2/core/`, `tests_v2/test_kernel_purity.py` | Immutable DTOs, 8-Port `Protocol` SPI, 4+2 command schema generator, pure state reducers, `protocol_rev`/`driver_term`/`claim_rev` leases, safe AST `blocking_if`, `<= 2 KiB` meter, honest `run_finish → COMPLETED`. | Pure-unit golden traces + AST/clean-venv `0 LLM imports` gate (passes without `openai`/`fastapi`/`numpy`). |
-| **Lane 2: Authority Storage & Recovery** | `looplab_v2/adapters/authority/`, `tests_v2/test_authority_store.py` | `SQLiteAuthorityStore` (WAL, `synchronous=FULL`, Zero-FUSE probe, online backup, `store_incarnation_id` restore fence), `PostgresAuthorityStore` parity adapter, versioned migrations, atomic receipts+outbox+guards. | Idempotent retry, `409` mismatch, Postgres `40001` retry, backup restore fencing, FUSE mount refusal tests. |
-| **Lane 3: Artifacts, Bash, Stage DAG & Workspace** | `looplab_v2/adapters/artifacts/`, `looplab_v2/runtime/`, `tests_v2/test_bash_and_stages.py` | `BinaryCAS` (private non-writable materialization), Parquet `per_query` aligned store, `StageDAG` (`prep→train→eval→post`, hermetic cache, `--resume-from`), `ll stage begin/checkpoint/done`, `ll wrap`, `ll adopt <dir\|pid>`, drop-folder observer, ADR-14 untouched user `.git`. | Raw bash adoption, score-only resume with `REUSED` (0 re-train), CAS tamper detection, `git status` of user repo untouched. |
-| **Lane 4: Compute & Multi-Slot Resource Allocator** | `looplab_v2/adapters/compute/`, `tests_v2/test_compute_allocator.py` | Generalized `ResourceSpec` (CPU, NVIDIA, ROCm, TPU, simulator), atomic gang allocator (`2+2`, `4`) with anti-starvation aging, `LocalProcessBackend` (subreaper/cgroup/Job Object), `UNKNOWN` reconciliation on crash, `Slurm`/`K8s`/`Ray`/`SSH` reference adapters. | Zero `CUDA_VISIBLE_DEVICES` string in `core/`, concurrent `4×1` & `2+2` gang reservation, `SIGKILL` recovery with `0` leaked slots. |
-| **Lane 5: Dual-Contour Security, Isolation & Vault** | `looplab_v2/adapters/isolation/`, `tests_v2/test_security_isolation.py` | `owner_auth` (`operator_agent` never blocked by driver locks + `protocol_rev++`), capability vector prober (`L0`..`L2-Blind-Vault`), `L1-Sealed` (`age`/X25519), `L2-Blind-Vault` mTLS + data-only prediction judge + pre-read ticket burn. | Owner overrides active worker lock; worker fails to forge owner header; negative read/write/device probes refuse (`412`); pre-read burn survives crash. |
-| **Lane 6: Cross-Domain Knowledge Graph & Sync** | `looplab_v2/adapters/knowledge/`, `tests_v2/test_knowledge_graph.py` | `SQLiteKnowledgeStore` (`(namespace_id, entity_id)`, global `Concept`, `Domain`, first-class `Problem` + `ProblemOccurrence`, 2-axis `Lesson`, dynamic FK registries, pre-retrieval ACLs, Unicode FTS5, monotonic watermark) + Obsidian/Wiki/Confluence-KB bidirectional sync. | Cross-domain 1-query test (`recsys`+`search`+`embeddings`), `Problem` full lifecycle, pre-retrieval ACL leak test, backwards-watermark refusal, KB round-trip conflict test. |
-| **Lane 7: Blade/Module Engine & Director Governance** | `looplab_v2/blades/`, `tests_v2/test_blades_engine.py` | Dynamic `BladeRegistry` (safe YAML + `entry_points` without untrusted import), event/cron/cadence dispatcher, static cycle rejection + hop-depth storm caps + circuit breaker, `ll pipeline` 3-shelf view, RSI `shadow→advisory→blocking→retired` + 30d telemetry. | `classic-ml-fast` verified `0 ms` pre-run blocking overhead; `blocking_if` safe AST rejects `eval`/`__import__`; cycle/storm tests pass; dynamic blade install with 0 core edits. |
-| **Lane 8: Unpacked v1 Packs & Heterogeneous Wave Pool** | `looplab_v2/packs/`, `looplab_v2/adapters/agents/`, `tests_v2/test_packs_and_waves.py` | `pack:memory`, `pack:novelty` (fixed `grade_novelty`), `pack:preflight`, `pack:trust` (fixed `route_after_verification`, `SEQUENTIAL_ALPHA_SPENDING_FULL_SPLIT` 5-wave embargo + side-channel suppression, `judgebench`), `pack:upstream`, open YAML `AgentBackend`, optional `looplab-worker-pool` (`6 Codex + 6 Kimi` semaphores, quorum, arbiter). | Cross-pack synergy end-to-end test (`REFUTED_DESIGN_INSTANCE` != direction ban, `NOT_RUN != CLEAN`), 12-worker simulated wave with 429 + 2 hangs hitting quorum `>=8/12`, alpha spending & embargo side-channel tests. |
-| **Lane 9: Generated 4+2 Clients, Publishers & Thin UI** | `looplab_v2/clients/`, `looplab_v2/adapters/delivery/`, `looplab_v2/web/`, `tests_v2/test_clients_and_delivery.py` | Generated `ll` CLI, Python SDK, zero-dep stdlib MCP, local HTTP server, `ll guide` (~250 words) + `SKILL.md` / harness hook generators (`AGENTS.md`, `PreToolUse`, `Stop`), `mlflow` live sink, `PublicationOutbox` + Confluence `human_approval` + `readback` worker, thin 3-screen UI (Banded Grid-Pack + Auto-Collapse, Pipeline, Approvals). | 4-transport parity suite (CLI = SDK = MCP = HTTP), `status <= 2,048` UTF-8 bytes under 1,000-exp overflow, publish blocks without human approval and flags `partial` on readback mismatch. |
-| **Lane 10: Contract Test Kit, v1 Compat & Gate 0–7 Acceptance** | `looplab_v2/port_test/`, `looplab_v2/compat_v1/`, `tests_v2/test_acceptance_r1_r8.py` | Executable `ll port-test <port> <adapter>` suite for all 8 ports with fault-injecting adapters, read-only v1 `events.jsonl`/sidecar upcaster (preserving historical `aborted` + separate annotation), Gate 0 Controlled Value A/B harness (reusing `looplab/harness/sidecar_benchmark.py` fault matrix), full `R1–R8` acceptance tests. | Every built-in + dummy third-party adapter passes `ll port-test`; legacy v1 corpus imports read-only; full `R1–R8` + Gates 0–7 checklist passes cleanly. |
+| **Lane 1: Protocol & Microkernel** | `looplab/protocol/`, `looplab/core/`, `tests/test_kernel_purity.py` | Immutable DTOs, 8-Port `Protocol` SPI, 4+2 command schema generator, pure state reducers, `protocol_rev`/`driver_term`/`claim_rev` leases, safe AST `blocking_if`, `<= 2 KiB` meter, honest `run_finish → COMPLETED`. | Pure-unit golden traces + AST/clean-venv `0 LLM imports` gate (passes without `openai`/`fastapi`/`numpy`). |
+| **Lane 2: Authority Storage & Recovery** | `looplab/adapters/authority/`, `tests/test_authority_store.py` | `SQLiteAuthorityStore` (WAL, `synchronous=FULL`, Zero-FUSE probe, online backup, `store_incarnation_id` restore fence), `PostgresAuthorityStore` parity adapter, versioned migrations, atomic receipts+outbox+guards. | Idempotent retry, `409` mismatch, Postgres `40001` retry, backup restore fencing, FUSE mount refusal tests. |
+| **Lane 3: Artifacts, Bash, Stage DAG & Workspace** | `looplab/adapters/artifacts/`, `looplab/runtime/`, `tests/test_bash_and_stages.py` | `BinaryCAS` (private non-writable materialization), Parquet `per_query` aligned store, `StageDAG` (`prep→train→eval→post`, hermetic cache, `--resume-from`), `ll stage begin/checkpoint/done`, `ll wrap`, `ll adopt <dir\|pid>`, drop-folder observer, ADR-14 untouched user `.git`. | Raw bash adoption, score-only resume with `REUSED` (0 re-train), CAS tamper detection, `git status` of user repo untouched. |
+| **Lane 4: Compute & Multi-Slot Resource Allocator** | `looplab/adapters/compute/`, `tests/test_compute_allocator.py` | Generalized `ResourceSpec` (CPU, NVIDIA, ROCm, TPU, simulator), atomic gang allocator (`2+2`, `4`) with anti-starvation aging, `LocalProcessBackend` (subreaper/cgroup/Job Object), `UNKNOWN` reconciliation on crash, `Slurm`/`K8s`/`Ray`/`SSH` reference adapters. | Zero `CUDA_VISIBLE_DEVICES` string in `core/`, concurrent `4×1` & `2+2` gang reservation, `SIGKILL` recovery with `0` leaked slots. |
+| **Lane 5: Dual-Contour Security, Isolation & Vault** | `looplab/adapters/isolation/`, `tests/test_security_isolation.py` | `owner_auth` (`operator_agent` never blocked by driver locks + `protocol_rev++`), capability vector prober (`L0`..`L2-Blind-Vault`), `L1-Sealed` (`age`/X25519), `L2-Blind-Vault` mTLS + data-only prediction judge + pre-read ticket burn. | Owner overrides active worker lock; worker fails to forge owner header; negative read/write/device probes refuse (`412`); pre-read burn survives crash. |
+| **Lane 6: Cross-Domain Knowledge Graph & Sync** | `looplab/adapters/knowledge/`, `tests/test_knowledge_graph.py` | `SQLiteKnowledgeStore` (`(namespace_id, entity_id)`, global `Concept`, `Domain`, first-class `Problem` + `ProblemOccurrence`, 2-axis `Lesson`, dynamic FK registries, pre-retrieval ACLs, Unicode FTS5, monotonic watermark) + Obsidian/Wiki/Confluence-KB bidirectional sync. | Cross-domain 1-query test (`recsys`+`search`+`embeddings`), `Problem` full lifecycle, pre-retrieval ACL leak test, backwards-watermark refusal, KB round-trip conflict test. |
+| **Lane 7: Blade/Module Engine & Director Governance** | `looplab/blades/`, `tests/test_blades_engine.py` | Dynamic `BladeRegistry` (safe YAML + `entry_points` without untrusted import), event/cron/cadence dispatcher, static cycle rejection + hop-depth storm caps + circuit breaker, `ll pipeline` 3-shelf view, RSI `shadow→advisory→blocking→retired` + 30d telemetry. | `classic-ml-fast` verified `0 ms` pre-run blocking overhead; `blocking_if` safe AST rejects `eval`/`__import__`; cycle/storm tests pass; dynamic blade install with 0 core edits. |
+| **Lane 8: Unpacked v1 Packs & Heterogeneous Wave Pool** | `looplab/packs/`, `looplab/adapters/agents/`, `tests/test_packs_and_waves.py` | `pack:memory`, `pack:novelty` (fixed `grade_novelty`), `pack:preflight`, `pack:trust` (fixed `route_after_verification`, `SEQUENTIAL_ALPHA_SPENDING_FULL_SPLIT` 5-wave embargo + side-channel suppression, `judgebench`), `pack:upstream`, open YAML `AgentBackend`, optional `looplab-worker-pool` (`6 Codex + 6 Kimi` semaphores, quorum, arbiter). | Cross-pack synergy end-to-end test (`REFUTED_DESIGN_INSTANCE` != direction ban, `NOT_RUN != CLEAN`), 12-worker simulated wave with 429 + 2 hangs hitting quorum `>=8/12`, alpha spending & embargo side-channel tests. |
+| **Lane 9: Generated 4+2 Clients, Publishers & Thin UI** | `looplab/clients/`, `looplab/adapters/delivery/`, `looplab/web/`, `tests/test_clients_and_delivery.py` | Generated `ll` CLI, Python SDK, zero-dep stdlib MCP, local HTTP server, `ll guide` (~250 words) + `SKILL.md` / harness hook generators (`AGENTS.md`, `PreToolUse`, `Stop`), `mlflow` live sink, `PublicationOutbox` + Confluence `human_approval` + `readback` worker, thin 3-screen UI (Banded Grid-Pack + Auto-Collapse, Pipeline, Approvals). | 4-transport parity suite (CLI = SDK = MCP = HTTP), `status <= 2,048` UTF-8 bytes under 1,000-exp overflow, publish blocks without human approval and flags `partial` on readback mismatch. |
 
 ### 10.3 Evidence-Based Milestones & Mandatory Acceptance Gates (`R1–R8` + Gates 0–7)
 

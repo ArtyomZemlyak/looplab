@@ -1,0 +1,605 @@
+"""Transactional placement, exclusive leases, and aging for a physical device pool."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+from collections import defaultdict
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from math import isfinite
+from pathlib import Path
+from threading import RLock
+from typing import NamedTuple
+
+from looplab.protocol.dto import (
+    ActionKey, AllocationPlan, AllocationSnapshot, ExecutionFence, InventorySnapshot, JSONMap,
+    NoPlacement, PoolRef, ReleaseProof, ReleaseReceipt, ReservationReceipt, ReservationRef,
+    ResourceSpec, canonical_json, content_digest,
+)
+from looplab.protocol.errors import ErrorCode, ProtocolError
+
+from .accelerators import AcceleratorVendor, InventoryProvider, LocalInventoryProvider, normalize_vendor
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS reservations (
+    id TEXT PRIMARY KEY, pool TEXT NOT NULL, plan BLOB NOT NULL,
+    state TEXT NOT NULL DEFAULT 'RESERVED',
+    invocation TEXT UNIQUE, fence BLOB, runner TEXT, release_proof BLOB
+);
+CREATE TABLE IF NOT EXISTS occupancy (
+    resource_id TEXT PRIMARY KEY, reservation TEXT NOT NULL REFERENCES reservations(id)
+);
+CREATE TABLE IF NOT EXISTS queue (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, pool TEXT NOT NULL,
+    request BLOB NOT NULL, queued_at REAL NOT NULL
+);
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class _Requirements:
+    count: int
+    vendor: AcceleratorVendor | None
+    groups: tuple[int, ...]
+    gpu_only: bool
+
+
+@dataclass(frozen=True, slots=True)
+class PrefetchTarget:
+    """Advisory execution slot for one CPU-only card preparation."""
+
+    slot_index: int
+    placement: AllocationPlan
+    available_in_s: float
+    groups: tuple[PrefetchGroup, ...]
+
+
+class PrefetchGroup(NamedTuple):
+    node: str
+    group: str
+    resource_ids: tuple[str, ...]
+
+
+def _requirements(request: ResourceSpec) -> _Requirements:
+    counts = (request.cpu_cores, request.ram_mib, request.accelerator_count,
+              request.accelerator_memory_mib)
+    if any(type(value) is not int or value < 0 for value in counts):
+        raise ValueError("Resource quantities must be nonnegative integers")
+    vendor = normalize_vendor(request.accelerator_vendor)
+    topology = (request.topology or "").lower().strip()
+    if topology.endswith(" ddp"):
+        topology = topology[:-4].strip()
+    count = request.accelerator_count
+    groups: tuple[int, ...] = ()
+    gpu_only = False
+    if topology.endswith("gpu") and topology[:-3].isdigit():
+        inferred = int(topology[:-3])
+        if inferred < 1 or count not in (0, inferred):
+            raise ValueError("GPU topology and device count disagree")
+        count, gpu_only = inferred, True
+    elif "+" in topology and all(part.isdigit() for part in topology.split("+")):
+        groups = tuple(int(part) for part in topology.split("+"))
+        if min(groups) < 1 or count not in (0, sum(groups)):
+            raise ValueError("Gang topology and device count disagree")
+        count, gpu_only = sum(groups), True
+    elif topology == "tpu" or vendor == AcceleratorVendor.GOOGLE_TPU or request.tpu_slice:
+        if vendor not in (None, AcceleratorVendor.GOOGLE_TPU):
+            raise ValueError("TPU topology requires a TPU vendor")
+        vendor, count = AcceleratorVendor.GOOGLE_TPU, count or 1
+    elif topology not in ("", "cpu", "slurm", "ddp", "gpu"):
+        raise ValueError("Unsupported resource topology")
+    elif topology == "gpu":
+        count, gpu_only = count or 1, True
+    if request.gang is True and count and not groups:
+        groups = (count,)
+    elif type(request.gang) is int:
+        width = request.gang
+        if width < 0 or width and (not count or count % width or any(size != width for size in groups)):
+            raise ValueError("Gang width must partition the device count")
+        if width:
+            groups = (width,) * (count // width)
+    if count and (vendor == AcceleratorVendor.CPU or topology == "cpu"):
+        raise ValueError("A CPU placement cannot request accelerators")
+    if gpu_only and (vendor == AcceleratorVendor.GOOGLE_TPU or request.tpu_slice):
+        raise ValueError("GPU topology cannot request TPUs")
+    if not count and (request.accelerator_memory_mib or vendor not in (None, AcceleratorVendor.CPU)):
+        raise ValueError("Accelerator requirements need a device count")
+    if not (request.cpu_cores or request.ram_mib or count):
+        raise ValueError("An allocation must request resources")
+    return _Requirements(count, vendor, groups, gpu_only)
+
+
+def _plan_from_json(data: bytes) -> AllocationPlan:
+    record = json.loads(data)
+    return AllocationPlan(PoolRef(**record["pool"]), record["inventory_rev"],
+                          tuple(record["resource_ids"]), ResourceSpec(**record["request"]))
+
+
+def _prefetch_headroom(depth: int, prepared: int, preparing: int, admission_open: bool) -> int:
+    if any(type(value) is not int or value < 0 for value in (depth, prepared, preparing)):
+        raise ValueError("Prefetch depth and queue counts must be nonnegative integers")
+    return max(0, depth - prepared - preparing) if admission_open else 0
+
+
+def _prefetch_seconds(seconds: float) -> float:
+    if type(seconds) not in (int, float) or not isfinite(seconds) or seconds < 0:
+        raise ValueError("Prefetch timing must be finite and nonnegative")
+    return float(seconds)
+
+
+def _match_device_groups(
+    groups: Mapping[tuple[str, str], list[JSONMap]], sizes: tuple[int, ...], anchor: str | None,
+) -> tuple[JSONMap, ...] | None:
+    """Choose distinct groups in inventory order, largest request first."""
+    available = dict(groups)
+    selected: list[JSONMap] = []
+    for index, size in enumerate(sizes):
+        required_node = anchor if index == len(sizes) - 1 else None
+        # Any group that can fill this slot can fill every later slot. If we
+        # still need the anchor, it can take the smallest slot at the end.
+        for key, members in available.items():
+            if len(members) >= size and required_node in (None, key[0]):
+                break
+        else:
+            return None
+        selected.extend(members[:size])
+        del available[key]
+        if key[0] == anchor:
+            anchor = None
+    return tuple(selected)
+
+
+def _device_sets(
+    devices: Sequence[JSONMap], requirements: _Requirements, anchor: str | None,
+) -> Iterator[tuple[JSONMap, ...]]:
+    # Keep one model and vendor per gang, and keep TPU chips in one slice.
+    compatible: dict[tuple[str, str, str], list[JSONMap]] = defaultdict(list)
+    for device in devices:
+        compatible[str(device["vendor"]), str(device.get("model", "")),
+                   str(device.get("tpu_slice") or "")].append(device)
+    sizes = tuple(sorted(requirements.groups, reverse=True))
+    for cohort in compatible.values():
+        groups: dict[tuple[str, str], list[JSONMap]] = defaultdict(list)
+        if not sizes:
+            for device in cohort:
+                groups[str(device["node"]), ""].append(device)
+            for (node, _), members in groups.items():
+                if len(members) >= requirements.count and anchor in (None, node):
+                    yield tuple(members[:requirements.count])
+            continue
+        for device in cohort:
+            groups[str(device["node"]), str(device.get("group", ""))].append(device)
+        if (matched := _match_device_groups(groups, sizes, anchor)) is not None:
+            yield matched
+
+
+def _placement(
+    request: ResourceSpec, inventory: InventorySnapshot, *, allowed: set[str] | None = None,
+    protected: set[str] | None = None, protected_ram: tuple[str, int] | None = None,
+) -> AllocationPlan | NoPlacement:
+    try:
+        requirements = _requirements(request)
+    except ValueError as exc:
+        return NoPlacement(str(exc), retryable=False)
+    cpus: dict[str, list[JSONMap]] = defaultdict(list)
+    anchors: dict[str, JSONMap] = {}
+    devices = []
+    for row in inventory.resources:
+        identity, node = str(row["id"]), str(row["node"])
+        if row.get("busy") or (request.exclusive and row.get("node_busy")):
+            continue
+        if request.slurm_partition and row.get("slurm_partition") != request.slurm_partition:
+            continue
+        if protected is not None and (identity in protected or request.exclusive and node in protected):
+            continue
+        if allowed is not None and identity not in allowed:
+            continue
+        if row["kind"] == "cpu":
+            cpus[node].append(row)
+            anchors[node] = row
+        elif row["kind"] == "ram":
+            anchors[node] = row
+        else:
+            vendor = row["vendor"]
+            if requirements.vendor and vendor != requirements.vendor:
+                continue
+            if requirements.gpu_only and vendor == AcceleratorVendor.GOOGLE_TPU:
+                continue
+            if request.accelerator_model:
+                wanted = request.accelerator_model.casefold()
+                model = str(row.get("model", "")).casefold()
+                if wanted != model and wanted not in model.split():
+                    continue
+            if request.tpu_slice and request.tpu_slice != row.get("tpu_slice"):
+                continue
+            if int(row.get("memory_mib", 0)) >= request.accelerator_memory_mib:
+                devices.append(row)
+    for node in sorted(anchors) if request.cpu_cores or request.ram_mib else (None,):
+        base: list[JSONMap] = []
+        if node is not None:
+            ram = int(anchors[node]["free_ram_mib"])
+            if protected_ram is not None and node == protected_ram[0]:
+                ram -= protected_ram[1]
+            if len(cpus[node]) < request.cpu_cores or ram < request.ram_mib:
+                continue
+            base = cpus[node][:request.cpu_cores] or [anchors[node]]
+        gangs = _device_sets(devices, requirements, node) if requirements.count else iter(((),))
+        for gang in gangs:
+            ids = tuple(sorted(str(row["id"]) for row in (*base, *gang)))
+            return AllocationPlan(inventory.pool, inventory.inventory_rev, ids, request)
+    return NoPlacement("No available resources match the requested topology")
+
+
+class GangResourceAllocator:
+    """One allocator database per physical inventory, shared by every dispatcher on the host.
+
+    A scheduler registers competing requests with enqueue and grants them via dispatch.
+    Synchronous plan/reserve callers also respect the aged queue. The reservation's
+    authoritative execution fence is bound separately when the launch grant arrives.
+    """
+
+    def __init__(
+        self, provider: InventoryProvider | None = None, *,
+        database: str | Path = ":memory:", aging_s: float = 30,
+        prefetch_depth: int = 0, clock: Callable[[], float] = time.monotonic,
+        store_incarnation: Callable[[], str] | None = None,
+    ) -> None:
+        if not isfinite(aging_s) or aging_s < 0 or type(prefetch_depth) is not int or prefetch_depth < 0:
+            raise ValueError("Aging and prefetch depth must be nonnegative")
+        self.provider = provider if provider is not None else LocalInventoryProvider()
+        self.aging_s = aging_s
+        self.prefetch_depth = prefetch_depth
+        self._clock = clock
+        self._store_incarnation = store_incarnation
+        self._lock = RLock()
+        db = sqlite3.connect(database, isolation_level=None, check_same_thread=False, timeout=15)
+        try:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA foreign_keys=ON")
+            db.executescript(_SCHEMA)
+        except sqlite3.Error:
+            db.close()
+            raise
+        self._db = db
+
+    def close(self) -> None:
+        with self._lock:
+            self._db.close()
+
+    @contextmanager
+    def _transaction(self) -> Iterator[sqlite3.Connection]:
+        with self._lock, self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            yield self._db
+
+    def _rows(self, pool: PoolRef) -> tuple[JSONMap, ...]:
+        rows = list(self.provider.resources(pool))
+        nodes = {}
+        for row in rows:
+            if row["kind"] == "cpu":
+                nodes[str(row["node"])] = row
+        rows.extend({"id": f"ram:{node}", "kind": "ram", "node": node, "ram_mib": info["ram_mib"],
+                     "slurm_partition": info.get("slurm_partition")} for node, info in nodes.items())
+        if len({row["id"] for row in rows}) != len(rows):
+            raise ValueError("Physical resource IDs must be unique in the inventory")
+        return tuple(sorted(rows, key=lambda row: str(row["id"])))
+
+    @staticmethod
+    def _inventory(db: sqlite3.Connection, pool: PoolRef, rows: tuple[JSONMap, ...]) -> InventorySnapshot:
+        plans = tuple(_plan_from_json(record["plan"])
+                      for record in db.execute("SELECT plan FROM reservations WHERE state != 'RELEASED'"))
+        return GangResourceAllocator._project_inventory(pool, rows, plans)
+
+    @staticmethod
+    def _project_inventory(
+        pool: PoolRef, rows: tuple[JSONMap, ...], plans: Sequence[AllocationPlan],
+        *, inventory_rev: str | None = None,
+    ) -> InventorySnapshot:
+        resources = {row["id"]: row for row in rows}
+        occupied = {item for plan in plans for item in plan.resource_ids
+                    if not item.startswith("ram:")}
+        busy_nodes = {str(resources[item]["node"]) for item in occupied if item in resources}
+        exclusive_nodes: set[str] = set()
+        ram_used: dict[str, int] = defaultdict(int)
+        for plan in plans:
+            active_rows = [resources[item] for item in plan.resource_ids if item in resources]
+            if plan.request.exclusive:
+                exclusive_nodes.update(str(row["node"]) for row in active_rows)
+            anchor = next((str(row["node"]) for row in active_rows if row["kind"] in {"cpu", "ram"}), None)
+            if anchor is not None:
+                ram_used[anchor] += plan.request.ram_mib
+                busy_nodes.add(anchor)
+        projected = tuple({
+            **row, "free_ram_mib": int(row.get("ram_mib", 0)) - ram_used[str(row["node"])],
+            "busy": row["id"] in occupied or str(row["node"]) in exclusive_nodes,
+            "node_busy": str(row["node"]) in busy_nodes,
+        } for row in rows)
+        return InventorySnapshot(pool, inventory_rev or content_digest(rows), projected)
+
+    def inventory(self, pool: PoolRef) -> InventorySnapshot:
+        rows = self._rows(pool)
+        with self._transaction() as db:
+            return self._inventory(db, pool, rows)
+
+    def plan(self, request: ResourceSpec, inventory: InventorySnapshot) -> AllocationPlan | NoPlacement:
+        return _placement(request, inventory)
+
+    @staticmethod
+    def _prior(db: sqlite3.Connection, key: ActionKey) -> sqlite3.Row | None:
+        return db.execute("SELECT * FROM reservations WHERE id=?", (key.action_id,)).fetchone()
+
+    @staticmethod
+    def _queue(db: sqlite3.Connection, pool: PoolRef) -> list[sqlite3.Row]:
+        return db.execute("SELECT * FROM queue WHERE pool=? ORDER BY sequence", (pool.pool_id,)).fetchall()
+
+    @staticmethod
+    def _save(db: sqlite3.Connection, plan: AllocationPlan, key: ActionKey) -> ReservationReceipt:
+        db.execute("INSERT INTO reservations(id, pool, plan) VALUES (?, ?, ?)",
+                   (key.action_id, plan.pool.pool_id, canonical_json(plan)))
+        db.executemany("INSERT INTO occupancy VALUES (?, ?)",
+                       ((identity, key.action_id) for identity in plan.resource_ids
+                        if not identity.startswith("ram:")))
+        db.execute("DELETE FROM queue WHERE id=?", (key.action_id,))
+        return ReservationReceipt(ReservationRef(key.action_id), plan)
+
+    def _aged(
+        self, queue: Sequence[sqlite3.Row], inventory: InventorySnapshot,
+    ) -> tuple[sqlite3.Row, AllocationPlan] | None:
+        now = self._clock()
+        static = InventorySnapshot(inventory.pool, inventory.inventory_rev, tuple({
+            **row, "busy": False, "node_busy": False, "free_ram_mib": row.get("ram_mib", 0),
+        } for row in inventory.resources))
+        for row in queue:
+            if 0 <= now - row["queued_at"] < self.aging_s:
+                continue
+            candidate = _placement(ResourceSpec(**json.loads(row["request"])), static)
+            if isinstance(candidate, AllocationPlan):
+                return row, candidate
+        return None
+
+    @staticmethod
+    def _protection(
+        plan: AllocationPlan, inventory: InventorySnapshot,
+    ) -> tuple[set[str], tuple[str, int] | None]:
+        ids = set(plan.resource_ids)
+        selected = [row for row in inventory.resources if row["id"] in ids]
+        nodes = {str(row["node"]) for row in selected}
+        protected = ids | nodes
+        if plan.request.exclusive:
+            protected.update(str(row["id"]) for row in inventory.resources if row["node"] in nodes)
+        anchor = next((str(row["node"]) for row in selected if row["kind"] in {"cpu", "ram"}), None)
+        return protected, (anchor, plan.request.ram_mib) if anchor and plan.request.ram_mib else None
+
+    def reserve(self, plan: AllocationPlan, key: ActionKey) -> ReservationReceipt:
+        if not key.action_id:
+            raise ProtocolError(ErrorCode.INVALID_REQUEST, "A reservation needs an action key")
+        rows = self._rows(plan.pool)
+        with self._transaction() as db:
+            previous = self._prior(db, key)
+            if previous is not None:
+                if previous["plan"] != canonical_json(plan):
+                    raise ProtocolError(ErrorCode.IDEMPOTENCY_PAYLOAD_MISMATCH, "Reservation plan changed")
+                return ReservationReceipt(ReservationRef(key.action_id), plan)
+            inventory = self._inventory(db, plan.pool, rows)
+            queued = db.execute("SELECT * FROM queue WHERE id=?", (key.action_id,)).fetchone()
+            if queued is not None and (queued["pool"], queued["request"]) != (
+                plan.pool.pool_id, canonical_json(plan.request)
+            ):
+                raise ProtocolError(ErrorCode.IDEMPOTENCY_PAYLOAD_MISMATCH, "Queued request changed")
+            aged = self._aged(self._queue(db, plan.pool), inventory)
+            protected, ram = (
+                self._protection(aged[1], inventory) if aged and aged[0]["id"] != key.action_id else (None, None)
+            )
+            current = _placement(plan.request, inventory, allowed=set(plan.resource_ids),
+                                 protected=protected, protected_ram=ram)
+            if current != plan:
+                raise ProtocolError(
+                    ErrorCode.RESOURCE_BUSY, "Placement requires a fresh available gang", retryable=True,
+                )
+            return self._save(db, plan, key)
+
+    def enqueue(self, request: ResourceSpec, pool: PoolRef, key: ActionKey) -> None:
+        try:
+            _requirements(request)
+        except ValueError as exc:
+            raise ProtocolError(ErrorCode.INVALID_REQUEST, str(exc)) from exc
+        if not key.action_id:
+            raise ProtocolError(ErrorCode.INVALID_REQUEST, "A queue entry needs an action key")
+        with self._transaction() as db:
+            prior = self._prior(db, key)
+            queued = db.execute("SELECT * FROM queue WHERE id=?", (key.action_id,)).fetchone()
+            if prior is not None:
+                plan = _plan_from_json(prior["plan"])
+                matches = (plan.pool, plan.request) == (pool, request)
+            elif queued is not None:
+                matches = (queued["pool"], queued["request"]) == (pool.pool_id, canonical_json(request))
+            else:
+                db.execute("INSERT INTO queue(id, pool, request, queued_at) VALUES (?, ?, ?, ?)",
+                           (key.action_id, pool.pool_id, canonical_json(request), self._clock()))
+                return
+            if not matches:
+                raise ProtocolError(ErrorCode.IDEMPOTENCY_PAYLOAD_MISMATCH, "Queued request changed")
+
+    def withdraw(self, key: ActionKey) -> bool:
+        with self._transaction() as db:
+            return db.execute("DELETE FROM queue WHERE id=?", (key.action_id,)).rowcount == 1
+
+    def dispatch(self, pool: PoolRef) -> ReservationReceipt | None:
+        rows = self._rows(pool)
+        with self._transaction() as db:
+            inventory = self._inventory(db, pool, rows)
+            queue = self._queue(db, pool)
+            aged = self._aged(queue, inventory)
+            protected, ram = None, None
+            if aged:
+                row, hold = aged
+                plan = _placement(hold.request, inventory)
+                if isinstance(plan, AllocationPlan):
+                    return self._save(db, plan, ActionKey(row["id"]))
+                protected, ram = self._protection(hold, inventory)
+            for row in queue:
+                request = ResourceSpec(**json.loads(row["request"]))
+                plan = _placement(request, inventory, protected=protected, protected_ram=ram)
+                if isinstance(plan, AllocationPlan):
+                    return self._save(db, plan, ActionKey(row["id"]))
+            return None
+
+    def prefetch_capacity(
+        self, *, prepared: int, preparing: int, admission_open: bool = True,
+    ) -> int:
+        """Calculate CPU-only preparation headroom without reserving execution slots."""
+        return _prefetch_headroom(self.prefetch_depth, prepared, preparing, admission_open)
+
+    def plan_prefetch(
+        self, pool: PoolRef, target_slots: Sequence[ResourceSpec], *,
+        prepared: int = 0, preparing: int = 0, admission_open: bool = True,
+        running_eta_s: Mapping[ReservationRef, float] | None = None,
+        prepare_within_s: float | None = None, prefetch_depth: int | None = None,
+    ) -> tuple[PrefetchTarget, ...]:
+        """Earmark up to the remaining backlog capacity in caller priority order.
+
+        Each input slot represents one card. Known running leases may free slots
+        within the lead time. Other leases and earlier earmarks stay occupied
+        throughout the forecast. This method neither queues nor reserves any work.
+        """
+        depth = self.prefetch_depth if prefetch_depth is None else prefetch_depth
+        headroom = _prefetch_headroom(depth, prepared, preparing, admission_open)
+        if not headroom or not target_slots:
+            return ()
+        horizon = _prefetch_seconds(prepare_within_s) if prepare_within_s is not None else float("inf")
+        etas = {ref.reservation_id: _prefetch_seconds(eta) for ref, eta in (running_eta_s or {}).items()}
+        rows = self._rows(pool)
+        with self._transaction() as db:
+            active = tuple(
+                (_plan_from_json(row["plan"]), etas.get(row["id"]) if row["state"] == "ACTIVE" else None)
+                for row in db.execute("SELECT id, state, plan FROM reservations WHERE state != 'RELEASED'")
+            )
+            current = self._project_inventory(pool, rows, [plan for plan, _ in active])
+            aged = self._aged(self._queue(db, pool), current)
+        windows = sorted({0.0, *(eta for _, eta in active if eta is not None and eta <= horizon)})
+        provisioned = {row["id"]: row for row in rows}
+        targets = []
+        for index, request in enumerate(target_slots):
+            protected, ram = self._protection(aged[1], current) if aged and aged[1].request != request else (None, None)
+            for when in windows:
+                held = [plan for plan, eta in active if eta is None or eta > when]
+                held.extend(target.placement for target in targets)
+                inventory = self._project_inventory(pool, rows, held, inventory_rev=current.inventory_rev)
+                plan = _placement(request, inventory, protected=protected, protected_ram=ram)
+                if isinstance(plan, AllocationPlan):
+                    groups = defaultdict(list)
+                    for identity in plan.resource_ids:
+                        row = provisioned[identity]
+                        if row["kind"] == "accelerator":
+                            groups[str(row["node"]), str(row.get("group", ""))].append(identity)
+                    targets.append(PrefetchTarget(index, plan, when, tuple(
+                        PrefetchGroup(node, group, tuple(ids)) for (node, group), ids in sorted(groups.items())
+                    )))
+                    break
+                if not plan.retryable:
+                    raise ValueError(plan.reason)
+            if len(targets) == headroom:
+                break
+        return tuple(sorted(targets, key=lambda target: (target.available_in_s, target.slot_index)))
+
+    @staticmethod
+    def _reservation(db: sqlite3.Connection, ref: ReservationRef) -> sqlite3.Row:
+        record = db.execute("SELECT * FROM reservations WHERE id=?", (ref.reservation_id,)).fetchone()
+        if record is None:
+            raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Reservation custody is unavailable")
+        return record
+
+    def reconcile(self, ref: ReservationRef) -> AllocationSnapshot:
+        with self._transaction() as db:
+            row = self._reservation(db, ref)
+            return AllocationSnapshot(ref, row["state"], _plan_from_json(row["plan"]).resource_ids)
+
+    def lookup_reservation(self, ref: ReservationRef) -> ReservationReceipt | None:
+        """Return the durable reservation receipt for authority custody recording."""
+        with self._transaction() as db:
+            row = db.execute("SELECT plan FROM reservations WHERE id=?", (ref.reservation_id,)).fetchone()
+            if row is None:
+                return None
+            return ReservationReceipt(ref, _plan_from_json(row["plan"]))
+
+    def validate_fence(self, invocation_key: str, fence: ExecutionFence) -> None:
+        if not invocation_key or not fence.store_incarnation_id or type(fence.execution_fence) is not int or (
+            fence.execution_fence < 1 or self._store_incarnation is not None
+            and fence.store_incarnation_id != self._store_incarnation()
+        ):
+            raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Execution fence is stale or invalid")
+
+    def bind_execution(
+        self, ref: ReservationRef, invocation_key: str, fence: ExecutionFence,
+        request: ResourceSpec | None = None, *, runner_id: str | None = None,
+    ) -> None:
+        self.validate_fence(invocation_key, fence)
+        with self._transaction() as db:
+            row = self._reservation(db, ref)
+            if row["state"] == "RELEASED" or (request is not None and request != _plan_from_json(row["plan"]).request):
+                raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Reservation does not authorize this launch")
+            if row["invocation"] is not None:
+                self._require_binding(row, invocation_key, fence)
+                if runner_id is not None and row["runner"] != runner_id:
+                    if row["runner"] is not None:
+                        raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Another runner holds this execution")
+                    db.execute("UPDATE reservations SET runner=? WHERE id=?", (runner_id, ref.reservation_id))
+                return
+            try:
+                db.execute("UPDATE reservations SET invocation=?, fence=?, runner=?, state='ACTIVE' WHERE id=?",
+                           (invocation_key, canonical_json(fence), runner_id, ref.reservation_id))
+            except sqlite3.IntegrityError as exc:
+                raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Invocation already has physical custody") from exc
+
+    @staticmethod
+    def _require_binding(row: sqlite3.Row, invocation_key: str, fence: ExecutionFence) -> None:
+        if (row["invocation"], row["fence"]) != (invocation_key, canonical_json(fence)):
+            raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Execution fence does not hold this reservation")
+
+    def mark_unknown(
+        self, ref: ReservationRef | None, invocation_key: str, fence: ExecutionFence, unknown: bool,
+    ) -> None:
+        with self._transaction() as db:
+            row = db.execute("SELECT * FROM reservations WHERE invocation=?", (invocation_key,)).fetchone() if (
+                ref is None
+            ) else self._reservation(db, ref)
+            if row is None:
+                return
+            self._require_binding(row, invocation_key, fence)
+            if row["state"] != "RELEASED":
+                db.execute("UPDATE reservations SET state=? WHERE id=?",
+                           ("UNKNOWN_HELD" if unknown else "ACTIVE", row["id"]))
+
+    def leased_devices(self, ref: ReservationRef) -> tuple[JSONMap, ...]:
+        return tuple(row for row in self.leased_resources(ref) if row["kind"] == "accelerator")
+
+    def leased_resources(self, ref: ReservationRef) -> tuple[JSONMap, ...]:
+        """Return the held physical inventory rows, including host CPU and RAM anchors."""
+        with self._transaction() as db:
+            record = self._reservation(db, ref)
+            if record["state"] == "RELEASED":
+                raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Reservation was already released")
+            plan = _plan_from_json(record["plan"])
+        rows = self._rows(plan.pool)
+        selected = [row for row in rows if row["id"] in plan.resource_ids]
+        if len(selected) != len(plan.resource_ids) or content_digest(rows) != plan.inventory_rev:
+            raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Physical inventory changed after reservation")
+        return tuple(selected)
+
+    def release(self, ref: ReservationRef, proof: ReleaseProof) -> ReleaseReceipt:
+        self.validate_fence(proof.invocation_key, proof.fence)
+        if not proof.evidence_ref or type(proof.tree_terminated) is not bool or (
+            type(proof.never_spawned) is not bool or proof.tree_terminated == proof.never_spawned
+        ):
+            raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Release requires physical termination or no-spawn proof")
+        with self._transaction() as db:
+            row = self._reservation(db, ref)
+            self._require_binding(row, proof.invocation_key, proof.fence)
+            if row["state"] != "RELEASED":
+                db.execute("DELETE FROM occupancy WHERE reservation=?", (ref.reservation_id,))
+                db.execute("UPDATE reservations SET state='RELEASED', release_proof=? WHERE id=?",
+                           (canonical_json(proof), ref.reservation_id))
+            return ReleaseReceipt(ref, True)

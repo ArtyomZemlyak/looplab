@@ -1,98 +1,10 @@
-# Python
 __pycache__/
 *.py[cod]
-*.pyo
-*.pyd
-.Python
 *.egg-info/
+.pytest_cache/
+.ruff_cache/
+.venv/
+.looplab/
 dist/
 build/
-*.egg
-.eggs/
-
-# Virtual envs
-.venv*/
-venv*/
-env/
-
-# Node / frontend (ui/ source is committed; deps + build output are not — `dist/` above covers ui/dist)
-node_modules/
-# Throwaway SSR transpile/verification harnesses. An agent generates these from ui/src to render a
-# component outside the browser, then leaves them behind: 453 files / ~11 MB of machine-written .mjs
-# were once committed this way, burying a 1,599-line source change under 239k lines of noise and
-# leaving a plausible-looking second copy of the UI for the next agent to grep and edit by mistake.
-ui/.ssr-*
-
-# Testing
-.pytest_cache/
-.coverage
-htmlcov/
-*.xml
-
-# Runs & data (local artifacts, not source)
-runs/
-cache/
-*.jsonl
-# checked-in fixture: the golden-log replay gate (docs/15 §P5.1)
-!tests/data/golden_run_events.jsonl
-# checked-in CORPUS, not an output: the agent trajectory ladder's hand-written cases (doc 27 §4
-# rungs 2/4). It is plain JSONL rather than the gzip the two judge benches use precisely so the
-# injection strings are readable in a review — which only helps if the file is in the repository.
-!tests/data/agent_trajectory/*.jsonl
-*.db
-*.sqlite
-
-# IDE
-.vscode/
-.idea/
-*.swp
-*.swo
-
-# OS
-.DS_Store
-Thumbs.db
-
-# Claude Code project settings (local only)
-.claude/
-
-# Secrets / env
 .env
-.env.*
-!.env.example
-secrets.*
-
-# Live scenario collection — generated datasets + task files (deterministic; rebuilt on demand)
-examples/live_scenarios/
-examples/live-*.json
-
-# MkDocs build output (site is published by CI to GitHub Pages)
-site/
-
-# Jupyter checkpoint copies (can mirror .env with secrets — never commit)
-.ipynb_checkpoints/
-**/.ipynb_checkpoints/
-run.md
-*.log
-
-# Local speculation rollout receipt (`looplab speculation-gate --output`). It is bound to THIS
-# machine's implementation digest and GPU identity, so it is never portable and never shared.
-.looplab/
-
-# `looplab ui` build lock
-ui/.looplab-ui-build.lock
-# `looplab ui` staged bundle + the previous one it retires while publishing. Both are consumed by a
-# normal build; only a process killed mid-publish can leave either behind (see serve/uibuild.py).
-ui/.dist.looplab-stage/
-ui/.dist.looplab-previous/
-# A HAND build's staging dir. `vite build` with no --outDir empties `ui/dist/assets`, which is the
-# directory a running `looplab ui` has mounted as static files — so proving the tree compiles while a
-# run is being watched means `vite build --outDir .dist.stage --emptyOutDir` and never touching the
-# live bundle. Nothing consumes it; delete it when you are done.
-ui/.dist.stage/
-
-# THE RULER SERIES IS A MEASUREMENT, NOT AN OUTPUT. `*.jsonl` above is aimed at run logs and
-# ledgers, and it swept up the one file that cannot be recomputed: 40 dated readings of the
-# reference against itself, the only thing that can say WHEN a ruler and the box parted (§214).
-# It lives on /var/tmp, no snapshot carries it (a bundle holds git, and a gitignored file is not
-# in git), and this box has already lost /var/tmp once. 7 KB, append-only.
-!benchmarks/algotune/ruler_selfcheck_log.jsonl

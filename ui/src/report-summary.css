@@ -1,8 +1,0 @@
-.report-summary-metrics {
-  display: grid;
-  gap: .5rem;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
-}
-
-.report-summary-metrics dd { margin: 0; }
-.report-summary-metrics dd > * { display: block; }
