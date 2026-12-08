@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
+import fcntl
 import json
 from pathlib import Path
 import sqlite3
@@ -154,6 +155,12 @@ class PublicationOutbox:
         with self._transaction() as db:
             return self._get(db, namespace, key)
 
+    def find(self, namespace: str, key: ActionKey) -> PublicationJob | None:
+        with self._transaction() as db:
+            row = db.execute("SELECT * FROM publications WHERE namespace = ? AND action = ?",
+                             (namespace, key.action_id)).fetchone()
+            return self._job(row) if row is not None else None
+
     def jobs(self, namespace: str, *, status: PublicationStatus | None = None) -> tuple[PublicationJob, ...]:
         with self._transaction() as db:
             if status is None:
@@ -300,7 +307,9 @@ class PublicationOutbox:
             verified = readback.verified and (readback.target, readback.version, readback.digest) == (
                 receipt.target, receipt.version, job.draft.content_ref.sha256,
             )
-        verified = verified and receipt.digest == job.draft.content_ref.sha256
+        verified = verified and receipt.digest == job.draft.content_ref.sha256 and (
+            job.draft.preview.page_id is None or receipt.target.remote_id == job.draft.preview.page_id
+        )
         with self._transaction() as db:
             current = self._get(db, job.draft.target.namespace_id, job.key)
             if current.revision != job.revision:
@@ -323,6 +332,25 @@ class PublicationOutbox:
 
     def deliver(self, namespace: str, key: ActionKey, publisher: Publisher) -> PublicationJob:
         """Write once, then independently read back. A write in flight is never duplicated."""
+        with self._delivery_lock() as acquired:
+            if acquired:
+                return self._deliver_locked(namespace, key, publisher)
+            job = self.get(namespace, key)
+            if job.status in {PublicationStatus.AWAITING_APPROVAL, PublicationStatus.REJECTED}:
+                job.plan()
+            return job
+
+    @contextmanager
+    def _delivery_lock(self) -> Iterator[bool]:
+        with open(str(Path(self.path).resolve()) + ".delivery.lock", "a", encoding="utf-8") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                yield False
+            else:
+                yield True
+
+    def _deliver_locked(self, namespace: str, key: ActionKey, publisher: Publisher) -> PublicationJob:
         with self._transaction() as db:
             job = self._get(db, namespace, key)
             if job.status in {PublicationStatus.AWAITING_APPROVAL, PublicationStatus.REJECTED}:
@@ -332,6 +360,9 @@ class PublicationOutbox:
                 write = True
             else:
                 write = False
+                if job.status == PublicationStatus.WRITING:
+                    job = self._update(db, job, PublicationStatus.UNKNOWN,
+                                       reason="The write was interrupted before a receipt was recorded")
         if not write:
             if job.status == PublicationStatus.UNKNOWN:
                 return self._recover(publisher, job)
@@ -347,14 +378,20 @@ class PublicationOutbox:
             else:
                 # The adapter refused before writing. Retain the approval for diagnosis and retry.
                 status, reason = PublicationStatus.APPROVED, error.detail.message
-            with self._transaction() as db:
-                return self._update(db, job, status, reason=reason)
+            return self._write_failure(namespace, key, job, status, reason)
         except OSError:
-            with self._transaction() as db:
-                return self._update(
-                    db, job, PublicationStatus.UNKNOWN, reason="The remote write could not be confirmed",
-                )
+            return self._write_failure(namespace, key, job, PublicationStatus.UNKNOWN,
+                                       "The remote write could not be confirmed")
         return self._verify(publisher, job) if job.status == PublicationStatus.VERIFYING else job
+
+    def _write_failure(
+        self, namespace: str, key: ActionKey, job: PublicationJob, status: PublicationStatus, reason: str,
+    ) -> PublicationJob:
+        with self._transaction() as db:
+            current = self._get(db, namespace, key)
+            if current.revision != job.revision:
+                return current
+            return self._update(db, current, status, reason=reason)
 
     def _recover(self, publisher: Publisher, job: PublicationJob) -> PublicationJob:
         reconcile = getattr(publisher, "reconcile_publication", None)
@@ -387,7 +424,9 @@ class PublicationOutbox:
 
     def reconcile_write(self, namespace: str, key: ActionKey, revision: int) -> PublicationJob:
         """After a worker is confirmed gone, enable read-only remote reconciliation."""
-        with self._transaction() as db:
+        with self._delivery_lock() as acquired, self._transaction() as db:
+            if not acquired:
+                raise _conflict("A publication delivery is still active")
             job = self._get(db, namespace, key)
             if job.revision != revision or job.status != PublicationStatus.WRITING:
                 raise _conflict("Publication state changed")
@@ -395,7 +434,8 @@ class PublicationOutbox:
                                 reason="The write was interrupted before a receipt was recorded")
 
     def drain(self, namespace: str, publisher: Publisher) -> tuple[PublicationJob, ...]:
-        pending = {PublicationStatus.APPROVED, PublicationStatus.VERIFYING, PublicationStatus.UNKNOWN}
+        pending = {PublicationStatus.APPROVED, PublicationStatus.WRITING,
+                   PublicationStatus.VERIFYING, PublicationStatus.UNKNOWN}
         return tuple(self.deliver(namespace, job.key, publisher)
                      for job in self.jobs(namespace) if job.status in pending)
 
@@ -423,7 +463,7 @@ class FencedPublisher:
             raise ProtocolError(
                 ErrorCode.EXECUTION_UNKNOWN, settled.reason or "Publication readback could not be verified",
             )
-        if settled.status in {PublicationStatus.UNKNOWN, PublicationStatus.VERIFYING}:
+        if settled.status in {PublicationStatus.UNKNOWN, PublicationStatus.VERIFYING, PublicationStatus.WRITING}:
             raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Publication readback is pending", retryable=True)
         if settled.status != PublicationStatus.PUBLISHED or settled.receipt is None:
             raise ProtocolError(ErrorCode.FORBIDDEN_CAPABILITY, settled.reason or "Publication did not settle")

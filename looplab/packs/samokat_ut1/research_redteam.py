@@ -72,15 +72,18 @@ class RedTeam:
     ) -> tuple[RoleArtifact, ...]:
         identity = d.content_digest((cycle, number, names))
         digest = d.content_digest(inputs)
-        invocations = tuple(d.AgentInvocation(
-            d.TaskEnvelope(claim.obligation_id, digest, inputs["protocol_rev"], "samokat-review/v2",
-                           {**inputs, "role": name, "accelerator_count": 0,
-                            "prompt": prompt(name) + "\nFrozen inputs:\n" + d.canonical_json(inputs).decode()}),
-            self.roles[name].provider, self.roles[name].model, claim, timeout_s, budget_usd / len(names),
-        ) for name in names)
         remaining = deadline - monotonic()
         if remaining <= 0:
             raise TimeoutError("Red-Team cycle deadline elapsed")
+        context = {"cycle_id": cycle, "round": number, "input_digest": digest, "accelerator_count": 0}
+        invocations = tuple(d.AgentInvocation(
+            d.TaskEnvelope(claim.obligation_id, digest, inputs["protocol_rev"], "samokat-review/v2",
+                           {**inputs, **context, "role": name, "reasoning": self.roles[name].reasoning,
+                            "launcher_digest": self.roles[name].launcher_digest,
+                            "prompt": prompt(name) + "\nFrozen inputs:\n" +
+                            d.canonical_json({**inputs, **context, "role": name}).decode()}),
+            self.roles[name].provider, self.roles[name].model, claim, timeout_s, budget_usd / len(names),
+        ) for name in names)
         reference = self.waves.dispatch(d.WaveOrder(identity, invocations, len(names)), d.ActionKey(identity))
         outcome = self.wait(reference, remaining)
         if (outcome.wave != reference or outcome.state != "SUCCEEDED" or not outcome.manifest_ref
@@ -128,18 +131,28 @@ class RedTeam:
 def prompt(role: str) -> str:
     if role not in {*PANEL, ARBITER, "executor", "confluence_publisher", "deep_researcher"}:
         raise ValueError("Unknown prompt role")
-    return Path(__file__).with_name("prompts").joinpath(f"{role}.md").read_text(encoding="utf-8")
+    root = Path(__file__).parent
+    skill = (root / "skills" / f"{role}.md").read_text(encoding="utf-8").split("---", 2)[-1].strip()
+    return skill + "\n\n" + (root / "prompts" / f"{role}.md").read_text(encoding="utf-8")
 
 
-def verify_source(row: Mapping, material: bytes) -> bool:
-    url = urlsplit(row.get("url", ""))
+def _source_metadata(row: Mapping) -> bool:
+    try:
+        url = urlsplit(row.get("url", ""))
+    except (ValueError, TypeError, AttributeError):
+        return False
+    digest = row.get("material_sha256")
     return (
         row.get("status") == "VERIFIED_PRIMARY" and url.scheme == "https" and bool(url.hostname)
-        and not url.username and not url.password and bool(material)
-        and sha256(material).hexdigest() == row.get("material_sha256")
+        and not url.username and not url.password and isinstance(digest, str)
+        and len(digest) == 64 and not set(digest) - set("0123456789abcdef")
         and all(row.get(field) for field in ("primary_id", "version", "retrieved_utc", "locator",
                                             "claim", "comparator", "transfer_limits", "query"))
     )
+
+
+def verify_source(row: Mapping, material: bytes) -> bool:
+    return _source_metadata(row) and bool(material) and sha256(material).hexdigest() == row["material_sha256"]
 
 
 def overlaps(
@@ -164,8 +177,25 @@ def deep_research(
     fetch: Callable[[Mapping], bytes], decide: Callable[[Mapping, Mapping], str],
 ) -> tuple[Mapping, ...]:
     return tuple(candidate for candidate in candidates if candidate.get("sources")
-                 and all(verify_source(row, fetch(row)) for row in candidate["sources"])
+                 and all(_source_metadata(row) and verify_source(row, fetch(row)) for row in candidate["sources"])
                  and overlaps(candidate, active, decide=decide) == ((), ()))
+
+
+def literature_runner(
+    candidates: Callable[[d.TaskEnvelope], Sequence[Mapping]], *, active: Callable[[d.TaskEnvelope], Sequence[Mapping]],
+    fetch: Callable[[Mapping], bytes], decide: Callable[[Mapping, Mapping], str],
+    store: Callable[[bytes, str], d.ArtifactRef],
+) -> Callable[[d.TaskEnvelope], d.AcceptanceReceipt]:
+    def run(envelope: d.TaskEnvelope) -> d.AcceptanceReceipt:
+        if envelope.protocol_rev == 0:
+            return d.AcceptanceReceipt(envelope.context.get("selftest") == "positive", "literature-fixture")
+        accepted = deep_research(candidates(envelope), active=active(envelope), fetch=fetch, decide=decide)
+        document = d.canonical_json({"input_digest": envelope.input_digest, "accepted": accepted})
+        ref = store(document, envelope.context["namespace_id"])
+        if ref.sha256 != sha256(document).hexdigest():
+            return d.AcceptanceReceipt(False, retryable=True, reason="Literature receipt differs from stored bytes")
+        return d.AcceptanceReceipt(True, ref.sha256)
+    return run
 
 
 def archive_wave(
@@ -205,9 +235,14 @@ class ReviewQueue:
         if envelope.protocol_rev == 0:
             return d.AcceptanceReceipt(context.get("selftest") == "positive", "queue-fixture")
         namespace, study = context["namespace_id"], context["study_id"]
-        window = context["window"]
-        scheduled = datetime.fromtimestamp(window * 60, timezone.utc)
-        identity = cycle_id(namespace, study, scheduled)
+        window = context.get("window", context.get("inputs", {}).get("window"))
+        if type(window) is not int:
+            return d.AcceptanceReceipt(False, reason="Review requires an eight-hour UTC window")
+        try:
+            scheduled = datetime.fromtimestamp(window * 60, timezone.utc)
+            identity = cycle_id(namespace, study, scheduled)
+        except (ValueError, OverflowError, OSError):
+            return d.AcceptanceReceipt(False, reason="Review requires an eight-hour UTC window")
         data = d.canonical_json({**snapshot, "protocol_rev": envelope.protocol_rev})
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -227,6 +262,17 @@ class ReviewQueue:
             db.execute("INSERT INTO reviews VALUES (?, ?, ?, ?, ?, ?, NULL)",
                        (identity, namespace, study, window, data, status))
         return d.AcceptanceReceipt(True, identity)
+
+    def runner(self, freeze: Callable[[d.TaskEnvelope], d.JSONMap]) -> Callable[[d.TaskEnvelope], d.AcceptanceReceipt]:
+        """Bind the owner snapshot builder to native cron and manual TaskEnvelopes."""
+        def enqueue(envelope: d.TaskEnvelope) -> d.AcceptanceReceipt:
+            if envelope.protocol_rev == 0:
+                return self.offer(envelope, {})
+            snapshot = freeze(envelope)
+            if not all(snapshot.get(key) for key in ("input_hashes", "registry_heads", "evidence_refs")):
+                return d.AcceptanceReceipt(False, retryable=True, reason="Frozen review evidence is unavailable")
+            return self.offer(envelope, snapshot)
+        return enqueue
 
     def claim(self, namespace: str, study: str) -> tuple[str, d.JSONMap] | None:
         with closing(sqlite3.connect(self.path)) as db, db:

@@ -418,9 +418,11 @@ def test_namespace_visibility_deterministic_export_and_pagination(authority: _Au
     assert first.next_cursor == d.Cursor(1)
     second = store.events(first.next_cursor, 1, OWNER)
     assert [row.event_id for row in second.items] == ["visible"]
+    assert second.items[0].seq == 2
     assert second.next_cursor is None
-    assert len(store.events(None, 10, other).items) == 1
-    assert store.snapshot(QUERY, OWNER).fact_refs == ("visible-proof",)
+    assert [row.seq for row in store.events(None, 10, other).items] == [1]
+    snapshot = store.snapshot(QUERY, OWNER)
+    assert snapshot.fact_refs == ("visible-proof",) and snapshot.cursor == d.Cursor(2)
     with pytest.raises(ProtocolError) as error:
         store.snapshot(QUERY, other)
     assert error.value.code == E.FORBIDDEN_CAPABILITY
@@ -443,6 +445,40 @@ def test_namespace_visibility_deterministic_export_and_pagination(authority: _Au
     with pytest.raises(ProtocolError, match="prior store incarnation"):
         store.export_events_jsonl(tmp_path / "stale.jsonl", after=d.Cursor(2), expected_incarnation="prior")
     assert not (tmp_path / "stale.jsonl").exists()
+
+
+def test_hidden_journal_facts_cannot_finish_or_modify_a_public_projection(authority: _AuthorityFixture):
+    store, _, _ = authority
+    kernel = create_kernel(store)
+    first = _start(kernel)
+    event = replace(_event("sealed", fact_ref="hidden"), visibility_class="embargoed")
+    store.transact(SCOPE, lambda *_: d.CommitPlan(events=(event,)))
+    with pytest.raises(ProtocolError, match="Private events cannot mutate"):
+        store.transact(SCOPE, lambda *_: d.CommitPlan(events=(event,), outbox=(_outbox("sealed"),)))
+    receipt = kernel.finish(c.FinishCommand("study", "complete", "", ("hidden",)), OWNER)
+    assert receipt.error and receipt.committed_seq == first.committed_seq
+    assert store.snapshot(QUERY, OWNER).cursor.seq == first.committed_seq
+    assert kernel.finish(c.FinishCommand("study", "complete", "", ()), OWNER).committed_seq == 3
+    assert [row.seq for row in store.events(None, 10, OWNER).items] == [1, 2, 3]
+
+
+def test_schema_upgrade_backfills_visibility_and_translates_a_replayed_receipt(authority: _AuthorityFixture):
+    store, path, _ = authority
+    service = create_kernel(store)
+    other = replace(OWNER, namespace_id="other")
+    _start(service, "elsewhere", actor=other)
+    command = c.StartCommand(create_spec=c.CreateStudySpec("study", "task"), domain="domain", idempotency_key="start")
+    receipt = service.start(command, OWNER)
+    assert receipt.committed_seq == 1
+
+    with _raw(path) as sql:
+        sql.execute("DROP INDEX journal_public_feed")
+        sql.execute("ALTER TABLE journal_events DROP COLUMN public_seq")
+        sql.execute("UPDATE schema_meta SET value = '2' WHERE key = 'schema_version'")
+
+    assert store.migrate() == (3,)
+    assert service.start(command, OWNER) == receipt
+    assert [row.seq for row in store.events(None, 10, OWNER).items] == [1]
 
 
 def _seed_release(path: Path) -> None:
@@ -637,24 +673,24 @@ def test_schema_pragmas_dynamic_kinds_and_migration_phases(tmp_path: Path) -> No
                         "'{}', 'shadow', 1, 'owner', 'time')")
 
     step = Migration(
-        3, expand=("CREATE TABLE expanded (value INTEGER)",), backfill=("INSERT INTO expanded VALUES (1)",),
+        4, expand=("CREATE TABLE expanded (value INTEGER)",), backfill=("INSERT INTO expanded VALUES (1)",),
         verify=("SELECT COUNT(*) = 1 FROM expanded",), switch=("ALTER TABLE expanded RENAME TO switched",),
     )
     migrations = (*migrations_for("sqlite"), step)
     with pytest.raises(ValueError, match="contiguous"):
         store.migrate(migrations=(replace(migrations[0], version=True), *migrations[1:]))
-    assert store.migrate(dry_run=True, migrations=migrations) == (3,)
+    assert store.migrate(dry_run=True, migrations=migrations) == (4,)
     assert store.health().healthy
     with _raw(path) as sql:
         assert not sql.execute("SELECT name FROM sqlite_master WHERE name IN ('expanded', 'switched')").fetchall()
     with pytest.raises(ProtocolError, match="failed verification"):
         store.migrate(migrations=(*migrations[:-1], replace(step, verify=("SELECT 0",))))
     assert store.health().healthy
-    assert store.migrate(migrations=migrations) == (3,)
+    assert store.migrate(migrations=migrations) == (4,)
     assert store.migrate(migrations=migrations) == ()
     with _raw(path) as sql:
         assert sql.execute("SELECT value FROM switched").fetchall() == [(1,)]
-        assert sql.execute("SELECT value FROM schema_meta WHERE key = 'schema_version'").fetchone() == ("3",)
+        assert sql.execute("SELECT value FROM schema_meta WHERE key = 'schema_version'").fetchone() == ("4",)
     assert not store.health().healthy
     with pytest.raises(ProtocolError, match="schema version"):
         store.transact(SCOPE, lambda *_: pytest.fail("An older writer must never run its callback"))

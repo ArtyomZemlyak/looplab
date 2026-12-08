@@ -212,6 +212,10 @@ def completion_blockers(snapshot: AuthoritySnapshot, study: Study, *, abort: boo
     if snapshot.reconciliation_required:
         blockers.append("restore_reconciliation")
     blockers.extend(study.unresolved_disclosures)
+    blockers.extend(
+        row.protected_binding.attempt_id for row in snapshot.experiments
+        if row.study_id == study.study_id and row.protected_binding and row.disclosed_artifact is None
+    )
     if not abort:
         revision = next(
             (item for item in snapshot.revisions

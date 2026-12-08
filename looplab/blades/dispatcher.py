@@ -101,6 +101,7 @@ class BladeDispatcher:
         self._attempts: OrderedDict[_Key, int] = OrderedDict()
         self._evidence: OrderedDict[_Key, AcceptanceReceipt] = OrderedDict()
         self._circuits: dict[BladeSelection, _Circuit] = {}
+        self._timers: set[_Key] = set()
 
     async def dispatch(
         self, event: AuthorityEvent, policy: PolicySnapshot, *, context: JSONMap | None = None,
@@ -366,6 +367,7 @@ class BladeDispatcher:
         event = delivered.event
         event_context = {
             **delivered.trigger.context, "event_id": event.event_id, "event_type": event.event_type,
+            "blade_id": manifest.blade_id,
             "subject_id": delivered.trigger.subject_id, "namespace_id": event.namespace_id,
             "study_id": event.study_id, "causation_id": event.causation_id,
             "correlation_id": event.correlation_id, "hop_depth": event.hop_depth,
@@ -514,15 +516,35 @@ class BladeDispatcher:
                 trigger = Trigger(kind, namespace_id, policy.revision.study_id, policy.revision.study_id, values)
                 if not self.registry.match(trigger, policy) or len(self._pending) >= self._max_pending:
                     continue
-                previous = self.registry.claim_timer_window(namespace_id, policy, selection, kind, window)
-                if previous is None:
+                scope = (namespace_id, policy.revision.study_id, policy.revision.protocol_rev, selection, kind)
+                previous = self.registry.timer_watermark(namespace_id, policy, selection, kind)
+                if window <= previous or scope in self._timers:
                     continue
                 payload = {"window": window, "settled_nodes": settled_nodes}
                 if kind != CRON:
                     payload["windows_elapsed"] = window - previous
                 event = self._timer_event(kind, selection, namespace_id, policy, window, payload)
-                reports.append(await self.dispatch(event, policy, context=values))
+                report = await self.dispatch(event, policy, context=values)
+                if report.background:
+                    self._timers.add(scope)
+                    for task in report.background:
+                        task.add_done_callback(self._settle_timer(scope, policy, window))
+                reports.append(report)
         return tuple(reports)
+
+    def _settle_timer(
+        self, scope: _Key, policy: PolicySnapshot, window: int,
+    ) -> Callable[[asyncio.Task[BladeDelivery]], None]:
+        namespace, _, _, selection, kind = scope
+
+        def finish(task: asyncio.Task[BladeDelivery]) -> None:
+            self._timers.discard(scope)
+            if not task.cancelled() and task.exception() is None and task.result().state in {
+                ObligationState.SATISFIED, ObligationState.FAILED,
+            }:
+                self.registry.claim_timer_window(namespace, policy, selection, kind, window)
+
+        return finish
 
     def _timer_event(
         self, kind: str, selection: BladeSelection, namespace: str, policy: PolicySnapshot,

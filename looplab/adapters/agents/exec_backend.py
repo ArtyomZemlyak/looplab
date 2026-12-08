@@ -161,7 +161,10 @@ class BackendRegistry:
         backends = dict(DEFAULT_BACKENDS) if include_defaults else {}
         if discover_plugins:
             discovered = set()
-            entries = entry_points(group="looplab.agent_backend")
+            entries = (*entry_points(group="looplab.agent_backend_manifest"), *(
+                entry for entry in entry_points(group="looplab.agent_backend")
+                if entry.value.endswith((".yaml", ".yml"))
+            ))
             for entry in sorted(entries, key=lambda item: (item.name, item.value)):
                 # Entries point to an installed YAML resource, e.g. agent_pkg:backend.yaml.
                 module, sep, filename = entry.value.partition(":")
@@ -251,16 +254,17 @@ class ExecBackend:
 
     def capabilities(self) -> d.AgentCapabilities:
         providers = self.registry.backends
-        default_path = os.environ.get("PATH", os.defpath)
-        unavailable = tuple(sorted(
-            name for name, spec in providers.items()
-            if not shutil.which(spec.command[0], path=spec.env.get("PATH", default_path))
-        ))
+        unavailable = tuple(sorted(name for name in providers if not self.provider_available(name)))
         return d.AgentCapabilities(
             tuple(sorted(providers)),
             tuple(sorted({model for spec in providers.values() for model in spec.models})),
             ("argv", "cancel", "isolated_env", "process_group", "rate_limit_signal"), unavailable,
         )
+
+    def provider_available(self, provider: str) -> bool:
+        spec = self.registry.require(provider)
+        default_path = os.environ.get("PATH", os.defpath)
+        return shutil.which(spec.command[0], path=spec.env.get("PATH", default_path)) is not None
 
     def family(self, provider: str) -> str:
         return self.registry.require(provider).family

@@ -100,9 +100,11 @@ def _parser() -> argparse.ArgumentParser:
     pipeline = verbs.add_parser("pipeline", help="View or configure the Director shelves")
     pipeline.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
     pipeline.add_argument("--study-id")
-    pipeline.add_argument("operation", choices=["show", "set"], default="show", nargs="?")
+    pipeline.add_argument("operation", choices=["show", "set", "run"], default="show", nargs="?")
     pipeline.add_argument("blade_id", nargs="?")
     pipeline.add_argument("enforcement", choices=["off", "async", "advisory", "blocking"], nargs="?")
+    pipeline.add_argument("--action-id", help="Stable action key for a manual blade run")
+    pipeline.add_argument("--request", metavar="JSON|@FILE|-", help="Inputs for a manual blade run")
     run = verbs.add_parser("run", help="Submit and wait for an authority-managed Stage DAG")
     _stage_flags(run)
     run.add_argument("--study-id", required=True)
@@ -639,7 +641,6 @@ def _serve(options: argparse.Namespace) -> int:
     from looplab.adapters.agents.exec_backend import BackendRegistry
     from looplab.bootstrap import LocalRuntime, build_local_runtime
     from looplab.clients.http_server import HeaderAuth, create_app, serve
-    from looplab.web.app import create_app as create_web_app
 
     runtime: LocalRuntime | None = None
     if options.factory:
@@ -660,30 +661,35 @@ def _serve(options: argparse.Namespace) -> int:
         )
         service = runtime.service
     try:
-        unix_socket = options.socket or (str(options.state_dir / "control.sock") if not options.cert else None)
+        state_dir = runtime.state_dir if runtime is not None else options.state_dir
+        unix_socket = options.socket or (str(state_dir / "control.sock") if not options.cert else None)
         if isinstance(service, FastAPI):
             app = service
         else:
             owners, workers, unix_owners = {}, {}, {}
+            namespace = runtime.namespace_id if runtime is not None else options.namespace
+            owner_principal = runtime.owner.principal_id if runtime is not None else "local-owner"
             if owner := os.getenv("LOOPLAB_OWNER_TOKEN"):
-                owners[owner] = AccessContext("local-owner", options.namespace, "local-owner", "owner")
+                owners[owner] = AccessContext(owner_principal, namespace, owner_principal, "owner")
             if worker := os.getenv("LOOPLAB_WORKER_TOKEN"):
-                workers[worker] = AccessContext("local-worker", options.namespace, "local-worker",
+                workers[worker] = AccessContext("local-worker", namespace, "local-worker",
                                                capabilities=("read", "claim", "ack", "read_events"))
             if unix_socket:
                 uid = os.getuid()
-                unix_owners[uid] = AccessContext("local-owner", options.namespace, f"unix:{uid}", "owner")
+                unix_owners[uid] = AccessContext(owner_principal, namespace, f"unix:{uid}", "owner")
             if not (owners or workers or unix_owners):
                 raise ProtocolError(ErrorCode.UNAUTHENTICATED, "Configure an owner or worker token before serving")
             auth = HeaderAuth(owners=owners, workers=workers, unix_owners=unix_owners)
-            if options.verb == "ui":
-                app = create_web_app(
-                    service, auth=auth, publications=runtime.publications if runtime is not None else None,
-                )
+            if options.verb == "ui" and runtime is not None:
+                app = runtime.create_web_app(auth=auth)
+            elif options.verb == "ui":
+                from looplab.web.app import create_app as create_web_app
+
+                app = create_web_app(service, auth=auth)
             else:
                 app = create_app(service, auth=auth)
         if runtime is not None:
-            runtime.supervisor.start()
+            app.router.on_startup.append(runtime.supervisor.start)
         serve(app, host=options.host, port=options.port, unix_socket=unix_socket,
               certificate=options.cert, private_key=options.key)
         return 0
@@ -706,10 +712,19 @@ def _recover_local(options: argparse.Namespace) -> Reply:
         return Reply(200, {"stage": json_object(canonical_json(stage))})
 
 
-def _pipeline(options: argparse.Namespace, client: LoopLabClient) -> Reply:
+def _pipeline(options: argparse.Namespace, client: LoopLabClient, stdin: TextIO) -> Reply:
     if client.http is None:
         raise ProtocolError(ErrorCode.INVALID_REQUEST, "Pipeline controls require a UI control plane")
     study = "?" + urlencode({"study_id": options.study_id}) if options.study_id else ""
+    if options.operation == "run":
+        if not (options.study_id and options.blade_id and options.action_id) or options.enforcement:
+            raise ProtocolError(ErrorCode.INVALID_REQUEST, "Provide the study, blade ID, and action ID")
+        return client.http.request("POST", "/api/blades/" + quote(options.blade_id, safe="") + "/run", {
+            "study_id": options.study_id, "action_id": options.action_id,
+            "inputs": _read_request(options.request, stdin),
+        })
+    if options.request or options.action_id:
+        raise ProtocolError(ErrorCode.INVALID_REQUEST, "Manual inputs require pipeline run")
     if options.operation == "show":
         return client.http.request("GET", "/api/pipeline" + study)
     if not options.blade_id or not options.enforcement:
@@ -767,7 +782,11 @@ def main(
             MCPServer(active).serve(source, target)
             return 0
         if verb == "pipeline":
-            reply = _pipeline(options, active)
+            reply = _pipeline(options, active, source)
+            if options.operation == "run" and reply.status < 400:
+                _print_reply(verb, reply, as_json=options.as_json, out=target)
+                deliveries = reply.body.get("deliveries", ())
+                return int(not deliveries or any(row["state"] != "SATISFIED" for row in deliveries))
         elif verb == "run":
             reply = _run_stages(options, active) if options.detached else _run_managed(options, active)
             if reply.status < 400:

@@ -11,7 +11,9 @@ import fcntl
 import os
 import stat
 from pathlib import Path
+import signal
 import socket
+from threading import current_thread, main_thread
 from typing import TYPE_CHECKING, Any
 
 from fastapi import FastAPI, Request
@@ -135,6 +137,20 @@ def serve(
     """Bind to loopback or a Unix endpoint with owner-only filesystem permissions."""
     import uvicorn
 
+    class ControlPlaneServer(uvicorn.Server):
+        @contextmanager
+        def capture_signals(self) -> Iterator[None]:
+            # Let the caller close the runtime and unlink the socket after graceful shutdown.
+            if current_thread() is not main_thread():
+                yield
+                return
+            previous = {sig: signal.signal(sig, self.handle_exit) for sig in (signal.SIGINT, signal.SIGTERM)}
+            try:
+                yield
+            finally:
+                for sig, handler in previous.items():
+                    signal.signal(sig, handler)
+
     if bool(certificate) != bool(private_key):
         raise ValueError("TLS requires both a certificate and a private key")
     if not unix_socket:
@@ -142,7 +158,8 @@ def serve(
             raise ValueError("The control plane only binds to loopback or a Unix socket")
         if certificate is None:
             raise ValueError("A TCP listener requires TLS. Use a Unix socket for local connections.")
-        uvicorn.run(app, host=host, port=port, ssl_certfile=certificate, ssl_keyfile=private_key)
+        config = uvicorn.Config(app, host=host, port=port, ssl_certfile=certificate, ssl_keyfile=private_key)
+        ControlPlaneServer(config).run()
         return
     if certificate:
         raise ValueError("Use TLS with the loopback listener")
@@ -193,7 +210,7 @@ def serve(
             config = uvicorn.Config(
                 peer_authenticated_app, host=host, port=port, loop="asyncio", http=OwnerPeerProtocol,
             )
-            uvicorn.Server(config).run(sockets=[listener])
+            ControlPlaneServer(config).run(sockets=[listener])
         finally:
             _unlink_socket(path, identity)
 

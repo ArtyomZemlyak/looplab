@@ -198,6 +198,7 @@ def create_app(
     publications: PublicationOutbox | None = None,
     attempt_detail: Callable[[d.Attempt, d.AccessContext], Mapping] | None = None,
     approve_obligation: Callable[[d.Obligation, d.AccessContext, Mapping], object] | None = None,
+    run_blade: Callable[[d.AccessContext, str, str, str, d.JSONMap], object] | None = None,
 ) -> FastAPI:
     """Compose the authenticated dashboard and the protocol command routes."""
     app = http_server.create_app(service, auth=auth)
@@ -210,6 +211,20 @@ def create_app(
     _mount_screens(app)
     _mount_overview(app, service, attempt_detail)
     _mount_pipeline(app, service, director)
+    if run_blade is not None:
+        @app.post("/api/blades/{blade_id:path}/run", include_in_schema=False)
+        async def trigger_blade(request: Request, blade_id: str) -> Response:
+            actor = _access(request)
+            _require_owner(actor)
+            arguments = await http_server.read_arguments(request)
+            study, action = arguments.get("study_id"), arguments.get("action_id")
+            inputs = arguments.get("inputs", {})
+            if (set(arguments) - {"study_id", "action_id", "inputs"}
+                or not isinstance(study, str) or not study or not isinstance(action, str)
+                or not isinstance(inputs, Mapping)):
+                raise _refuse("Provide the study, action ID, and optional input object")
+            deliveries = await run_in_threadpool(run_blade, actor, study, blade_id, action, inputs)
+            return http_server.json_response({"deliveries": deliveries})
     _mount_approval_inbox(app, service, publications)
     _mount_approval_actions(app, service, publications, approve_obligation)
     _mount_knowledge(app, service)

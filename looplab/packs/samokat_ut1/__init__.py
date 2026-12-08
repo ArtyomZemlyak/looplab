@@ -40,11 +40,16 @@ def guard_verifier(services: Services) -> Callable[[d.Obligation, d.JSONMap], d.
 
 
 def _cpu_runner(envelope: d.TaskEnvelope) -> d.AcceptanceReceipt:
+    if envelope.protocol_rev == 0:
+        evidence = _selftest_context()
+        if envelope.context.get("selftest") != "positive":
+            evidence["ddp_backend"] = "wrong"
+        return ml_pipeline.cpu_guards(evidence)
     return ml_pipeline.cpu_guards(envelope.context)
 
 
 def _selftest_context() -> d.JSONMap:
-    digest = "frozen"
+    digest = "f" * 64
     baseline = dict.fromkeys(("features", "candidates", "order", "prediction"), "before")
     cases = ("late_event", "future_label", "future_catalog", "future_join", "test_popularity", "gt_filter")
     tensor_names = [f"tensor-{index}" for index in range(465)]
@@ -72,6 +77,14 @@ def install(
     registry: SQLiteBladeRegistry, policy: d.PolicySnapshot, actor: d.OwnerGrant, *, services: Services,
 ) -> tuple[d.FrozenManifest, ...]:
     """Install, run fixtures and activate the pack on one explicitly selected study revision."""
+    selections = register(registry, actor, services=services)
+    return tuple(registry.activate(selection, policy, actor) for selection in selections)
+
+
+def register(
+    registry: SQLiteBladeRegistry, actor: d.OwnerGrant, *, services: Services,
+) -> tuple[d.BladeSelection, ...]:
+    """Rebind executable adapters on startup before replaying pinned studies."""
     source = Path(__file__).parent
     code_digest = d.content_digest([
         (path.relative_to(source).as_posix(), sha256(path.read_bytes()).hexdigest())
@@ -86,17 +99,16 @@ def install(
     installed = []
     for blade_id, kind, triggers, runner in bindings:
         blocking = blade_id == BLADE_GUARD
-        positive = _selftest_context() if blocking else {"selftest": "positive"}
-        negative = {**positive, "ddp_backend": "wrong"} if blocking else {"selftest": "negative"}
+        passing, failing = {"selftest": "positive"}, {"selftest": "negative"}
         manifest = parse_manifest(d.canonical_json({
-            "api_version": "looplab.blade/v1", "id": blade_id, "version": "2.0.0",
+            "api_version": "looplab.blade/v1", "id": blade_id, "version": "2.0.1",
             "authority_tier": "authority" if blocking else "non_authority",
             "pack": f"pack:{PACK}", "kind": kind, "implementation": {"adapter": "python-pure", "entry": blade_id},
             "on": triggers, "blocks": ["accelerator_lease_grant"] if blocking else [],
             "enforcement": 'blocking_if("accelerator_count > 0")' if blocking else "async",
             "origin": {"type": "user_request", "ref": "docs/samokat-pipeline.md"},
-            "selftest": {"positive": [{"input": negative, "expected": "fail"}],
-                         "negative": [{"input": positive, "expected": "pass"}]},
+            "selftest": {"positive": [{"input": failing, "expected": "fail"}],
+                         "negative": [{"input": passing, "expected": "pass"}]},
             "timeout_s": 60, "budget_usd": 0.0,
             "fallback": {"action": "hold_transition" if blocking else "skip_recorded",
                          "reason": "Evidence unavailable"},
@@ -106,7 +118,7 @@ def install(
         registry.bind_runner(revision, runner, actor)
         if not registry.selftest(revision, d.FixtureRef(ref)).passed:
             raise ProtocolError(ErrorCode.INVALID_REQUEST, f"Pack selftest failed for {blade_id}")
-        installed.append(registry.activate(revision.selection, policy, actor))
+        installed.append(revision.selection)
     return tuple(installed)
 
 

@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -251,9 +251,57 @@ class SQLiteKnowledgeStore:
                          (namespace,)).fetchone()
         return d.ProjectionWatermark(namespace, row[0] if row else 0)
 
+    def migrate_feed_cursor(self, namespace: str, translate: Callable[[int], int]) -> None:
+        """Convert stored authority positions once while preserving editorial revisions."""
+        with self._transaction(write=True) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS public_feed_v3 (namespace TEXT PRIMARY KEY)")
+            if not db.execute("INSERT OR IGNORE INTO public_feed_v3 VALUES (?)", (namespace,)).rowcount:
+                return
+            db.create_function("feed_position", 1, translate)
+            for table, columns in (
+                ("projection_watermarks", ("last_authority_seq",)),
+                ("entities", ("created_event_seq", "updated_event_seq")),
+                ("entity_revisions", ("source_event_seq",)),
+            ):
+                assignments = ", ".join(f"{name} = feed_position({name})" for name in columns)
+                db.execute(f"UPDATE {table} SET {assignments} WHERE namespace_id = ?", (namespace,))
+
     def watermark(self, namespace_id: str) -> d.ProjectionWatermark:
         with self._transaction() as db:
             return self._watermark(db, namespace_id)
+
+    def apply_extension(
+        self, source: str, position: int, events: tuple[d.AuthorityEvent, ...], access: d.AccessContext,
+    ) -> None:
+        """Project trusted extension entities at their own durable stream position."""
+        _text(source, "source")
+        _access(access.namespace_id, access)
+        if access.role != "owner" or not access.session_id:
+            raise ProtocolError(ErrorCode.FORBIDDEN_CAPABILITY, "Extension projection requires the owner")
+        if type(position) is not int or not 1 <= position < 2**63 or any(
+            row.namespace_id != access.namespace_id or row.visibility_class != "normal"
+            or row.authority_class != "extension" or row.seq != position or set(row.payload) != {"entity"}
+            or not isinstance(row.payload["entity"], Mapping)
+            or not str(row.payload["entity"].get("entity_id", "")).startswith(source + ":")
+            for row in events
+        ):
+            raise _invalid("Extension projection is outside its feed scope")
+        digest = d.content_digest(events)
+        key = (access.namespace_id, source)
+        with self._transaction(write=True) as db:
+            prior = db.execute("SELECT digest FROM extension_projection "
+                               "WHERE namespace_id = ? AND source = ? AND position = ?", (*key, position)).fetchone()
+            if prior is not None:
+                if prior[0] != digest:
+                    raise _conflict("Extension projection position already binds a different batch")
+                return
+            last, = db.execute("SELECT COALESCE(MAX(position), 0) FROM extension_projection "
+                               "WHERE namespace_id = ? AND source = ?", key).fetchone()
+            if position != last + 1:
+                raise _conflict("Extension projection requires the next accepted batch")
+            for event in events:
+                self._project(db, event)
+            db.execute("INSERT INTO extension_projection VALUES (?, ?, ?, ?)", (*key, position, digest))
 
     def apply(self, batch: d.ProjectionBatch, expected: d.ProjectionWatermark) -> d.ProjectionReceipt:
         namespace = _text(batch.namespace_id, "namespace_id")

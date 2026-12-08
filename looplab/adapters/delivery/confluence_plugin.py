@@ -226,13 +226,13 @@ class ConfluencePublisher:
         page = self._current(preview)
         if page is None:
             return None
-        if not self._parent_matches(page, preview):
-            raise ProtocolError(ErrorCode.PROTOCOL_REV_CONFLICT, "The direct Confluence parent differs")
+        if (page.space, page.title) != (preview.space, preview.title) or not self._parent_matches(page, preview) or (
+            preview.page_id is not None and page.page_id != preview.page_id
+        ):
+            raise ProtocolError(ErrorCode.PROTOCOL_REV_CONFLICT, "The Confluence page or direct parent differs")
         if page.version == plan.base_version:
             return None
-        if (page.space, page.title, page.version, page.digest) != (
-            preview.space, preview.title, str(_next_version(plan.base_version)), plan.content_ref.sha256,
-        ) or (preview.page_id is not None and page.page_id != preview.page_id):
+        if (page.version, page.digest) != (str(_next_version(plan.base_version)), plan.content_ref.sha256):
             raise ProtocolError(
                 ErrorCode.PROTOCOL_REV_CONFLICT, "Live Confluence page differs from the approved result",
             )

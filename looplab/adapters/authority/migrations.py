@@ -436,6 +436,22 @@ def migrations_for(dialect: str) -> tuple[Migration, ...]:
             switch=kind_constraints,
             retire=("ALTER TABLE journal_events ALTER COLUMN seq DROP IDENTITY",) if dialect == "postgres" else (),
         ),
+        Migration(
+            3,
+            expand=("ALTER TABLE journal_events ADD COLUMN public_seq BIGINT",),
+            backfill=("""
+                WITH visible AS (
+                    SELECT seq, ROW_NUMBER() OVER (PARTITION BY namespace_id ORDER BY seq) AS position
+                    FROM journal_events WHERE visibility_class = 'normal'
+                )
+                UPDATE journal_events SET public_seq = (
+                    SELECT position FROM visible WHERE visible.seq = journal_events.seq
+                ) WHERE visibility_class = 'normal'
+            """,),
+            verify=("SELECT COUNT(*) = 0 FROM journal_events "
+                    "WHERE (public_seq IS NULL) = (visibility_class = 'normal')",),
+            switch=("CREATE UNIQUE INDEX journal_public_feed ON journal_events (namespace_id, public_seq)",),
+        ),
     )
 
 

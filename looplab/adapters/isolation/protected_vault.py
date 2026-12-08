@@ -5,10 +5,13 @@ from contextlib import contextmanager
 from dataclasses import replace
 from hashlib import sha256
 import hmac
+import json
+import os
 from pathlib import Path
 import sqlite3
 
 from looplab.protocol import dto as d
+from looplab.protocol.commands import decode_value
 from looplab.protocol.errors import ErrorCode, ProtocolError
 
 
@@ -42,7 +45,10 @@ class ProtectedVault:
         self.signer = signer
         self.registered = registered
         self.authorize = authorize
-        with self._transaction(create=create) as db:
+        if create:
+            fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.close(fd)
+        with self._transaction() as db:
             if not create:
                 db.execute("SELECT state, prediction_digest, result FROM protected_tickets LIMIT 0")
                 db.execute("SELECT digest, slot_count FROM protected_releases LIMIT 0")
@@ -61,9 +67,8 @@ class ProtectedVault:
             """)
 
     @contextmanager
-    def _transaction(self, *, create: bool = False):
-        mode = "rwc" if create else "rw"
-        db = sqlite3.connect(f"{self.path.as_uri()}?mode={mode}", uri=True, isolation_level=None)
+    def _transaction(self):
+        db = sqlite3.connect(f"{self.path.as_uri()}?mode=rw", uri=True, isolation_level=None)
         try:
             db.execute("PRAGMA synchronous=FULL")
             db.execute("BEGIN IMMEDIATE")
@@ -110,10 +115,23 @@ class ProtectedVault:
         scorer: Callable[[d.ProtectedBinding, bytes], bytes],
     ) -> None:
         binding = admission.binding
-        if (actor.namespace_id != binding.namespace_id or not self.authorize(actor, "score", binding)
+        if (actor.namespace_id != binding.namespace_id or not actor.principal_id or not actor.session_id
+            or not self.authorize(actor, "score", binding)
             or not self.signer.verify(admission) or not self.registered(binding)):
             raise ProtocolError(ErrorCode.FORBIDDEN_CAPABILITY, "Protected scorer grant is missing")
         with self._transaction() as db:
+            if binding.tier == d.InferentialTier.CONFIRMATORY_WAVE:
+                assigned = db.execute(
+                    "SELECT binding FROM protected_tickets WHERE release = ? ORDER BY slot",
+                    (binding.release_digest,),
+                ).fetchall()
+                count, = db.execute(
+                    "SELECT slot_count FROM protected_releases WHERE digest = ?", (binding.release_digest,),
+                ).fetchone() or (0,)
+                if not count or count != len(assigned) or not all(
+                    self.registered(decode_value(d.ProtectedBinding, json.loads(row[0]))) for row in assigned
+                ):
+                    raise ProtocolError(ErrorCode.EMBARGO_ACTIVE, "The protected wave is not fully registered")
             burned = db.execute("""
                 UPDATE protected_tickets SET state = 'PRE_READ_BURNED'
                 WHERE ticket = ? AND binding = ? AND prediction_digest = ? AND state = 'MINTED'
@@ -125,26 +143,41 @@ class ProtectedVault:
         if not isinstance(result, bytes) or not result:
             raise ValueError("Protected scorer must return the exact immutable result bytes")
         with self._transaction() as db:
-            db.execute("UPDATE protected_tickets SET state = 'SCORED', result = ? WHERE ticket = ?",
-                       (result, binding.lockbox_ticket))
+            db.execute("UPDATE protected_tickets SET state = 'SCORED', result = ? "
+                       "WHERE ticket = ? AND state = 'PRE_READ_BURNED'", (result, binding.lockbox_ticket))
+
+    def invalidate(self, actor: d.AccessContext, binding: d.ProtectedBinding) -> None:
+        """Permanently settle an unusable registered slot without refunding its ticket."""
+        self._require_owner(actor, "invalidate", binding)
+        with self._transaction() as db:
+            changed = db.execute("""
+                UPDATE protected_tickets SET state = 'INVALIDATED', result = NULL
+                WHERE ticket = ? AND binding = ? AND state IN ('MINTED', 'PRE_READ_BURNED', 'INVALIDATED')
+            """, (binding.lockbox_ticket, d.canonical_json(binding))).rowcount
+            if not changed:
+                raise ProtocolError(ErrorCode.INVALID_REQUEST, "The protected slot cannot be invalidated")
+
+    def _require_owner(self, actor: d.AccessContext, action: str, binding: d.ProtectedBinding) -> None:
+        if (actor.namespace_id != binding.namespace_id or actor.role != "owner" or not actor.session_id
+            or not self.authorize(actor, action, binding) or not self.registered(binding)):
+            raise ProtocolError(ErrorCode.FORBIDDEN_CAPABILITY, "Protected action is outside the owner grant")
 
     def disclose(
         self, actor: d.AccessContext, binding: d.ProtectedBinding, write_artifact: Callable[[bytes], d.ArtifactRef],
     ) -> d.ProtectedDisclosure:
-        if (actor.namespace_id != binding.namespace_id or actor.role != "owner" or not actor.session_id
-            or not self.authorize(actor, "disclose", binding) or not self.registered(binding)):
-            raise ProtocolError(ErrorCode.FORBIDDEN_CAPABILITY, "Protected disclosure is outside the owner grant")
+        self._require_owner(actor, "disclose", binding)
         with self._transaction() as db:
             row = db.execute("""
-                SELECT t.result FROM protected_tickets t JOIN protected_releases r ON t.release = r.digest
-                WHERE t.ticket = ? AND t.binding = ? AND t.state = 'SCORED'
+                SELECT t.state, t.result FROM protected_tickets t JOIN protected_releases r ON t.release = r.digest
+                WHERE t.ticket = ? AND t.binding = ? AND t.state IN ('SCORED', 'INVALIDATED')
                 AND r.slot_count = (SELECT count(*) FROM protected_tickets s
-                                    WHERE s.release = r.digest AND s.state = 'SCORED')
+                                    WHERE s.release = r.digest AND s.state IN ('SCORED', 'INVALIDATED'))
             """, (binding.lockbox_ticket, d.canonical_json(binding))).fetchone()
         if row is None:
             raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "No protected disclosure is available")
-        ref = write_artifact(row[0])
-        if ref.sha256 != sha256(row[0]).hexdigest():
+        result = d.canonical_json({"outcome": "INVALIDATED"}) if row[0] == "INVALIDATED" else row[1]
+        ref = write_artifact(result)
+        if ref.sha256 != sha256(result).hexdigest():
             raise ValueError("Disclosed artifact digest differs from the scored result")
         receipt = d.ProtectedDisclosure(binding, ref, "")
         return replace(receipt, signature=self.signer.sign(receipt))

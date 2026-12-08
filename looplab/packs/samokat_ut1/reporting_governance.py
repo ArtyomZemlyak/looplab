@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from hashlib import file_digest, sha256
 import json
@@ -14,12 +15,17 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 from looplab.adapters.delivery.outbox_publisher import (
     PublicationDraft, PublicationOutbox, PublicationPhase, PublicationPreview,
 )
+from looplab.adapters.knowledge.sqlite_kg import SQLiteKnowledgeStore
 from looplab.protocol import dto as d
 
 REDTEAM_PARENT = "4576592951"
 PASSPORT_PARENT = "4575802152"
 REGISTRY_PAGES = {
     "bugs": "4575802846", "problems": "4576213065", "master_plan": "4576186901", "s3": "4550111060",
+}
+KNOWLEDGE_TYPES = {
+    "bugs": "UT1Bug", "problems": "UT1ProvenProblem", "kill_list_registry": "UT1KillList",
+    "active_hypotheses_backlog": "UT1Hypothesis", "skill_rule_proposals": "UT1SkillRule", "master_plan": "UT1Plan",
 }
 BUG_PROOFS = frozenset({"code_fixed", "cpu_verified", "integration_verified", "affected_results_recomputed",
                         "docs_synced"})
@@ -62,7 +68,10 @@ def _check_event(event: Mapping, previous: Mapping | None, verify: Callable[[obj
         raise RegistryConflict("Record revision changed")
     if not event.get("scope") or previous and event["scope"] != previous["scope"]:
         raise ValueError("A record's evidence scope is immutable")
-    if not event.get("reason") or not event.get("evidence") or not all(map(verify, event["evidence"])):
+    evidence = event.get("evidence")
+    if not event.get("reason") or not isinstance(evidence, list) or not evidence or not all(
+        isinstance(ref, str) and ref and verify(ref) for ref in evidence
+    ):
         raise ValueError("Transition lacks verified evidence")
     if next_state == "REOPENED" and not verify(event.get("regression_ref")):
         raise ValueError("Reopening requires regression or invalidation evidence")
@@ -135,6 +144,8 @@ class RegistryJournal:
             ))):
                 raise ValueError("A cycle requires archive, sources and publication readback")
             events = bundle["events"]
+            if not isinstance(events, list) or not all(isinstance(event, dict) for event in events):
+                raise ValueError("A cycle must carry a list of registry transitions")
             rules = {event["id"] for event in events
                      if event["registry"] == "skill_rule_proposals" and event["state"] == "PROPOSED"}
             if len(rules) > 2:
@@ -148,6 +159,46 @@ class RegistryJournal:
             db.execute("INSERT INTO cycle_bundles (digest, parent, cycle_id, body) VALUES (?, ?, ?, ?)",
                        (digest, head, bundle["cycle_id"], body))
         return digest
+
+    def project(self, knowledge: SQLiteKnowledgeStore, access: d.AccessContext, *, study: str) -> None:
+        """Replay accepted registry revisions into the same ACL-aware graph used by the UI."""
+        for kind in KNOWLEDGE_TYPES.values():
+            knowledge.register_entity_type(kind, "samokat-ut1.registry/v1")
+        source = f"samokat-ut1.{d.content_digest(study)}"
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("BEGIN")
+            self._project(db)
+            for position, head, body in db.execute("SELECT seq, digest, body FROM cycle_bundles ORDER BY seq"):
+                events = tuple(self._knowledge_event(source, study, access, position, head, index, row)
+                               for index, row in enumerate(json.loads(body)["events"]))
+                knowledge.apply_extension(source, position, events, access)
+
+    def accept(
+        self, bundle: Mapping, *, verify: Callable[[object], bool], knowledge: SQLiteKnowledgeStore,
+        access: d.AccessContext, study: str,
+    ) -> str:
+        """Persist the accepted bundle first. Retrying after a projection outage is safe."""
+        if access.role != "owner" or not access.session_id:
+            raise ValueError("Registry acceptance requires the owner")
+        digest = self.append(bundle, verify=verify)
+        self.project(knowledge, access, study=study)
+        return digest
+
+    @staticmethod
+    def _knowledge_event(
+        source: str, study: str, actor: d.AccessContext, position: int, head: str, index: int, row: Mapping,
+    ) -> d.AuthorityEvent:
+        kind = row["registry"]
+        entity_id = f"{source}:{d.content_digest((kind, row['id']))}"
+        entity = {
+            "entity_id": entity_id, "type_id": KNOWLEDGE_TYPES[kind],
+            "canonical_title": row.get("title") or row["id"], "summary_text": row["reason"],
+            "payload": {**row, "registry_head": head, "namespace_id": actor.namespace_id},
+        }
+        return d.AuthorityEvent(
+            d.content_digest((source, head, index)), actor.namespace_id, "registry.projected", source,
+            {"entity": entity}, study_id=study, seq=position, authority_class="extension",
+        )
 
 
 def publication_draft(
@@ -176,6 +227,51 @@ def enqueue_report(outbox: PublicationOutbox, draft: PublicationDraft) -> d.Acti
     key = d.ActionKey(d.content_digest(("samokat-report", draft)))
     outbox.enqueue(draft, key)
     return key
+
+
+@dataclass(frozen=True, slots=True)
+class ReportInput:
+    space: str
+    title: str
+    kind: str
+    expected_parent_id: str
+    parent_anchor: str
+    approved_anchor: str
+    content: bytes
+    page_id: str | None = None
+    base_version: str | None = None
+
+
+class ReportRunner:
+    """Prepare a validated, study-scoped human preview from a dispatched blade task."""
+
+    def __init__(
+        self, outbox: PublicationOutbox, *, prepare: Callable[[d.TaskEnvelope], ReportInput],
+        store: Callable[[bytes, str], d.ArtifactRef], validate: Callable[[bytes], Mapping],
+        routes: Mapping[str, str] | None = None,
+    ) -> None:
+        self.outbox, self.prepare, self.store, self.validate = outbox, prepare, store, validate
+        self.routes = dict(routes) if routes is not None else None
+
+    def __call__(self, envelope: d.TaskEnvelope) -> d.AcceptanceReceipt:
+        if envelope.protocol_rev == 0:
+            return d.AcceptanceReceipt(envelope.context.get("selftest") == "positive", "report-fixture")
+        namespace, study = envelope.context["namespace_id"], envelope.context["study_id"]
+        key = d.ActionKey(d.content_digest(("samokat-report", study, envelope.obligation_id)))
+        # A rerun after enqueue reuses the originally validated preview even if the remote head moved.
+        prior = self.outbox.find(namespace, key)
+        if prior is not None:
+            return d.AcceptanceReceipt(True, key.action_id)
+        draft = self.prepare(envelope)
+        artifact = self.store(draft.content, namespace)
+        validated = publication_draft(
+            namespace=namespace, space=draft.space, title=draft.title, kind=draft.kind, page_id=draft.page_id,
+            expected_parent_id=draft.expected_parent_id, base_version=draft.base_version, content=draft.content,
+            artifact=artifact, parent_anchor=draft.parent_anchor, approved_anchor=draft.approved_anchor,
+            validate=self.validate, routes=self.routes,
+        )
+        self.outbox.enqueue(replace(validated, study_id=study), key)
+        return d.AcceptanceReceipt(True, key.action_id)
 
 
 def sync_mirrors(
@@ -291,7 +387,8 @@ def validate_xhtml(
             argv += ["--content-json", f"{page_id}={spec}", "--passport-v32", "--require-proven-problems"]
         run_report_tool(python, script, script_digest, argv, cwd=root)
         record = json.loads(receipt.read_bytes())
-        if record.get("overall_status") != "PASS" or type(record.get("errors_count")) is not int:
+        if record.get("overall_status") != "PASS" or type(record.get("errors_count")) is not int \
+                or record["errors_count"] != 0:
             raise ValueError("The validator did not confirm the v3.5 report")
         return {"errors": record["errors_count"], "report_digest": sha256(receipt.read_bytes()).hexdigest()}
 
@@ -335,8 +432,9 @@ def render_diagram(
             image.verify()
         with Image.open(candidate) as image:
             image.load()
-            if image.format != "PNG" or min(image.size) < 3000 or not all(
-                abs(value - 300) < 0.1 for value in image.info.get("dpi", (0, 0))
+            dpi = image.info.get("dpi", ())
+            if image.format != "PNG" or min(image.size) < 3000 or len(dpi) != 2 or not all(
+                abs(value - 300) < 0.1 for value in dpi
             ):
                 raise ValueError("The diagram must be a full-size, 300-DPI PNG")
             width, height = image.size

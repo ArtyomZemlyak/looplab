@@ -55,6 +55,7 @@ class KernelService:
         accept: Mapping[d.AcceptanceMode, Callable[[d.Obligation, d.JSONMap], d.AcceptanceReceipt]] | None = None,
         wait_for_change: Callable[[d.Cursor, float, d.AccessContext], None] | None = None,
         validate_execution: Callable[[d.Attempt, tuple[d.StageSpec, ...], d.AccessContext], None] | None = None,
+        validate_admission: Callable[[d.Study, d.Experiment, tuple[d.StageSpec, ...]], None] | None = None,
         verify_protected: Callable[[d.ProtectedAdmission | d.ProtectedDisclosure], bool] | None = None,
         resolve_blades: Callable[[d.Study], tuple[d.FrozenManifest, ...]] | None = None,
     ) -> None:
@@ -75,10 +76,11 @@ class KernelService:
         self._accept = dict(accept or {})
         self._wait_hook = wait_for_change
         self._validate_execution = validate_execution
+        self._validate_admission = validate_admission
         self._resolve_blades = resolve_blades
         self._verify_protected = verify_protected
         self._condition = Condition()
-        self._latest = 0
+        self._latest: dict[str, int] = {}
 
     def dispatch(
         self, verb: str, arguments: d.JSONMap, access: d.AccessContext,
@@ -135,17 +137,20 @@ class KernelService:
         return d.OutboxItem(d.ActionKey(d.content_digest((key, kind, subject_id))), study.namespace_id,
                             study.study_id, kind, subject_id, payload)
 
-    def _notify(self, cursor: d.Cursor) -> None:
+    def _notify(self, namespace: str, cursor: d.Cursor) -> None:
         with self._condition:
-            self._latest = max(self._latest, cursor.seq)
-            self._condition.notify_all()
+            if cursor.seq > self._latest.get(namespace, 0):
+                self._latest[namespace] = cursor.seq
+                self._condition.notify_all()
 
     def _wait_change(self, cursor: d.Cursor, remaining: float, access: d.AccessContext) -> None:
         if self._wait_hook is not None:
             self._wait_hook(cursor, remaining, access)
         else:
             with self._condition:
-                self._condition.wait_for(lambda: self._latest > cursor.seq, min(remaining, 0.1))
+                self._condition.wait_for(
+                    lambda: self._latest.get(access.namespace_id, 0) > cursor.seq, min(remaining, 0.1),
+                )
 
     def _write(
         self, verb: str, request: _WriteRequest, access: d.AccessContext, scope_id: str | None,
@@ -184,7 +189,7 @@ class KernelService:
         # The namespace lock serializes cross-study guards and unscoped claims.
         committed = self.authority.transact(d.LockScope(access.namespace_id, ("namespace",)), transaction)
         if not committed.replayed and committed.receipt is not None:
-            self._notify(committed.cursor)
+            self._notify(access.namespace_id, committed.cursor)
         return committed
 
     def _revision(
@@ -226,6 +231,27 @@ class KernelService:
             spec.publication_barrier, spec.publishers, access.principal_id, reason, blade_manifests=manifests,
         )
 
+    @staticmethod
+    def _check_release_history(spec: cmd.ProtocolSpec, snapshot: d.AuthoritySnapshot) -> None:
+        histories = (
+            *(contract for revision in snapshot.revisions for contract in revision.eval_contracts),
+            *spec.eval_contracts,
+        )
+        incoming_ids = {contract.release_id for contract in spec.eval_contracts}
+        by_id: dict[str, set[tuple[str | None, d.InferentialTier]]] = {}
+        by_digest: dict[str, set[d.InferentialTier]] = {}
+        for contract in histories:
+            digest = contract.protected_release_digest
+            if contract.release_id in incoming_ids:
+                by_id.setdefault(contract.release_id, set()).add((digest or None, contract.inferential_tier))
+            if digest:
+                by_digest.setdefault(digest, set()).add(contract.inferential_tier)
+        if any(len(values) > 1 for values in by_id.values()) or any(
+            len(by_digest[contract.protected_release_digest]) > 1
+            for contract in spec.eval_contracts if contract.protected_release_digest
+        ):
+            raise ProtocolError(E.INVALID_REQUEST, "A release cannot change its protected identity or inference tier")
+
     def start(self, request: cmd.StartCommand, access: d.AccessContext) -> d.CommandReceipt:
         self._require(access, "start", "drive")
         create = request.create_spec
@@ -248,6 +274,7 @@ class KernelService:
                 study = d.Study(study_id, access.namespace_id, request.domain, create.task_key, create.campaign_id,
                                 preset_id=preset, mode=request.mode, required_evidence=create.required_evidence)
                 spec = request.protocol or cmd.ProtocolSpec()
+                self._check_release_history(spec, snapshot)
                 revisions = (self._revision(study, spec, access, "study created"),)
                 self._probe_isolation(study, revisions[0], d.ResourceSpec())
             else:
@@ -332,13 +359,7 @@ class KernelService:
             None if payload.preset else current.prefetch_depth, current.budget.device_hours_cap, current.budget.usd_cap,
             current.publication_barrier, current.publishers,
         )
-        protected_releases = {
-            contract.release_id for revision in snapshot.revisions if revision.study_id == study.study_id
-            for contract in revision.eval_contracts if contract.protected_release_digest
-        }
-        if any(contract.release_id in protected_releases and not contract.protected_release_digest
-               for contract in spec.eval_contracts):
-            raise ProtocolError(E.INVALID_REQUEST, "An embargoed release cannot become exploratory")
+        self._check_release_history(spec, snapshot)
         manifests = None if payload.preset else current.blade_manifests
         if payload.blade_enforcement:
             if payload.preset:
@@ -533,6 +554,8 @@ class KernelService:
             )
         payload = request.payload
         order = self._validate_pipeline(payload.stages, study, revision, contract)
+        if self._validate_admission is not None:
+            self._validate_admission(study, experiment, payload.stages)
         if self._validate_execution is not None:
             self._validate_execution(attempt, payload.stages, access)
         attempt = self._reserve_experiment_budget(snapshot, study, revision, attempt, payload)
@@ -614,10 +637,17 @@ class KernelService:
             for row in snapshot.experiments
         ):
             raise ProtocolError(E.PROTOCOL_REV_CONFLICT, "Protected admission identity is already registered")
+        if experiment.control_exp_id is not None and not any(
+            row.experiment_id == experiment.control_exp_id and row.study_id == study.study_id
+            and row.eval_contract == contract and row.protected_binding is not None
+            for row in snapshot.experiments
+        ):
+            raise refusal
         experiment = replace(experiment, inferential_tier=binding.tier, protected_binding=binding)
         body = {"experiment_id": experiment.experiment_id, "binding": binding}
         event = self._event(key, access, time, study, "protected_registered", body)
-        return body, (event,), d.AuthorityChanges(experiments=(experiment,)), ()
+        study = replace(study, unresolved_disclosures=(*study.unresolved_disclosures, binding.attempt_id))
+        return body, (event,), d.AuthorityChanges(studies=(study,), experiments=(experiment,)), ()
 
     def _disclose(
         self, receipt: d.ProtectedDisclosure, snapshot: d.AuthoritySnapshot, study: d.Study,
@@ -642,7 +672,26 @@ class KernelService:
             **body, "fact_ref": receipt.artifact.sha256, "settled_target": binding.attempt_id,
         })
         updated = replace(experiment, disclosed_artifact=receipt.artifact)
-        return body, (event,), d.AuthorityChanges(experiments=(updated,)), ()
+        study = replace(study, unresolved_disclosures=tuple(
+            target for target in study.unresolved_disclosures if target != binding.attempt_id
+        ))
+        changes = d.AuthorityChanges(studies=(study,), experiments=(updated,))
+        facts = {**snapshot.study_fact_refs,
+                 study.study_id: (*snapshot.study_fact_refs.get(study.study_id, ()), receipt.artifact.sha256)}
+        snapshot = replace(snapshot, study_fact_refs=facts)
+        changes, terminal = self._settle_study(snapshot, changes, study, key, access, time)
+        return body, (event, *terminal), changes, ()
+
+    def protected_registered(self, binding: d.ProtectedBinding, access: d.AccessContext) -> bool:
+        """Pull current vault registration without treating a restored registration as live."""
+        self._require(access, "protected:verify")
+        if binding.namespace_id != access.namespace_id:
+            return False
+        snapshot = self.authority.snapshot(d.AuthorityQuery(access.namespace_id, binding.study_id), access)
+        return (
+            not snapshot.reconciliation_required and binding.store_incarnation_id == snapshot.store_incarnation_id
+            and any(row.protected_binding == binding for row in snapshot.experiments)
+        )
 
     def _evaluation_design(
         self, request: cmd.SubmitEval, snapshot: d.AuthoritySnapshot, study: d.Study,
@@ -1109,6 +1158,7 @@ class KernelService:
         identities = {
             "studies": lambda row: row.study_id, "attempts": lambda row: row.attempt_id,
             "stages": lambda row: row.invocation_key, "obligations": lambda row: row.obligation_id,
+            "experiments": lambda row: row.experiment_id,
         }
         merged = {}
         for name, identity in identities.items():

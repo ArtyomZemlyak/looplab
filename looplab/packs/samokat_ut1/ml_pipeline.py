@@ -80,6 +80,7 @@ def cpu_guards(evidence: Mapping) -> d.AcceptanceReceipt:
         carts, bans = evidence["cart_cases"], evidence["banned_cases"]
         gates = {
             "step_0": bool(evidence["step_0"]["examples"]) and evidence["step_0"]["input_parity"] is True
+                      and type(evidence["step_0"]["max_abs"]) in (int, float)
                       and evidence["step_0"]["max_abs"] == 0.0,
             "gloo_ddp": [row["rank"] for row in ranks] == [0, 1] and evidence["ddp_backend"] == "gloo"
                         and all(row["samples"] and row["exit"] == 0 for row in ranks)
@@ -89,10 +90,13 @@ def cpu_guards(evidence: Mapping) -> d.AcceptanceReceipt:
             "zero_leak": bool(carts) and all(row["before_size"] > 32 and row["after_size"] <= 32
                                            and row["future_hits"] == row["truncated_hits"] == 0 for row in carts)
                          and bool(bans) and all(row["eligible"] > 0 and not set(row["top5"]) & set(row["banned"])
-                                                and len(row["top5"]) == min(5, row["eligible"]) for row in bans),
+                                                and len(set(row["top5"])) == len(row["top5"])
+                                                == min(5, row["eligible"]) for row in bans),
             "bitwise_frozen": len(names) == 465 and len(frozen) == 4 and set(frozen[0]) == names
+                              and all(isinstance(value, str) and len(value) == 64
+                                      and not set(value) - set("0123456789abcdef") for value in frozen[0].values())
                               and all(step == frozen[0] for step in frozen)
-                              and not names & trainable and not evidence["frozen_gradients"]
+                              and bool(trainable) and not names & trainable and not evidence["frozen_gradients"]
                               and not evidence["shared_storage"],
             "data_leak": causal_cpu_gate(evidence["causal_cases"], frozenset({
                 "late_event", "future_label", "future_catalog", "future_join", "test_popularity", "gt_filter",

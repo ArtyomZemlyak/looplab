@@ -100,8 +100,13 @@ class WorkerPool:
             raise ValueError("Invalid worker pool capacity")
         if not (0 < initial_backoff_s <= max_backoff_s < float("inf") and 0 < arbiter_timeout_s < float("inf")):
             raise ValueError("Invalid worker pool timing")
-        capabilities = backend.capabilities()
-        providers = set(capabilities.providers) - set(capabilities.unavailable_providers)
+        self._local_backend = backend if isinstance(backend, ExecBackend) else None
+        if self._local_backend is not None:
+            providers = set(self._local_backend.registry.backends)
+        else:
+            capabilities = backend.capabilities()
+            providers = set(capabilities.providers) - set(capabilities.unavailable_providers)
+        self._provider_overrides = frozenset(provider_limits or {})
         limits = dict.fromkeys(sorted(providers), 6)
         limits.update(provider_limits or {})
         if any(type(limit) is not int or limit < 1 for limit in limits.values()):
@@ -146,6 +151,12 @@ class WorkerPool:
                     raise ProtocolError(
                         ErrorCode.INVALID_REQUEST, f"Provider {request.provider!r} has no worker capacity",
                     )
+            if self._local_backend is not None:
+                for provider in {request.provider for request in order.invocations} - self._provider_overrides:
+                    if not self._local_backend.provider_available(provider):
+                        raise ProtocolError(
+                            ErrorCode.INVALID_REQUEST, f"Provider {provider!r} has no worker capacity",
+                        )
             families = tuple(self._family(request.provider) for request in order.invocations)
             distinct = len(set(families))
             required = self._min_families if self._min_families is not None else min(2, distinct, order.quorum)

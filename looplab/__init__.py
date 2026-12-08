@@ -13,7 +13,7 @@ from looplab.core.ports import (
 )
 from looplab.core.service import KernelService
 from looplab.protocol.dto import (
-    AcceptanceMode, AcceptanceReceipt, AccessContext, Attempt, Cursor, FrozenManifest, JSONMap, Obligation,
+    AcceptanceMode, AcceptanceReceipt, AccessContext, Attempt, Cursor, Experiment, FrozenManifest, JSONMap, Obligation,
     ProtectedAdmission, ProtectedDisclosure, StageSpec, Study,
 )
 
@@ -31,6 +31,7 @@ def create_kernel(
     accept: Mapping[AcceptanceMode, Callable[[Obligation, JSONMap], AcceptanceReceipt]] | None = None,
     wait_for_change: Callable[[Cursor, float, AccessContext], None] | None = None,
     validate_execution: Callable[[Attempt, tuple[StageSpec, ...], AccessContext], None] | None = None,
+    validate_admission: Callable[[Study, Experiment, tuple[StageSpec, ...]], None] | None = None,
     verify_protected: Callable[[ProtectedAdmission | ProtectedDisclosure], bool] | None = None,
     resolve_blades: Callable[[Study], tuple[FrozenManifest, ...]] | None = None,
 ) -> KernelService:
@@ -43,7 +44,8 @@ def create_kernel(
         knowledge_sync=knowledge_sync, artifacts=artifacts, compute=compute, allocator=allocator,
         isolation=isolation, agent=agent, waves=waves, event_sink=event_sink, publisher=publisher,
         blades=blades, accept=accept, wait_for_change=wait_for_change,
-        validate_execution=validate_execution, resolve_blades=resolve_blades, verify_protected=verify_protected,
+        validate_execution=validate_execution, validate_admission=validate_admission,
+        resolve_blades=resolve_blades, verify_protected=verify_protected,
     )
 
 

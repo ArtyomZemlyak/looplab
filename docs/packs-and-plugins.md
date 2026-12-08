@@ -1,16 +1,29 @@
 # Packs and plugins
 
-A pack installs explicit versioned blades on a selected study revision.
-The registry verifies manifests, binds owner-configured runners, runs fixtures
-and activates the revision. The authority consumes acceptance receipts through
-its existing obligation path. Pin production configuration at the composition
-root.
+A pack installs versioned blade manifests and binds owner-configured runners.
+The registry executes positive and negative fixtures before activation.
+The authority pins the active manifests on each study revision and verifies
+blocking receipts through the obligation path. Non-authority blades receive
+a `TaskEnvelope` from the dispatcher for events, timers and manual invocations.
 
-The `looplab.packs` entry-point group exposes opt-in installers. Discover them
-with `importlib.metadata.entry_points(group="looplab.packs")`. Loading and
-installing an entry point executes Python code with the service's privileges.
-Select an installer explicitly and configure only trusted distributions.
+Use `importlib.metadata.entry_points(group="looplab.packs")` to inspect opt-in
+installers. The `samokat-ut1` installer is available in the base wheel. Select and
+load trusted installers explicitly at the composition root. The default local
+service configures the built-in blade presets. Use
+`ll ui --factory module:callable` to serve an installation returning a configured
+`LocalRuntime`. Install that factory module in the service's Python environment.
 
-The authority, artifact, compute, isolation, agent, publication, knowledge
-and blade ports remain independent. Discovery names follow
-`looplab.<port>`. Run `ll port-test --help` for the installed contract tests.
+The wheel exports adapter classes in groups such as `looplab.authority_store`,
+`looplab.knowledge_store`, `looplab.knowledge_sync`, `looplab.artifact_store`,
+`looplab.compute_backend`, `looplab.resource_allocator`, `looplab.isolation_provider`,
+`looplab.agent_backend`, `looplab.wave_executor`, `looplab.event_sink`,
+`looplab.publisher` and `looplab.blade_registry`. Construct them with the
+appropriate database, credentials, connectors and deployment settings.
+`looplab.blades` exposes blade descriptors. Executable YAML launcher manifests
+can be discovered explicitly via `looplab.agent_backend_manifest`. Discovery reads
+packaged data. Loading a Python entry point runs trusted code.
+
+Use `ll port-test --help` for fixtures and port names. Built-in test adapters have
+disposable fixtures. Provide a zero-argument factory for a custom test adapter.
+PostgreSQL requires the `postgres` extra and a configured database. The reporting
+PNG verifier requires the `reporting` extra.

@@ -448,7 +448,7 @@ def test_daemon_start_stop_and_restart(local: LocalRuntime, supervisor: RuntimeS
     _submit(local, tmp_path, ("train", "printf done > daemon"))
     supervisor.start()
     supervisor.start()
-    _until(lambda: not _outbox(local) and _snapshot(local).attempts[0].state == d.AttemptState.SUCCEEDED)
+    _until(lambda: _snapshot(local).attempts[0].state == d.AttemptState.SUCCEEDED and not _outbox(local))
     assert supervisor.stop(timeout_s=10)
     assert supervisor.stop(timeout_s=0)
     assert (tmp_path / "daemon").read_text() == "done"

@@ -432,6 +432,63 @@ def test_confluence_requires_exact_approval_and_flags_readback_mismatch(lab, tmp
     assert len(remote.writes) == 1
 
 
+def test_outbox_recovers_dead_writer_by_readback_once(lab, tmp_path):
+    class WorkerExited(BaseException):
+        pass
+
+    class Interrupted(_Confluence):
+        def write(self, preview, storage, base_version, key):
+            super().write(preview, storage, base_version, key)
+            raise WorkerExited
+
+    db = tmp_path / "outbox.sqlite"
+    outbox = PublicationOutbox(db)
+    remote = Interrupted()
+    job = _publication(outbox, PublicationPhase.PRE_RUN, "pending")
+    outbox.approve(_selection(job), lab.owner)
+    publisher = ConfluencePublisher(outbox, remote, lambda *_: _CONTENT, namespace_id="ns")
+    with pytest.raises(WorkerExited):
+        outbox.deliver("ns", job.key, publisher)
+    assert outbox.get("ns", job.key).status == PublicationStatus.WRITING
+    restarted = PublicationOutbox(db)
+    publisher = ConfluencePublisher(restarted, remote, lambda *_: _CONTENT, namespace_id="ns")
+    settled, = restarted.drain("ns", publisher)
+    assert settled.status == PublicationStatus.PUBLISHED
+    assert not restarted.drain("ns", publisher)
+    assert len(remote.writes) == 1
+
+
+def test_publication_delivery_lock_preserves_live_writer(lab, tmp_path):
+    started, resume = Event(), Event()
+
+    class SlowRemote(_Confluence):
+        def write(self, preview, storage, base_version, key):
+            started.set()
+            assert resume.wait(5)
+            return super().write(preview, storage, base_version, key)
+
+    outbox = PublicationOutbox(tmp_path / "outbox.sqlite")
+    remote = SlowRemote()
+    publisher = ConfluencePublisher(outbox, remote, lambda *_: _CONTENT, namespace_id="ns")
+    job = _publication(outbox, PublicationPhase.PRE_RUN, "pending")
+    outbox.approve(_selection(job), lab.owner)
+    thread = Thread(target=outbox.deliver, args=("ns", job.key, publisher))
+    thread.start()
+    try:
+        assert started.wait(5)
+        second = PublicationOutbox(outbox.path)
+        in_flight = second.deliver("ns", job.key, publisher)
+        assert in_flight.status == PublicationStatus.WRITING
+        with pytest.raises(ProtocolError, match="still active"):
+            second.reconcile_write("ns", job.key, in_flight.revision)
+        assert not remote.writes
+    finally:
+        resume.set()
+        thread.join(5)
+    assert outbox.get("ns", job.key).status == PublicationStatus.PUBLISHED
+    assert len(remote.writes) == 1
+
+
 def test_confluence_batch_approval_and_conflicting_remote_base(lab, tmp_path):
     outbox = PublicationOutbox(tmp_path / "publisher.sqlite")
     remote = _Confluence()

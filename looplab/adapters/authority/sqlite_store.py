@@ -245,16 +245,19 @@ def _append_event(sql: SQL, event: d.AuthorityEvent, now: datetime) -> int:
     # Both writers hold the store-wide write fence. A rolled-back commit must
     # roll back its sequence allocation too, including on PostgreSQL.
     fact = event.payload.get("fact_ref")
+    public = record.visibility_class == "normal"
     row = sql.execute(
         "INSERT INTO journal_events (seq, event_id, namespace_id, study_id, event_type, schema_version, "
         "authority_class, actor_principal, protocol_rev, payload_json, fact_ref, visibility_class, "
-        "created_at_utc, record_json) "
-        "VALUES ((SELECT COALESCE(MAX(seq), 0) + 1 FROM journal_events), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+        "created_at_utc, record_json, public_seq) "
+        "VALUES ((SELECT COALESCE(MAX(seq), 0) + 1 FROM journal_events), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+        "CASE WHEN ? THEN (SELECT COALESCE(MAX(public_seq), 0) + 1 FROM journal_events "
+        "WHERE namespace_id = ?) END) "
         "RETURNING seq",
         (record.event_id, record.namespace_id, record.study_id, record.event_type, record.schema_version,
          record.authority_class, record.actor_principal, record.protocol_rev, _wire(record.payload),
          fact if isinstance(fact, str) and fact else None, record.visibility_class,
-         _utc_text(timestamp), _record(record)),
+         _utc_text(timestamp), _record(record), public, record.namespace_id),
     ).fetchone()
     if row is None:
         raise ProtocolError(E.EXECUTION_UNKNOWN, "The authority journal did not return an event sequence")
@@ -326,10 +329,12 @@ class _AuthorityView:
     def _check_study(self, study_id: str | None) -> None:
         self._check_parent("studies", "study_id", study_id, "namespace_id", self.namespace)
 
-    def cursor(self, *, public: bool = False) -> d.Cursor:
-        visible = " AND visibility_class = 'normal'" if public else ""
+    def cursor(self, *, public: bool = False, through: int | None = None) -> d.Cursor:
+        column = "public_seq" if public else "seq"
+        cutoff = "" if through is None else " AND seq <= ?"
+        parameters = (self.namespace,) if through is None else (self.namespace, through)
         row = self.sql.execute(
-            "SELECT COALESCE(MAX(seq), 0) FROM journal_events WHERE namespace_id = ?" + visible, (self.namespace,),
+            f"SELECT COALESCE(MAX({column}), 0) FROM journal_events WHERE namespace_id = ?{cutoff}", parameters,
         ).fetchone()
         if row is None:
             raise ProtocolError(E.EXECUTION_UNKNOWN, "The authority journal did not return its high-water mark")
@@ -370,8 +375,7 @@ class _AuthorityView:
         if scope is not None:
             where += " AND study_id = ?"
             parameters += (scope,)
-        if public:
-            where += " AND visibility_class = 'normal'"
+        where += " AND visibility_class = 'normal'"
         facts = self.sql.execute(
             f"SELECT DISTINCT study_id, fact_ref FROM journal_events WHERE {where} "
             "AND fact_ref IS NOT NULL ORDER BY fact_ref",
@@ -483,6 +487,11 @@ class _AuthorityView:
         for name in ("namespace_id", "study_id", "attempt_id", "experiment_id", "invocation_key"):
             if getattr(old, name, None) != getattr(row, name, None):
                 raise ProtocolError(E.INVALID_REQUEST, "Authority entity ownership and identity are immutable")
+        if isinstance(old, d.Experiment) and isinstance(row, d.Experiment) and (
+            row.protected_binding != old.protected_binding
+            or old.disclosed_artifact is not None and row.disclosed_artifact != old.disclosed_artifact
+        ):
+            raise ProtocolError(E.PROTOCOL_REV_CONFLICT, "The protected registration or disclosure is immutable")
         if isinstance(old, d.StageRun) and old.execution_fence is not None and (
             not isinstance(row, d.StageRun) or row.execution_fence != old.execution_fence
         ):
@@ -603,17 +612,23 @@ class _AuthorityView:
 
     def commit(self, plan: d.CommitPlan) -> d.CommitReceipt:
         cursor = self.cursor()
+        public = self.cursor(public=True)
         receipt = plan.receipt
         existing = self.get_receipt(receipt.key) if receipt is not None else None
         if existing is not None:
             if existing.request_digest != receipt.request_digest:
                 raise ProtocolError(E.IDEMPOTENCY_PAYLOAD_MISMATCH, "The command key already binds different arguments")
-            return d.CommitReceipt(existing, cursor, replayed=True)
+            saved_public = self.cursor(public=True, through=existing.committed_seq)
+            return d.CommitReceipt(replace(existing, committed_seq=saved_public.seq), public, replayed=True)
         if plan.replayed:
             raise ProtocolError(E.INVALID_REQUEST, "A replay requires a previously committed receipt")
         changed = any(getattr(plan.changes, field.name) for field in fields(d.AuthorityChanges))
         if not (receipt or plan.events or plan.outbox or changed or self.reservations or self.releases):
-            return d.CommitReceipt(None, cursor)
+            return d.CommitReceipt(None, public)
+        if any(event.visibility_class != "normal" for event in plan.events) and (
+            receipt or changed or plan.outbox or self.reservations or self.releases
+        ):
+            raise ProtocolError(E.INVALID_REQUEST, "Private events cannot mutate public authority projections")
         self._check_incarnation_effects(plan)
         _insert(self.sql, "namespaces", {"namespace_id": self.namespace, "policy_ref": "",
                                         "created_at_utc": _utc_text(self.now)}, "ON CONFLICT (namespace_id) DO NOTHING")
@@ -641,7 +656,8 @@ class _AuthorityView:
                 "response_json": _wire(receipt.response), "record_json": _record(receipt),
                 "committed_seq": cursor.seq, "created_at_utc": _utc_text(self.now),
             })
-        return d.CommitReceipt(receipt, cursor)
+        public = self.cursor(public=True)
+        return d.CommitReceipt(replace(receipt, committed_seq=public.seq) if receipt else None, public)
 
     def _save_outbox(self, item: d.OutboxItem, seq: int) -> None:
         """Persist a scoped effect with its journal position and incarnation."""
@@ -772,6 +788,13 @@ class _SQLAuthorityStore:
 
         return self._run(operation)
 
+    def legacy_public_positions(self, namespace: str) -> tuple[int, ...]:
+        """Return the raw positions needed to migrate a previously persisted feed checkpoint."""
+        return self._run(lambda sql: tuple(row[0] for row in sql.execute(
+            "SELECT seq FROM journal_events WHERE namespace_id = ? AND public_seq IS NOT NULL ORDER BY seq",
+            (namespace,),
+        ).fetchall()))
+
     def events(self, cursor: d.Cursor | None, limit: int, access: d.AccessContext) -> d.EventPage:
         _authenticated(access)
         if limit < 1 or limit >= 2**63 - 1:
@@ -781,8 +804,8 @@ class _SQLAuthorityStore:
         def operation(sql: SQL) -> d.EventPage:
             self._current_health(sql)
             rows = sql.execute(
-                "SELECT seq, record_json FROM journal_events WHERE namespace_id = ? AND visibility_class = 'normal' "
-                "AND seq > ? ORDER BY seq LIMIT ?", (access.namespace_id, after, limit + 1),
+                "SELECT public_seq, record_json FROM journal_events WHERE namespace_id = ? "
+                "AND public_seq > ? ORDER BY public_seq LIMIT ?", (access.namespace_id, after, limit + 1),
             ).fetchall()
             next_cursor = d.Cursor(rows[limit - 1][0]) if len(rows) > limit else None
             return d.EventPage(_events(rows[:limit]), next_cursor)
@@ -804,7 +827,8 @@ class _SQLAuthorityStore:
         target = Path(destination).absolute()
         if target.exists() or target.is_symlink():
             raise FileExistsError(target)
-        filters = " AND namespace_id = ? AND visibility_class = 'normal'" if access is not None else ""
+        column = "public_seq" if access is not None else "seq"
+        filters = " AND namespace_id = ?" if access is not None else ""
         with _temporary_sibling(target) as temporary:
             def export(sql: SQL) -> int:
                 health = self._current_health(sql)
@@ -815,8 +839,8 @@ class _SQLAuthorityStore:
                     while True:
                         arguments = (last_seq,) if access is None else (last_seq, access.namespace_id)
                         rows = sql.execute(
-                            f"SELECT seq, record_json FROM journal_events WHERE seq > ?{filters} "
-                            "ORDER BY seq LIMIT 1000",
+                            f"SELECT {column}, record_json FROM journal_events WHERE {column} > ?{filters} "
+                            f"ORDER BY {column} LIMIT 1000",
                             arguments,
                         ).fetchall()
                         if not rows:

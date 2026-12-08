@@ -1,4 +1,4 @@
-"""Immutable domain, wire, and port value objects for LoopLab v1 protocol."""
+"""Immutable domain, wire, and port value objects for LoopLab 2.0."""
 
 from __future__ import annotations
 

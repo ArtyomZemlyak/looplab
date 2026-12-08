@@ -357,7 +357,8 @@ def test_dynamic_type_and_edge_registry_and_dependency_cycle(store: SQLiteKnowle
         ingest(store, entity("Unregistered", "three"))
     with sqlite3.connect(store.path) as db:
         tables = db.execute("SELECT name, sql FROM sqlite_master WHERE type = 'table'").fetchall()
-        assert len(tables) == 23
+        assert len(tables) == 24
+        assert any(name == "extension_projection" for name, _ in tables)
         assert all("CHECK" not in sql.upper() for _, sql in tables if sql)
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
 

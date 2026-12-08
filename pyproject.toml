@@ -89,7 +89,7 @@ target-version = "py311"
 line-length = 120
 
 [tool.ruff.lint]
-select = ["BLE"]
+select = ["F", "E", "W", "B", "C4", "BLE", "SIM"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

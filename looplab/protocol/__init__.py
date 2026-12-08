@@ -1,3 +1,3 @@
 """Versioned wire contracts shared by all clients and adapters."""
 
-SCHEMA_VERSION = "looplab/v1"
+SCHEMA_VERSION = "looplab/v2"

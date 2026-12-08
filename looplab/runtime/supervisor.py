@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Coroutine, Iterator
 from concurrent.futures import Future
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
@@ -16,15 +16,15 @@ from math import isfinite
 from pathlib import Path
 import sqlite3
 from threading import Lock, Thread, current_thread
-from typing import TYPE_CHECKING, Protocol, TypedDict, Unpack
+from typing import TYPE_CHECKING, Protocol, TypedDict, TypeVar, Unpack
 from uuid import uuid4
 
 from looplab.adapters.compute.local_process import LocalProcessBackend
 from looplab.adapters.delivery.outbox_publisher import (
-    PublicationDraft, PublicationOutbox, PublicationPhase, PublicationPreview, PublicationStatus,
+    FencedPublisher, PublicationDraft, PublicationOutbox, PublicationPhase, PublicationPreview, PublicationStatus,
 )
 from looplab.adapters.isolation.profiles import ProfileIsolationProvider
-from looplab.blades.dispatcher import BladeDispatcher, DispatchReport
+from looplab.blades.dispatcher import BladeDelivery, BladeDispatcher, DispatchReport
 from looplab.core import leases
 from looplab.core.ports import AuthorityStore, ComputeBackend, IsolationProvider, ResourceAllocator
 from looplab.core.state_machine import TERMINAL_ATTEMPTS, TERMINAL_STAGES
@@ -41,6 +41,7 @@ _STAGE_EFFECTS = ("release_stage", "cancel_stage", "place_stage", "launch_stage"
 _TIMER_STATES = {d.StudyState.OPEN, d.StudyState.PAUSED, d.StudyState.DRAINING}
 _LOCAL_POOL = d.PoolRef("local")
 _ACTIVE_SUPERVISOR: ContextVar[RuntimeSupervisor | None] = ContextVar("active_supervisor", default=None)
+_T = TypeVar("_T")
 
 
 class _RuntimeOptions(TypedDict, total=False):
@@ -133,6 +134,15 @@ class _Journal:
                 WHERE CAST(value AS INTEGER) < CAST(excluded.value AS INTEGER)
             """, (self.namespace, consumer, str(seq)))
 
+    def migrate_feed_cursor(self, translate: Callable[[int], int]) -> None:
+        with self.connect() as db:
+            inserted = db.execute("INSERT OR IGNORE INTO consumer_state VALUES (?, 'feed', 'version', '3')",
+                                  (self.namespace,))
+            if inserted.rowcount:
+                db.create_function("feed_position", 1, translate)
+                db.execute("UPDATE consumer_state SET value = feed_position(CAST(value AS INTEGER)) "
+                           "WHERE namespace = ? AND kind = 'cursor'", (self.namespace,))
+
 
 def _unknown(message: str) -> ProtocolError:
     return ProtocolError(ErrorCode.EXECUTION_UNKNOWN, message, retryable=True)
@@ -181,7 +191,7 @@ class RuntimeSupervisor:
         self._lifecycle = Lock()
         self._thread: Thread | None = None
         self._closing = False
-        self._manual_ticks: set[Future[SupervisorTickReport]] = set()
+        self._manual_ticks: set[Future] = set()
         self._loop: asyncio.AbstractEventLoop
         self._tick_lock: asyncio.Lock
         self._wake: asyncio.Event
@@ -232,17 +242,53 @@ class RuntimeSupervisor:
 
     def tick(self) -> SupervisorTickReport:
         """Run one pass and return before background blades finish."""
+        return self._run_on_loop(self._tick).result()
+
+    def _run_on_loop(self, operation: Callable[[], Coroutine[object, object, _T]]) -> Future[_T]:
         with self._lifecycle:
             if current_thread() is self._thread or _ACTIVE_SUPERVISOR.get() is self:
-                raise RuntimeError("A supervisor callback cannot run a synchronous tick")
+                raise RuntimeError("A supervisor callback cannot synchronously wait on its loop")
             self._ensure_loop()
-            result = asyncio.run_coroutine_threadsafe(self._tick(), self._loop)
+            result = asyncio.run_coroutine_threadsafe(operation(), self._loop)
             self._manual_ticks.add(result)
         # A completed Future calls this synchronously, so register outside the lock.
         result.add_done_callback(self._forget_tick)
-        return result.result()
+        return result
 
-    def _forget_tick(self, result: Future[SupervisorTickReport]) -> None:
+    def run_blade(
+        self, access: d.AccessContext, study_id: str, blade_id: str, action_id: str, inputs: d.JSONMap,
+    ) -> tuple[BladeDelivery, ...]:
+        if access.role != "owner" or access.namespace_id != self.access.namespace_id or not access.session_id:
+            raise ProtocolError(ErrorCode.FORBIDDEN_CAPABILITY, "Manual blade execution requires the local owner")
+        if self.dispatcher is None or not action_id.strip() or len(action_id) > 256:
+            raise ProtocolError(ErrorCode.INVALID_REQUEST, "Manual blade execution requires an action ID")
+        snapshot = self._snapshot(study_id)
+        if not snapshot.studies or snapshot.reconciliation_required:
+            raise ProtocolError(ErrorCode.INVALID_REQUEST, "The selected study is unavailable")
+        study = snapshot.studies[0]
+        revision = next(row for row in snapshot.revisions if row.protocol_rev == study.protocol_rev)
+        manifest = next((row for row in self.dispatcher.registry.active(access.namespace_id, d.PolicySnapshot(revision))
+                         if row.blade_id == blade_id and row.manifest["on"]["manual"]), None)
+        if manifest is None:
+            raise ProtocolError(ErrorCode.INVALID_REQUEST, "The blade has no active manual trigger")
+        identity = d.content_digest((study_id, blade_id, action_id))
+        digest = d.content_digest((study.protocol_rev, manifest.manifest_digest, inputs))
+        if not self._journal.remember("manual_blade", identity, digest) and (
+            self._journal.get("manual_blade", identity) != digest
+        ):
+            raise ProtocolError(ErrorCode.IDEMPOTENCY_PAYLOAD_MISMATCH, "Manual action already binds different inputs")
+
+        async def run() -> tuple[BladeDelivery, ...]:
+            report = await self.dispatcher.manual(
+                d.BladeSelection(blade_id, manifest.version), d.PolicySnapshot(revision),
+                namespace_id=access.namespace_id, action_id=action_id,
+                context={**self._blade_context(study), "inputs": inputs},
+            )
+            return (*report.blocking, *await asyncio.gather(*(asyncio.shield(task) for task in report.background)))
+
+        return self._run_on_loop(run).result()
+
+    def _forget_tick(self, result: Future) -> None:
         """Remove a settled manual tick from the shutdown barrier."""
         with self._lifecycle:
             self._manual_ticks.discard(result)
@@ -286,7 +332,7 @@ class RuntimeSupervisor:
         thread.join(timeout_s)
         return not thread.is_alive()
 
-    def _begin_shutdown(self, ticks: tuple[Future[SupervisorTickReport], ...]) -> None:
+    def _begin_shutdown(self, ticks: tuple[Future, ...]) -> None:
         """Drain every tick admitted before stop closed admission."""
         task = asyncio.create_task(self._shutdown(ticks))
         task.add_done_callback(self._finish_shutdown)
@@ -301,7 +347,7 @@ class RuntimeSupervisor:
         finally:
             task.get_loop().stop()
 
-    async def _shutdown(self, ticks: tuple[Future[SupervisorTickReport], ...]) -> None:
+    async def _shutdown(self, ticks: tuple[Future, ...]) -> None:
         """Finish admitted ticks and independently settle the background consumers."""
         self._wake.set()
         # Manual tick callers receive their own errors through their Futures.
@@ -335,6 +381,10 @@ class RuntimeSupervisor:
             after = event.seq
         return items
 
+    def migrate_feed_cursor(self, translate: Callable[[int], int]) -> None:
+        """Translate local pre-upgrade consumer checkpoints before starting the supervisor."""
+        self._journal.migrate_feed_cursor(translate)
+
     def _project(self, expected: d.ProjectionWatermark) -> d.ProjectionReceipt:
         events = self._events(expected.last_authority_seq)
         if not events:
@@ -351,7 +401,7 @@ class RuntimeSupervisor:
         if not events:
             return 0
         for event in events:
-            key = d.ActionKey(d.content_digest(("event-sink", self.access.namespace_id, event.event_id)))
+            key = d.ActionKey(d.content_digest(("event-sink-v3", self.access.namespace_id, event.event_id)))
             cursor = d.Cursor(event.seq)
             receipt = self.service.event_sink.deliver(d.DeliveryBatch((event,), cursor), key)
             if not (receipt.cursor == cursor and receipt.delivered == 1 or
@@ -472,7 +522,14 @@ class RuntimeSupervisor:
                         context["subject_id"] = attempt.attempt_id
                     report = await self.dispatcher.dispatch(event, d.PolicySnapshot(revision), context=context)
                     if report.background:
-                        await asyncio.gather(*(asyncio.shield(task) for task in report.background))
+                        deliveries = await asyncio.gather(*(asyncio.shield(task) for task in report.background))
+                        if any(row.state == d.ObligationState.RETRY_WAIT for row in deliveries):
+                            return
+                        for row in deliveries:
+                            if row.state == d.ObligationState.NEEDS_BACKFILL:
+                                identity = d.content_digest((event.event_id, row.selection))
+                                await asyncio.to_thread(self._journal.remember, "blade_backfill", identity,
+                                                        d.canonical_json(row.receipt).decode())
                 await asyncio.to_thread(self._journal.advance, "blades", event.seq)
         except Exception:  # noqa: BLE001 — keep the cursor at the last settled event for retry
             _LOG.exception("Authority event blade dispatch failed")
@@ -994,8 +1051,13 @@ class RuntimeSupervisor:
 
     def _drain_publications(self) -> tuple[str, ...]:
         try:
+            publisher = self.service.publisher
+            if isinstance(publisher, FencedPublisher):
+                if Path(publisher.outbox.path).resolve() != Path(self.publications.path).resolve():
+                    raise ValueError("The fenced publisher uses a different outbox")
+                publisher = publisher.inner
             return tuple(f"Publication {job.key.action_id}: {job.reason}"
-                         for job in self.publications.drain(self.access.namespace_id, self.service.publisher)
+                         for job in self.publications.drain(self.access.namespace_id, publisher)
                          if job.reason)
         except Exception as error:  # noqa: BLE001 — preserve publication write fencing and retryable readbacks
             return (f"Publication outbox: {error}",)

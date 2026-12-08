@@ -13,6 +13,11 @@ CREATE TABLE IF NOT EXISTS projection_watermarks (
     updated_at_utc      TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS extension_projection (
+    namespace_id TEXT NOT NULL, source TEXT NOT NULL, position INTEGER NOT NULL, digest TEXT NOT NULL,
+    PRIMARY KEY (namespace_id, source, position)
+);
+
 CREATE TABLE IF NOT EXISTS domains (
     domain_id           TEXT NOT NULL,
     namespace_id        TEXT NOT NULL,

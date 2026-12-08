@@ -720,6 +720,36 @@ def test_timer_window_survives_reopen(tmp_path: Path) -> None:
         assert not asyncio.run(tick(reopened))
 
 
+def test_timer_window_retries_after_an_unacknowledged_delivery(tmp_path: Path) -> None:
+    path = tmp_path / "timers.sqlite"
+    calls = []
+
+    def runner(envelope: d.TaskEnvelope) -> d.AcceptanceReceipt:
+        if envelope.protocol_rev == 0:
+            return _validator(envelope)
+        calls.append(envelope.obligation_id)
+        if len(calls) == 1:
+            return d.AcceptanceReceipt(False, retryable=True, reason="Temporary queue outage")
+        return d.AcceptanceReceipt(True, "durable")
+
+    async def tick(registry):
+        dispatcher = BladeDispatcher(registry)
+        reports = await dispatcher.tick(
+            POLICY, namespace_id="test", now=UTC, study_started_at=UTC, settled_nodes=5,
+        )
+        return await reports[0].background[0]
+
+    with SQLiteBladeRegistry(path) as first:
+        selection = _add(first, "reports", runner, on={"every_nodes": 5})
+        assert asyncio.run(tick(first)).state == d.ObligationState.RETRY_WAIT
+    with SQLiteBladeRegistry(path) as reopened:
+        manifest = reopened.resolve(selection)
+        reopened.bind_runner(d.BladeRevision(selection, manifest.manifest_digest, manifest.code_digest), runner, OWNER)
+        assert asyncio.run(tick(reopened)).state == d.ObligationState.SATISFIED
+        assert reopened.timer_watermark("test", POLICY, selection, EVERY_NODES) == 1
+    assert len(calls) == 2 and calls[0] == calls[1]
+
+
 def test_timer_windows_follow_utc_across_dst_fold_and_clock_rollback(registry: SQLiteBladeRegistry) -> None:
     eastern = ZoneInfo("America/New_York")
     started = datetime(2026, 11, 1, 1, 59, 50, tzinfo=eastern)

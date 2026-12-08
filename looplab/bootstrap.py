@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 import os
 from typing import TYPE_CHECKING
@@ -105,7 +107,7 @@ class LocalRuntime:
 
         return create_app(
             self.service, auth=auth, director=director, publications=self.publications,
-            attempt_detail=attempt_detail, approve_obligation=approve_obligation,
+            attempt_detail=attempt_detail, approve_obligation=approve_obligation, run_blade=self.supervisor.run_blade,
         )
 
     def close(self) -> None:
@@ -166,6 +168,8 @@ def build_local_runtime(
     isolation_backends: Mapping[d.IsolationContour, BoundaryBackend] | None = None,
     agent_registry: BackendRegistry | None = None, provider_limits: Mapping[str, int] | None = None,
     publisher: Publisher | None = None, wiki_dir: str | Path | None = None,
+    publisher_factory: Callable[[PublicationOutbox, LocalCASArtifactStore, d.AccessContext], Publisher] | None = None,
+    validate_admission: Callable[[d.Study, d.Experiment, tuple[d.StageSpec, ...]], None] | None = None,
     fixture_loader: FixtureLoader | None = None,
     accept: Mapping[d.AcceptanceMode, Callable[[d.Obligation, d.JSONMap], d.AcceptanceReceipt]] | None = None,
     open_evaluators: Mapping[str, tuple[str, ...]] | None = None,
@@ -177,6 +181,8 @@ def build_local_runtime(
     wait_for_change: Callable[[d.Cursor, float, d.AccessContext], None] | None = None,
 ) -> LocalRuntime:
     """Wire all concrete local adapters and return a runnable LocalRuntime."""
+    if publisher is not None and publisher_factory is not None:
+        raise ValueError("Configure a publisher or its factory once")
     root = Path(state_dir).resolve()
     check_local_filesystem(root, volatile_demo=volatile_demo)
     root.mkdir(parents=True, exist_ok=True)
@@ -227,6 +233,8 @@ def build_local_runtime(
         waves = WorkerPool(agent, provider_limits=provider_limits)
         event_sink = MLflowSink(root / "mlflow_spool")
         publications = PublicationOutbox(root / "publications.sqlite")
+        if publisher_factory is not None:
+            publisher = publisher_factory(publications, artifacts, default_owner)
         blades = SQLiteBladeRegistry(root / "blades.sqlite", fixture_loader=fixture_loader)
         cleanup.callback(blades.close)
         if install_packs and preset is not None:
@@ -253,12 +261,22 @@ def build_local_runtime(
             authority, knowledge=knowledge, knowledge_sync=knowledge_sync, artifacts=artifacts, compute=compute,
             allocator=allocator, isolation=isolation, agent=agent, waves=waves, event_sink=event_sink,
             publisher=publisher, blades=blades, accept=verifiers, wait_for_change=wait_for_change,
-            validate_execution=stage_files.validate, resolve_blades=resolve_blades, verify_protected=verify_protected,
+            validate_execution=stage_files.validate, validate_admission=validate_admission,
+            resolve_blades=resolve_blades, verify_protected=verify_protected,
         )
         supervisor = RuntimeSupervisor(
             service, default_owner, state_path=root / "supervisor.sqlite",
             dispatcher=dispatcher, publications=publications, stage_files=stage_files,
         )
+        @cache
+        def legacy_positions() -> tuple[int, ...]:
+            return authority.legacy_public_positions(namespace_id)
+
+        def translate(position: int) -> int:
+            return bisect_right(legacy_positions(), position) if position > 0 else position
+
+        knowledge.migrate_feed_cursor(namespace_id, translate)
+        supervisor.migrate_feed_cursor(translate)
         runtime = LocalRuntime(
             state_dir=root, namespace_id=namespace_id, owner=default_owner, authority=authority, knowledge=knowledge,
             knowledge_sync=knowledge_sync, artifacts=artifacts, allocator=allocator, compute=compute,

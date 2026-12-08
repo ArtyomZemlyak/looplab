@@ -937,6 +937,18 @@ class SQLiteBladeRegistry:
             )
             return last
 
+    def timer_watermark(
+        self, namespace: str, policy: PolicySnapshot, selection: BladeSelection, kind: str,
+    ) -> int:
+        revision = policy.revision
+        with self._lock:
+            row = self._db.execute("""
+                SELECT last_window FROM blade_registry_timer_windows WHERE namespace_id=? AND study_id=?
+                AND protocol_rev=? AND blade_id=? AND version=? AND kind=?
+            """, (namespace, revision.study_id, revision.protocol_rev, selection.blade_id,
+                  selection.version, kind)).fetchone()
+        return row[0] if row is not None else 0
+
     def _record_utility(
         self, selection: BladeSelection, evidence_ref: str, observed_at: float, *,
         caught: bool, false_alarm: bool, labeled: int, latency_ms: float | None, usd: float,

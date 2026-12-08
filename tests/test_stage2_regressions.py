@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import subprocess
 import sys
 from threading import Event
 from time import monotonic
@@ -604,6 +605,26 @@ def test_exec_backend_capabilities_searches_configured_and_env_path(tmp_path):
     assert caps.unavailable_providers == ()
 
 
+def test_worker_pool_does_not_probe_unused_executables_at_startup(monkeypatch):
+    from looplab.adapters.agents.exec_backend import ExecBackend
+    from looplab.adapters.agents.worker_pool import WorkerPool
+
+    probes = []
+
+    def missing(command, **_kwargs):
+        probes.append(command)
+        return None
+
+    monkeypatch.setattr("looplab.adapters.agents.exec_backend.shutil.which", missing)
+    pool = WorkerPool(ExecBackend())
+    assert not probes
+    claim = d.ClaimToken("task", 1, "operator", datetime.now(timezone.utc) + timedelta(seconds=30))
+    invocation = d.AgentInvocation(d.TaskEnvelope("task", "input", 1, "schema"), "codex", "model", claim, 10, 0)
+    with pytest.raises(ProtocolError, match="no worker capacity"):
+        pool.dispatch(d.WaveOrder("test", (invocation,), 1), d.ActionKey("test"))
+    assert probes == ["codex"]
+
+
 def test_unix_socket_peercred_authenticates_owner_and_preserves_worker_token_scope(runtime, monkeypatch):
     from tempfile import TemporaryDirectory
     from threading import Thread
@@ -659,6 +680,26 @@ def test_unix_socket_peercred_authenticates_owner_and_preserves_worker_token_sco
                 servers[0].should_exit = True
             thread.join(timeout=5)
         assert not sock_path.exists()
+
+
+def test_cli_sigterm_unlinks_the_listener_before_restart():
+    from tempfile import TemporaryDirectory
+
+    with TemporaryDirectory(dir="/tmp", prefix="ll-stop-") as directory:
+        address = Path(directory) / "control.sock"
+        command = [sys.executable, "-m", "looplab.clients.cli", "serve", "--volatile-demo",
+                   "--state-dir", directory, "--socket", str(address)]
+        client = LoopLabClient(url="http://localhost", unix_socket=str(address), retries=0)
+        for _ in range(2):
+            with subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
+                try:
+                    _until(lambda: client.invoke("status", {}).status == 200)
+                    process.terminate()
+                    assert process.wait(timeout=10) == 0
+                    assert not address.exists()
+                finally:
+                    if process.poll() is None:
+                        process.kill()
 
 
 def test_ack_paired_comparison_fact_settles_draining_study_and_postgres_capability(runtime, tmp_path):
