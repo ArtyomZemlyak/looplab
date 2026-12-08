@@ -1,0 +1,308 @@
+"""A durable EventSink queue and an independent LoopLab-to-MLflow tail process."""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from datetime import datetime
+from hashlib import sha256
+import json
+import logging
+from math import isfinite
+import os
+from pathlib import Path
+import sqlite3
+from tempfile import NamedTemporaryFile
+from threading import Event
+from typing import Protocol
+from urllib.parse import quote, urlencode
+
+from looplab_v2.clients.sdk import HTTPTransport
+from looplab_v2.protocol.dto import (
+    AccessContext, ActionKey, ArtifactRef, Cursor, DeliveryBatch, DeliveryReceipt, canonical_json, content_digest,
+    to_wire,
+)
+from looplab_v2.protocol.errors import ErrorCode, ProtocolError
+
+_LOG = logging.getLogger(__name__)
+
+
+class Tracker(Protocol):
+    def record(self, event: Mapping) -> None: ...
+
+
+def tracking_record(event: Mapping) -> dict:
+    payload = event.get("payload", {})
+    attempt = payload.get("attempt", {})
+    if not isinstance(attempt, Mapping):
+        attempt = {}
+    metrics = payload.get("metrics", attempt.get("metrics", {}))
+    if not isinstance(metrics, Mapping):
+        metrics = {}
+    if attempt.get("measurement_validity") == "UNVERIFIED_SELF_REPORTED":
+        metrics = {f"self_reported/{key}": val for key, val in metrics.items()}
+    params = payload.get("params", {})
+    if not isinstance(params, Mapping):
+        params = {}
+    params = {**{key: attempt[key] for key in ("source_digest", "applied_config_digest", "seed") if key in attempt},
+              **params}
+    artifacts = payload.get("artifacts", attempt.get("artifact_refs", []))
+    return {
+        "metrics": {key: val for key, val in metrics.items()
+                    if type(val) in {int, float} and abs(val) <= 1e308 and isfinite(val)},
+        "params": {key: val for key, val in params.items() if isinstance(val, (str, bool, int, float))},
+        "artifacts": artifacts if isinstance(artifacts, (list, tuple)) else [],
+        "event": event,
+    }
+
+
+class FileTracker:
+    """Offline tracker. One atomic JSON file per event, including its artifact references."""
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        self.path.mkdir(parents=True, exist_ok=True)
+
+    def record(self, event: Mapping) -> None:
+        target = self.path / (content_digest((event["namespace_id"], event["event_id"])) + ".json")
+        data = canonical_json(tracking_record(event))
+        with NamedTemporaryFile(dir=self.path, delete=False) as file:
+            staging = Path(file.name)
+            try:
+                file.write(data)
+                file.flush()
+                os.fsync(file.fileno())
+            except OSError:
+                staging.unlink(missing_ok=True)
+                raise
+        try:
+            os.replace(staging, target)
+        finally:
+            staging.unlink(missing_ok=True)
+
+
+class MLflowRESTTracker:
+    """Log to a configured MLflow run and its server-proxied artifact path."""
+
+    def __init__(
+        self, url: str, run_id: str, artifact_path: str, *, authorization: str | None = None,
+        read_artifact: Callable[[ArtifactRef, str], bytes] | None = None,
+    ):
+        self.transport = HTTPTransport(url)
+        if authorization:
+            self.transport.headers["Authorization"] = authorization
+        self.run_id = run_id
+        self.read_artifact = read_artifact
+        self.artifact_path = "/".join(quote(part, safe="") for part in artifact_path.strip("/").split("/"))
+        if not self.artifact_path or any(part in {"", ".", ".."} for part in self.artifact_path.split("/")):
+            raise ValueError("Provide the run's server-proxied artifact path")
+
+    def record(self, event: Mapping) -> None:
+        row = tracking_record(event)
+        tag = content_digest((event["namespace_id"], event["event_id"]))
+        created = event.get("created_at_utc")
+        timestamp = int(datetime.fromisoformat(created).timestamp() * 1000) if created else 0
+        metrics = [{"key": name, "value": val, "step": event["seq"], "timestamp": timestamp}
+                   for name, val in row["metrics"].items()]
+        params = [{"key": f"{tag}/{name}"[:250], "value": str(val)[:500]} for name, val in row["params"].items()]
+        tagged = [(True, item) for item in metrics] + [(False, item) for item in params]
+        for start in range(0, len(tagged), 100):
+            # Keep each batch below MLflow's per-request metric and parameter limits.
+            items = tagged[start:start + 100]
+            reply = self.transport.request("POST", "/api/2.0/mlflow/runs/log-batch", {
+                "run_id": self.run_id, "metrics": [item for metric, item in items if metric],
+                "params": [item for metric, item in items if not metric],
+            })
+            if reply.status >= 400:
+                raise OSError("MLflow rejected a tracking batch")
+        artifact = self.transport.request(
+            "PUT", f"/api/2.0/mlflow-artifacts/artifacts/{self.artifact_path}/{tag}.json", row, allow_empty=True,
+        )
+        if artifact.status >= 400:
+            raise OSError("MLflow rejected the event artifact")
+        if self.read_artifact is not None:
+            for record in row["artifacts"]:
+                if not isinstance(record, Mapping) or not isinstance(digest := record.get("sha256"), str):
+                    continue
+                ref = ArtifactRef(digest)
+                data = self.read_artifact(ref, event["namespace_id"])
+                if sha256(data).hexdigest() != ref.sha256:
+                    raise OSError("Tracking artifact failed SHA-256 verification")
+                reply = self.transport.request(
+                    "PUT", f"/api/2.0/mlflow-artifacts/artifacts/{self.artifact_path}/blobs/{digest}",
+                    data=data, allow_empty=True,
+                )
+                if reply.status >= 400:
+                    raise OSError("MLflow rejected the content-addressed artifact")
+
+
+class MLflowSink:
+    """Only queue persistence runs on the caller's thread. Delivery runs in a worker."""
+
+    def __init__(self, spool: str | Path):
+        self.spool = str(spool)
+        with self._db() as db:
+            db.executescript("""
+                PRAGMA journal_mode = WAL;
+                CREATE TABLE IF NOT EXISTS batches (
+                    action TEXT PRIMARY KEY, digest TEXT NOT NULL, cursor INTEGER NOT NULL,
+                    payload TEXT NOT NULL, delivered INTEGER
+                );
+                CREATE TABLE IF NOT EXISTS sent (namespace TEXT, event TEXT, PRIMARY KEY (namespace, event));
+                CREATE TABLE IF NOT EXISTS tail (source TEXT PRIMARY KEY, cursor INTEGER NOT NULL);
+            """)
+
+    @contextmanager
+    def _db(self) -> Iterator[sqlite3.Connection]:
+        db = sqlite3.connect(self.spool)
+        db.row_factory = sqlite3.Row
+        try:
+            with db:
+                yield db
+        finally:
+            db.close()
+
+    def _enqueue(self, db: sqlite3.Connection, payload: list, cursor: int, key: ActionKey) -> DeliveryReceipt:
+        digest = content_digest((payload, cursor))
+        visible = [event for event in payload if event.get("visibility_class") == "normal"]
+        db.execute("INSERT OR IGNORE INTO batches VALUES (?, ?, ?, ?, NULL)",
+                   (key.action_id, digest, cursor, canonical_json(visible).decode()))
+        row = db.execute("SELECT digest, delivered FROM batches WHERE action = ?", (key.action_id,)).fetchone()
+        if row["digest"] != digest:
+            raise ProtocolError(ErrorCode.IDEMPOTENCY_PAYLOAD_MISMATCH, "Delivery key already binds a different batch")
+        return DeliveryReceipt(Cursor(cursor if row["delivered"] is not None else 0), row["delivered"] or 0)
+
+    def deliver(self, batch: DeliveryBatch, key: ActionKey) -> DeliveryReceipt:
+        """Queue safe events. A zero cursor and count indicate delivery has not completed."""
+        with self._db() as db:
+            # Hash the original batch as part of the idempotency key check, including suppressed events.
+            return self._enqueue(db, [to_wire(event) for event in batch.events], batch.cursor.seq, key)
+
+    def drain(self, tracker: Tracker, *, limit: int = 100) -> int:
+        """Deliver pending batches. Run one draining process per spool."""
+        with self._db() as db:
+            rows = db.execute("SELECT * FROM batches WHERE delivered IS NULL ORDER BY rowid LIMIT ?", (limit,)).fetchall()
+        delivered = 0
+        for row in rows:
+            count = 0
+            for event in json.loads(row["payload"]):
+                if event.get("visibility_class") != "normal":
+                    continue
+                identity = (event["namespace_id"], event["event_id"])
+                with self._db() as db:
+                    sent = db.execute("SELECT 1 FROM sent WHERE namespace = ? AND event = ?", identity).fetchone()
+                if sent is None:
+                    tracker.record(event)
+                    with self._db() as db:
+                        db.execute("INSERT OR IGNORE INTO sent VALUES (?, ?)", identity)
+                    delivered += 1
+                count += 1
+            with self._db() as db:
+                db.execute("UPDATE batches SET delivered = ?, payload = '[]' WHERE action = ?", (count, row["action"]))
+        return delivered
+
+    def poll(self, transport: HTTPTransport, *, source: str) -> int:
+        """Pull one scoped HTTP event page and commit its cursor with the queued batch."""
+        with self._db() as db:
+            saved = db.execute("SELECT cursor FROM tail WHERE source = ?", (source,)).fetchone()
+        cursor = saved["cursor"] if saved else 0
+        result = transport.request("GET", "/api/events?" + urlencode({"after": cursor}))
+        if error := result.error():
+            raise error
+        event_rows = result.body.get("items")
+        next_cursor = result.body.get("next_cursor")
+        if (not isinstance(event_rows, list) or not all(
+            isinstance(row, dict) and isinstance(row.get("event_id"), str)
+            and isinstance(row.get("namespace_id"), str) and isinstance(row.get("payload"), dict) for row in event_rows
+        )
+            or next_cursor is not None and not isinstance(next_cursor, dict)):
+            raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "The event feed returned an invalid page")
+        if not event_rows and next_cursor is None:
+            return 0
+        end = next_cursor.get("seq") if next_cursor is not None else event_rows[-1].get("seq")
+        seqs = [row.get("seq") for row in event_rows]
+        if (type(end) is not int or any(type(seq) is not int for seq in seqs)
+            or end <= cursor or seqs and (seqs != sorted(set(seqs)) or seqs[0] <= cursor or end < seqs[-1])):
+            raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "The event feed returned an invalid cursor")
+        key = ActionKey(content_digest((source, cursor, end)))
+        with self._db() as db:
+            self._enqueue(db, event_rows, end, key)
+            db.execute("""
+                INSERT INTO tail VALUES (?, ?) ON CONFLICT(source)
+                DO UPDATE SET cursor = excluded.cursor WHERE tail.cursor < excluded.cursor
+            """, (source, end))
+        return len(event_rows)
+
+    def serve(
+        self, tracker: Tracker, *, source: str | None = None, transport: HTTPTransport | None = None,
+        interval_s: float = 1, stop: Event | None = None,
+    ) -> None:
+        if (source is None) != (transport is None) or interval_s <= 0:
+            raise ValueError("Configure both the event source and its transport, and a positive interval")
+        stopping = stop or Event()
+        while not stopping.is_set():
+            try:
+                if transport is not None and source is not None:
+                    self.poll(transport, source=source)
+            except (OSError, ProtocolError) as error:
+                _LOG.warning("Event polling deferred (%s)", type(error).__name__)
+            try:
+                self.drain(tracker)
+            except (OSError, ProtocolError) as error:
+                _LOG.warning("Tracking delivery deferred (%s)", type(error).__name__)
+            stopping.wait(interval_s)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("spool")
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("--files")
+    target.add_argument("--mlflow-url")
+    parser.add_argument("--run-id")
+    parser.add_argument("--artifact-path")
+    parser.add_argument("--cas-root", help="Export referenced blobs from this scoped local CAS")
+    parser.add_argument("--event-url")
+    parser.add_argument("--event-socket")
+    parser.add_argument("--source")
+    parser.add_argument("--once", action="store_true", help="Process one event page and drain pending batches")
+    options = parser.parse_args(argv)
+    if options.mlflow_url and not (options.run_id and options.artifact_path):
+        parser.error("--mlflow-url requires --run-id and --artifact-path")
+    if bool(options.event_url or options.event_socket) != bool(options.source):
+        parser.error("Use --source with --event-url or --event-socket")
+    read_artifact = None
+    if options.cas_root:
+        if not options.mlflow_url:
+            parser.error("--cas-root requires --mlflow-url")
+        from looplab_v2.adapters.artifacts.local_cas import LocalCASArtifactStore
+
+        store = LocalCASArtifactStore(options.cas_root)
+
+        def read_artifact(ref: ArtifactRef, namespace: str) -> bytes:
+            actor = AccessContext("mlflow-delivery", namespace, capabilities=("read",))
+            with store.open(ref, None, actor) as content:
+                return content.read()
+
+    tracker = FileTracker(options.files) if options.files else MLflowRESTTracker(
+        options.mlflow_url, options.run_id, options.artifact_path, authorization=os.getenv("MLFLOW_AUTHORIZATION"),
+        read_artifact=read_artifact,
+    )
+    transport = HTTPTransport(options.event_url or "http://localhost", unix_socket=options.event_socket,
+                              worker_token=os.getenv("LOOPLAB_WORKER_TOKEN")) if options.source else None
+    sink = MLflowSink(options.spool)
+    try:
+        if options.once:
+            if transport:
+                sink.poll(transport, source=options.source)
+            sink.drain(tracker)
+        else:
+            sink.serve(tracker, source=options.source, transport=transport)
+    except KeyboardInterrupt:
+        return 0
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

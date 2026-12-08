@@ -35,3 +35,13 @@ def create_kernel(
         isolation=isolation, agent=agent, waves=waves, event_sink=event_sink, publisher=publisher,
         blades=blades, accept=accept, wait_for_change=wait_for_change,
     )
+
+
+def build_local_runtime(state_dir, **kwargs):
+    """Build a default local runtime wired with concrete durable adapters."""
+    from looplab_v2.bootstrap import build_local_runtime as _build
+
+    return _build(state_dir, **kwargs)
+
+
+__all__ = ["build_local_runtime", "create_kernel"]

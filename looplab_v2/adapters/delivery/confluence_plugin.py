@@ -1,0 +1,185 @@
+"""Confluence Cloud Publisher using its versioned page API and a scoped outbox."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from hashlib import sha256
+import json
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+from typing import Protocol
+
+from looplab_v2.adapters.delivery.outbox_publisher import (
+    PublicationOutbox, PublicationPreview, PublicationStatus,
+)
+from looplab_v2.protocol.dto import (
+    ActionKey, ApprovedPublication, ArtifactRef, PublicationReceipt, PublicationTarget, ReadbackReceipt,
+    canonical_json,
+)
+from looplab_v2.protocol.errors import ErrorCode, ProtocolError
+
+
+@dataclass(frozen=True, slots=True)
+class Page:
+    page_id: str
+    space: str
+    title: str
+    version: str
+    storage: str | None = None
+
+    @property
+    def digest(self) -> str:
+        return "" if self.storage is None else sha256(self.storage.encode("utf-8")).hexdigest()
+
+
+class ConfluencePages(Protocol):
+    def get(self, page_id: str) -> Page | None: ...
+    def find(self, space: str, title: str) -> Page | None: ...
+    def write(self, preview: PublicationPreview, storage: str, base_version: str | None, key: ActionKey) -> Page: ...
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class ConfluenceREST:
+    """Confluence Cloud REST v2. PublicationPreview.space is the immutable space ID."""
+
+    def __init__(self, base_url: str, authorization: str, *, timeout_s: float = 15):
+        parsed = urlsplit(base_url)
+        if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.query or parsed.fragment:
+            raise ValueError("Use a Confluence HTTPS site URL without credentials")
+        self.base_url = base_url.rstrip("/").removesuffix("/wiki") + "/wiki/api/v2"
+        self.authorization = authorization
+        self.timeout_s = timeout_s
+        self.opener = build_opener(_NoRedirect())
+
+    def _request(self, method: str, path: str, body: Mapping | None = None) -> dict | None:
+        request = Request(self.base_url + path, data=canonical_json(body) if body is not None else None,
+                          headers={"Authorization": self.authorization, "Content-Type": "application/json",
+                                   "Accept": "application/json"}, method=method)
+        try:
+            with self.opener.open(request, timeout=self.timeout_s) as response:
+                return json.load(response)
+        except HTTPError as error:
+            code = error.code
+            error.close()
+            if code == 404 and method == "GET":
+                return None
+            if code in {409, 412}:
+                raise ProtocolError(ErrorCode.PROTOCOL_REV_CONFLICT, "The Confluence page version changed") from None
+            if code in {401, 403}:
+                raise ProtocolError(ErrorCode.FORBIDDEN_CAPABILITY, "Confluence denied this page operation") from None
+            if code >= 500 or code in {408, 429}:
+                raise OSError("Confluence is temporarily unavailable") from None
+            raise ProtocolError(ErrorCode.INVALID_REQUEST, "Confluence refused the page operation") from None
+        except (URLError, ValueError):
+            raise OSError("The Confluence response could not be confirmed") from None
+
+    @staticmethod
+    def _page(data: dict) -> Page:
+        try:
+            return Page(str(data["id"]), str(data["spaceId"]), data["title"], str(data["version"]["number"]),
+                        data.get("body", {}).get("storage", {}).get("value"))
+        except (KeyError, TypeError, AttributeError):
+            raise OSError("The Confluence page response was incomplete") from None
+
+    def get(self, page_id: str) -> Page | None:
+        data = self._request("GET", f"/pages/{quote(page_id, safe='')}?body-format=storage")
+        return self._page(data) if data is not None else None
+
+    def find(self, space: str, title: str) -> Page | None:
+        query = urlencode({"space-id": space, "title": title, "status": "current", "limit": 2})
+        data = self._request("GET", "/pages?" + query)
+        if data is None or not isinstance(data.get("results"), list):
+            raise OSError("Confluence did not confirm the pages in this space")
+        pages = [self._page(row) for row in data["results"]]
+        matches = [row for row in pages if (row.space, row.title) == (space, title)]
+        if len(matches) > 1 or data.get("_links", {}).get("next"):
+            raise ProtocolError(ErrorCode.PROTOCOL_REV_CONFLICT, "Confluence returned an ambiguous page title")
+        return matches[0] if matches else None
+
+    def write(self, preview: PublicationPreview, storage: str, base_version: str | None, key: ActionKey) -> Page:
+        body = {"spaceId": preview.space, "title": preview.title, "status": "current",
+                "body": {"representation": "storage", "value": storage}}
+        if preview.page_id is None:
+            data = self._request("POST", "/pages", body)
+        else:
+            body.update(id=preview.page_id, version={
+                "number": int(base_version) + 1, "message": "LoopLab publication " + sha256(key.action_id.encode()).hexdigest(),
+            })
+            data = self._request("PUT", f"/pages/{quote(preview.page_id, safe='')}", body)
+        return self._page(data)
+
+
+class ConfluencePublisher:
+    def __init__(
+        self, outbox: PublicationOutbox, remote: ConfluencePages,
+        read_blob: Callable[[ArtifactRef, str], bytes], *, connector_id: str = "confluence",
+        namespace_id: str,
+    ):
+        self.outbox = outbox
+        self.remote = remote
+        self.read_blob = read_blob
+        self.connector_id = connector_id
+        self.namespace_id = namespace_id
+
+    def _scope(self, target: PublicationTarget) -> None:
+        if (target.connector_id, target.namespace_id) != (self.connector_id, self.namespace_id):
+            raise ProtocolError(ErrorCode.FORBIDDEN_CAPABILITY, "Publication destination is outside this connector scope")
+
+    def publish(self, plan: ApprovedPublication, key: ActionKey) -> PublicationReceipt:
+        self._scope(plan.target)
+        if not plan.approval_ref:
+            raise ProtocolError(ErrorCode.FORBIDDEN_CAPABILITY, "Publication requires human approval")
+        try:
+            job = self.outbox.get(self.namespace_id, key)
+        except ProtocolError:
+            raise ProtocolError(ErrorCode.FORBIDDEN_CAPABILITY, "Publication approval is unavailable") from None
+        if plan != job.plan():
+            raise ProtocolError(ErrorCode.FORBIDDEN_CAPABILITY, "Publication differs from the human-approved draft")
+        if job.receipt is not None:
+            return job.receipt
+        if job.status != PublicationStatus.WRITING:
+            raise ProtocolError(ErrorCode.FORBIDDEN_CAPABILITY, "The publication has no active delivery grant")
+        preview = job.draft.preview
+        if preview.page_id is not None and preview.page_id != plan.target.remote_id:
+            raise ProtocolError(ErrorCode.INVALID_REQUEST, "Page ID differs from the approved target")
+        try:
+            current = (self.remote.get(preview.page_id) if preview.page_id
+                       else self.remote.find(preview.space, preview.title))
+        except OSError:
+            raise ProtocolError(ErrorCode.RESOURCE_BUSY, "Confluence could not confirm the base page") from None
+        if preview.page_id is None:
+            matches = current is None and plan.base_version is None
+        else:
+            matches = current is not None and (current.page_id, current.space, current.title, current.version) == (
+                preview.page_id, preview.space, preview.title, plan.base_version,
+            )
+        if not matches:
+            raise ProtocolError(ErrorCode.PROTOCOL_REV_CONFLICT, "The Confluence destination differs from the approved base")
+        try:
+            raw = self.read_blob(plan.content_ref, plan.target.namespace_id)
+            storage = raw.decode("utf-8")
+        except (OSError, UnicodeError, KeyError):
+            raise ProtocolError(ErrorCode.INVALID_REQUEST, "The approved content is unavailable or invalid") from None
+        if sha256(raw).hexdigest() != plan.content_ref.sha256:
+            raise ProtocolError(ErrorCode.INVALID_REQUEST, "Publication content failed SHA-256 verification")
+        page = self.remote.write(preview, storage, plan.base_version, key)
+        identity_ok = (page.space, page.title) == (preview.space, preview.title) and (
+            preview.page_id is None or page.page_id == preview.page_id
+        )
+        target = PublicationTarget(self.connector_id, page.page_id, self.namespace_id)
+        receipt = PublicationReceipt(target, page.version, plan.content_ref.sha256 if identity_ok else "")
+        self.outbox.record_write(job, receipt)
+        return receipt
+
+    def readback(self, target: PublicationTarget) -> ReadbackReceipt:
+        self._scope(target)
+        page = self.remote.get(target.remote_id)
+        if page is None:
+            return ReadbackReceipt(target, "", "", False)
+        return ReadbackReceipt(target, page.version, page.digest, page.page_id == target.remote_id and page.storage is not None)

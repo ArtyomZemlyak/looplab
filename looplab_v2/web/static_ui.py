@@ -1,0 +1,401 @@
+"""Single-file dashboard with no build-time or browser dependencies."""
+
+HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LoopLab</title>
+<style>
+:root { color-scheme: light; --ink:#17243a; --muted:#4b5c72; --line:#dbe4ed; --paper:#f3f6fa;
+  --white:#fff; --accent:#2056a9; --nav:#112039; font-family:system-ui,sans-serif; }
+* { box-sizing:border-box; }
+[hidden] { display:none !important; }
+body { margin:0; color:var(--ink); background:var(--paper); }
+header { background:var(--nav); color:#f9fbff; }
+.header-inner, main { max-width:1370px; margin:auto; padding:0 clamp(16px,4vw,48px); }
+.header-inner { min-height:68px; display:flex; align-items:center; gap:clamp(18px,4vw,56px); flex-wrap:wrap; }
+.brand { font-size:22px; font-weight:740; letter-spacing:-.04em; }
+nav { display:flex; gap:6px; flex-wrap:wrap; }
+nav a { color:#d5e0f0; text-decoration:none; padding:12px 10px; border-bottom:3px solid transparent; }
+nav a[aria-current="page"] { color:white; border-color:#70aaff; }
+main { padding-top:30px; padding-bottom:60px; }
+h1 { margin:0 0 18px; font-size:clamp(26px,4vw,38px); letter-spacing:-.043em; }
+h2 { font-size:19px; margin:0 0 14px; } h3 { font-size:15px; margin:0 0 8px; }
+p { line-height:1.55; }
+button, select, input { font:inherit; }
+button, input, select { min-height:38px; border:1px solid #adbed1; border-radius:6px; color:var(--ink); background:white; padding:6px 10px; }
+button { cursor:pointer; font-weight:600; }
+button:hover { background:#e9f1fb; }
+:focus-visible { outline:3px solid #2862bb; outline-offset:3px; }
+.primary { color:white; background:var(--accent); border-color:var(--accent); }
+.primary:hover { background:#184685; }
+.controls { display:flex; gap:12px; align-items:end; flex-wrap:wrap; margin-bottom:16px; }
+label { display:inline-flex; flex-direction:column; gap:5px; font-size:14px; }
+label.check { flex-direction:row; align-items:center; gap:8px; }
+input[type=checkbox] { width:17px; min-height:17px; }
+.status { color:var(--muted); min-height:22px; margin:0 0 12px; }
+.status.error { color:#962b31; }
+.panel { background:var(--white); border:1px solid var(--line); border-radius:12px; padding:18px; margin:0 0 15px; }
+.tiles { display:grid; grid-template-columns:repeat(auto-fit,minmax(156px,1fr)); gap:12px; margin:0 0 16px; }
+.tile { margin:0; min-height:94px; }
+.tile small, .muted, .empty, .metric-label { color:var(--muted); }
+.tile strong { display:block; font-size:24px; margin-top:5px; overflow-wrap:anywhere; }
+.meter-details { margin:0 0 20px; }
+.shelf-row { display:flex; align-items:center; flex-wrap:wrap; gap:10px 24px; padding:12px 0; border-top:1px solid var(--line); }
+.shelf-row > div { flex:1 1 270px; }
+.shelf-row p { margin:5px 0 0; }
+.band { display:flex; gap:12px; flex-wrap:wrap; border-top:1px solid var(--line); padding:12px 0; }
+.depth { flex:0 0 62px; padding-top:10px; color:var(--muted); font-size:13px; }
+.group { padding:10px; border:1px solid var(--line); border-radius:8px; max-width:100%; overflow-wrap:anywhere; }
+.group summary { font-weight:600; cursor:pointer; }
+.members { display:grid; grid-template-columns:repeat(var(--columns),minmax(114px,1fr)); gap:8px; margin-top:10px; }
+.attempt { display:flex; flex-direction:column; gap:6px; border:1px solid var(--line); border-radius:7px; padding:8px; min-width:0; }
+.attempt button { text-align:left; overflow-wrap:anywhere; padding:4px 6px; }
+.badge { display:inline-block; background:#eaf1fa; color:#274b76; border-radius:5px; padding:3px 6px; font-size:11px; margin:2px; overflow-wrap:anywhere; }
+.links button { min-height:26px; font-size:11px; margin:2px; }
+.krow { border-top:1px solid var(--line); padding:10px 0; }
+.krow p { margin:6px 0; }
+.preview { border-top:1px solid var(--line); padding:12px 0; overflow-wrap:anywhere; }
+pre { white-space:pre-wrap; overflow-wrap:anywhere; font-size:13px; }
+dialog { width:min(660px,100%); max-width:100%; max-height:100dvh; height:100dvh; margin:0 0 0 auto; border:0; border-left:1px solid var(--line); padding:22px; }
+dialog::backdrop { background:#0b193188; }
+dialog form { display:flex; justify-content:space-between; align-items:center; margin-bottom:22px; }
+dialog h2 { margin:0; }
+@media (max-width:620px) {
+  .header-inner { padding-top:10px; gap:5px; } nav { width:100%; } nav a { font-size:14px; }
+  .members { grid-template-columns:repeat(auto-fit,minmax(120px,1fr)); } .depth { flex-basis:100%; }
+  .group { width:100%; }
+}
+</style>
+</head>
+<body>
+<header><div class="header-inner"><span class="brand">LoopLab</span>
+<nav aria-label="Dashboard">
+<a href="/overview">Overview / Graph / Attempt</a><a href="/pipeline">Pipeline</a><a href="/approvals">Approvals &amp; Knowledge</a>
+</nav></div></header>
+<main>
+<h1 id="title"></h1>
+<form class="controls" id="connect">
+<label>Credential role<select id="role"><option>Owner</option><option>Worker</option></select></label>
+<label>Access token<input id="token" type="password" autocomplete="off"></label>
+<button class="primary" type="submit">Connect</button>
+</form>
+<div class="controls" id="filters" hidden>
+<label>Study<select id="study"><option value="">All studies</option></select></label>
+<label class="check" id="collapse-label"><input id="collapse" type="checkbox" checked> Auto-collapse settled groups</label>
+<button type="button" id="refresh">Refresh</button>
+</div>
+<p class="status" id="status" role="status"></p>
+<div id="screen"></div>
+</main>
+<dialog id="attempt-drawer"><form method="dialog"><h2>Attempt evidence</h2><button>Close</button></form>
+<div id="attempt-evidence"></div></dialog>
+<dialog id="approval-drawer"><form method="dialog"><h2>Review approval</h2><button>Close</button></form>
+<div id="approval-evidence"></div></dialog>
+<script>
+'use strict';
+const byId = id => document.getElementById(id);
+const sections = {'/overview':'Overview / Graph / Attempt','/pipeline':'Pipeline','/approvals':'Approvals & Knowledge'};
+let path = location.pathname in sections ? location.pathname : '/overview';
+let auth, selected = '', knowledgeKind = 'Problem', domain = '', knowledgeAfter = 0, renderId = 0;
+const openGroups = new Map();
+const screen = byId('screen');
+const node = (tag, text, cls) => {
+  const item = document.createElement(tag);
+  if (text !== undefined) item.textContent = text;
+  if (cls) item.className = cls;
+  return item;
+};
+const button = (label, action) => {
+  const item = node('button', label); item.type = 'button'; item.onclick = action; return item;
+};
+const panel = title => {
+  const item = node('section', undefined, 'panel'); item.append(node('h2', title)); return item;
+};
+function message(text, error = false) {
+  const item = byId('status'); item.textContent = text; item.classList.toggle('error', error);
+}
+async function api(url, method='GET', value) {
+  const response = await fetch(url, {method, headers:{...auth, 'Content-Type':'application/json'},
+    body:value === undefined ? undefined : JSON.stringify(value)});
+  const data = await response.json();
+  if (!response.ok) throw Error(data.error?.message || data.message || 'Request could not be completed.');
+  return data;
+}
+function studyQuery() {
+  const params = new URLSearchParams();
+  if (selected) params.set('study_id', selected);
+  return params;
+}
+function updateStudies(studies) {
+  if (selected) return;
+  const control = byId('study');
+  control.replaceChildren(new Option('All studies', ''),
+    ...studies.map(row => new Option(row.study_id, row.study_id)));
+}
+function paintBadges(badges) {
+  const group = node('div');
+  for (const [label, value] of Object.entries(badges)) {
+    const badge = node('span', value, 'badge'); badge.title = label; group.append(badge);
+  }
+  return group;
+}
+async function detail(id) {
+  const drawer = byId('attempt-drawer'), body = byId('attempt-evidence');
+  body.replaceChildren(node('p', 'Loading attempt…'));
+  if (!drawer.open) drawer.showModal();
+  try {
+    const data = await api('/api/attempts/' + encodeURIComponent(id));
+    body.replaceChildren(node('h3', id), paintBadges(data.badges));
+    for (const [title, value] of Object.entries({
+        'Metrics':data.attempt.metrics, 'Stages':data.stages, 'Artifacts':data.attempt.artifact_refs,
+        'Diff':data.diff, 'Logs':data.logs, 'Parquet cohorts':data.cohorts})) {
+      const section = node('details'); section.append(node('summary', title));
+      const present = value != null && (typeof value !== 'object' || Object.keys(value).length > 0);
+      section.append(node('pre', present ? JSON.stringify(value, null, 2) : 'No evidence available.'));
+      body.append(section);
+    }
+  } catch (error) { body.replaceChildren(node('p', error.message)); }
+}
+function graph(data) {
+  const section = panel('Experiment graph');
+  if (!data.bands.length) section.append(node('p', 'No attempts in this view.', 'empty'));
+  const predecessors = new Map();
+  for (const edge of data.edges) {
+    if (!predecessors.has(edge.to)) predecessors.set(edge.to, []);
+    predecessors.get(edge.to).push(edge.from);
+  }
+  for (const band of data.bands) {
+    const row = node('div', undefined, 'band');
+    row.append(node('span', 'Band ' + (band.depth + 1), 'depth'));
+    for (const group of band.groups) {
+      const details = node('details', undefined, 'group');
+      details.append(node('summary', group.label + ' · ' + group.attempts.length));
+      details.open = openGroups.get(group.id) ?? !group.collapsed;
+      let painted = false;
+      function paintMembers() {
+        if (!details.open || painted) return;
+        painted = true;
+        const members = node('div', undefined, 'members');
+        members.style.setProperty('--columns', Math.min(group.attempts.length, group.columns));
+        for (const attempt of group.attempts) {
+          const card = node('article', undefined, 'attempt');
+          card.append(button(attempt.id, () => detail(attempt.id)), node('small', attempt.arm, 'muted'),
+            paintBadges(attempt.badges));
+          const ids = predecessors.get(attempt.id) || [];
+          if (ids.length) {
+            const links = node('div', 'Parents ', 'links');
+            links.append(...ids.map(id => button(id, () => detail(id)))); card.append(links);
+          }
+          members.append(card);
+        }
+        details.append(members);
+      }
+      paintMembers();
+      details.querySelector('summary').addEventListener('click', () => {
+        openGroups.set(group.id, !details.open);
+      });
+      details.addEventListener('toggle', paintMembers);
+      row.append(details);
+    }
+    section.append(row);
+  }
+  return section;
+}
+function overview(data) {
+  updateStudies(data.studies);
+  const meter = data.meter, tiles = node('div', undefined, 'tiles');
+  const metrics = {'Study state':meter.state, 'Attempts':meter.science?.attempts,
+    'Best metric':meter.science?.best?.metric, 'Device hours':meter.resources?.gpu_h_spent,
+    'Spend (USD)':meter.resources?.usd_spent};
+  for (const [label, value] of Object.entries(metrics)) {
+    const card = node('div', undefined, 'tile panel');
+    card.append(node('small', label), node('strong', value ?? '—')); tiles.append(card);
+  }
+  const compact = node('details', undefined, 'meter-details');
+  compact.append(node('summary', 'Scientific & resource meter'), node('pre', JSON.stringify(meter, null, 2)));
+  screen.replaceChildren(tiles, compact, graph(data.graph));
+}
+function pipeline(data) {
+  screen.replaceChildren();
+  for (const shelf of data.shelves) {
+    const group = panel(shelf.name);
+    if (!shelf.blades.length) group.append(node('p', 'No configured blades.', 'empty'));
+    for (const blade of shelf.blades) {
+      const row = node('div', undefined, 'shelf-row'), text = node('div');
+      const on = blade.on || {};
+      const triggers = [...(on.events || []), ...['cron', 'every_s', 'every_nodes']
+        .filter(key => on[key] != null).map(key => key.replaceAll('_', ' ') + ' ' + on[key])];
+      if (on.manual) triggers.push('manual');
+      text.append(node('h3', blade.id + '@' + blade.version),
+        node('p', (blade.blocks?.join(', ') || 'No blocked transitions') + (blade.origin?.ref ? ' · ' + blade.origin.ref : ''), 'muted'));
+      if (triggers.length) text.append(node('p', 'Runs on ' + triggers.join(', '), 'muted'));
+      const util = blade.telemetry_30d || {};
+      text.append(node('p', ['caught', 'false_alarms', 'p95_ms', 'usd']
+        .map(key => key.replaceAll('_', ' ') + ' ' + (util[key] ?? '—')).join(' · '), 'muted'));
+      const mode = node('select');
+      mode.setAttribute('aria-label', 'Enforcement for ' + blade.id);
+      for (const option of ['off','async','advisory','blocking']) mode.add(new Option(option, option));
+      if (!Array.from(mode.options).some(option => option.value === blade.enforcement)) {
+        mode.add(new Option(blade.enforcement, blade.enforcement));
+      }
+      mode.value = blade.enforcement; mode.disabled = !data.can_configure;
+      mode.onchange = async () => {
+        mode.disabled = true;
+        try {
+          await api('/api/pipeline/' + encodeURIComponent(blade.id) + '?' + studyQuery(), 'PUT', {enforcement:mode.value});
+          await refresh();
+        } catch (error) { mode.value = blade.enforcement; message(error.message, true); mode.disabled = false; }
+      };
+      row.append(text, mode); group.append(row);
+    }
+    screen.append(group);
+  }
+}
+function previewLine(target, label, value) {
+  const line = node('div', undefined, 'preview');
+  line.append(node('h3', label), node('p', value)); target.append(line);
+}
+function approvalDrawer(rows, kernel) {
+  const drawer = byId('approval-drawer'), body = byId('approval-evidence');
+  body.replaceChildren();
+  for (const row of rows) {
+    if (kernel) {
+      body.append(node('h3', row.obligation.kind), node('pre', JSON.stringify(row.obligation.envelope.context, null, 2)));
+    } else {
+      const draft = row.job.draft;
+      previewLine(body, draft.preview.space + ' / ' + draft.preview.title,
+        (draft.preview.page_id ? 'Page ID ' + draft.preview.page_id : 'New page') +
+        ' · ' + (draft.base_version ? 'Base version ' + draft.base_version : 'No existing version') +
+        ' · ' + draft.phase.replaceAll('_', ' ') + ' · SHA-256 ' + draft.content_ref.sha256);
+    }
+  }
+  if (!kernel || kernel.enabled) {
+    const confirm = button('Approve ' + (rows.length === 1 ? 'selection' : rows.length + ' pages'), async () => {
+      confirm.disabled = true;
+      try {
+        if (kernel) {
+          await api('/api/approvals/obligations/' + encodeURIComponent(rows[0].obligation.obligation_id), 'POST',
+            {preview_digest:rows[0].preview_digest});
+        } else {
+          await api('/api/approvals/publications', 'POST', {selections:rows.map(row => ({
+            action_id:row.job.key.action_id, revision:row.job.revision, preview_digest:row.preview_digest,
+          }))});
+        }
+        drawer.close(); await refresh(); message('Approval recorded.');
+      } catch (error) { body.append(node('p', error.message, 'error')); confirm.disabled = false; }
+    });
+    confirm.className = 'primary'; body.append(confirm);
+  }
+  drawer.showModal();
+}
+function approvals(data) {
+  const inbox = panel('Approval inbox');
+  if (!data) inbox.append(node('p', 'Connect an owner credential to review approvals.', 'empty'));
+  else {
+    if (!data.obligations.length && !data.publications.length) inbox.append(node('p', 'No pending approvals.', 'empty'));
+    const selectedRows = [];
+    if (data.publications.length) {
+      const review = button('Review selected pages', () => approvalDrawer(selectedRows));
+      review.disabled = true;
+      for (const row of data.publications) {
+        const label = node('label', undefined, 'preview check'), check = node('input');
+        check.type = 'checkbox';
+        check.onchange = () => {
+          if (check.checked) selectedRows.push(row);
+          else selectedRows.splice(selectedRows.indexOf(row), 1);
+          review.disabled = !selectedRows.length;
+        };
+        const target = row.job.draft.preview;
+        label.append(check, node('span', target.space + ' / ' + target.title + (target.page_id ? ' · ' + target.page_id : '')));
+        inbox.append(label);
+      }
+      inbox.append(review);
+    }
+    for (const row of data.obligations) {
+      const item = node('div', undefined, 'preview');
+      item.append(button('Review ' + row.obligation.kind, () => approvalDrawer([row], {enabled: data.can_acknowledge})));
+      inbox.append(item);
+    }
+  }
+  return inbox;
+}
+function knowledge(data) {
+  const group = panel('Global knowledge');
+  const toolbar = node('div', undefined, 'controls'), select = node('select'), input = node('input');
+  select.setAttribute('aria-label', 'Knowledge type');
+  for (const option of ['Problem','Concept','Kill-List']) select.add(new Option(option, option));
+  select.value = knowledgeKind;
+  select.onchange = () => { knowledgeKind = select.value; knowledgeAfter = 0; refresh(); };
+  input.placeholder = 'Filter by domain'; input.value = domain; input.setAttribute('aria-label', 'Filter by domain');
+  input.onchange = () => { domain = input.value.trim(); knowledgeAfter = 0; refresh(); };
+  toolbar.append(select, input); group.append(toolbar);
+  for (const row of data.items) {
+    const item = node('details', undefined, 'krow');
+    item.append(node('summary', row.canonical_title || row.title || row.name || row.problem_id || row.guard_id || row.entity_id || knowledgeKind),
+      node('pre', JSON.stringify(row, null, 2)));
+    group.append(item);
+  }
+  if (!data.items.length) group.append(node('p', 'No matching records.', 'empty'));
+  if (knowledgeAfter) group.append(button('First page', () => { knowledgeAfter = 0; refresh(); }));
+  if (data.next_cursor) group.append(button('Next page', () => { knowledgeAfter = data.next_cursor.seq; refresh(); }));
+  return group;
+}
+async function refresh() {
+  if (!auth) return;
+  const id = ++renderId, query = studyQuery();
+  try {
+    let paint;
+    if (path === '/overview') {
+      query.set('collapse', String(byId('collapse').checked));
+      const data = await api('/api/overview?' + query); paint = () => overview(data);
+    } else if (path === '/pipeline') {
+      const data = await api('/api/pipeline?' + query); paint = () => pipeline(data);
+    } else {
+      const data = await Promise.all([
+        auth['X-LoopLab-Owner'] ? api('/api/approvals?' + query) : Promise.resolve(null),
+        api('/api/knowledge?' + new URLSearchParams({kind:knowledgeKind, domain, after:knowledgeAfter})),
+      ]);
+      paint = () => screen.replaceChildren(approvals(data[0]), knowledge(data[1]));
+    }
+    if (id === renderId) { paint(); message(''); }
+  } catch (error) { if (id === renderId) message(error.message, true); }
+}
+function navigate(next) {
+  path = next;
+  byId('title').textContent = sections[path];
+  byId('collapse-label').style.display = path === '/overview' ? '' : 'none';
+  for (const link of document.querySelectorAll('nav a')) {
+    if (link.getAttribute('href') === path) link.setAttribute('aria-current', 'page');
+    else link.removeAttribute('aria-current');
+  }
+  screen.replaceChildren(); refresh();
+}
+for (const link of document.querySelectorAll('nav a')) link.addEventListener('click', event => {
+  if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+  event.preventDefault();
+  const next = link.getAttribute('href'); history.pushState({}, '', next); navigate(next);
+});
+window.addEventListener('popstate', () => navigate(location.pathname in sections ? location.pathname : '/overview'));
+byId('connect').onsubmit = async event => {
+  event.preventDefault();
+  const token = byId('token').value;
+  if (!token) { message('Enter an access token.', true); return; }
+  auth = {['X-LoopLab-' + byId('role').value]:token};
+  try {
+    const data = await api('/api/overview');
+    byId('token').value = ''; byId('filters').hidden = false; updateStudies(data.studies); refresh();
+  } catch (error) { auth = undefined; ++renderId; screen.replaceChildren(); byId('filters').hidden = true; message(error.message, true); }
+};
+byId('study').onchange = event => { selected = event.target.value; refresh(); };
+byId('collapse').onchange = () => { openGroups.clear(); refresh(); };
+byId('refresh').onclick = refresh;
+navigate(path);
+setInterval(() => {
+  if (!document.hidden && path === '/overview' && !document.querySelector('dialog[open]')) refresh();
+}, 3000);
+</script>
+</body>
+</html>
+"""

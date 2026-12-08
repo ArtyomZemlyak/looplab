@@ -1,0 +1,166 @@
+"""Open-validation statistical diagnostics with deterministic paired resampling."""
+
+from collections.abc import Hashable, Sequence
+from dataclasses import dataclass
+from math import isfinite, sqrt
+from statistics import NormalDist, mean, stdev
+
+import numpy as np
+
+from looplab_v2.protocol.dto import ScientificAssessment
+
+EXPLORATORY_ONLY = ScientificAssessment.EXPLORATORY_ONLY
+_NORMAL = NormalDist()
+
+
+@dataclass(frozen=True, slots=True)
+class BootstrapResult:
+    delta: float
+    lower: float
+    upper: float
+    confidence: float
+    rows: int
+    clusters: int
+    assessment: ScientificAssessment = EXPLORATORY_ONLY
+
+
+@dataclass(frozen=True, slots=True)
+class CVStability:
+    average: float
+    standard_deviation: float
+    worst: float
+    best: float
+    folds: int
+    assessment: ScientificAssessment = EXPLORATORY_ONLY
+
+
+@dataclass(frozen=True, slots=True)
+class PowerResult:
+    delta: float
+    standard_error: float
+    power: float
+    mde: float
+    clusters: int
+    assessment: ScientificAssessment = EXPLORATORY_ONLY
+
+
+@dataclass(frozen=True, slots=True)
+class EquivalenceResult:
+    delta: float
+    lower: float
+    upper: float
+    p_value: float
+    equivalent: bool
+    margin: float
+    assessment: ScientificAssessment = EXPLORATORY_ONLY
+
+
+def _vector(values: Sequence[float]) -> np.ndarray:
+    vector = np.asarray(values, dtype=float)
+    if vector.ndim != 1 or len(vector) < 2 or not np.isfinite(vector).all():
+        raise ValueError("Expected at least two finite observations")
+    return vector
+
+
+def _paired(
+    treatment: Sequence[float], control: Sequence[float], clusters: Sequence[Hashable] | None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    treated, baseline = _vector(treatment), _vector(control)
+    if len(treated) != len(baseline) or (clusters is not None and len(clusters) != len(treated)):
+        raise ValueError("Treatment, control, and cluster rows must align")
+    with np.errstate(over="ignore", invalid="ignore"):
+        delta = treated - baseline
+    if not np.isfinite(delta).all():
+        raise ValueError("Paired differences must be finite")
+    if clusters is None:
+        return delta, delta, np.ones(len(delta))
+    groups: dict[Hashable, int] = {}
+    indices = [groups.setdefault(key, len(groups)) for key in clusters]
+    if len(groups) < 2:
+        raise ValueError("At least two independent clusters are required")
+    sums = np.bincount(indices, weights=delta)
+    if not np.isfinite(sums).all():
+        raise ValueError("Cluster sums must be finite")
+    return delta, sums, np.bincount(indices)
+
+
+def paired_bootstrap(
+    treatment: Sequence[float], control: Sequence[float], *,
+    clusters: Sequence[Hashable] | None = None, replicates: int = 2000, confidence: float = 0.95,
+    seed: int = 0,
+) -> BootstrapResult:
+    """Resample whole paired clusters and estimate the row-weighted mean difference."""
+    if replicates < 2 or not 0 < confidence < 1:
+        raise ValueError("Invalid bootstrap parameters")
+    delta, sums, counts = _paired(treatment, control, clusters)
+    rng = np.random.default_rng(seed)
+    estimates = np.empty(replicates)
+    # Bound temporary draw-matrix memory independently of the replicate count.
+    batch_size = max(1, min(256, 1_000_000 // len(sums)))
+    for start in range(0, replicates, batch_size):
+        batch = min(batch_size, replicates - start)
+        draw = rng.integers(len(sums), size=(batch, len(sums)))
+        estimates[start:start + batch] = sums[draw].sum(axis=1) / counts[draw].sum(axis=1)
+    tail = (1 - confidence) / 2
+    lower, upper = np.quantile(estimates, [tail, 1 - tail])
+    return BootstrapResult(float(delta.mean()), float(lower), float(upper), confidence, len(delta), len(sums))
+
+
+def cv_stability(scores: Sequence[float], *, direction: str = "max") -> CVStability:
+    values = _vector(scores).tolist()
+    if direction not in {"max", "min"}:
+        raise ValueError("Direction must be max or min")
+    ordered = sorted(values, reverse=direction == "min")
+    return CVStability(mean(values), stdev(values), ordered[0], ordered[-1], len(values))
+
+
+def _paired_error(
+    treatment: Sequence[float], control: Sequence[float], clusters: Sequence[Hashable] | None,
+) -> tuple[float, float, int]:
+    delta, sums, counts = _paired(treatment, control, clusters)
+    estimate = float(delta.mean())
+    influence = sums - counts * estimate
+    groups = len(sums)
+    error = sqrt(float(influence @ influence) * groups / (groups - 1)) / len(delta)
+    return estimate, error, groups
+
+
+def decision_power(
+    treatment: Sequence[float], control: Sequence[float], *,
+    delta: float, clusters: Sequence[Hashable] | None = None, alpha: float = 0.05, target: float = 0.8,
+) -> PowerResult:
+    """Plug-in normal-approximation power and minimum detectable effect."""
+    if not isfinite(delta) or delta < 0 or not 0 < alpha < target < 1:
+        raise ValueError("Invalid effect, alpha or target power")
+    _, se, groups = _paired_error(treatment, control, clusters)
+    critical = -_NORMAL.inv_cdf(alpha / 2)
+
+    def power(standardized: float) -> float:
+        return _NORMAL.cdf(standardized - critical) + _NORMAL.cdf(-standardized - critical)
+
+    low, high = 0.0, critical + max(1.0, _NORMAL.inv_cdf(target))
+    for _ in range(60):
+        middle = (low + high) / 2
+        if power(middle) < target:
+            low = middle
+        else:
+            high = middle
+    achieved = power(delta / se) if se else (1.0 if delta else alpha)
+    return PowerResult(delta, se, achieved, high * se, groups)
+
+
+def tost_equivalence(
+    treatment: Sequence[float], control: Sequence[float], *,
+    margin: float, clusters: Sequence[Hashable] | None = None, alpha: float = 0.05,
+) -> EquivalenceResult:
+    """Two one-sided normal tests with symmetric, predeclared equivalence bounds."""
+    if not isfinite(margin) or margin <= 0 or not 0 < alpha < 0.5:
+        raise ValueError("Invalid equivalence margin or alpha")
+    delta, se, _ = _paired_error(treatment, control, clusters)
+    half_width = -_NORMAL.inv_cdf(alpha) * se
+    lower, upper = delta - half_width, delta + half_width
+    if se:
+        p = max(_NORMAL.cdf(-(delta + margin) / se), _NORMAL.cdf((delta - margin) / se))
+    else:
+        p = 0.0 if abs(delta) < margin else 0.5 if abs(delta) == margin else 1.0
+    return EquivalenceResult(delta, lower, upper, p, p < alpha, margin)

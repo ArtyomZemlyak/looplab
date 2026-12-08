@@ -1,0 +1,138 @@
+"""Local FastAPI control plane. Command routes and OpenAPI come from the protocol."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from hmac import compare_digest
+from ipaddress import ip_address
+import os
+from pathlib import Path
+import socket
+from typing import TYPE_CHECKING
+
+from fastapi import FastAPI, Request
+from starlette.concurrency import run_in_threadpool
+from starlette.responses import Response
+
+from looplab_v2.clients.sdk import (
+    MAX_COMMAND_BYTES, OWNER_HEADER, WORKER_HEADER, Reply, dispatch, json_object,
+)
+from looplab_v2.protocol.commands import COMMANDS
+from looplab_v2.protocol.dto import AccessContext, Cursor, canonical_json
+from looplab_v2.protocol.errors import ErrorCode, ProtocolError
+from looplab_v2.protocol.schema_gen import openapi_schema
+
+if TYPE_CHECKING:
+    from looplab_v2.core.service import KernelService
+
+
+class HeaderAuth:
+    """Resolve server-configured credentials to immutable, scoped principals."""
+
+    def __init__(
+        self, *, owners: Mapping[str, AccessContext] | None = None, workers: Mapping[str, AccessContext] | None = None,
+    ) -> None:
+        self.owners = tuple((token.encode(), access) for token, access in (owners or {}).items())
+        self.workers = tuple((token.encode(), access) for token, access in (workers or {}).items())
+        if set(owners or {}) & set(workers or {}) or any(
+            not token or not access.principal_id or not access.namespace_id or not access.session_id
+            or ((access.role == "owner") != owner)
+            for owner, grants in ((True, self.owners), (False, self.workers)) for token, access in grants
+        ):
+            raise ValueError("Credentials require distinct tokens and authenticated role-bound sessions")
+
+    def __call__(self, request: Request) -> AccessContext:
+        owner = request.headers.getlist(OWNER_HEADER)
+        worker = request.headers.getlist(WORKER_HEADER)
+        if len(owner) + len(worker) == 1:
+            token = (owner or worker)[0].encode()
+            matched = None
+            for expected, access in (self.owners if owner else self.workers):
+                if compare_digest(expected, token):
+                    matched = access
+            if matched is not None:
+                return matched
+        raise ProtocolError(ErrorCode.UNAUTHENTICATED, "A valid control-plane credential is required")
+
+
+def json_response(body: object, status: int = 200) -> Response:
+    return Response(canonical_json(body), status_code=status, media_type="application/json",
+                    headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+
+
+async def read_arguments(request: Request) -> dict:
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > MAX_COMMAND_BYTES:
+            raise ProtocolError(ErrorCode.INVALID_REQUEST, "Request exceeds the command size limit")
+        body.extend(chunk)
+    return json_object(bytes(body))
+
+
+def create_app(service: KernelService, *, auth: HeaderAuth | None = None) -> FastAPI:
+    app = FastAPI(title="LoopLab", openapi_url="/openapi.json", docs_url=None, redoc_url=None)
+    app.openapi = openapi_schema
+    app.state.auth = auth if auth is not None else HeaderAuth()
+
+    @app.exception_handler(ProtocolError)
+    async def protocol_error(request: Request, error: ProtocolError) -> Response:
+        reply = Reply.refusal(error)
+        return json_response(reply.body, reply.status)
+
+    def bind(verb: str):
+        async def route(request: Request) -> Response:
+            access = app.state.auth(request)
+            arguments = await read_arguments(request)
+            reply = await run_in_threadpool(dispatch, service, access, verb, arguments)
+            return json_response(reply.body, reply.status)
+
+        return route
+
+    for verb in COMMANDS:
+        app.add_api_route(f"/v1/{verb}", bind(verb), methods=["POST"], name=verb)
+
+    @app.get("/api/events", include_in_schema=False)
+    def events(request: Request, after: int = 0, limit: int = 100) -> Response:
+        access = app.state.auth(request)
+        if access.role != "owner" and "read_events" not in access.capabilities:
+            raise ProtocolError(ErrorCode.FORBIDDEN_CAPABILITY, "This principal cannot read the event feed")
+        if after < 0 or not 1 <= limit <= 500:
+            raise ProtocolError(ErrorCode.INVALID_REQUEST, "Use a nonnegative cursor and a page size between 1 and 500")
+        return json_response(service.authority.events(Cursor(after), limit, access))
+
+    return app
+
+
+def serve(
+    app: FastAPI, *, host: str = "127.0.0.1", port: int = 8765, unix_socket: str | None = None,
+    certificate: str | None = None, private_key: str | None = None,
+) -> None:
+    """Bind to loopback or a Unix endpoint with owner-only filesystem permissions."""
+    import uvicorn
+
+    if bool(certificate) != bool(private_key):
+        raise ValueError("TLS requires both a certificate and a private key")
+    if not unix_socket:
+        if not ip_address(host).is_loopback:
+            raise ValueError("The control plane only binds to loopback or a Unix socket")
+        uvicorn.run(app, host=host, port=port, ssl_certfile=certificate, ssl_keyfile=private_key)
+        return
+    if certificate:
+        raise ValueError("Use TLS with the loopback listener")
+    path = Path(unix_socket)
+    with socket.socket(socket.AF_UNIX) as listener:
+        # Bind with restrictive permissions from the first moment the path is visible.
+        previous = os.umask(0o177)
+        try:
+            listener.bind(str(path))
+        finally:
+            os.umask(previous)
+        identity = path.stat()
+        try:
+            listener.listen(128)
+            config = uvicorn.Config(app, host=host, port=port, loop="asyncio")
+            uvicorn.Server(config).run(sockets=[listener])
+        finally:
+            current = path.stat() if path.exists() else None
+            if current and (current.st_dev, current.st_ino) == (identity.st_dev, identity.st_ino):
+                path.unlink()

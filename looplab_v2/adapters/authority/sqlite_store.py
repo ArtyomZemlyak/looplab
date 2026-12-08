@@ -1,0 +1,1078 @@
+"""SQLite WAL authority and the SQL implementation shared with PostgreSQL."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import AbstractContextManager, closing, contextmanager
+from dataclasses import dataclass, fields, replace
+from datetime import datetime, timezone
+from enum import StrEnum
+from graphlib import CycleError, TopologicalSorter
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from typing import TypeVar, cast
+from uuid import uuid4
+
+from looplab_v2.core import leases
+from looplab_v2.core.ports import AuthorityView
+from looplab_v2.protocol import dto as d
+from looplab_v2.protocol.errors import ErrorCode as E, ErrorDetail, ProtocolError
+
+from .migrations import Migration, SQL, get_meta, migrations_for, require_schema, run_migrations, set_meta
+
+_T = TypeVar("_T")
+_LOCAL_FILESYSTEMS = frozenset({
+    "apfs", "bcachefs", "btrfs", "ext2", "ext3", "ext4", "f2fs", "hfs", "hfsplus",
+    "jfs", "nilfs2", "ntfs", "ntfs3", "ufs", "xfs", "zfs",
+})
+_MOUNT_ESCAPE = re.compile(r"\\([0-7]{3})")
+
+
+def _unescape_mount_path(value: str) -> str:
+    return _MOUNT_ESCAPE.sub(lambda match: chr(int(match[1], 8)), value)
+
+
+def _mounts() -> Iterator[tuple[Path, str]]:
+    if sys.platform.startswith("linux"):
+        with Path("/proc/self/mountinfo").open(encoding="utf-8", errors="surrogateescape") as mountinfo:
+            for line in mountinfo:
+                location, filesystem = line.split(" - ", 1)
+                yield Path(_unescape_mount_path(location.split()[4])), filesystem.split()[0]
+    elif sys.platform == "darwin":
+        output = subprocess.run(
+            ["/sbin/mount"], check=True, capture_output=True, text=True, timeout=5,
+        ).stdout
+        for line in output.splitlines():
+            match = re.fullmatch(r".+? on (.+) \(([^,()]+)(?:,.*)?\)", line)
+            if match is None:
+                raise ValueError("Unrecognized mount record")
+            yield Path(_unescape_mount_path(match[1])), match[2]
+
+
+def check_local_filesystem(path: str | os.PathLike[str], *, volatile_demo: bool = False) -> None:
+    """Refuse remote, FUSE, volatile and unidentified authority storage."""
+    if volatile_demo:
+        return
+    try:
+        resolved = Path(path).resolve()
+        candidates = [
+            (len(mount.parts), index, kind) for index, (mount, kind) in enumerate(_mounts())
+            if resolved.is_relative_to(mount)
+        ]
+        filesystem = max(candidates, default=(0, 0, ""))[2]
+    except (OSError, RuntimeError, ValueError, IndexError, subprocess.SubprocessError) as error:
+        raise ProtocolError(E.ISOLATION_UNENFORCEABLE, "Cannot verify the authority filesystem") from error
+    if filesystem not in _LOCAL_FILESYSTEMS or resolved.is_relative_to("/dev/shm"):
+        raise ProtocolError(E.ISOLATION_UNENFORCEABLE, "Authority requires a persistent local filesystem")
+
+
+# The wire format omits types nested in JSONMap. Keep those types on disk so an
+# exact command retry gives the same Python response as the original commit.
+_RECORD_TYPES = {
+    cls.__name__: cls for cls in vars(d).values()
+    if isinstance(cls, type) and cls.__module__ == d.__name__ and issubclass(cls, (d.FrozenDTO, StrEnum))
+}
+_RECORD_TYPES.update(ErrorDetail=ErrorDetail, ErrorCode=E)
+
+
+def _encode(value: object) -> object:
+    if isinstance(value, datetime):
+        return {"$type": "datetime", "value": value.isoformat()}
+    if isinstance(value, StrEnum):
+        return {"$type": type(value).__name__, "value": value.value}
+    if isinstance(value, (d.FrozenDTO, ErrorDetail)):
+        return {"$type": type(value).__name__, "value": {
+            field.name: _encode(getattr(value, field.name)) for field in fields(value)
+        }}
+    if isinstance(value, Mapping):
+        encoded = {key: _encode(item) for key, item in value.items()}
+        return {"$type": "mapping", "value": encoded} if "$type" in encoded else encoded
+    if isinstance(value, (list, tuple)):
+        return [_encode(item) for item in value]
+    return value
+
+
+def _decode(value: object) -> object:
+    if isinstance(value, list):
+        return tuple(_decode(item) for item in value)
+    if not isinstance(value, dict):
+        return value
+    if "$type" not in value:
+        return {key: _decode(item) for key, item in value.items()}
+    kind, body = value["$type"], value["value"]
+    if kind == "datetime":
+        return datetime.fromisoformat(body)
+    if kind == "mapping":
+        return {key: _decode(item) for key, item in body.items()}
+    model = _RECORD_TYPES[kind]
+    if issubclass(model, StrEnum):
+        return model(body)
+    return model(**{key: _decode(item) for key, item in body.items()})
+
+
+def _record(value: object) -> str:
+    return _wire(_encode(value))
+
+
+def _read_record(model: type[_T], payload: str) -> _T:
+    value = _decode(json.loads(payload))
+    if not isinstance(value, model):
+        raise ProtocolError(E.EXECUTION_UNKNOWN, "The authority record has an unexpected type")
+    return value
+
+
+def _wire(value: object) -> str:
+    return d.canonical_json(value).decode()
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _utc_text(value: datetime | None) -> str | None:
+    return value.astimezone(timezone.utc).isoformat() if value is not None else None
+
+
+# Indexed columns carry relationships, fences, and scheduling keys. record_json
+# carries the complete DTO, including fields added beyond the section 6.1 DDL.
+@dataclass(frozen=True, slots=True)
+class _Entity:
+    name: str
+    table: str
+    model: type[d.FrozenDTO]
+    key: tuple[str, ...]
+    columns: tuple[str, ...]
+    aliases: tuple[tuple[str, str], ...] = ()
+
+
+_ENTITIES = (
+    _Entity("studies", "studies", d.Study, ("study_id",),
+            ("namespace_id", "campaign_id", "domain_id", "task_key", "state", "active_protocol_rev",
+             "active_driver_term", "preset_id", "guidance_dial"),
+            (("active_protocol_rev", "protocol_rev"), ("active_driver_term", "driver_term"))),
+    _Entity("revisions", "protocol_revisions", d.ProtocolRevision, ("study_id", "protocol_rev"),
+            ("measurement_digest", "admission_digest", "manifest_blob_ref", "author_principal", "reason")),
+    _Entity("drivers", "driver_leases", d.DriverLease, ("study_id", "driver_term"),
+            ("holder_principal", "holder_session_id", "expires_at_utc", "revoked_at_utc")),
+    _Entity("cards", "cards", d.Card, ("card_id",),
+            ("study_id", "hypothesis_id", "card_rev", "state", "workspace_ref", "payload_blob_ref")),
+    _Entity("experiments", "experiments", d.Experiment, ("experiment_id",),
+            ("study_id", "card_id", "arm_name", "control_exp_id", "protocol_rev", "inferential_tier", "wave_id")),
+    _Entity("attempts", "attempts", d.Attempt, ("attempt_id",),
+            ("experiment_id", "study_id", "attempt_no", "attempt_kind", "parent_attempt_id", "source_digest",
+             "applied_config_digest", "provenance_level", "execution_outcome", "measurement_validity",
+             "implementation_status", "scientific_verdict"),
+            (("execution_outcome", "state"), ("implementation_status", "implementation_assessment"),
+             ("scientific_verdict", "scientific_assessment"))),
+    _Entity("stages", "stage_runs", d.StageRun, ("attempt_id", "stage_id", "run_no"),
+            ("role", "cache_key", "reused_from_attempt", "invocation_key", "state", "output_manifest_ref", "checkpoint_ref")),
+    _Entity("obligations", "obligations", d.Obligation, ("obligation_id",),
+            ("namespace_id", "study_id", "kind", "priority_class", "state", "claim_rev", "acceptance_mode",
+             "blocks_transition", "coalesce_key"), (("acceptance_mode", "acceptance"),)),
+    _Entity("guards", "authoritative_guards", d.Guard, ("guard_id",),
+            ("namespace_id", "domain_id", "scope_key", "guard_kind", "fingerprint", "strikes", "active")),
+)
+_ENTITY_BY_NAME = {entity.name: entity for entity in _ENTITIES}
+_COMPUTE_EFFECTS = ("place_stage", "launch_stage", "cancel_stage", "release_stage")
+_OCCUPIED_ATTEMPTS = frozenset({d.AttemptState.STARTING, d.AttemptState.RUNNING,
+                               d.AttemptState.EXITED, d.AttemptState.UNKNOWN})
+
+
+def _project_columns(row: d.FrozenDTO) -> dict[str, object]:
+    if isinstance(row, d.DriverLease):
+        return {"expires_at_utc": _utc_text(row.expires_at_utc), "revoked_at_utc": _utc_text(row.revoked_at_utc)}
+    if isinstance(row, d.Card):
+        return {"depends_on_json": _wire(row.depends_on)}
+    if isinstance(row, d.Experiment):
+        return {"eval_contract_id": row.eval_contract.eval_contract_id, "eval_closure_sha256": row.eval_contract.closure_sha256}
+    if isinstance(row, d.Attempt):
+        return {"isolation_attest_json": _wire(row.isolation_attestation), "metrics_json": _wire(row.metrics)}
+    if isinstance(row, d.StageRun):
+        return {"execution_fence": row.execution_fence.execution_fence if row.execution_fence else None,
+                "native_handle_json": _wire(row.native_handle) if row.native_handle else None}
+    if isinstance(row, d.Obligation):
+        return {"input_digest": row.envelope.input_digest, "context_json": _wire(row.envelope.context),
+                "output_schema_ref": row.envelope.output_schema_ref,
+                "holder_principal": row.claim.holder_principal if row.claim else None,
+                "lease_expires_utc": _utc_text(row.claim.expires_at_utc) if row.claim else None,
+                "receipt_json": _wire(row.receipt) if row.receipt else None}
+    if isinstance(row, d.Guard):
+        return {"active": int(row.active), "evidence_refs_json": _wire(row.evidence_refs)}
+    return {}
+
+
+def _insert(sql: SQL, table: str, values: Mapping[str, object], suffix: str = "") -> None:
+    placeholders = ", ".join("?" for _ in values)
+    sql.execute(f"INSERT INTO {table} ({', '.join(values)}) VALUES ({placeholders}) {suffix}", tuple(values.values()))
+
+
+def _append_event(sql: SQL, event: d.AuthorityEvent, now: datetime) -> int:
+    timestamp = (event.created_at_utc or now).astimezone(timezone.utc)
+    record = replace(event, seq=0, created_at_utc=timestamp)
+    # The sequence is always read from the database, never from a caller's event.
+    fact = event.payload.get("fact_ref")
+    row = sql.execute(
+        "INSERT INTO journal_events (event_id, namespace_id, study_id, event_type, schema_version, authority_class, "
+        "actor_principal, protocol_rev, payload_json, fact_ref, visibility_class, created_at_utc, record_json) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING seq",
+        (record.event_id, record.namespace_id, record.study_id, record.event_type, record.schema_version,
+         record.authority_class, record.actor_principal, record.protocol_rev, _wire(record.payload),
+         fact if isinstance(fact, str) and fact else None, record.visibility_class, _utc_text(timestamp), _record(record)),
+    ).fetchone()
+    assert row is not None
+    return row[0]
+
+
+def _events(rows: list[tuple]) -> tuple[d.AuthorityEvent, ...]:
+    return tuple(replace(_read_record(d.AuthorityEvent, payload), seq=seq) for seq, payload in rows)
+
+
+def _authenticated(access: d.AccessContext) -> None:
+    if not access.principal_id or not access.namespace_id:
+        raise ProtocolError(E.UNAUTHENTICATED, "An authenticated principal is required")
+
+
+def _require_incarnation(current: str, presented: str) -> None:
+    if not presented or current != presented:
+        raise ProtocolError(E.EXECUTION_UNKNOWN, "Authority capability belongs to a prior store incarnation")
+
+
+def _health(sql: SQL, schema: int) -> d.StoreHealth:
+    require_schema(sql, schema)
+    incarnation = get_meta(sql, "store_incarnation_id")
+    required = get_meta(sql, "reconciliation_required")
+    if not incarnation or required not in {"0", "1"} or get_meta(sql, "backup_only") == "1":
+        raise ProtocolError(E.EXECUTION_UNKNOWN, "Authority identity is unavailable")
+    return d.StoreHealth(incarnation, reconciliation_required=required == "1", details={"schema_version": schema})
+
+
+@dataclass(frozen=True, slots=True)
+class _ReservationChange:
+    invocation_key: str
+    receipt: d.ReservationReceipt
+    state: str
+
+
+class _AuthorityView:
+    def __init__(
+        self, sql: SQL, namespace: str, health: d.StoreHealth, now: datetime,
+        reservation_lookup: Callable[[d.ReservationRef], d.ReservationReceipt | None] | None = None,
+    ) -> None:
+        self.sql = sql
+        self.namespace = namespace
+        self.health = health
+        self.now = now
+        self.reservation_lookup = reservation_lookup
+        self.reservations: list[_ReservationChange] = []
+        self.releases: list[d.ReleaseProof] = []
+
+    def _check_namespace(self, namespace: str) -> None:
+        if namespace != self.namespace:
+            raise ProtocolError(E.FORBIDDEN_CAPABILITY, "Authority scope differs from the requested namespace")
+
+    def _check_parent(self, table: str, key: str, identity: str | None, column: str, expected: str) -> None:
+        if identity is None:
+            return
+        row = self.sql.execute(f"SELECT {column} FROM {table} WHERE {key} = ?", (identity,)).fetchone()
+        if row is None or row[0] != expected:
+            raise ProtocolError(E.INVALID_REQUEST, "An authority reference is unavailable in this scope")
+
+    def _check_study(self, study_id: str | None) -> None:
+        self._check_parent("studies", "study_id", study_id, "namespace_id", self.namespace)
+
+    def cursor(self, *, public: bool = False) -> d.Cursor:
+        visible = " AND visibility_class = 'normal'" if public else ""
+        row = self.sql.execute(
+            "SELECT COALESCE(MAX(seq), 0) FROM journal_events WHERE namespace_id = ?" + visible, (self.namespace,),
+        ).fetchone()
+        assert row is not None
+        return d.Cursor(row[0])
+
+    def get_snapshot(self, query: d.AuthorityQuery, *, public: bool = False) -> d.AuthoritySnapshot:
+        self._check_namespace(query.namespace_id)
+        scope = query.study_id
+        updates: dict[str, tuple[d.FrozenDTO, ...]] = {}
+        for entity in _ENTITIES:
+            table = entity.table
+            if entity.name == "stages":
+                source = f"{table} r JOIN attempts a ON a.attempt_id = r.attempt_id JOIN studies s ON s.study_id = a.study_id"
+                domain, study_column = "s.namespace_id", "a.study_id"
+            elif "namespace_id" not in entity.columns:
+                source = f"{table} r JOIN studies s ON s.study_id = r.study_id"
+                domain, study_column = "s.namespace_id", "r.study_id"
+            else:
+                source, domain, study_column = f"{table} r", "r.namespace_id", "r.study_id"
+            where, parameters = f"{domain} = ?", (self.namespace,)
+            if scope is not None and entity.name != "guards":
+                where += f" AND {study_column} = ?"
+                parameters += (scope,)
+            if query.obligation_id is not None and entity.name == "obligations":
+                where += " AND r.obligation_id = ?"
+                parameters += (query.obligation_id,)
+            order = ", ".join("r." + key for key in entity.key)
+            rows = self.sql.execute(f"SELECT r.record_json FROM {source} WHERE {where} ORDER BY {order}", parameters)
+            updates[entity.name] = tuple(_read_record(entity.model, payload) for (payload,) in rows.fetchall())
+        for name in ("problems", "occurrences"):
+            rows = self._problem_rows(name)
+            updates[name] = tuple(
+                cast(d.FrozenDTO, row) for _, row in sorted(rows.items())
+                if name == "problems" or scope is None or row.study_id == scope
+            )
+        where, parameters = "namespace_id = ?", (self.namespace,)
+        if scope is not None:
+            where += " AND study_id = ?"
+            parameters += (scope,)
+        if public:
+            where += " AND visibility_class = 'normal'"
+        facts = self.sql.execute(
+            f"SELECT DISTINCT fact_ref FROM journal_events WHERE {where} AND fact_ref IS NOT NULL ORDER BY fact_ref",
+            parameters,
+        ).fetchall()
+        return d.AuthoritySnapshot(
+            namespace_id=self.namespace, cursor=self.cursor(public=public),
+            store_incarnation_id=self.health.store_incarnation_id,
+            reconciliation_required=self.health.reconciliation_required,
+            fact_refs=tuple(ref for (ref,) in facts), **updates,
+        )
+
+    def get_receipt(self, key: d.CommandKey) -> d.CommandReceipt | None:
+        result = self.sql.execute(
+            "SELECT namespace_id, record_json FROM command_receipts "
+            "WHERE principal_id = ? AND scope_id = ? AND command_id = ?", (key.principal_id, key.scope_id, key.command_id),
+        ).fetchone()
+        if result is None:
+            return None
+        self._check_namespace(result[0])
+        return _read_record(d.CommandReceipt, result[1])
+
+    def _problem_rows(self, name: str) -> dict[str, d.Problem | d.ProblemOccurrence]:
+        row = self.sql.execute(
+            f"SELECT {name}_json FROM namespaces WHERE namespace_id = ?", (self.namespace,),
+        ).fetchone()
+        return _read_record(dict, row[0]) if row is not None else {}
+
+    def _save_problems(self, changes: d.AuthorityChanges) -> None:
+        for name, values, identity in (
+            ("problems", changes.problems, "problem_id"), ("occurrences", changes.occurrences, "occurrence_id"),
+        ):
+            if not values:
+                continue
+            existing = self._problem_rows(name)
+            for row in values:
+                self._check_namespace(row.namespace_id)
+                if isinstance(row, d.ProblemOccurrence):
+                    self._check_study(row.study_id)
+                existing[getattr(row, identity)] = row
+            self.sql.execute(f"UPDATE namespaces SET {name}_json = ? WHERE namespace_id = ?",
+                             (_record(existing), self.namespace))
+
+    def _save_entity(self, entity: _Entity, row: d.FrozenDTO) -> None:
+        aliases = dict(entity.aliases)
+        values = {column: getattr(row, aliases.get(column, column)) for column in (*entity.key, *entity.columns)}
+        values.update(_project_columns(row), record_json=_record(row))
+        self._validate_entity(row)
+        keys = tuple(values[key] for key in entity.key)
+        where = " AND ".join(f"{key} = ?" for key in entity.key)
+        old = self.sql.execute(f"SELECT record_json FROM {entity.table} WHERE {where}", keys).fetchone()
+        if old is not None:
+            self._validate_replacement(row, _read_record(entity.model, old[0]))
+        stamp = _utc_text(self.now)
+        if entity.name == "drivers":
+            values["acquired_at_utc"] = stamp
+        elif entity.name != "stages":
+            values["created_at_utc"] = stamp
+        if entity.name in {"studies", "cards", "attempts", "obligations"}:
+            values["updated_at_utc"] = stamp
+        immutable = {*entity.key, "created_at_utc", "acquired_at_utc"}
+        assignments = ", ".join(f"{column} = excluded.{column}" for column in values if column not in immutable)
+        _insert(self.sql, entity.table, values, f"ON CONFLICT ({', '.join(entity.key)}) DO UPDATE SET {assignments}")
+
+    def _validate_entity(self, row: d.FrozenDTO) -> None:
+        if isinstance(row, (d.Study, d.Obligation, d.Guard)):
+            self._check_namespace(row.namespace_id)
+        if isinstance(row, d.Study):
+            self._check_parent("campaigns", "campaign_id", row.campaign_id, "namespace_id", self.namespace)
+        elif isinstance(row, d.StageRun):
+            result = self.sql.execute("SELECT study_id FROM attempts WHERE attempt_id = ?", (row.attempt_id,)).fetchone()
+            if result is None:
+                raise ProtocolError(E.INVALID_REQUEST, "Stage attempt is unavailable in this scope")
+            self._check_study(result[0])
+            if row.reused_from_attempt is not None:
+                producer = self.sql.execute("SELECT study_id FROM attempts WHERE attempt_id = ?",
+                                            (row.reused_from_attempt,)).fetchone()
+                if producer is None:
+                    raise ProtocolError(E.INVALID_REQUEST, "Producer attempt is unavailable in this scope")
+                self._check_study(producer[0])
+        elif not isinstance(row, d.Guard):
+            self._check_study(row.study_id)
+        if isinstance(row, d.Experiment):
+            self._check_parent("cards", "card_id", row.card_id, "study_id", row.study_id)
+            self._check_parent("experiments", "experiment_id", row.control_exp_id, "study_id", row.study_id)
+        if isinstance(row, d.Attempt):
+            self._check_parent("experiments", "experiment_id", row.experiment_id, "study_id", row.study_id)
+            self._check_parent("attempts", "attempt_id", row.parent_attempt_id, "study_id", row.study_id)
+        if isinstance(row, d.Obligation) and row.claim is not None:
+            if row.claim.claim_rev != row.claim_rev or row.claim.obligation_id != row.obligation_id:
+                raise ProtocolError(E.STALE_CLAIM_REV, "The claim does not bind this obligation revision")
+
+    @staticmethod
+    def _validate_replacement(row: d.FrozenDTO, old: d.FrozenDTO) -> None:
+        for name in ("namespace_id", "study_id", "attempt_id", "experiment_id", "invocation_key"):
+            if getattr(old, name, None) != getattr(row, name, None):
+                raise ProtocolError(E.INVALID_REQUEST, "Authority entity ownership and identity are immutable")
+        if isinstance(old, d.StageRun) and old.execution_fence is not None and row.execution_fence != old.execution_fence:
+            raise ProtocolError(E.EXECUTION_UNKNOWN, "The execution fence is already bound to this invocation")
+        for field, error in (
+            ("protocol_rev", E.PROTOCOL_REV_CONFLICT), ("driver_term", E.STALE_DRIVER_TERM), ("claim_rev", E.STALE_CLAIM_REV),
+        ):
+            if getattr(row, field, 0) < getattr(old, field, 0):
+                raise ProtocolError(error, "An authority fence cannot move backwards")
+
+    def reserve_resources(
+        self, invocation_key: str, receipt: d.ReservationReceipt, *, active: bool = False,
+    ) -> None:
+        """Queue allocator custody for this transaction, bound to its stage grant."""
+        self.reservations.append(_ReservationChange(invocation_key, receipt, "ACTIVE" if active else "RESERVED"))
+
+    def release_resources(self, proof: d.ReleaseProof) -> None:
+        self.releases.append(proof)
+
+    def _stage(self, invocation_key: str) -> d.StageRun:
+        row = self.sql.execute(
+            "SELECT r.record_json FROM stage_runs r JOIN attempts a ON a.attempt_id = r.attempt_id "
+            "JOIN studies s ON s.study_id = a.study_id WHERE s.namespace_id = ? AND r.invocation_key = ?",
+            (self.namespace, invocation_key),
+        ).fetchone()
+        if row is None:
+            raise ProtocolError(E.INVALID_REQUEST, "Stage is unavailable in this scope")
+        return _read_record(d.StageRun, row[0])
+
+    def _reserve(self, change: _ReservationChange) -> None:
+        if self.health.reconciliation_required:
+            raise ProtocolError(E.EXECUTION_UNKNOWN, "Restore reconciliation is required before reserving resources")
+        stage = self._stage(change.invocation_key)
+        receipt = change.receipt
+        fence = stage.execution_fence
+        if fence is None or stage.reservation_ref != receipt.ref or stage.state not in leases.OCCUPIED_STAGES:
+            raise ProtocolError(E.EXECUTION_UNKNOWN, "Resource custody requires a matching fenced stage")
+        _require_incarnation(self.health.store_incarnation_id, fence.store_incarnation_id)
+        resources = tuple(sorted(set(receipt.plan.resource_ids)))
+        if (not receipt.ref.reservation_id or not receipt.plan.pool.pool_id or "" in resources
+                or len(resources) != len(receipt.plan.resource_ids)):
+            raise ProtocolError(E.INVALID_REQUEST, "Resource reservation requires a stable allocation identity")
+        if stage.spec is not None and stage.spec.resources != receipt.plan.request:
+            raise ProtocolError(E.INVALID_REQUEST, "Resource reservation differs from the frozen stage request")
+        identity = receipt.ref.reservation_id
+        existing = self.sql.execute(
+            "SELECT pool_id, resource_id, invocation_key, execution_fence, state FROM resource_reservations "
+            "WHERE reservation_ref = ? ORDER BY resource_id", (identity,),
+        ).fetchall()
+        desired = [(receipt.plan.pool.pool_id, resource, stage.invocation_key, fence.execution_fence) for resource in resources]
+        if existing:
+            if [tuple(row[:4]) for row in existing] != desired or any(row[4] in {"RELEASED", "UNKNOWN_HELD"} for row in existing):
+                raise ProtocolError(E.RESOURCE_BUSY, "The reservation identity is already bound")
+            if change.state == "ACTIVE":
+                self.sql.execute("UPDATE resource_reservations SET state = 'ACTIVE' WHERE reservation_ref = ?", (identity,))
+            return
+        for pool, resource, invocation, counter in desired:
+            conflict = self.sql.execute(
+                "SELECT 1 FROM resource_reservations WHERE pool_id = ? AND resource_id = ? AND state <> 'RELEASED'",
+                (pool, resource),
+            ).fetchone()
+            if conflict is not None:
+                raise ProtocolError(E.RESOURCE_BUSY, "A reserved resource is still occupied")
+            _insert(self.sql, "resource_reservations", {
+                "reservation_id": d.content_digest((identity, resource)), "reservation_ref": identity, "pool_id": pool,
+                "resource_id": resource, "invocation_key": invocation, "execution_fence": counter, "state": change.state,
+                "granted_at_utc": _utc_text(self.now),
+            })
+
+    def _release(self, proof: d.ReleaseProof) -> None:
+        stage = self._stage(proof.invocation_key)
+        leases.require_release_proof(stage, proof, self.health.store_incarnation_id)
+        if not stage.termination_confirmed:
+            raise ProtocolError(E.EXECUTION_UNKNOWN, "Resource release requires committed termination evidence")
+        _release_rows(self.sql, proof, self.now)
+
+    def _check_incarnation_effects(self, plan: d.CommitPlan) -> None:
+        if self.health.reconciliation_required and any(item.kind in _COMPUTE_EFFECTS for item in plan.outbox):
+            raise ProtocolError(E.EXECUTION_UNKNOWN, "Restore reconciliation is required before changing execution custody")
+        for stage in plan.changes.stages:
+            if stage.execution_fence is not None:
+                _require_incarnation(self.health.store_incarnation_id, stage.execution_fence.store_incarnation_id)
+        for obligation in plan.changes.obligations:
+            if obligation.claim is not None and obligation.claim.store_incarnation_id != self.health.store_incarnation_id:
+                raise ProtocolError(E.STALE_CLAIM_REV, "The obligation claim belongs to a prior store incarnation")
+
+    def _apply_outbox_custody(self, items: tuple[d.OutboxItem, ...]) -> None:
+        for item in items:
+            grant = item.payload.get("grant")
+            if item.kind == "launch_stage" and self.reservation_lookup is not None:
+                if not isinstance(grant, d.ExecutionGrant) or grant.invocation_key != item.subject_id:
+                    raise ProtocolError(E.EXECUTION_UNKNOWN, "Launch custody requires a matching execution grant")
+                stage = self._stage(grant.invocation_key)
+                if stage.execution_fence != grant.fence or stage.spec != grant.stage:
+                    raise ProtocolError(E.EXECUTION_UNKNOWN, "The launch grant differs from its stored stage")
+                receipt = self.reservation_lookup(grant.reservation)
+                if receipt is None or receipt.ref != grant.reservation:
+                    raise ProtocolError(E.EXECUTION_UNKNOWN, "The allocator's reservation receipt is unavailable")
+                self._reserve(_ReservationChange(grant.invocation_key, receipt, "RESERVED"))
+            proof = item.payload.get("proof")
+            if item.kind == "release_stage" and isinstance(proof, d.ReleaseProof):
+                self._release(proof)
+
+    def commit(self, plan: d.CommitPlan) -> d.CommitReceipt:
+        cursor = self.cursor()
+        receipt = plan.receipt
+        existing = self.get_receipt(receipt.key) if receipt is not None else None
+        if existing is not None:
+            if existing.request_digest != receipt.request_digest:
+                raise ProtocolError(E.IDEMPOTENCY_PAYLOAD_MISMATCH, "The command key already binds different arguments")
+            return d.CommitReceipt(existing, cursor, replayed=True)
+        if plan.replayed:
+            raise ProtocolError(E.INVALID_REQUEST, "A replay requires a previously committed receipt")
+        changed = any(getattr(plan.changes, field.name) for field in fields(d.AuthorityChanges))
+        if not (receipt or plan.events or plan.outbox or changed or self.reservations or self.releases):
+            return d.CommitReceipt(None, cursor)
+        self._check_incarnation_effects(plan)
+        _insert(self.sql, "namespaces", {"namespace_id": self.namespace, "policy_ref": "",
+                                        "created_at_utc": _utc_text(self.now)}, "ON CONFLICT (namespace_id) DO NOTHING")
+        for entity in _ENTITIES:
+            for row in _dependency_order(entity, getattr(plan.changes, entity.name)):
+                self._save_entity(entity, row)
+        self._save_problems(plan.changes)
+        for change in self.reservations:
+            self._reserve(change)
+        for proof in self.releases:
+            self._release(proof)
+        self._apply_outbox_custody(plan.outbox)
+        for event in plan.events:
+            self._check_namespace(event.namespace_id)
+            self._check_study(event.study_id)
+            cursor = d.Cursor(_append_event(self.sql, event, self.now))
+        for item in plan.outbox:
+            self._check_namespace(item.namespace_id)
+            self._check_study(item.study_id)
+            _insert(self.sql, "outbox", {
+                "action_id": item.key.action_id, "namespace_id": item.namespace_id, "study_id": item.study_id,
+                "kind": item.kind, "subject_id": item.subject_id, "payload_json": _wire(item.payload),
+                "record_json": _record(item), "committed_seq": cursor.seq,
+                "store_incarnation_id": self.health.store_incarnation_id, "created_at_utc": _utc_text(self.now),
+            })
+        if receipt is not None:
+            receipt = replace(receipt, committed_seq=cursor.seq)
+            _insert(self.sql, "command_receipts", {
+                "principal_id": receipt.key.principal_id, "scope_id": receipt.key.scope_id,
+                "command_id": receipt.key.command_id, "namespace_id": self.namespace,
+                "request_digest": receipt.request_digest, "http_status": receipt.http_status,
+                "response_json": _wire(receipt.response), "record_json": _record(receipt),
+                "committed_seq": cursor.seq, "created_at_utc": _utc_text(self.now),
+            })
+        return d.CommitReceipt(receipt, cursor)
+
+
+def _dependency_order(entity: _Entity, rows: tuple[d.FrozenDTO, ...]) -> tuple[d.FrozenDTO, ...]:
+    indexed = {tuple(getattr(row, key) for key in entity.key): row for row in rows}
+    if len(indexed) != len(rows):
+        raise ProtocolError(E.INVALID_REQUEST, "An authority change contains a duplicate entity identity")
+    relation = {"attempts": "parent_attempt_id", "experiments": "control_exp_id"}.get(entity.name)
+    if relation is None:
+        return rows
+    graph = TopologicalSorter()
+    for key, row in indexed.items():
+        parent = (getattr(row, relation),)
+        graph.add(key, *((parent,) if parent in indexed else ()))
+    try:
+        return tuple(indexed[key] for key in graph.static_order())
+    except CycleError as error:
+        raise ProtocolError(E.INVALID_REQUEST, "An authority change contains a cyclic relationship") from error
+
+
+def _release_rows(sql: SQL, proof: d.ReleaseProof, now: datetime) -> None:
+    sql.execute(
+        "UPDATE resource_reservations SET state = 'RELEASED', released_at_utc = ?, release_proof_json = ? "
+        "WHERE invocation_key = ? AND execution_fence = ? AND state <> 'RELEASED'",
+        (_utc_text(now), _wire(proof), proof.invocation_key, proof.fence.execution_fence),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class DisclosureWatermark:
+    """Current consumption obtained from an independent, durable vault."""
+
+    waves_consumed: int
+    lockbox_consumed: int
+    evidence_ref: str
+
+
+@dataclass(frozen=True, slots=True)
+class VaultReadback:
+    """Spend readback from a vault that has fenced the superseded incarnation."""
+
+    store_incarnation_id: str
+    releases: Mapping[str, DisclosureWatermark]
+    ledger_evidence_ref: str
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutionReadback:
+    """Complete inventory taken after fencing the prior incarnation against new launches."""
+
+    store_incarnation_id: str
+    inventory_evidence_ref: str
+    occupied_invocations: tuple[str, ...] = ()
+    release_proofs: tuple[d.ReleaseProof, ...] = ()
+    executed_invocations: tuple[str, ...] = ()
+
+
+class _SQLAuthorityStore:
+    _dialect: str
+    _clock: Callable[[], datetime] | None
+    _reservation_lookup: Callable[[d.ReservationRef], d.ReservationReceipt | None] | None
+
+    def _transaction(self, *, write: bool, migration: bool = False, dry_run: bool = False) -> AbstractContextManager[SQL]:
+        raise NotImplementedError
+
+    def _run(self, operation: Callable[[SQL], _T], *, write: bool = False) -> _T:
+        with self._transaction(write=write) as sql:
+            return operation(sql)
+
+    def _now(self, sql: SQL) -> datetime:
+        return (self._clock or _utc_now)().astimezone(timezone.utc)
+
+    def _current_health(self, sql: SQL) -> d.StoreHealth:
+        return _health(sql, len(migrations_for(self._dialect)))
+
+    def migrate(self, *, dry_run: bool = False, migrations: tuple[Migration, ...] | None = None) -> tuple[int, ...]:
+        """Validate or apply a schema migration under the backend's exclusive migration lock."""
+        with self._transaction(write=True, migration=True, dry_run=dry_run) as sql:
+            return run_migrations(sql, migrations if migrations is not None else migrations_for(self._dialect), self._now(sql))
+
+    def capabilities(self) -> dict[str, bool]:
+        return {"serializable": True, "atomic_outbox": True, "journal_export": True}
+
+    def health(self) -> d.StoreHealth:
+        try:
+            return self._run(self._current_health)
+        except Exception as error:  # noqa: BLE001 — Health reports backend outages without granting authority.
+            return d.StoreHealth("", healthy=False, reconciliation_required=True,
+                                 details={"failure_type": type(error).__name__})
+
+    def transact(
+        self, scopes: d.LockScope, apply: Callable[[AuthorityView, d.AuthorityTime], d.CommitPlan],
+    ) -> d.CommitReceipt:
+        """Evaluate a side-effect-free callback against fenced, serialized authority rows."""
+        if not scopes.namespace_id:
+            raise ProtocolError(E.INVALID_REQUEST, "An authority transaction requires a namespace")
+
+        def operation(sql: SQL) -> d.CommitReceipt:
+            health = self._current_health(sql)
+            now = self._now(sql)
+            view = _AuthorityView(sql, scopes.namespace_id, health, now, self._reservation_lookup)
+            plan = apply(view, d.AuthorityTime(now, health.store_incarnation_id))
+            return view.commit(plan)
+
+        return self._run(operation, write=True)
+
+    def snapshot(self, query: d.AuthorityQuery, access: d.AccessContext) -> d.AuthoritySnapshot:
+        _authenticated(access)
+
+        def operation(sql: SQL) -> d.AuthoritySnapshot:
+            view = _AuthorityView(sql, access.namespace_id, self._current_health(sql), self._now(sql))
+            return view.get_snapshot(query, public=True)
+
+        return self._run(operation)
+
+    def events(self, cursor: d.Cursor | None, limit: int, access: d.AccessContext) -> d.EventPage:
+        _authenticated(access)
+        if limit < 1 or limit >= 2**63 - 1 or cursor is not None and not 0 <= cursor.seq < 2**63:
+            raise ProtocolError(E.INVALID_REQUEST, "Invalid authority event page")
+
+        def operation(sql: SQL) -> d.EventPage:
+            self._current_health(sql)
+            rows = sql.execute(
+                "SELECT seq, record_json FROM journal_events WHERE namespace_id = ? AND visibility_class = 'normal' "
+                "AND seq > ? ORDER BY seq LIMIT ?", (access.namespace_id, cursor.seq if cursor else 0, limit + 1),
+            ).fetchall()
+            next_cursor = d.Cursor(rows[limit - 1][0]) if len(rows) > limit else None
+            return d.EventPage(_events(rows[:limit]), next_cursor)
+
+        return self._run(operation)
+
+    def export_events_jsonl(self, destination: str | os.PathLike[str], access: d.AccessContext | None = None) -> int:
+        """Export a consistent committed snapshot. Omit access only for an operator's raw export."""
+        if access is not None:
+            _authenticated(access)
+        target = Path(destination).absolute()
+        if target.exists() or target.is_symlink():
+            raise FileExistsError(target)
+        with _temporary_sibling(target) as temporary:
+            filters = " AND namespace_id = ? AND visibility_class = 'normal'" if access is not None else ""
+            after, count = 0, 0
+            with self._transaction(write=False) as sql, temporary.open("wb") as stream:
+                self._current_health(sql)
+                while True:
+                    arguments = (after,) if access is None else (after, access.namespace_id)
+                    rows = sql.execute(
+                        f"SELECT seq, record_json FROM journal_events WHERE seq > ?{filters} ORDER BY seq LIMIT 1000",
+                        arguments,
+                    ).fetchall()
+                    if not rows:
+                        break
+                    for event in _events(rows):
+                        stream.write(d.canonical_json(event) + b"\n")
+                    after = rows[-1][0]
+                    count += len(rows)
+                stream.flush()
+                os.fsync(stream.fileno())
+            _publish_file(temporary, target)
+            return count
+
+    def pending_outbox(
+        self, access: d.AccessContext, *, expected_incarnation: str, limit: int = 100,
+    ) -> tuple[d.OutboxItem, ...]:
+        self._outbox_access(access)
+        if not 1 <= limit < 2**63:
+            raise ProtocolError(E.INVALID_REQUEST, "Invalid outbox page size")
+
+        def operation(sql: SQL) -> tuple[d.OutboxItem, ...]:
+            health = self._current_health(sql)
+            _require_incarnation(health.store_incarnation_id, expected_incarnation)
+            if health.reconciliation_required:
+                return ()
+            rows = sql.execute(
+                "SELECT record_json FROM outbox WHERE namespace_id = ? "
+                "AND delivered_at_utc IS NULL AND quarantined_at_utc IS NULL "
+                "ORDER BY committed_seq, action_id LIMIT ?", (access.namespace_id, limit),
+            ).fetchall()
+            return tuple(_read_record(d.OutboxItem, payload) for (payload,) in rows)
+
+        return self._run(operation)
+
+    def acknowledge_outbox(
+        self, access: d.AccessContext, key: d.ActionKey, *, expected_incarnation: str,
+    ) -> bool:
+        """Record a delivery after the consumer applied the idempotent effect."""
+        self._outbox_access(access)
+
+        def operation(sql: SQL) -> bool:
+            health = self._current_health(sql)
+            _require_incarnation(health.store_incarnation_id, expected_incarnation)
+            if health.reconciliation_required:
+                raise ProtocolError(E.EXECUTION_UNKNOWN, "Outbox delivery is held for restore reconciliation")
+            row = sql.execute(
+                "UPDATE outbox SET delivered_at_utc = COALESCE(delivered_at_utc, ?) "
+                "WHERE namespace_id = ? AND action_id = ? AND quarantined_at_utc IS NULL RETURNING action_id",
+                (_utc_text(self._now(sql)), access.namespace_id, key.action_id),
+            ).fetchone()
+            return row is not None
+
+        return self._run(operation, write=True)
+
+    @staticmethod
+    def _outbox_access(access: d.AccessContext) -> None:
+        _authenticated(access)
+        if access.role != "owner" and "outbox:deliver" not in access.capabilities:
+            raise ProtocolError(E.FORBIDDEN_CAPABILITY, "Outbox delivery requires an authorized consumer")
+
+    def require_disclosure_incarnation(self, expected_incarnation: str) -> None:
+        """Fence this store before asking the independent vault to burn a ticket."""
+        health = self.health()
+        _require_incarnation(health.store_incarnation_id, expected_incarnation)
+        if health.reconciliation_required:
+            raise ProtocolError(E.EXECUTION_UNKNOWN, "Lockbox and alpha spending are held for restore reconciliation")
+
+    def reconcile_restore(
+        self, expected_incarnation: str,
+        read_vault: Callable[[str, tuple[str, ...]], VaultReadback],
+        read_execution: Callable[[str, str], ExecutionReadback],
+    ) -> None:
+        """Reopen only after independently witnessed spend and confirmed old process termination.
+
+        The operator supplies trusted vault and runner readbacks. The runner must
+        cover all occupancy from the superseded incarnation, including launches
+        missing from the backup. Unknown or still-active custody holds the fence.
+        """
+        def operation(sql: SQL) -> None:
+            health = self._current_health(sql)
+            _require_incarnation(health.store_incarnation_id, expected_incarnation)
+            if not health.reconciliation_required:
+                return
+            now = self._now(sql)
+            releases = sql.execute(
+                "SELECT release_id, waves_consumed, lockbox_consumed FROM exposure_releases ORDER BY release_id",
+            ).fetchall()
+            # Even an empty local release set needs a vault capable of fencing the new incarnation.
+            vault = read_vault(expected_incarnation, tuple(row[0] for row in releases))
+            _require_incarnation(expected_incarnation, vault.store_incarnation_id)
+            if not vault.ledger_evidence_ref:
+                raise ProtocolError(E.EXECUTION_UNKNOWN, "The vault did not attest its disclosure ledger")
+            for release, waves, lockbox in releases:
+                mark = vault.releases.get(release)
+                if (mark is None or not mark.evidence_ref or type(mark.waves_consumed) is not int
+                        or type(mark.lockbox_consumed) is not int or mark.waves_consumed < waves
+                        or mark.lockbox_consumed < lockbox):
+                    raise ProtocolError(E.EXECUTION_UNKNOWN, "Vault consumption is incomplete or behind authority")
+                sql.execute(
+                    "UPDATE exposure_releases SET waves_consumed = ?, lockbox_consumed = ?, vault_high_water = ? "
+                    "WHERE release_id = ?",
+                    (mark.waves_consumed, mark.lockbox_consumed, mark.evidence_ref, release),
+                )
+            previous = get_meta(sql, "restored_from_incarnation_id")
+            if not previous:
+                raise ProtocolError(E.EXECUTION_UNKNOWN, "The superseded authority identity is unavailable")
+            execution = read_execution(expected_incarnation, previous)
+            _require_incarnation(expected_incarnation, execution.store_incarnation_id)
+            if not execution.inventory_evidence_ref or execution.occupied_invocations:
+                raise ProtocolError(E.EXECUTION_UNKNOWN, "Prior execution custody remains occupied or unverified")
+            _reconcile_execution(sql, health, now, execution)
+            set_meta(sql, "vault_reconciliation_evidence_ref", vault.ledger_evidence_ref)
+            set_meta(sql, "reconciliation_required", "0")
+
+        self._run(operation, write=True)
+
+
+def _recovery_event(sql: SQL, namespace: str, incarnation: str, now: datetime, kind: str, payload: d.JSONMap) -> int:
+    return _append_event(sql, d.AuthorityEvent(
+        d.content_digest((namespace, incarnation, kind)), namespace, kind, "authority-recovery", payload,
+    ), now)
+
+
+def _mark_restored(sql: SQL, old_health: d.StoreHealth, now: datetime) -> None:
+    incarnation = uuid4().hex
+    superseded = get_meta(sql, "restored_from_incarnation_id") if old_health.reconciliation_required else None
+    set_meta(sql, "store_incarnation_id", incarnation)
+    set_meta(sql, "restored_from_incarnation_id", superseded or old_health.store_incarnation_id)
+    set_meta(sql, "reconciliation_required", "1")
+    sql.execute("UPDATE exposure_tickets SET state = 'OUTCOME_UNKNOWN' WHERE state = 'MINTED'")
+    sql.execute("UPDATE resource_reservations SET state = 'UNKNOWN_HELD' WHERE state IN ('RESERVED', 'ACTIVE')")
+    placeholders = ", ".join("?" for _ in _COMPUTE_EFFECTS)
+    sql.execute(
+        f"UPDATE outbox SET quarantined_at_utc = ? WHERE delivered_at_utc IS NULL AND quarantined_at_utc IS NULL "
+        f"AND kind IN ({placeholders})", (_utc_text(now), *_COMPUTE_EFFECTS),
+    )
+    restored = d.StoreHealth(incarnation, reconciliation_required=True)
+    for (namespace,) in sql.execute("SELECT namespace_id FROM namespaces ORDER BY namespace_id").fetchall():
+        view = _AuthorityView(sql, namespace, restored, now)
+        snapshot = view.get_snapshot(d.AuthorityQuery(namespace))
+        for driver in snapshot.drivers:
+            if driver.revoked_at_utc is None:
+                view._save_entity(_ENTITY_BY_NAME["drivers"], replace(driver, revoked_at_utc=now))
+        for attempt in snapshot.attempts:
+            if attempt.state in _OCCUPIED_ATTEMPTS:
+                view._save_entity(_ENTITY_BY_NAME["attempts"], replace(
+                    attempt, state=d.AttemptState.UNKNOWN, execution_outcome=d.ExecutionOutcome.UNKNOWN,
+                ))
+        for before, after in zip(snapshot.stages, leases.mark_restored(snapshot.stages, incarnation), strict=True):
+            if before != after:
+                view._save_entity(_ENTITY_BY_NAME["stages"], after)
+        _recovery_event(sql, namespace, incarnation, now, "authority.restored", {"store_incarnation_id": incarnation})
+
+
+def _reconcile_execution(
+    sql: SQL, health: d.StoreHealth, now: datetime, execution: ExecutionReadback,
+) -> None:
+    proofs = {proof.invocation_key: proof for proof in execution.release_proofs}
+    if len(proofs) != len(execution.release_proofs):
+        raise ProtocolError(E.INVALID_REQUEST, "Recovery proofs must identify distinct invocations")
+    current = health.store_incarnation_id
+    executed = frozenset(execution.executed_invocations)
+    prelaunch = {d.StageState.READY, d.StageState.WAITING, d.StageState.QUEUED, d.StageState.BLOCKED}
+    for (namespace,) in sql.execute("SELECT namespace_id FROM namespaces ORDER BY namespace_id").fetchall():
+        view = _AuthorityView(sql, namespace, health, now)
+        snapshot = view.get_snapshot(d.AuthorityQuery(namespace))
+        uncertain = {stage.invocation_key: stage for stage in snapshot.stages if stage.state == d.StageState.UNKNOWN}
+        rolled_back = tuple(stage for stage in snapshot.stages if stage.state in prelaunch
+                            and stage.invocation_key in executed)
+        rolled_back_keys = {stage.invocation_key for stage in rolled_back}
+        crashed = {stage.attempt_id for stage in (*uncertain.values(), *rolled_back)}
+        if any(attempt.state == d.AttemptState.UNKNOWN and attempt.attempt_id not in crashed for attempt in snapshot.attempts):
+            raise ProtocolError(E.EXECUTION_UNKNOWN, "An unknown attempt has no reconcilable stage identity")
+        for stage in uncertain.values():
+            proof = proofs.pop(stage.invocation_key, None)
+            if stage.execution_fence is None:
+                raise ProtocolError(E.EXECUTION_UNKNOWN, "A restored invocation has no historical execution fence")
+            leases.require_release_proof(stage, proof, stage.execution_fence.store_incarnation_id)
+            _release_rows(sql, proof, now)
+            view._save_entity(_ENTITY_BY_NAME["stages"], replace(
+                stage, state=d.StageState.CRASHED, termination_confirmed=True,
+            ))
+        for stage in rolled_back:
+            view._save_entity(_ENTITY_BY_NAME["stages"], replace(
+                stage, state=d.StageState.CRASHED, termination_confirmed=True,
+            ))
+        for attempt in snapshot.attempts:
+            if attempt.attempt_id in crashed:
+                view._save_entity(_ENTITY_BY_NAME["attempts"], replace(
+                    attempt, state=d.AttemptState.CRASHED, execution_outcome=d.ExecutionOutcome.CRASHED,
+                ))
+        seq = _recovery_event(sql, namespace, current, now, "authority.reconciled", {
+            "store_incarnation_id": current, "resolved_invocations": tuple(sorted(set(uncertain) | rolled_back_keys)),
+            "inventory_evidence_ref": execution.inventory_evidence_ref,
+        })
+        ready = {attempt.attempt_id: attempt for attempt in snapshot.attempts}
+        for stage in snapshot.stages:
+            if stage.attempt_id in crashed:
+                if stage.state in prelaunch and stage.invocation_key not in rolled_back_keys:
+                    view._save_entity(_ENTITY_BY_NAME["stages"], replace(stage, state=d.StageState.CANCELLED))
+            elif stage.state == d.StageState.READY:
+                attempt = ready[stage.attempt_id]
+                item = d.OutboxItem(d.ActionKey(d.content_digest((current, "place_stage", stage.invocation_key))),
+                                    namespace, attempt.study_id, "place_stage", stage.invocation_key, {
+                                        "attempt_id": stage.attempt_id, "stage_id": stage.stage_id,
+                                        "protocol_rev": attempt.protocol_rev,
+                                    })
+                _insert(sql, "outbox", {
+                    "action_id": item.key.action_id, "namespace_id": namespace, "study_id": item.study_id,
+                    "kind": item.kind, "subject_id": item.subject_id, "payload_json": _wire(item.payload),
+                    "record_json": _record(item), "committed_seq": seq, "store_incarnation_id": current,
+                    "created_at_utc": _utc_text(now),
+                })
+    if sql.execute("SELECT 1 FROM resource_reservations WHERE state = 'UNKNOWN_HELD' LIMIT 1").fetchone():
+        raise ProtocolError(E.EXECUTION_UNKNOWN, "Restored physical resource custody remains unknown")
+    if proofs:
+        raise ProtocolError(E.INVALID_REQUEST, "Recovery proof does not match an invocation awaiting reconciliation")
+
+
+@contextmanager
+def _temporary_sibling(destination: Path) -> Iterator[Path]:
+    handle, name = tempfile.mkstemp(prefix=f".{destination.name}.", dir=destination.parent)
+    os.close(handle)
+    temporary = Path(name)
+    try:
+        yield temporary
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _publish_file(source: Path, destination: Path) -> None:
+    """Publish a complete file atomically without replacing an existing destination."""
+    with source.open("rb") as stream:
+        os.fsync(stream.fileno())
+    os.link(source, destination)
+    directory = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+class SQLiteAuthorityStore(_SQLAuthorityStore):
+    """Durable local authority. Each operation owns an independent connection.
+
+    A read-only reservation lookup binds kernel launch grants to the allocator's
+    complete per-resource receipt in the same commit as the stage and outbox.
+    """
+
+    _dialect = "sqlite"
+
+    def __init__(
+        self, path: str | os.PathLike[str], *, busy_timeout: int = 5000,
+        volatile_demo: bool = False, clock: Callable[[], datetime] | None = None,
+        reservation_lookup: Callable[[d.ReservationRef], d.ReservationReceipt | None] | None = None,
+    ) -> None:
+        check_local_filesystem(path, volatile_demo=volatile_demo)
+        self.path = Path(path).resolve()
+        self._clock = clock
+        self._reservation_lookup = reservation_lookup
+        self._volatile_demo = volatile_demo
+        self._busy_timeout = _validate_busy_timeout(busy_timeout)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        descriptor = os.open(self.path, os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW, 0o600)
+        os.close(descriptor)
+        self.migrate()
+        with closing(self._connect()) as sql:
+            if sql.execute("PRAGMA journal_mode = WAL").fetchone() != ("wal",):
+                raise ProtocolError(E.EXECUTION_UNKNOWN, "SQLite could not enable WAL for authority")
+
+    def _connect(self) -> sqlite3.Connection:
+        sql = sqlite3.connect(self.path, isolation_level=None, timeout=self._busy_timeout / 1000)
+        try:
+            sql.execute("PRAGMA synchronous = FULL")
+            sql.execute("PRAGMA foreign_keys = ON")
+        except sqlite3.Error:
+            sql.close()
+            raise
+        return sql
+
+    @contextmanager
+    def _transaction(self, *, write: bool, migration: bool = False, dry_run: bool = False) -> Iterator[SQL]:
+        with closing(self._connect()) as sql:
+            sql.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            try:
+                yield sql
+                if not dry_run:
+                    sql.commit()
+            finally:
+                if sql.in_transaction:
+                    sql.rollback()
+
+    def capabilities(self) -> dict[str, bool]:
+        return {**super().capabilities(), "online_backup": True, "restore_fencing": True}
+
+    def backup(self, destination: str | os.PathLike[str]) -> Path:
+        """Take an online snapshot through SQLite's backup API and publish it durably."""
+        target = Path(destination).absolute()
+        check_local_filesystem(target, volatile_demo=self._volatile_demo)
+        _require_new_database(target)
+        with _temporary_sibling(target) as temporary:
+            with closing(self._connect()) as source, closing(sqlite3.connect(temporary)) as copy:
+                self._current_health(source)
+                source.backup(copy, pages=128)
+                copy.execute("PRAGMA journal_mode = DELETE")
+                copy.execute("PRAGMA synchronous = FULL")
+                set_meta(copy, "backup_only", "1")
+                copy.commit()
+            _publish_file(temporary, target)
+        return target
+
+    @classmethod
+    def restore(
+        cls, backup: str | os.PathLike[str], destination: str | os.PathLike[str], *,
+        busy_timeout: int = 5000, volatile_demo: bool = False, clock: Callable[[], datetime] | None = None,
+        reservation_lookup: Callable[[d.ReservationRef], d.ReservationReceipt | None] | None = None,
+    ) -> "SQLiteAuthorityStore":
+        """Restore into a new database path with a fresh, quarantined incarnation."""
+        _validate_busy_timeout(busy_timeout)
+        source, target = Path(backup).resolve(), Path(destination).absolute()
+        check_local_filesystem(target, volatile_demo=volatile_demo)
+        _require_new_database(target)
+        with _temporary_sibling(target) as temporary:
+            with (closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as old,
+                  closing(sqlite3.connect(temporary)) as copy):
+                require_schema(old, len(migrations_for("sqlite")))
+                if get_meta(old, "backup_only") != "1":
+                    raise ProtocolError(E.INVALID_REQUEST, "Restore requires a managed authority backup")
+                old.backup(copy, pages=128)
+                copy.execute("PRAGMA journal_mode = DELETE")
+                copy.execute("PRAGMA synchronous = FULL")
+                copy.execute("PRAGMA foreign_keys = ON")
+                if copy.execute("PRAGMA quick_check").fetchall() != [("ok",)] or copy.execute(
+                    "PRAGMA foreign_key_check",
+                ).fetchone() is not None:
+                    raise ProtocolError(E.EXECUTION_UNKNOWN, "The authority backup failed integrity verification")
+                copy.execute("BEGIN IMMEDIATE")
+                set_meta(copy, "backup_only", "0")
+                state = _health(copy, len(migrations_for("sqlite")))
+                _mark_restored(copy, state, (clock or _utc_now)().astimezone(timezone.utc))
+                copy.commit()
+            _publish_file(temporary, target)
+        return cls(target, busy_timeout=busy_timeout, volatile_demo=volatile_demo, clock=clock,
+                   reservation_lookup=reservation_lookup)
+
+
+def _require_new_database(target: Path) -> None:
+    if any(os.path.lexists(f"{target}{suffix}") for suffix in ("", "-wal", "-shm", "-journal")):
+        raise FileExistsError(target)
+
+
+def _validate_busy_timeout(value: int) -> int:
+    if type(value) is not int or not 0 < value < 2**31:
+        raise ValueError("SQLite busy_timeout must be positive milliseconds")
+    return value

@@ -1,0 +1,632 @@
+"""Contract coverage for the v2 allocator and compute adapters."""
+
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+import json
+import os
+import shlex
+import signal
+import subprocess
+import sys
+import time
+from threading import Barrier
+
+import psutil
+import pytest
+
+from looplab_v2.adapters.compute import (
+    AMDRocmProvider, AcceleratorVendor, CommandResult, GangResourceAllocator, GoogleTPUProvider,
+    KubernetesComputeBackend, LocalInventoryProvider, LocalProcessBackend, NvidiaGPUProvider,
+    RayComputeBackend, SSHComputeBackend, SimulatedAcceleratorProvider, SlurmComputeBackend,
+)
+from looplab_v2.adapters.compute import accelerators
+from looplab_v2.protocol.dto import (
+    ActionKey, AllocationPlan, BoundaryRef, ExecutionFence, ExecutionGrant, ExecutionLookup, ExecutionRef,
+    NoPlacement, PoolRef, ReleaseProof, ReservationRef, ResourceSpec, StageSpec, StageState, content_digest,
+)
+from looplab_v2.protocol.errors import ErrorCode, ProtocolError
+
+POOL = PoolRef("test-pool")
+FENCE = ExecutionFence("test-store", 1)
+ONE = ResourceSpec(topology="1gpu")
+FOUR = ResourceSpec(topology="4gpu")
+
+
+def reserve(allocator, request, key):
+    plan = allocator.plan(request, allocator.inventory(POOL))
+    assert isinstance(plan, AllocationPlan), plan
+    return allocator.reserve(plan, ActionKey(key))
+
+
+def release(allocator, reservation, proof=None):
+    if proof is None:
+        invocation = reservation.ref.reservation_id
+        allocator.bind_execution(reservation.ref, invocation, FENCE, reservation.plan.request)
+        proof = ReleaseProof(invocation, FENCE, "test-termination", tree_terminated=True)
+    assert allocator.release(reservation.ref, proof).released
+
+
+def grant_for(key, request=ResourceSpec(), *, argv=None, reservation=None, cwd=".", timeout=None):
+    stage = StageSpec("fit", "train", tuple(argv or (sys.executable, "-c", "print('done')")),
+                      str(cwd), resources=request, timeout_s=timeout)
+    return ExecutionGrant(key, content_digest(stage), FENCE, reservation or ReservationRef(key),
+                          BoundaryRef("test-boundary"), stage)
+
+
+def wait_until(read, accept=bool, *, timeout=10):
+    deadline = time.monotonic() + timeout
+    while True:
+        value = read()
+        if accept(value):
+            return value
+        assert time.monotonic() < deadline, value
+        time.sleep(0.025)
+
+
+def alive(pid):
+    try:
+        return psutil.Process(pid).status() not in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD)
+    except psutil.NoSuchProcess:
+        return False
+
+
+@pytest.fixture
+def allocator(tmp_path):
+    instance = GangResourceAllocator(SimulatedAcceleratorProvider(group_sizes=(2, 2)),
+                                     database=tmp_path / "leases.sqlite", prefetch_depth=4)
+    yield instance
+    instance.close()
+
+
+@pytest.mark.parametrize(("resources", "devices_per_job"), [
+    pytest.param(ONE, (1, 1, 1, 1), id="four-single-device-jobs"),
+    pytest.param(ResourceSpec(accelerator_count=2, gang=2), (2, 2), id="two-disjoint-gangs"),
+])
+def test_concurrent_allocations_are_exclusive(tmp_path, allocator, resources, devices_per_job):
+    attempts = len(devices_per_job) + 2
+    gate = Barrier(attempts)
+
+    def contender(index):
+        instance = GangResourceAllocator(SimulatedAcceleratorProvider(group_sizes=(2, 2)),
+                                         database=tmp_path / "leases.sqlite")
+        try:
+            gate.wait(timeout=10)
+            for _ in range(attempts):
+                plan = instance.plan(resources, instance.inventory(POOL))
+                if isinstance(plan, NoPlacement):
+                    return None
+                try:
+                    return instance.reserve(plan, ActionKey(f"contender-{index}"))
+                except ProtocolError as exc:
+                    assert exc.code == ErrorCode.RESOURCE_BUSY
+            return None
+        finally:
+            instance.close()
+
+    with ThreadPoolExecutor(max_workers=attempts) as pool:
+        leases = [lease for lease in pool.map(contender, range(attempts)) if lease is not None]
+    ids = [row["id"] for lease in leases for row in allocator.leased_devices(lease.ref)]
+    assert len(set(ids)) == len(ids) == sum(devices_per_job)
+    assert sorted(len(allocator.leased_devices(lease.ref)) for lease in leases) == list(devices_per_job)
+    assert isinstance(allocator.plan(ONE, allocator.inventory(POOL)), NoPlacement)
+    for lease in leases:
+        release(allocator, lease)
+    full = reserve(allocator, ResourceSpec(topology="2+2 DDP"), "full")
+    assert [row["group"] for row in allocator.leased_devices(full.ref)] == ["group-0"] * 2 + ["group-1"] * 2
+    release(allocator, full)
+
+
+def test_allocator_is_exclusive_across_python_processes(tmp_path, allocator):
+    plan = allocator.plan(FOUR, allocator.inventory(POOL))
+    assert isinstance(plan, AllocationPlan)
+    script = """
+import sys
+from pathlib import Path
+import time
+from looplab_v2.adapters.compute import GangResourceAllocator, SimulatedAcceleratorProvider
+from looplab_v2.protocol.dto import ActionKey
+from looplab_v2.protocol.errors import ErrorCode, ProtocolError
+from looplab_v2.adapters.compute.allocator import _plan_from_json
+base = Path(sys.argv[1])
+key = sys.argv[2]
+allocator = GangResourceAllocator(SimulatedAcceleratorProvider(group_sizes=(2, 2)),
+                                 database=base / 'leases.sqlite')
+(base / key).touch()
+while not (base / 'go').exists():
+    time.sleep(0.01)
+try:
+    allocator.reserve(_plan_from_json((base / 'plan').read_bytes()), ActionKey(key))
+except ProtocolError as exc:
+    assert exc.code == ErrorCode.RESOURCE_BUSY
+    print('busy')
+else:
+    print('reserved')
+finally:
+    allocator.close()
+"""
+    from looplab_v2.protocol.dto import canonical_json
+
+    (tmp_path / "plan").write_bytes(canonical_json(plan))
+    with (
+        subprocess.Popen((sys.executable, "-c", script, str(tmp_path), "left"), stdout=subprocess.PIPE,
+                         text=True) as left,
+        subprocess.Popen((sys.executable, "-c", script, str(tmp_path), "right"), stdout=subprocess.PIPE,
+                         text=True) as right,
+    ):
+        try:
+            wait_until(lambda: (tmp_path / "left").exists() and (tmp_path / "right").exists())
+            (tmp_path / "go").touch()
+            outcomes = [proc.communicate(timeout=10)[0].strip() for proc in (left, right)]
+            assert sorted(outcomes) == ["busy", "reserved"]
+            assert left.returncode == right.returncode == 0
+        finally:
+            for proc in (left, right):
+                if proc.poll() is None:
+                    proc.kill()
+    winner = ReservationRef("left" if outcomes[0] == "reserved" else "right")
+    allocator.bind_execution(winner, "cross-process", FENCE, FOUR)
+    assert allocator.release(winner, ReleaseProof("cross-process", FENCE, "test-no-spawn", never_spawned=True)).released
+
+
+def test_aged_gang_prevents_bypass_by_continuous_small_jobs():
+    clock = [0.0]
+    allocator = GangResourceAllocator(SimulatedAcceleratorProvider(), aging_s=5, clock=lambda: clock[0],
+                                     prefetch_depth=4)
+    try:
+        running = [reserve(allocator, ONE, str(index)) for index in range(4)]
+        allocator.enqueue(FOUR, POOL, ActionKey("gang"))
+        allocator.enqueue(ONE, POOL, ActionKey("backfill"))
+        release(allocator, running.pop())
+        clock[0] = 4
+        running.append(allocator.dispatch(POOL))
+        assert running[-1].ref.reservation_id == "backfill"
+        clock[0] = 5
+        for index, lease in enumerate(running[:-1]):
+            release(allocator, lease)
+            allocator.enqueue(ONE, POOL, ActionKey(f"small-{index}"))
+            assert allocator.dispatch(POOL) is None
+            plan = allocator.plan(ONE, allocator.inventory(POOL))
+            assert isinstance(plan, AllocationPlan)
+            with pytest.raises(ProtocolError) as error:
+                allocator.reserve(plan, ActionKey(f"bypass-{index}"))
+            assert error.value.code == ErrorCode.RESOURCE_BUSY
+        release(allocator, running[-1])
+        gang = allocator.dispatch(POOL)
+        assert gang.ref.reservation_id == "gang"
+        assert len(allocator.leased_devices(gang.ref)) == 4
+        assert allocator.prefetch_capacity(prepared=1, preparing=2) == 1
+        assert allocator.prefetch_capacity(prepared=1, preparing=1, admission_open=False) == 0
+        release(allocator, gang)
+        small = allocator.dispatch(POOL)
+        assert small.ref.reservation_id == "small-0"
+        release(allocator, small)
+    finally:
+        allocator.close()
+
+
+def test_reservations_fence_release_and_bind_idempotently(allocator):
+    lease = reserve(allocator, FOUR, "fenced")
+    assert allocator.reserve(lease.plan, ActionKey("fenced")) == lease
+    with pytest.raises(ProtocolError) as error:
+        allocator.reserve(replace(lease.plan, request=ONE), ActionKey("fenced"))
+    assert error.value.code == ErrorCode.IDEMPOTENCY_PAYLOAD_MISMATCH
+    allocator.bind_execution(lease.ref, "job", FENCE, FOUR)
+    allocator.bind_execution(lease.ref, "job", FENCE, FOUR)
+    proof = ReleaseProof("job", FENCE, "verified", tree_terminated=True)
+    for invalid in (replace(proof, invocation_key="other"), replace(proof, fence=replace(FENCE, execution_fence=2)),
+                    replace(proof, never_spawned=True), replace(proof, evidence_ref="")):
+        with pytest.raises(ProtocolError) as error:
+            allocator.release(lease.ref, invalid)
+        assert error.value.code == ErrorCode.EXECUTION_UNKNOWN
+    allocator.mark_unknown(lease.ref, "job", FENCE, True)
+    assert allocator.reconcile(lease.ref).state == "UNKNOWN_HELD"
+    assert isinstance(allocator.plan(ONE, allocator.inventory(POOL)), NoPlacement)
+    release(allocator, lease, proof)
+    release(allocator, lease, proof)
+    assert allocator.reconcile(lease.ref).state == "RELEASED"
+
+
+@pytest.mark.parametrize(("vendor", "count", "model", "topology", "visibility"), [
+    ("NVIDIA_GPU", 4, "H200", "4gpu", "CUDA_VISIBLE_DEVICES"),
+    ("AMD_ROCM", 4, "MI300X", "4gpu", "ROCR_VISIBLE_DEVICES"),
+    ("GOOGLE_TPU", 8, "v5e", "tpu", "TPU_VISIBLE_CHIPS"),
+])
+def test_vendor_neutral_specs_and_environment(vendor, count, model, topology, visibility):
+    provider = SimulatedAcceleratorProvider(vendor, count)
+    allocator = GangResourceAllocator(provider)
+    try:
+        spec = ResourceSpec(accelerator_vendor=vendor, accelerator_count=count, accelerator_model=model,
+                            accelerator_memory_mib=1024, topology=topology)
+        assert all(device.spec.accelerator_vendor == vendor and device.spec.accelerator_count == 1
+                   for device in provider.devices())
+        lease = reserve(allocator, spec, "vendor")
+        base = {"KEEP": "1", visibility: "unleased"}
+        child = accelerators.accelerator_environment(allocator.leased_devices(lease.ref), base)
+        assert child[visibility] == ",".join(map(str, range(count)))
+        assert child["KEEP"] == "1" and base[visibility] == "unleased"
+        assert isinstance(allocator.plan(replace(spec, accelerator_memory_mib=10**9),
+                                         allocator.inventory(POOL)), NoPlacement)
+        release(allocator, lease)
+    finally:
+        allocator.close()
+
+
+def test_native_inventory_parsing_and_cpu_ram_partition(monkeypatch):
+    stdout = {
+        "nvidia-smi": "GPU-123, NVIDIA H200, 143360\n",
+        "rocm-smi": json.dumps({"card7": {"Unique ID": "unique-id", "Card Series": "MI300X",
+                                          "VRAM Total Memory (B)": 192 * 2**30}}),
+    }
+    monkeypatch.setattr(accelerators, "_query", lambda argv: stdout[argv[0]])
+    providers = (NvidiaGPUProvider(), AMDRocmProvider(), GoogleTPUProvider("v5e", "slice", ("2", "3")))
+    rows = LocalInventoryProvider(accelerators=providers).resources(POOL)
+    assert {row["vendor"] for row in rows} == set(AcceleratorVendor)
+    assert providers[0].devices()[0].binding_id == "GPU-123"
+    assert providers[1].devices()[0].memory_mib == 192 * 1024
+    assert {device.spec.tpu_slice for device in providers[2].devices()} == {"slice"}
+    discovered = GangResourceAllocator(LocalInventoryProvider(accelerators=providers))
+    try:
+        gpu = reserve(discovered, ResourceSpec(accelerator_model="H200", topology="1gpu"), "native")
+        assert discovered.leased_devices(gpu.ref)[0]["id"] == "nvidia:GPU-123"
+        release(discovered, gpu)
+    finally:
+        discovered.close()
+
+    provider = SimulatedAcceleratorProvider("CPU", cpu_cores=4, ram_mib=100, slurm_partition="batch")
+    allocator = GangResourceAllocator(provider)
+    try:
+        cpu = ResourceSpec(cpu_cores=2, ram_mib=70, slurm_partition="batch", topology="slurm")
+        lease = reserve(allocator, cpu, "cpu")
+        assert allocator.leased_devices(lease.ref) == ()
+        assert isinstance(allocator.plan(cpu, allocator.inventory(POOL)), NoPlacement)
+        memory = reserve(allocator, ResourceSpec(cpu_cores=0, ram_mib=30), "memory-only")
+        assert isinstance(allocator.plan(ResourceSpec(ram_mib=1), allocator.inventory(POOL)), NoPlacement)
+        assert isinstance(allocator.plan(ResourceSpec(exclusive=True), allocator.inventory(POOL)), NoPlacement)
+        release(allocator, memory)
+        release(allocator, lease)
+        exclusive = reserve(allocator, replace(cpu, exclusive=True), "exclusive")
+        assert isinstance(allocator.plan(ResourceSpec(), allocator.inventory(POOL)), NoPlacement)
+        release(allocator, exclusive)
+    finally:
+        allocator.close()
+
+
+_TREE = """
+import pathlib, signal, subprocess, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+child = subprocess.Popen([sys.executable, '-c',
+    'import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)'],
+    start_new_session=len(sys.argv) > 2)
+pathlib.Path(sys.argv[1]).write_text(f'{__import__("os").getpid()} {child.pid}')
+time.sleep(60)
+"""
+
+
+def test_local_cancellation_kills_real_process_tree(tmp_path, allocator):
+    lease = reserve(allocator, FOUR, "tree-lease")
+    marker = tmp_path / "children"
+    grant = grant_for("tree", FOUR, argv=(sys.executable, "-c", _TREE, str(marker)), reservation=lease.ref)
+    backend = LocalProcessBackend(tmp_path / "custody", allocator, term_grace_s=0.15)
+    receipt = backend.launch(grant)
+    lookup = ExecutionLookup(grant.invocation_key, FENCE, receipt.ref)
+    try:
+        pids = wait_until(lambda: marker.read_text().split() if marker.exists() else (), lambda ids: len(ids) == 2)
+        telemetry = backend.telemetry(lookup)
+        assert telemetry is not None and telemetry.process_count >= 3 and telemetry.rss_bytes > 0
+        assert backend.launch(grant) == receipt
+        alternative = LocalProcessBackend(tmp_path / "other-custody", allocator)
+        with pytest.raises(ProtocolError) as error:
+            alternative.launch(grant)
+        assert error.value.code == ErrorCode.EXECUTION_UNKNOWN
+        with pytest.raises(ProtocolError) as error:
+            backend.cancel(receipt.ref, replace(FENCE, execution_fence=2))
+        assert error.value.code == ErrorCode.EXECUTION_UNKNOWN
+        assert all(alive(int(pid)) for pid in pids)
+        cancellation = backend.cancel(receipt.ref, FENCE)
+        assert cancellation.requested and cancellation.delivered and cancellation.termination_confirmed
+        assert cancellation.checkpoint == "not_collected"
+        terminal = backend.reconcile(lookup)
+        assert terminal.state == StageState.CANCELLED and terminal.release_proof.tree_terminated
+        assert not any(alive(int(pid)) for pid in pids)
+        release(allocator, lease, terminal.release_proof)
+        replacement = reserve(allocator, FOUR, "replacement")
+        assert replacement.plan.resource_ids == lease.plan.resource_ids
+        release(allocator, replacement)
+    finally:
+        backend.cancel(receipt.ref, FENCE)
+
+
+def test_local_timeout_and_success_are_observable(tmp_path, allocator):
+    backend = LocalProcessBackend(tmp_path / "custody", allocator, term_grace_s=0.05)
+    for name, argv, timeout, state in (
+        ("success", (sys.executable, "-c", "print('done')"), None, StageState.SUCCEEDED),
+        ("timeout", (sys.executable, "-c", "import time; time.sleep(60)"), 0.1, StageState.FAILED),
+    ):
+        lease = reserve(allocator, ResourceSpec(), name)
+        grant = grant_for(name, argv=argv, timeout=timeout, reservation=lease.ref)
+        receipt = backend.launch(grant)
+        lookup = ExecutionLookup(name, FENCE, receipt.ref)
+        try:
+            final = wait_until(lambda: backend.reconcile(lookup), lambda row: row.release_proof is not None)
+            assert final.state == state
+            assert (final.exit_code == 0) == (state == StageState.SUCCEEDED)
+            release(allocator, lease, final.release_proof)
+        finally:
+            backend.cancel(receipt.ref, FENCE)
+
+
+def test_launcher_sigkill_recovers_without_leaked_slots(tmp_path, allocator):
+    lease = reserve(allocator, FOUR, "crash-lease")
+    marker = tmp_path / "children"
+    custody = tmp_path / "custody"
+    script = """
+import sys, time
+from pathlib import Path
+from looplab_v2.adapters.compute import GangResourceAllocator, LocalProcessBackend, SimulatedAcceleratorProvider
+from looplab_v2.protocol.dto import *
+base = Path(sys.argv[1])
+allocator = GangResourceAllocator(SimulatedAcceleratorProvider(group_sizes=(2, 2)),
+                                 database=base / 'leases.sqlite')
+backend = LocalProcessBackend(base / 'custody', allocator, term_grace_s=.1)
+stage = StageSpec('fit', 'train', (sys.executable, '-c', sys.argv[2], str(base / 'children'), 'detach'),
+                  resources=ResourceSpec(topology='4gpu'))
+grant = ExecutionGrant('crash', content_digest(stage), ExecutionFence('test-store', 1),
+                       ReservationRef('crash-lease'), BoundaryRef('test-boundary'), stage)
+receipt = backend.launch(grant)
+print(canonical_json(receipt.ref).decode(), flush=True)
+time.sleep(60)
+"""
+    backend = LocalProcessBackend(custody, allocator, term_grace_s=0.1)
+    lookup = None
+    with subprocess.Popen((sys.executable, "-c", script, str(tmp_path), _TREE),
+                          stdout=subprocess.PIPE, text=True) as daemon:
+        try:
+            pids = wait_until(lambda: marker.read_text().split() if marker.exists() else (), lambda ids: len(ids) == 2)
+            ref = ExecutionRef(**json.loads(daemon.stdout.readline()))
+            lookup = ExecutionLookup("crash", FENCE, ref)
+            wait_until(lambda: tuple(custody.glob("*.detached")))
+            daemon.kill()
+            assert daemon.wait(timeout=5) == -signal.SIGKILL
+            assert backend.recover_orphans()[0].state == StageState.RUNNING
+            assert isinstance(allocator.plan(FOUR, allocator.inventory(POOL)), NoPlacement)
+
+            # Also lose the native supervisor. The recovered adapter must keep custody
+            # while the original descendants are live and reap the verified session.
+            supervisor = int(ref.native_id.split(":")[0])
+            os.kill(supervisor, signal.SIGKILL)
+            observed = wait_until(lambda: backend.reconcile(lookup), lambda row: row.state == StageState.UNKNOWN)
+            assert observed.release_proof is None
+            assert allocator.reconcile(lease.ref).state == "UNKNOWN_HELD"
+            assert all(alive(int(pid)) for pid in pids)
+            recovered = backend.recover_orphans(reap=True)[0]
+            if recovered.state == StageState.UNKNOWN:
+                recovered = backend.reconcile(lookup)
+            assert recovered.state == StageState.CRASHED and recovered.release_proof.tree_terminated
+            assert not any(alive(int(pid)) for pid in pids)
+            release(allocator, lease, recovered.release_proof)
+            assert {row["id"] for row in allocator.inventory(POOL).resources if row["busy"]} == set()
+            assert backend.reconcile(lookup) == recovered
+        finally:
+            if daemon.poll() is None:
+                daemon.kill()
+            if lookup is not None:
+                backend.cancel(lookup.native_ref, FENCE)
+            else:
+                backend.recover_orphans(reap=True)
+
+
+def test_pid_mismatch_and_changed_boot_hold_custody(tmp_path, allocator, monkeypatch):
+    from looplab_v2.adapters.compute import local_process
+
+    lease = reserve(allocator, ResourceSpec(), "identity")
+    grant = grant_for("identity", argv=(sys.executable, "-c", "import time; time.sleep(60)"), reservation=lease.ref)
+    backend = LocalProcessBackend(tmp_path / "custody", allocator, term_grace_s=0.05)
+    launch = backend.launch(grant)
+    lookup = ExecutionLookup(grant.invocation_key, FENCE, launch.ref)
+    pid = int(launch.ref.native_id.split(":")[0])
+    try:
+        wait_until(lambda: backend.reconcile(lookup), lambda row: row.state == StageState.RUNNING)
+        with monkeypatch.context() as patch:
+            patch.setattr(local_process, "_pid_reused", lambda *_: True)
+            assert backend.reconcile(lookup).state == StageState.UNKNOWN
+            assert not backend.cancel(launch.ref, FENCE).delivered
+            assert alive(pid)
+        restarted = LocalProcessBackend(tmp_path / "custody", allocator)
+        monkeypatch.setattr(restarted, "_boot", "new-boot")
+        assert restarted.reconcile(lookup).state == StageState.UNKNOWN
+        assert not restarted.cancel(launch.ref, FENCE).delivered
+        assert allocator.reconcile(lease.ref).state == "UNKNOWN_HELD"
+    finally:
+        backend.cancel(launch.ref, FENCE)
+        terminal = backend.reconcile(lookup)
+        if terminal.release_proof is None:
+            terminal = backend.reconcile(lookup)
+        release(allocator, lease, terminal.release_proof)
+
+
+def test_failure_before_spawn_keeps_lease_until_reconciled(tmp_path, allocator, monkeypatch):
+    lease = reserve(allocator, FOUR, "never-spawned")
+    backend = LocalProcessBackend(tmp_path / "custody", allocator)
+    grant = grant_for("no-spawn", FOUR, reservation=lease.ref)
+    lookup = ExecutionLookup(grant.invocation_key, FENCE)
+
+    def fail_spawn(*args, **kwargs):
+        raise OSError("injected supervisor spawn failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(subprocess, "Popen", fail_spawn)
+        with pytest.raises(ProtocolError) as error:
+            backend.launch(grant)
+        assert error.value.code == ErrorCode.EXECUTION_UNKNOWN
+    with pytest.raises(ProtocolError) as error:
+        backend.launch(grant)
+    assert error.value.code == ErrorCode.EXECUTION_UNKNOWN
+    assert isinstance(allocator.plan(FOUR, allocator.inventory(POOL)), NoPlacement)
+    assert backend.reconcile(lookup).state == StageState.UNKNOWN
+    terminal = backend.reconcile(lookup)
+    assert terminal.state == StageState.CRASHED and terminal.release_proof.never_spawned
+    assert terminal.ref is None
+    release(allocator, lease, terminal.release_proof)
+    assert backend.reconcile(lookup) == terminal
+
+
+class FakeScheduler:
+    def __init__(self, kind):
+        self.kind = kind
+        self.commands = []
+        self.name = None
+        self.state = "PENDING"
+        self.fail_submit_reply = False
+        self.submit_calls = 0
+
+    def __call__(self, command):
+        self.commands.append(command)
+        argv = command.argv
+        if self.kind == "slurm":
+            program = argv[0]
+            if program == "sbatch":
+                self.name = next(arg.split("=", 1)[1] for arg in argv if arg.startswith("--job-name="))
+                return self._submit("42;cluster")
+            if program == "squeue":
+                if self.state in {"CANCELLED", "COMPLETED"}:
+                    return CommandResult(0)
+                suffix = f"|{self.state}" if "%T" in argv[-1] else ""
+                return CommandResult(0, f"42|{self.name}{suffix}\n")
+            if program == "sacct":
+                return CommandResult(0, f"{self.name}|{self.state}|0:0\n")
+            if program == "scancel":
+                self.state = "CANCELLED"
+                return CommandResult(0)
+        if self.kind == "kubernetes":
+            if "create" in argv:
+                self.name = json.loads(command.stdin)["metadata"]["name"]
+                return self._submit(json.dumps({"metadata": {"name": self.name, "uid": "stable-uid"}}))
+            if "patch" in argv:
+                patch = json.loads(argv[-1].split("=", 1)[1])
+                assert patch[0] == {"op": "test", "path": "/metadata/uid", "value": "stable-uid"}
+                self.state = "SUSPENDED"
+                return CommandResult(0)
+            if "pods" in argv:
+                items = [{"status": {"phase": "Running"}}] if self.state in {"RUNNING", "SUSPENDED"} else []
+                return CommandResult(0, json.dumps({"items": items}))
+            if "get" in argv:
+                condition = "Suspended" if self.state.startswith("SUSPENDED") else "Complete"
+                status = {"active": 1} if self.state == "RUNNING" else {}
+                if self.state.startswith("SUSPENDED") or self.state == "COMPLETED":
+                    status["conditions"] = [{"type": condition, "status": "True"}]
+                return CommandResult(0, json.dumps({"metadata": {"name": self.name, "uid": "stable-uid"},
+                                                    "status": status}))
+        if self.kind == "ray":
+            if argv[2] == "submit":
+                self.name = next(arg.split("=", 1)[1] for arg in argv if arg.startswith("--submission-id="))
+                return self._submit(f"Job '{self.name}' submitted successfully")
+            if argv[2] == "status":
+                if self.state == "COMPLETED":
+                    return CommandResult(0, f"Job '{self.name}' succeeded")
+                if self.state == "CANCELLED":
+                    return CommandResult(0, f"Job '{self.name}' was stopped")
+                return CommandResult(0, f"Status for job '{self.name}': {self.state}")
+            if argv[2] == "stop":
+                self.state = "CANCELLED"
+                return CommandResult(0)
+        raise AssertionError(argv)
+
+    def _submit(self, response):
+        self.submit_calls += 1
+        if self.fail_submit_reply:
+            raise subprocess.TimeoutExpired("scheduler", 1)
+        return CommandResult(0, response)
+
+
+@pytest.mark.parametrize("kind", ["slurm", "kubernetes", "ray"])
+def test_scheduler_launch_poll_cancel_and_adopt(tmp_path, kind):
+    executor = FakeScheduler(kind)
+    request = ResourceSpec(cpu_cores=2, ram_mib=128, accelerator_count=2)
+    if kind == "slurm":
+        request = replace(request, topology="2+2", accelerator_count=4, slurm_partition="gpu")
+
+        def factory():
+            return SlurmComputeBackend(tmp_path, cluster="cluster", executor=executor)
+    elif kind == "kubernetes":
+        def factory():
+            return KubernetesComputeBackend(tmp_path, image="stage:1", namespace="work", executor=executor)
+    else:
+        def factory():
+            return RayComputeBackend(tmp_path, address="http://scheduler.invalid", executor=executor)
+
+    backend = factory()
+    assert backend.capabilities().backends == (kind,)
+    grant = grant_for("remote", request, argv=("python", "train.py", "literal; value"), timeout=90)
+    command = backend.render_launch(grant)
+    assert executor.commands == []
+    if kind == "slurm":
+        assert {"--nodes=2", "--gpus-per-node=2", "--partition=gpu", "--time=2"}.issubset(command.argv)
+        assert shlex.split(command.argv[-1].removeprefix("--wrap=")) == ["exec", *grant.stage.argv]
+    elif kind == "kubernetes":
+        spec = json.loads(command.stdin)["spec"]
+        container = spec["template"]["spec"]["containers"][0]
+        assert spec["activeDeadlineSeconds"] == 90
+        assert container["command"] == list(grant.stage.argv)
+        assert container["resources"]["limits"] == {"cpu": "2", "memory": "128Mi", "nvidia.com/gpu": "2"}
+    else:
+        assert "--entrypoint-num-gpus=2" in command.argv
+        assert command.argv[-3:] == grant.stage.argv
+
+    executor.fail_submit_reply = True
+    with pytest.raises(ProtocolError) as error:
+        backend.launch(grant)
+    assert error.value.code == ErrorCode.EXECUTION_UNKNOWN
+    backend = factory()
+    with pytest.raises(ProtocolError) as error:
+        backend.launch(grant)
+    assert error.value.code == ErrorCode.EXECUTION_UNKNOWN and executor.submit_calls == 1
+    lookup = ExecutionLookup(grant.invocation_key, FENCE)
+    executor.state = "RUNNING"
+    running = backend.reconcile(lookup)
+    assert running.state == StageState.RUNNING and running.ref is not None
+    assert backend.launch(grant).ref == running.ref and executor.submit_calls == 1
+    lookup = replace(lookup, native_ref=running.ref)
+    with pytest.raises(ProtocolError) as error:
+        backend.cancel(running.ref, replace(FENCE, execution_fence=2))
+    assert error.value.code == ErrorCode.EXECUTION_UNKNOWN
+    cancellation = backend.cancel(running.ref, FENCE)
+    assert cancellation.requested and cancellation.delivered
+    if kind == "kubernetes":
+        assert not cancellation.termination_confirmed
+        executor.state = "SUSPENDED_DRAINED"
+    else:
+        assert cancellation.termination_confirmed
+    terminal = backend.reconcile(lookup)
+    assert terminal.state == StageState.CANCELLED and terminal.release_proof.tree_terminated
+    assert backend.cancel(running.ref, FENCE).termination_confirmed
+
+
+def test_ssh_reference_adapter_runs_real_remote_entrypoint_via_executor(tmp_path, allocator):
+    commands = []
+
+    def executor(command):
+        commands.append(command)
+        assert command.argv[:4] == ("ssh", "-o", "BatchMode=yes", "worker.example")
+        reply = subprocess.run(shlex.split(command.argv[4]), input=command.stdin, capture_output=True,
+                               text=True, timeout=5, check=False)
+        return CommandResult(reply.returncode, reply.stdout, reply.stderr)
+
+    backend = SSHComputeBackend("worker.example", state_dir=str(tmp_path / "remote"),
+                                remote_python=sys.executable, executor=executor, allocator=allocator)
+    lease = reserve(allocator, ResourceSpec(), "ssh")
+    grant = grant_for("ssh", argv=(sys.executable, "-c", "import time; time.sleep(60)"), reservation=lease.ref)
+    assert json.loads(backend.render_launch(grant).stdin)["payload"]["invocation_key"] == "ssh"
+    assert not commands
+    receipt = backend.launch(grant)
+    lookup = ExecutionLookup(grant.invocation_key, FENCE, receipt.ref)
+    try:
+        wait_until(lambda: backend.reconcile(lookup), lambda row: row.state == StageState.RUNNING)
+        assert backend.launch(grant) == receipt
+        cancel = backend.cancel(receipt.ref, FENCE)
+        assert cancel.requested and cancel.delivered and cancel.termination_confirmed
+        terminal = backend.reconcile(lookup)
+        assert terminal.state == StageState.CANCELLED and terminal.release_proof.tree_terminated
+        release(allocator, lease, terminal.release_proof)
+    finally:
+        if allocator.reconcile(lease.ref).state != "RELEASED":
+            backend.cancel(receipt.ref, FENCE)

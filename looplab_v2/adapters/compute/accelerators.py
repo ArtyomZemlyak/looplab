@@ -1,0 +1,228 @@
+"""Discover compute inventory and bind leased accelerators to a child process."""
+
+from __future__ import annotations
+
+import csv
+import json
+import os
+import subprocess
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Protocol
+
+import psutil
+
+from looplab_v2.protocol.dto import JSONMap, PoolRef, ResourceSpec
+
+
+class AcceleratorVendor(StrEnum):
+    CPU = "CPU"
+    NVIDIA_GPU = "NVIDIA_GPU"
+    AMD_ROCM = "AMD_ROCM"
+    GOOGLE_TPU = "GOOGLE_TPU"
+
+
+def normalize_vendor(vendor: str | None) -> AcceleratorVendor | None:
+    if vendor is None:
+        return None
+    name = vendor.upper().replace("-", "_")
+    aliases = {"NVIDIA": AcceleratorVendor.NVIDIA_GPU, "CUDA": AcceleratorVendor.NVIDIA_GPU,
+               "AMD": AcceleratorVendor.AMD_ROCM, "ROCM": AcceleratorVendor.AMD_ROCM,
+               "TPU": AcceleratorVendor.GOOGLE_TPU}
+    return aliases[name] if name in aliases else AcceleratorVendor(name)
+
+
+@dataclass(frozen=True, slots=True)
+class AcceleratorDevice:
+    resource_id: str
+    vendor: AcceleratorVendor
+    model: str
+    binding_id: str
+    memory_mib: int = 0
+    node: str = "local"
+    group: str = "local"
+    tpu_slice: str | None = None
+    slurm_partition: str | None = None
+
+    @property
+    def spec(self) -> ResourceSpec:
+        return ResourceSpec(
+            cpu_cores=0, accelerator_vendor=self.vendor, accelerator_model=self.model,
+            accelerator_count=1, accelerator_memory_mib=self.memory_mib,
+            tpu_slice=self.tpu_slice, slurm_partition=self.slurm_partition, exclusive=True,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class CPUProvider:
+    core_count: int | None = None
+    ram_mib: int | None = None
+    node: str = "local"
+    slurm_partition: str | None = None
+
+    def resources(self) -> tuple[JSONMap, ...]:
+        own = psutil.Process()
+        cores = tuple(own.cpu_affinity()) if self.core_count is None and hasattr(own, "cpu_affinity") else (
+            tuple(range(self.core_count if self.core_count is not None else (os.cpu_count() or 1)))
+        )
+        ram = self.ram_mib if self.ram_mib is not None else psutil.virtual_memory().total // 2**20
+        return tuple({"id": f"cpu:{self.node}:{index}", "kind": "cpu", "vendor": AcceleratorVendor.CPU,
+                      "node": self.node, "ram_mib": ram, "slurm_partition": self.slurm_partition}
+                     for index in cores)
+
+
+class DeviceProvider(Protocol):
+    def devices(self) -> tuple[AcceleratorDevice, ...]: ...
+
+
+class InventoryProvider(Protocol):
+    def resources(self, pool: PoolRef) -> tuple[JSONMap, ...]: ...
+
+
+def _query(argv: Sequence[str]) -> str:
+    try:
+        result = subprocess.run(argv, capture_output=True, text=True, timeout=5, check=True)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return result.stdout
+
+
+class NvidiaGPUProvider:
+    def devices(self) -> tuple[AcceleratorDevice, ...]:
+        output = _query(("nvidia-smi", "--query-gpu=uuid,name,memory.total",
+                         "--format=csv,noheader,nounits"))
+        devices = []
+        for row in csv.reader(output.splitlines(), skipinitialspace=True):
+            if len(row) == 3 and row[0].startswith("GPU-") and row[2].strip().isdigit():
+                uid, model, memory = (field.strip() for field in row)
+                devices.append(AcceleratorDevice(f"nvidia:{uid}", AcceleratorVendor.NVIDIA_GPU,
+                                                 model, uid, int(memory)))
+        return tuple(devices)
+
+
+class AMDRocmProvider:
+    def devices(self) -> tuple[AcceleratorDevice, ...]:
+        output = _query(("rocm-smi", "--showuniqueid", "--showproductname",
+                         "--showmeminfo", "vram", "--json"))
+        if not output:
+            return ()
+        try:
+            data = json.loads(output)
+        except ValueError:
+            return ()
+        if not isinstance(data, dict):
+            return ()
+        devices = []
+        for card, fields in sorted(data.items()):
+            if not card.startswith("card") or not card[4:].isdigit() or not isinstance(fields, dict):
+                continue
+            uid = fields.get("Unique ID")
+            if not isinstance(uid, str) or not uid:
+                continue
+            raw_memory = str(fields.get("VRAM Total Memory (B)", "0"))
+            memory = int(raw_memory) // 2**20 if raw_memory.isdecimal() else 0
+            model = fields.get("Card Series") or fields.get("Card Model") or "ROCm"
+            devices.append(AcceleratorDevice(f"rocm:{uid}", AcceleratorVendor.AMD_ROCM,
+                                             model, card[4:], memory))
+        return tuple(devices)
+
+
+@dataclass(frozen=True, slots=True)
+class GoogleTPUProvider:
+    """Describe a provisioned TPU slice using its runtime's chip identifiers."""
+
+    model: str
+    slice_id: str
+    coordinates: tuple[str, ...]
+    memory_mib: int = 0
+    node: str = "local"
+
+    def devices(self) -> tuple[AcceleratorDevice, ...]:
+        return tuple(AcceleratorDevice(f"tpu:{self.slice_id}:{coordinate}",
+                                       AcceleratorVendor.GOOGLE_TPU, self.model, coordinate,
+                                       self.memory_mib, self.node, self.slice_id, self.slice_id)
+                     for coordinate in self.coordinates)
+
+
+class LocalInventoryProvider:
+    def __init__(
+        self, cpu: CPUProvider | None = None, accelerators: Sequence[DeviceProvider] | None = None,
+    ) -> None:
+        self.cpu = cpu if cpu is not None else CPUProvider()
+        self.accelerators = tuple(accelerators) if accelerators is not None else (
+            NvidiaGPUProvider(), AMDRocmProvider(),
+        )
+
+    def resources(self, pool: PoolRef) -> tuple[JSONMap, ...]:
+        del pool
+        return (*self.cpu.resources(), *(
+            {"id": device.resource_id, "kind": "accelerator", "vendor": device.vendor,
+             "model": device.model, "binding_id": device.binding_id, "memory_mib": device.memory_mib,
+             "node": device.node, "group": device.group, "tpu_slice": device.tpu_slice,
+             "slurm_partition": device.slurm_partition}
+            for provider in self.accelerators for device in provider.devices()
+        ))
+
+
+class SimulatedAcceleratorProvider(LocalInventoryProvider):
+    """Provide deterministic inventories without any vendor tools or hardware."""
+
+    def __init__(
+        self, vendor: AcceleratorVendor | str = AcceleratorVendor.NVIDIA_GPU, count: int = 4,
+        *, model: str | None = None, memory_mib: int | None = None,
+        group_sizes: Sequence[int] | None = None, cpu_cores: int = 16, ram_mib: int = 65536,
+        tpu_slice: str = "slice-0", slurm_partition: str | None = None,
+    ) -> None:
+        vendor = normalize_vendor(vendor)
+        if vendor is None or count < 0:
+            raise ValueError("A simulator requires a vendor and a nonnegative device count")
+        defaults = {
+            AcceleratorVendor.NVIDIA_GPU: ("H200", 141 * 1024, "nvidia"),
+            AcceleratorVendor.AMD_ROCM: ("MI300X", 192 * 1024, "rocm"),
+            AcceleratorVendor.GOOGLE_TPU: ("v5e", 16 * 1024, "tpu"),
+            AcceleratorVendor.CPU: ("CPU", 0, "cpu"),
+        }
+        default_model, default_memory, prefix = defaults[vendor]
+        if vendor == AcceleratorVendor.CPU:
+            count = 0
+        groups = tuple(group_sizes) if group_sizes is not None else ((count,) if count else ())
+        if any(size < 1 for size in groups) or sum(groups) != count:
+            raise ValueError("Group sizes must partition the simulated devices")
+        devices = []
+        for group, size in enumerate(groups):
+            for _ in range(size):
+                index = len(devices)
+                is_tpu = vendor == AcceleratorVendor.GOOGLE_TPU
+                devices.append(AcceleratorDevice(
+                    f"{prefix}:sim-{index:04d}", vendor, model or default_model, str(index),
+                    default_memory if memory_mib is None else memory_mib, group=f"group-{group}",
+                    tpu_slice=tpu_slice if is_tpu else None, slurm_partition=slurm_partition,
+                ))
+        self._devices = tuple(devices)
+        super().__init__(CPUProvider(cpu_cores, ram_mib, slurm_partition=slurm_partition), (self,))
+
+    def devices(self) -> tuple[AcceleratorDevice, ...]:
+        return self._devices
+
+
+def accelerator_environment(
+    devices: Sequence[Mapping[str, object]], base: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Build child visibility from leases without modifying the parent environment."""
+    env = dict(os.environ if base is None else base)
+    by_vendor = {vendor: [] for vendor in AcceleratorVendor if vendor != AcceleratorVendor.CPU}
+    for device in devices:
+        vendor = normalize_vendor(str(device["vendor"]))
+        by_vendor[vendor].append(str(device["binding_id"]))
+    nvidia = ",".join(by_vendor[AcceleratorVendor.NVIDIA_GPU])
+    rocm = ",".join(by_vendor[AcceleratorVendor.AMD_ROCM])
+    env.update(CUDA_VISIBLE_DEVICES=nvidia, NVIDIA_VISIBLE_DEVICES=nvidia or "void",
+               ROCR_VISIBLE_DEVICES=rocm, HIP_VISIBLE_DEVICES="",
+               TPU_VISIBLE_CHIPS=",".join(by_vendor[AcceleratorVendor.GOOGLE_TPU]))
+    if rocm:
+        # ROCr establishes the device set before HIP enumerates it.
+        env.pop("HIP_VISIBLE_DEVICES")
+        env.pop("CUDA_VISIBLE_DEVICES")
+        env.pop("GPU_DEVICE_ORDINAL", None)
+    return env
