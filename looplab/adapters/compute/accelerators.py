@@ -191,6 +191,7 @@ class SimulatedAcceleratorProvider(LocalInventoryProvider):
         *, model: str | None = None, memory_mib: int | None = None,
         group_sizes: Sequence[int] | None = None, cpu_cores: int = 16, ram_mib: int = 65536,
         tpu_slice: str = "slice-0", slurm_partition: str | None = None,
+        cpu_only_bindings: bool = False,
     ) -> None:
         vendor = normalize_vendor(vendor)
         if vendor is None or count < 0:
@@ -213,7 +214,8 @@ class SimulatedAcceleratorProvider(LocalInventoryProvider):
                 index = len(devices)
                 is_tpu = vendor == AcceleratorVendor.GOOGLE_TPU
                 devices.append(AcceleratorDevice(
-                    f"{prefix}:sim-{index:04d}", vendor, model or default_model, str(index),
+                    f"{prefix}:sim-{index:04d}", vendor, model or default_model,
+                    "" if cpu_only_bindings else str(index),
                     default_memory if memory_mib is None else memory_mib, group=f"group-{group}",
                     tpu_slice=tpu_slice if is_tpu else None, slurm_partition=slurm_partition,
                 ))
@@ -232,7 +234,9 @@ def accelerator_environment(
     by_vendor = {vendor: [] for vendor in AcceleratorVendor if vendor != AcceleratorVendor.CPU}
     for device in devices:
         vendor = normalize_vendor(str(device["vendor"]))
-        by_vendor[vendor].append(str(device["binding_id"]))
+        binding = str(device.get("binding_id", ""))
+        if binding:
+            by_vendor[vendor].append(binding)
     nvidia = ",".join(by_vendor[AcceleratorVendor.NVIDIA_GPU])
     rocm = ",".join(by_vendor[AcceleratorVendor.AMD_ROCM])
     env.update(CUDA_VISIBLE_DEVICES=nvidia, NVIDIA_VISIBLE_DEVICES=nvidia or "void",

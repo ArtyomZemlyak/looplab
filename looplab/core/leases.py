@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from datetime import timedelta
+from math import isfinite
 
 from looplab.protocol.dto import (
     AccessContext, AuthorityTime, ClaimToken, DriverLease, ExecutionFence,
@@ -11,6 +12,7 @@ from looplab.protocol.errors import ErrorCode, ProtocolError
 
 DRIVER_TTL_S = 300
 CLAIM_TTL_S = 120
+MAX_CLAIM_TTL_S = 28_800
 OCCUPIED_STAGES = frozenset({StageState.GRANTED, StageState.STARTING, StageState.RUNNING,
                             StageState.EXITED, StageState.UNKNOWN})
 
@@ -48,9 +50,27 @@ def acquire_driver(
     return DriverLease(study.study_id, study.driver_term + 1, actor.principal_id, actor.session_id, expires)
 
 
-def issue_claim(obligation: Obligation, actor: AccessContext, time: AuthorityTime) -> ClaimToken:
+def _claim_ttl(ttl_s: float | None) -> float:
+    if ttl_s is None:
+        return float(CLAIM_TTL_S)
+    if type(ttl_s) not in (int, float) or not isfinite(ttl_s) or not 0 < ttl_s <= MAX_CLAIM_TTL_S:
+        raise ProtocolError(ErrorCode.INVALID_REQUEST, "Obligation lease duration is out of bounds")
+    return float(ttl_s)
+
+
+def issue_claim(
+    obligation: Obligation, actor: AccessContext, time: AuthorityTime, *, ttl_s: float | None = None,
+) -> ClaimToken:
+    duration = _claim_ttl(ttl_s)
     return ClaimToken(obligation.obligation_id, obligation.claim_rev + 1, actor.principal_id,
-                      time.now + timedelta(seconds=CLAIM_TTL_S), actor.session_id, time.store_incarnation_id)
+                      time.now + timedelta(seconds=duration), actor.session_id, time.store_incarnation_id)
+
+
+def renew_claim(
+    obligation: Obligation, revision: int, actor: AccessContext, time: AuthorityTime, *, ttl_s: float | None = None,
+) -> ClaimToken:
+    require_claim(obligation, revision, actor, time)
+    return issue_claim(obligation, actor, time, ttl_s=ttl_s)
 
 
 def live_claim(claim: ClaimToken | None, time: AuthorityTime) -> bool:

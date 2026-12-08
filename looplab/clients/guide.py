@@ -25,8 +25,8 @@ Use the same `LOOPLAB_STATE_DIR` for the CLI and the local control plane.
 
 Declare inputs, outputs, and prerequisites for prep, train, eval, and post.
 Use `ll stage begin`, `ll stage checkpoint`, and `ll stage done` inside managed
-scripts. Execute a local DAG with `ll run`. Repeat a stage with
-`--resume-from eval --resume-of <attempt_id>` to reuse verified prerequisites.
+scripts. Execute a local DAG with `ll run --detached`. Repeat a local stage with
+`--detached --resume-from eval --resume-of <attempt_id>` to reuse verified prerequisites.
 Use `ll run --isolated` with a configured physical boundary when required.
 Bind protected scorers to the authority's evaluation contract. Stable Parquet
 row IDs let the scorer compare predictions against paired controls.

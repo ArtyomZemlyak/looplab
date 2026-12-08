@@ -1083,11 +1083,11 @@ Isolation is attested as an **explicit capability vector** (`label_confidentiali
 
 ### 8.3 Protected Statistical Inference (`SEQUENTIAL_ALPHA_SPENDING_FULL_SPLIT`)
 
-1. **Exploratory Tier:** Open validation set; paired/cluster bootstrap (`trust/paired.py`), power/MDE & TOST (`trust/decision_power.py`) guide search; explicitly stamped `EXPLORATORY_ONLY` (never claims prospective FWER).
-2. **Confirmatory Waves (`α = 0.025`):** Five embargoed waves spending **`0.011 + 0.004 + 0.004 + 0.003 + 0.003 = 0.025`** over pre-registered arms on a physical `DatasetRelease`:
+1. **Exploratory Tier:** Open validation set; paired/cluster bootstrap, CV stability, power/MDE & TOST (`looplab/packs/trust/stats.py`) guide search; explicitly stamped `EXPLORATORY_ONLY` (never claims prospective FWER).
+2. **Confirmatory Waves (`α = 0.025`):** Five embargoed waves spending **`0.011 + 0.004 + 0.004 + 0.003 + 0.003 = 0.025`** over pre-registered arms on a physical `DatasetRelease` (`looplab/packs/trust/alpha_spending.py` + `looplab/adapters/isolation/protected_vault.py`):
    - **Strict Embargo (Dwork et al. + Side-Channel Suppression):** While a wave is open, all sealed scores, booleans, error subtypes, early completion timings, spend deltas, and graph consequences are withheld until all wave slots settle or are invalidated.
    - Conditional validity requires respecting the declared family and release-level overlap checks across renames/subsets/copies.
-3. **Final One-Shot Lockbox (`α = 0.025`):** Fresh physical `DatasetRelease` verified disjoint from dev/wave splits; **pre-read ticket burn** (`PRE_READ_BURNED`) is durably committed at the vault authority *before* plaintext labels are read. Retracting/invalidating evidence NEVER refunds spent alpha or consumed Lockbox tickets.
+3. **Final One-Shot Lockbox (`α = 0.025`):** Fresh physical `DatasetRelease` verified disjoint from dev/wave splits; **pre-read ticket burn** (`PRE_READ_BURNED`) is durably committed at the `0600`-enforced vault authority *before* plaintext labels are read. Retracting/invalidating evidence NEVER refunds spent alpha or consumed Lockbox tickets.
 
 ---
 
@@ -1097,13 +1097,15 @@ LoopLab 1.0's proven innovations are unpacked from the monolith into **five comp
 
 ### 9.1 Built-in module packs
 
-| Pack | Donor v1 Modules (`looplab/`) | Role in v2 | Mandatory v1 Fixes During Port |
+*(Note: Column 2 lists historical v1 donor paths for provenance; Column 3 names the shipped LoopLab 2.0 modules under `looplab/`.)*
+
+| Pack | Historical Donor v1 Paths | Shipped v2 Modules & Role | Mandatory v1 Fixes Enforced in v2 |
 |---|---|---|---|
-| **`pack:memory`** | `tools/memora.py`, `search/hybrid_merge.py`, `engine/memory.py` (CASE, M6 lessons, auto-skills `SKILL.md`), `trust/lesson_guard.py`, `events/belief_projection.py`, `events/belief_key_split.py` | Derived abstraction & cue indexing, hybrid lexical/vector retrieval, 2-axis lessons (`REFUTED_DESIGN_INSTANCE`), evidence-bound `SKILL.md` drafts | Replace ASCII `[a-z0-9]+` tokenizer with Unicode FTS5; include `(content_digest, model_id, acl_policy_id)` in Memora cache key; preserve null/tie results in `select_comparison_pairs` (fix delta-only selection bias); keep `lesson_guard` advisory until JudgeBench-calibrated; keep `belief_key_split` as diagnostic instrument. |
-| **`pack:novelty`** | `search/graded_novelty.py`, `search/novelty_recall.py`, `search/lock_in.py`, `search/archive.py`, `search/coverage.py`, `search/taxonomy_dedup.py`, `search/concept_{effects,graph,analytics}.py` | Cross-domain novelty grading, anti-collapse lock-in detection, QD niche archive, observational concept-effect analytics | **Fix `grade_novelty` shortcut:** check `(code_closure_digest, applied_config_digest)` BEFORE param dict equality; split `DiversityArchive` into audit view vs certified breeding pool (exclude trust-flagged nodes from breeding); keep `novelty_recall` & `taxonomy_dedup` as offline calibration instruments; never call matched concept contrasts causal. |
-| **`pack:preflight`** | `search/foresight.py` (FOREAGENT), `engine/activation.py`, `search/best_of_n.py`, `best_of_n_pilot.py`, `trust/critic.py`, `search/surrogate.py`, `engine/loss_trajectory.py`, `engine/asha_monitor.py`, `events/fidelity_agreement.py`, `events/card_ladder.py`, `engine/ablation.py` | Predict-before-execute ranking, code-path activation & sensitivity probes, cheap surrogate, early-stop loss/ASHA monitors, ablation drivers | Separate receipts for predicted winner vs pilot winner vs protected full-fidelity winner; require matched sensitivity control alongside `activation.py` markers; preserve conservative polarity on candidate-reported `loss_trajectory`; account for promotion selection bias in `fidelity_agreement`. |
-| **`pack:trust`** | `trust/{harden,leakage,reward_hack,drift,scan_receipt,memo_verify,verifier_routing,paired,cv,decision_power}.py`, `core/lockbox.py`, `runtime/{landlock,seccomp,lease_supervisor}.py`, `judgebench/` | Hacker–fixer–solver hardening, leakage/drift/reward-hack blades, scan receipts, statistical kit, sequential alpha spending, `judgebench` blade benchmarking | **Fix `route_after_verification(None)` bug:** strictly separate `NOT_RUN`, `PARTIAL`, `ABSTAINED`, `FAILED`, `CLEAN`; require actual exploit execution in `harden.py` (not regex-only); distinguish accuracy vs agreement in `judgebench/score.py` to gate blade promotion (`shadow → advisory → blocking`). |
-| **`pack:upstream`** | `engine/upstream_*.py`, `engine/code_{identity,repo,worktree,export}.py`, `harness/{checkpoints,checkpoint_history,attempt_import,campaign}.py` | Safe promotion of winning code into next study base, cooperative mid-run checkpoints, honest external import | Decouple completely from legacy Engine mixins; keep user `.git` read-only (export explicit patch/bundle); unify `attempt_import` into single `AuthorityStore` with `UNMANAGED_ADOPTED` provenance. |
+| **`pack:memory`** | *(v1)* `tools/memora.py`, `search/hybrid_merge.py`, `engine/memory.py`, `trust/lesson_guard.py`, `events/belief_*.py` | `looplab/packs/memory/{memora,hybrid_merge,lessons,auto_skills,belief}.py`: derived abstraction & cue indexing, hybrid lexical/vector retrieval, 2-axis lessons (`REFUTED_DESIGN_INSTANCE`), evidence-bound `SKILL.md` drafts | Replace ASCII `[a-z0-9]+` tokenizer with Unicode FTS5; include `(content_digest, model_id, acl_policy_id)` in Memora cache key; preserve null/tie results in `select_comparison_pairs`; keep `lesson_guard` advisory until JudgeBench-calibrated; keep `belief_key_split` as diagnostic instrument. |
+| **`pack:novelty`** | *(v1)* `search/graded_novelty.py`, `search/novelty_recall.py`, `search/lock_in.py`, `search/archive.py`, `search/concept_*.py` | `looplab/packs/novelty/{graded_novelty,lock_in,qd_archive,concept_analytics}.py`: cross-domain novelty grading, anti-collapse lock-in detection, QD niche archive, observational concept-effect analytics | **Fix `grade_novelty` shortcut:** check `(code_closure_digest, applied_config_digest)` BEFORE param dict equality; split `DiversityArchive` into audit view vs certified breeding pool (exclude trust-flagged nodes from breeding); never call matched concept contrasts causal. |
+| **`pack:preflight`** | *(v1)* `search/foresight.py`, `engine/activation.py`, `search/surrogate.py`, `engine/asha_monitor.py`, `engine/ablation.py` | `looplab/packs/preflight/{foresight,activation,surrogate,early_stop,ablation}.py`: predict-before-execute ranking, code-path activation & sensitivity probes, cheap surrogate, early-stop loss/ASHA monitors, ablation drivers | Separate receipts for predicted winner vs pilot winner vs protected full-fidelity winner; require matched sensitivity control alongside `activation.py` markers; preserve conservative polarity on candidate-reported `loss_trajectory`. |
+| **`pack:trust`** | *(v1)* `trust/{harden,leakage,paired,decision_power,verifier_routing}.py`, `core/lockbox.py`, `runtime/{landlock,seccomp,lease_supervisor}.py`, `judgebench/` | `looplab/packs/trust/{harden,leakage,stats,alpha_spending,verifier_routing,judgebench}.py`, `looplab/adapters/isolation/{profiles,backends,protected_vault,blind_vault}.py`, `looplab/adapters/compute/local_process.py`: hardening, leakage/drift/reward-hack blades, stats kit, 5-wave alpha spending + vault, JudgeBench | **Fix `route_after_verification(None)` bug:** strictly separate `NOT_RUN`, `PARTIAL`, `ABSTAINED`, `FAILED`, `CLEAN`; require actual exploit execution in `harden.py` (not regex-only); distinguish accuracy vs agreement in `judgebench.py` to gate blade promotion (`shadow → advisory → blocking`). |
+| **`pack:upstream`** | *(v1)* `engine/upstream_*.py`, `engine/code_*.py`, `harness/{checkpoints,attempt_import}.py` | `looplab/packs/upstream/{checkpoints,promotion}.py` + `looplab/runtime/bash_reconcile.py`: safe promotion of winning code into next study base, cooperative mid-run checkpoints, honest external import | Decouple completely from legacy Engine mixins; keep user `.git` read-only (export explicit patch/bundle); unify `attempt_import` into single `AuthorityStore` with `UNMANAGED_ADOPTED` provenance. |
 
 ### 9.2 Cross-Pack Synergy Dataflow (Whole > Sum of Parts)
 
@@ -1182,20 +1184,26 @@ looplab/
 │   │   └── cluster_adapters.py     # Slurm / Kubernetes / Ray / SSH reference compute adapters
 │   ├── isolation/                  # [Lane 5] Port 5: IsolationProvider + Protected Judge
 │   │   ├── profiles.py             # L0, L1, L1-Sealed (age/X25519), L2-Host, L2-Container capability prober
+│   │   ├── backends.py             # Concrete local L0/L1 boundary backends
+│   │   ├── protected_vault.py      # 0600-enforced ProtectedVault + AlphaSpendingLedger statistical ticket ledger
 │   │   ├── blind_vault.py          # L2-Blind-Vault mTLS client/server + data-only prediction judge + pre-read burn
 │   │   └── owner_auth.py           # Peer-authenticated owner channel vs scoped worker capability tokens
 │   ├── knowledge/                  # [Lane 6] Port 2: KnowledgeStore + KnowledgeSync
 │   │   ├── sqlite_kg.py            # Cross-domain KG + dynamic entity/edge registries + Problem + Unicode FTS5 + pre-ACL
 │   │   └── sync_connectors.py      # Bidirectional Markdown/Obsidian & Confluence-KB reference sync + conflict tracking
 │   ├── agents/                     # [Lane 8] Port 6: AgentBackend + WaveExecutor
-│   │   ├── exec_backend.py         # Open YAML/plugin generic CLI runner (codex, claude, kimi, pi, dsh, antigravity)
-│   │   └── worker_pool.py          # Optional unprivileged looplab-worker-pool (6+6 semaphores, RAM guard, quorum, arbiter)
+│   │   ├── exec_backend.py         # Open YAML/plugin CLI runner + durable PID/session post-restart custody
+│   │   └── worker_pool.py          # Optional unprivileged looplab-worker-pool (6+6 semaphores, RAM guard, durable waves)
 │   └── delivery/                   # [Lane 9] Port 7: EventSink + Publisher
 │       ├── mlflow_sink.py          # Out-of-process live tailer -> MLflow
-│       ├── outbox_publisher.py     # Optimistic version-checked PublicationOutbox + readback verifier
-│       └── confluence_plugin.py    # Reference multi-page publisher (human_approval -> harness MCP -> readback)
-├── runtime/                        # [Lane 3] FreeHand Bash, Stage DAG, Wrap, Adopt & Git Hygiene
+│       ├── outbox_publisher.py     # Optimistic version-checked PublicationOutbox + write_intent + readback verifier
+│       └── confluence_plugin.py    # Confluence Cloud REST v2 publisher (human_approval -> causal marker -> readback)
+├── runtime/                        # [Lane 3] FreeHand Bash, Stage DAG, Acceptance, Supervisor & Git Hygiene
+│   ├── acceptance.py               # Stdlib JSON Schema validator, CAS SchemaReadbackVerifier & WaveManifestVerifier
 │   ├── stage_dag.py                # Declarative prep->train->eval->post DAG + hermetic content-addressed cache + resume
+│   ├── managed_stage.py            # Private CAS workspace materialization & open/protected stage settlement
+│   ├── paired_comparison.py        # Automatic paired Parquet comparison consumer
+│   ├── supervisor.py               # Background consumer for projections, blades, timers, stages, and publications
 │   ├── bash_reconcile.py           # ll wrap, ll adopt <dir|pid>, drop-folder observer, scoped env helpers
 │   └── workspace.py                # Private worktrees/snapshots keeping user .git untouched (ADR-14)
 ├── blades/                         # [Lane 7] Port 8: Event-Driven + Cron Blade Engine & Director Governance
@@ -1207,8 +1215,9 @@ looplab/
 │   ├── memory/                     # Memora (Unicode+ACL), hybrid retrieval, CASE, 2-axis M6 lessons, auto-skills
 │   ├── novelty/                    # Fixed graded_novelty, lock_in, audit-vs-breeding QD archive, concept analytics
 │   ├── preflight/                  # FOREAGENT foresight, activation+sensitivity, surrogate, loss/ASHA monitors
-│   ├── trust/                      # Fixed verifier_routing, harden, leakage, drift, paired/TOST/power, alpha spending, judgebench
-│   └── upstream/                   # Private base promotion, cooperative checkpoints, honest external import
+│   ├── trust/                      # Fixed verifier_routing, harden, leakage, drift, stats, alpha spending, judgebench
+│   ├── upstream/                   # Private base promotion, cooperative checkpoints, honest external import
+│   └── samokat_ut1/                # Opt-in turnkey Unified-OneRec pack (UT1MLRunner, ReviewWorker, PublicationBundle)
 ├── clients/                        # [Lane 9] Generated Parity Clients + Onboarding Guide
 │   ├── cli.py                      # `ll` CLI (4+2 verbs + wrap/adopt/stage/pipeline/port-test/guide)
 │   ├── sdk.py                      # Python SDK with invisible idempotency/retry/fencing
@@ -1250,3 +1259,16 @@ tests/                           # LoopLab 2.0 test suite
 | **M4: Unpacked Packs, Waves & Publishers** | `pack:{memory,novelty,preflight,trust,upstream}`, `6+6` `worker-pool`, MLflow live sink, Confluence approval+readback | Cross-pack synergy & `judgebench` tests pass; `6+6` wave survives 429/hangs; `publish` requires approval and verifies readback. |
 | **M5: Isolation, Blind Vault & Live Hardware** | `L1-Sealed`, `L2-Host`/`Container`/`Blind-Vault`, Postgres parity, live `4×H200` `2+2` DDP & Slurm/K8s | Negative security probes pass (`412` on unsupported tier); live `4×H200` SIGKILL yields 0 leaked GPUs & `<10 s` overhead; Postgres passes identical `AuthorityStore` contract suite. |
 | **M6: Gate 0 Value A/B & Controlled Cutover** | Controlled A/B vs raw bash + fresh agent adoption test (Codex + Claude Code/Antigravity) + v1 shadow replay | **Gate 0:** LoopLab reduces false positive claims & duplicate compute at `<= 10%` healthy overhead. **Gate 2:** fresh agent with only ~250-word `ll guide` runs naturally with `0` `Start-Sleep`, `100%` honest `COMPLETED`, and automatic science. |
+
+### 10.4 Shipped Implementation & `R1–R8` Verification Matrix
+
+| Invariant | Shipped Modules (`looplab/`) | CPU-Verified Status | External / Live Cutover Boundary |
+|---|---|---|---|
+| **R1: Zero-LLM Kernel & Standalone CPU Path** | `protocol/*`, `core/*`, `bootstrap.py`, `clients/*` | **SHIPPED & CPU-VERIFIED:** `0` third-party/LLM/domain imports in `core`/`protocol`; editable + wheel CLI (`ll serve`, `ll ui`, `ll mcp`) verified offline. | None (self-contained on Python 3.11+ & SQLite 3.45+). |
+| **R2: Transactional Authority, Leases & Crash Recovery** | `adapters/authority/*`, `core/leases.py`, `runtime/supervisor.py`, `adapters/compute/local_process.py` | **SHIPPED & CPU-VERIFIED:** Atomic receipts+outbox+guards, contiguous public cursor, obligation lease renewal up to 8 h, `SIGTERM` socket cleanup, `ll recover-local`. | Live PostgreSQL server cluster (`postgres_store.py` tested via DBAPI parity double). |
+| **R3: Dual-Contour Owner vs Isolated Worker & Vault** | `adapters/isolation/{owner_auth,profiles,backends,protected_vault,blind_vault}.py` | **SHIPPED & CPU-VERIFIED:** Owner never blocked by worker locks; `0600`/no-symlink vault enforcement; pre-read burn; fail-closed `412` on unavailable contours. | Host root `L2-Host` principals / container runtime (`Docker`/`Podman`) and remote mTLS vault host. |
+| **R4: 8-Port SPI, Safe Discovery & Contract Suite** | `core/ports.py`, `port_test/*`, `pyproject.toml` | **SHIPPED & CPU-VERIFIED:** 21 Python entry points + declarative YAML discovery without untrusted import; `ll port-test` conformance suite green. | Vendor-specific cluster schedulers (`Slurm`/`K8s`/`Ray` live clusters). |
+| **R5: Cross-Domain ACL Knowledge Graph** | `adapters/knowledge/{sqlite_kg,sync_connectors}.py` | **SHIPPED & CPU-VERIFIED:** `(namespace_id, entity_id)`, `Concept`/`Problem`/2-axis `Lesson`, pre-retrieval ACL FTS5, idempotent `samokat_ut1` registry projection. | Live external Confluence KB / Wiki sync endpoints. |
+| **R6: Event/Cron Blade Engine, Schema Acceptance & Governance** | `blades/*`, `runtime/acceptance.py`, `web/*` | **SHIPPED & CPU-VERIFIED:** Safe AST `blocking_if`, `SchemaReadbackVerifier` + `WaveManifestVerifier` wired by default, 3-shelf `ll pipeline show/set/run`, timer watermarks. | Out-of-process remote blade workers over network TLS. |
+| **R7: Statistical Rigor, 5-Wave Alpha Spending & Lockbox** | `packs/trust/{stats,alpha_spending,harden,leakage,judgebench}.py`, `adapters/isolation/protected_vault.py` | **SHIPPED & CPU-VERIFIED:** Unified `ProtectedVault` + `AlphaSpendingLedger` (5 Holm waves `0.025` + one-shot `NEW19` lockbox `0.025`, embargo side-channel suppression, `score`↔`invalidate` race guard). | Protected production holdout dataset files mounted on isolated judge host. |
+| **R8: FreeHand Bash, Stage DAG, Gang Waves & Turnkey `samokat_ut1`** | `runtime/{stage_dag,managed_stage,bash_reconcile,workspace}.py`, `adapters/compute/allocator.py`, `adapters/agents/*`, `packs/samokat_ut1/*` | **SHIPPED & CPU-VERIFIED:** Untouched user `.git`, score-only reuse, active-pin cleanup refusal, simulated `2+2` H200 waves (`0%` GPU), 10-slot `ReviewWorker` lease renewal & post-restart cleanup, `PublicationBundleCoordinator` causal Confluence/dual-mirror recovery. | Physical `4×H200` GPUs, live Confluence Cloud REST v2 space/tokens, production S3 bucket, live Codex/Kimi/Carbon CLI credentials. |

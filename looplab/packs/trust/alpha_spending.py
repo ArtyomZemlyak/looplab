@@ -12,6 +12,7 @@ from decimal import Decimal
 import os
 from pathlib import Path
 import sqlite3
+import stat
 from sys import float_info
 
 from looplab.protocol.dto import DatasetRelease, FrozenDTO, content_digest
@@ -112,6 +113,23 @@ def _holm(rows: tuple[sqlite3.Row, ...], alpha: Decimal) -> set[str]:
     return rejected
 
 
+def verify_private_sqlite_files(path: Path) -> None:
+    """Reject symlinks, foreign owners, or group/world permissions on vault files."""
+    resolved = path.absolute()
+    uid = os.getuid()
+    for candidate in (resolved, Path(f"{resolved}-wal"), Path(f"{resolved}-shm")):
+        try:
+            info = os.lstat(candidate)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(info.st_mode):
+            raise PermissionError(f"The vault ledger file {candidate.name} must not be a symlink")
+        if not stat.S_ISREG(info.st_mode):
+            raise PermissionError(f"The vault ledger file {candidate.name} must be a regular file")
+        if info.st_uid != uid or (info.st_mode & 0o077) != 0:
+            raise PermissionError("The vault ledger requires owner-only 0600 file permissions")
+
+
 class AlphaSpendingLedger:
     """Durably keep physical split assignments, embargoed outcomes and consumed tickets."""
 
@@ -119,16 +137,19 @@ class AlphaSpendingLedger:
         if not family_id:
             raise ValueError("A preregistered statistical family is required")
         self._path = Path(path).absolute()
+        verify_private_sqlite_files(self._path)
         mode = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
         descriptor = os.open(self._path, mode, 0o600)
         try:
-            if os.fstat(descriptor).st_mode & 0o077:
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or (info.st_mode & 0o077):
                 raise PermissionError("The vault ledger requires private file permissions")
         finally:
             os.close(descriptor)
         with self._connection() as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(_SCHEMA)
+        verify_private_sqlite_files(self._path)
         with self._transaction() as db:
             row = db.execute("SELECT id FROM family").fetchone()
             if row is None:
@@ -137,8 +158,13 @@ class AlphaSpendingLedger:
                 raise ValueError("Ledger is already bound to another statistical family")
         self._family_id = family_id
 
+    @property
+    def family_id(self) -> str:
+        return self._family_id
+
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
+        verify_private_sqlite_files(self._path)
         db = sqlite3.connect(self._path, isolation_level=None, timeout=20)
         try:
             db.row_factory = sqlite3.Row
@@ -282,8 +308,49 @@ class AlphaSpendingLedger:
             LOCKBOX_ALPHA if consumed else Decimal("0.000"),
         )
 
-    def score_lockbox(self, release_id: str, arm_id: str, scorer: Callable[[], SealedScore]) -> PublicInference:
-        """Commit the one-shot ticket burn before calling any plaintext reader."""
+    def release_for_digest(self, content_sha256: str) -> tuple[str, str] | None:
+        """Resolve a registered physical release ID and tier kind by its content SHA-256."""
+        with self._transaction(write=False) as db:
+            row = db.execute("SELECT id, kind FROM releases WHERE content_digest=?", (content_sha256,)).fetchone()
+        return (str(row["id"]), str(row["kind"])) if row is not None else None
+
+    def wave_enrollment(self, release_id: str, *, wave_id: str | None = None) -> tuple[str, int, tuple[str, ...]]:
+        """Return the preregistered wave ID, number, and sorted arms for a confirmatory release."""
+        with self._transaction(write=False) as db:
+            if wave_id is not None:
+                wave = db.execute(
+                    "SELECT id, number FROM waves WHERE id=? AND release_id=?", (wave_id, release_id),
+                ).fetchone()
+            else:
+                wave = db.execute(
+                    "SELECT id, number FROM waves WHERE release_id=? AND published=0 ORDER BY number DESC LIMIT 1",
+                    (release_id,),
+                ).fetchone()
+            if wave is None:
+                raise ProtocolError(
+                    ErrorCode.ADMISSION_REFUSED, "No matching preregistered confirmatory wave is open in the ledger",
+                )
+            arms = tuple(
+                str(row["arm_id"])
+                for row in db.execute("SELECT arm_id FROM slots WHERE wave_id=? ORDER BY arm_id", (wave["id"],))
+            )
+        return str(wave["id"]), int(wave["number"]), arms
+
+    def validate_lockbox_ready(self, release_id: str) -> None:
+        """Verify that a fresh disjoint lockbox release is registered and unspent."""
+        with self._transaction(write=False) as db:
+            if db.execute("SELECT 1 FROM lockbox").fetchone():
+                raise ProtocolError(ErrorCode.LOCKBOX_EXHAUSTED, "The one-shot ticket has been consumed")
+            release = db.execute("SELECT kind FROM releases WHERE id=?", (release_id,)).fetchone()
+            if release is None or release["kind"] != "lockbox" or not db.execute(
+                "SELECT 1 FROM releases WHERE kind='development'",
+            ).fetchone():
+                raise ValueError("Register a fresh, disjoint lockbox and development release before scoring")
+            if db.execute("SELECT 1 FROM waves WHERE published=0").fetchone():
+                raise ProtocolError(ErrorCode.EMBARGO_ACTIVE, "A confirmatory wave is still embargoed")
+
+    def begin_lockbox_burn(self, release_id: str, arm_id: str) -> None:
+        """Atomically commit the irreversible pre-read lockbox ticket burn."""
         if not arm_id:
             raise ValueError("Lockbox arm ID is required")
         with self._transaction() as db:
@@ -297,15 +364,36 @@ class AlphaSpendingLedger:
             if db.execute("SELECT 1 FROM waves WHERE published=0").fetchone():
                 raise ProtocolError(ErrorCode.EMBARGO_ACTIVE, "A confirmatory wave is still embargoed")
             db.execute("INSERT INTO lockbox VALUES (1, ?, ?, 'PRE_READ_BURNED', NULL, NULL)", (release_id, arm_id))
+
+    def finish_lockbox_burn(self, result: SealedScore | None) -> PublicInference:
+        """Settle a pre-burned lockbox ticket with a verified score or OUTCOME_UNKNOWN."""
+        if result is not None and not isinstance(result, SealedScore):
+            raise ValueError("Expected a sealed score")
+        self._finish_lockbox("SCORED" if result is not None else "OUTCOME_UNKNOWN", result)
+        return self.lockbox_view()
+
+    def invalidate_unburned_or_burned_lockbox(self, release_id: str, arm_id: str) -> None:
+        """Permanently invalidate the one-shot lockbox slot without refunding its ticket."""
+        with self._transaction() as db:
+            existing = db.execute("SELECT 1 FROM lockbox").fetchone()
+            if existing is None:
+                release = db.execute("SELECT kind FROM releases WHERE id=?", (release_id,)).fetchone()
+                if release is None or release["kind"] != "lockbox":
+                    raise ValueError("Register a fresh lockbox release before invalidation")
+                db.execute("INSERT INTO lockbox VALUES (1, ?, ?, 'INVALIDATED', NULL, NULL)", (release_id, arm_id))
+            else:
+                db.execute("UPDATE lockbox SET state='INVALIDATED', score=NULL, p_value=NULL")
+
+    def score_lockbox(self, release_id: str, arm_id: str, scorer: Callable[[], SealedScore]) -> PublicInference:
+        """Commit the one-shot ticket burn before calling any plaintext reader."""
+        self.begin_lockbox_burn(release_id, arm_id)
         try:
             result = scorer()
             if not isinstance(result, SealedScore):
                 raise ValueError("Expected a sealed score")
         except Exception:  # noqa: BLE001 — Every post-burn reader failure burns the ticket and has one public outcome.
-            self._finish_lockbox("OUTCOME_UNKNOWN", None)
-        else:
-            self._finish_lockbox("SCORED", result)
-        return self.lockbox_view()
+            return self.finish_lockbox_burn(None)
+        return self.finish_lockbox_burn(result)
 
     def _finish_lockbox(self, state: str, result: SealedScore | None) -> None:
         score, p = _score_values(result)

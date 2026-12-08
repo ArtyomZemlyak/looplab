@@ -33,6 +33,7 @@ from looplab.core.ports import Publisher
 from looplab.core.service import KernelService
 from looplab.packs.builtin_blades import apply_preset, install_builtin_packs
 from looplab.protocol import dto as d
+from looplab.runtime.acceptance import SchemaReadbackVerifier, WaveManifestVerifier
 from looplab.runtime.managed_stage import ManagedStageFiles
 from looplab.runtime.paired_comparison import LocalComparison
 from looplab.runtime.supervisor import RuntimeSupervisor, SupervisorTickReport
@@ -66,6 +67,13 @@ class LocalRuntime:
     dispatcher: BladeDispatcher
     supervisor: RuntimeSupervisor
     service: KernelService
+    schema_verifier: SchemaReadbackVerifier | None = None
+
+    def register_schema(self, schema_ref: str, schema: Mapping[str, object]) -> None:
+        """Register a named JSON Schema on the local SCHEMA_READBACK acceptance verifier."""
+        if self.schema_verifier is None:
+            raise RuntimeError("No schema readback verifier is attached to this runtime")
+        self.schema_verifier.register(schema_ref, schema)
 
     def tick(self) -> SupervisorTickReport:
         """Advance projection, blade dispatch, outbox delivery, and stage reconciliation once."""
@@ -230,7 +238,7 @@ def build_local_runtime(
         compute = LocalProcessBackend(root / "processes", allocator=allocator, store_incarnation=incarnation)
         isolation = _build_isolation(root, isolation_backends)
         agent = ExecBackend(agent_registry, state_path=root / "agent_invocations.sqlite")
-        waves = WorkerPool(agent, provider_limits=provider_limits)
+        waves = WorkerPool(agent, provider_limits=provider_limits, state_path=root / "waves.sqlite")
         event_sink = MLflowSink(root / "mlflow_spool")
         publications = PublicationOutbox(root / "publications.sqlite")
         if publisher_factory is not None:
@@ -252,9 +260,13 @@ def build_local_runtime(
         if configure_blades is not None:
             resolve_blades = configure_blades(blades, d.OwnerGrant(default_owner))
 
+        schema_verifier = SchemaReadbackVerifier(artifacts, default_owner)
+        wave_verifier = WaveManifestVerifier(waves, artifacts, default_owner)
         verifiers = {
             d.AcceptanceMode.HUMAN_APPROVAL: human_acceptance,
             d.AcceptanceMode.KERNEL_RECOMPUTE: LocalComparison(authority, ParquetStore(artifacts), default_owner),
+            d.AcceptanceMode.SCHEMA_READBACK: schema_verifier,
+            d.AcceptanceMode.WAVE_MANIFEST: wave_verifier,
             **(accept or {}),
         }
         service = create_kernel(
@@ -282,6 +294,7 @@ def build_local_runtime(
             knowledge_sync=knowledge_sync, artifacts=artifacts, allocator=allocator, compute=compute,
             isolation=isolation, agent=agent, waves=waves, event_sink=event_sink, publications=publications,
             blades=blades, dispatcher=dispatcher, supervisor=supervisor, service=service,
+            schema_verifier=schema_verifier,
         )
         cleanup.pop_all()
         return runtime

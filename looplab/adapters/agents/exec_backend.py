@@ -19,10 +19,11 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory, TemporaryFile
 from threading import Event, Lock, Thread
-from time import monotonic
+from time import monotonic, sleep
 from types import MappingProxyType
 from typing import Final, TypeGuard
 
+import psutil
 import yaml
 
 from looplab.protocol import dto as d
@@ -53,6 +54,49 @@ def _terminate_group(leader: int) -> None:
         # Darwin reports EPERM for a group whose only member is its unreaped zombie.
         if sys.platform != "darwin" or not _exit_ready(leader):
             raise
+
+
+def _host_boot_id() -> str:
+    if sys.platform == "linux":
+        boot_file = Path("/proc/sys/kernel/random/boot_id")
+        if boot_file.is_file():
+            return boot_file.read_text(encoding="utf-8").strip()
+    try:
+        started = psutil.boot_time()
+    except PermissionError:
+        started = psutil.Process(1).create_time()
+    return d.content_digest((os.uname().nodename, started))
+
+
+def _live_session_pids(leader_pid: int, leader_started: float) -> tuple[int, ...]:
+    live: set[int] = set()
+    try:
+        proc = psutil.Process(leader_pid)
+        if abs(proc.create_time() - leader_started) < 0.05 and proc.status() not in (
+            psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD,
+        ):
+            live.add(leader_pid)
+        elif abs(proc.create_time() - leader_started) >= 0.05:
+            # Leader PID was recycled by an unrelated process; do not signal leader_pid group blindly.
+            leader_recycled = True
+        else:
+            leader_recycled = False
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        leader_recycled = False
+    for pid in psutil.pids():
+        if pid <= 0 or pid == leader_pid:
+            continue
+        try:
+            if os.getsid(pid) != leader_pid:
+                continue
+            member = psutil.Process(pid)
+            if member.status() in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD):
+                continue
+            if not leader_recycled or member.create_time() >= leader_started - 1.0:
+                live.add(pid)
+        except (ProcessLookupError, PermissionError, psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    return tuple(sorted(live))
 
 
 def _valid_retry_delay(value: object) -> TypeGuard[int | float]:
@@ -234,11 +278,21 @@ class ExecBackend:
         self._lock = Lock()
         self._invocations: dict[d.AgentInvocationRef, _Invocation] = {}
         self._state_path = state_path
+        self._boot = _host_boot_id()
         if state_path is not None:
             with closing(self._connect()) as db, db:
                 db.execute("PRAGMA journal_mode=WAL")
-                db.execute("CREATE TABLE IF NOT EXISTS invocations "
-                           "(action TEXT PRIMARY KEY, digest TEXT, receipt BLOB)")
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS invocations ("
+                    "action TEXT PRIMARY KEY, digest TEXT, receipt BLOB, "
+                    "claim_json TEXT, pid INTEGER, started REAL, boot_id TEXT)",
+                )
+                cols = {row[1] for row in db.execute("PRAGMA table_info(invocations)")}
+                for col, sql_type in (
+                    ("claim_json", "TEXT"), ("pid", "INTEGER"), ("started", "REAL"), ("boot_id", "TEXT"),
+                ):
+                    if col not in cols:
+                        db.execute(f"ALTER TABLE invocations ADD COLUMN {col} {sql_type}")
 
     def _connect(self) -> sqlite3.Connection:
         assert self._state_path is not None
@@ -246,11 +300,22 @@ class ExecBackend:
         db.execute("PRAGMA synchronous=FULL")
         return db
 
-    @staticmethod
-    def _recovered(ref: d.AgentInvocationRef, raw: bytes | None) -> d.AgentObservation:
-        if raw is None:
-            return d.AgentObservation(ref, "UNKNOWN", {"reason": "invocation_custody_unconfirmed"})
-        return decode_value(d.AgentObservation, json.loads(raw))
+    def _recovered(
+        self, ref: d.AgentInvocationRef, raw: bytes | None,
+        pid: int | None = None, started: float | None = None, boot_id: str | None = None,
+    ) -> d.AgentObservation:
+        if raw is not None:
+            return decode_value(d.AgentObservation, json.loads(raw))
+        if pid is not None and started is not None and boot_id == self._boot:
+            live = _live_session_pids(pid, started)
+            if live:
+                return d.AgentObservation(
+                    ref, "UNKNOWN", {"reason": "invocation_running_unattached", "pid": pid, "live_pids": live},
+                )
+            return d.AgentObservation(
+                ref, "UNKNOWN", {"reason": "invocation_exited_unconfirmed", "pid": pid, "tree_terminated": True},
+            )
+        return d.AgentObservation(ref, "UNKNOWN", {"reason": "invocation_custody_unconfirmed"})
 
     def capabilities(self) -> d.AgentCapabilities:
         providers = self.registry.backends
@@ -286,15 +351,21 @@ class ExecBackend:
                 raise ProtocolError(ErrorCode.INVALID_REQUEST, "Model is unavailable for this backend")
             observation = d.AgentObservation(ref, "RUNNING")
             if self._state_path is not None:
+                claim_text = d.canonical_json(request.claim).decode("utf-8")
                 with closing(self._connect()) as db, db:
-                    inserted = db.execute("INSERT OR IGNORE INTO invocations VALUES (?, ?, NULL)",
-                                          (key.action_id, digest)).rowcount
+                    inserted = db.execute(
+                        "INSERT OR IGNORE INTO invocations (action, digest, receipt, claim_json, boot_id) "
+                        "VALUES (?, ?, NULL, ?, ?)",
+                        (key.action_id, digest, claim_text, self._boot),
+                    ).rowcount
                     if not inserted:
-                        old, raw = db.execute("SELECT digest, receipt FROM invocations WHERE action=?",
-                                              (key.action_id,)).fetchone()
+                        old, raw, pid, started, boot_id = db.execute(
+                            "SELECT digest, receipt, pid, started, boot_id FROM invocations WHERE action=?",
+                            (key.action_id,),
+                        ).fetchone()
                         if old != digest:
                             raise ProtocolError(ErrorCode.IDEMPOTENCY_PAYLOAD_MISMATCH, "Agent invocation changed")
-                        return self._recovered(ref, raw)
+                        return self._recovered(ref, raw, pid, started, boot_id)
             invocation = self._invocations[ref] = _Invocation(digest, request.claim, observation)
             try:
                 Thread(target=self._execute, args=(invocation, request, spec, timeout), daemon=True).start()
@@ -309,9 +380,12 @@ class ExecBackend:
                 return invocation.observation
             if self._state_path is not None:
                 with closing(self._connect()) as db:
-                    row = db.execute("SELECT receipt FROM invocations WHERE action=?", (ref.invocation_id,)).fetchone()
+                    row = db.execute(
+                        "SELECT receipt, pid, started, boot_id FROM invocations WHERE action=?",
+                        (ref.invocation_id,),
+                    ).fetchone()
                     if row:
-                        return self._recovered(ref, row[0])
+                        return self._recovered(ref, row[0], row[1], row[2], row[3])
             raise KeyError(ref)
 
     def wait(self, ref: d.AgentInvocationRef, timeout: float | None = None) -> d.AgentObservation:
@@ -321,24 +395,146 @@ class ExecBackend:
             invocation.completed.wait(timeout)
         return self.observe(ref)
 
+    @staticmethod
+    def _verify_cancel_claim(stored_claim_json: str | None, claim: d.ClaimToken) -> None:
+        if not stored_claim_json:
+            return
+        stored = decode_value(d.ClaimToken, json.loads(stored_claim_json))
+        if (
+            stored.obligation_id != claim.obligation_id
+            or stored.holder_principal != claim.holder_principal
+            or claim.claim_rev < stored.claim_rev
+            or (stored.store_incarnation_id and claim.store_incarnation_id != stored.store_incarnation_id)
+        ):
+            raise ProtocolError(ErrorCode.STALE_CLAIM_REV, "Agent cancellation claim does not match")
+
+    def _persist_terminal(
+        self, db: sqlite3.Connection, ref: d.AgentInvocationRef, digest: str, state: str, output: d.JSONMap,
+    ) -> d.AgentObservation:
+        evidence = "agent:" + d.content_digest((ref, digest, state, output))
+        receipt = d.AgentObservation(ref, state, output, evidence)
+        db.execute("UPDATE invocations SET receipt=? WHERE action=? AND receipt IS NULL",
+                   (d.canonical_json(receipt), ref.invocation_id))
+        row = db.execute("SELECT receipt FROM invocations WHERE action=?", (ref.invocation_id,)).fetchone()
+        return self._recovered(ref, row[0] if row else None)
+
+    def _kill_persisted_session(self, pid: int, started: float) -> tuple[bool, bool]:
+        live = _live_session_pids(pid, started)
+        if not live:
+            return False, True
+        if pid in live:
+            _terminate_group(pid)
+        for member_pid in live:
+            try:
+                os.kill(member_pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                continue
+        deadline = monotonic() + 1.0
+        while monotonic() < deadline:
+            if not _live_session_pids(pid, started):
+                return True, True
+            sleep(0.02)
+        return True, not _live_session_pids(pid, started)
+
     def cancel(self, ref: d.AgentInvocationRef, claim: d.ClaimToken) -> d.CancelReceipt:
         with self._lock:
             invocation = self._invocations.get(ref)
-            if invocation is None:
+            if invocation is not None:
+                if (
+                    invocation.claim.obligation_id != claim.obligation_id
+                    or invocation.claim.holder_principal != claim.holder_principal
+                    or claim.claim_rev < invocation.claim.claim_rev
+                ):
+                    raise ProtocolError(ErrorCode.STALE_CLAIM_REV, "Agent cancellation claim does not match")
+                if invocation.completed.is_set():
+                    confirmed = invocation.observation.state == "CANCELLED"
+                    return d.CancelReceipt(True, confirmed, confirmed)
+                invocation.cancelled.set()
+                return d.CancelReceipt(True, True)
+            if self._state_path is None:
                 return d.CancelReceipt(False)
-            if invocation.claim != claim:
-                raise ProtocolError(ErrorCode.STALE_CLAIM_REV, "Agent cancellation claim does not match")
-            if invocation.completed.is_set():
-                confirmed = invocation.observation.state == "CANCELLED"
-                return d.CancelReceipt(True, confirmed, confirmed)
-            invocation.cancelled.set()
-            return d.CancelReceipt(True, True)
+            with closing(self._connect()) as db, db:
+                row = db.execute(
+                    "SELECT digest, receipt, claim_json, pid, started, boot_id FROM invocations WHERE action=?",
+                    (ref.invocation_id,),
+                ).fetchone()
+                if row is None:
+                    return d.CancelReceipt(False)
+                digest, raw, claim_json, pid, started, boot_id = row
+                self._verify_cancel_claim(claim_json, claim)
+                if raw is not None:
+                    obs = self._recovered(ref, raw)
+                    confirmed = obs.state in TERMINAL_AGENT_STATES
+                    return d.CancelReceipt(True, obs.state == "CANCELLED", confirmed)
+                if boot_id is not None and boot_id != self._boot:
+                    self._persist_terminal(
+                        db, ref, digest, "CANCELLED",
+                        {"reason": "host_rebooted_before_receipt", "tree_terminated": True},
+                    )
+                    return d.CancelReceipt(True, False, True)
+                if pid is None or started is None:
+                    self._persist_terminal(
+                        db, ref, digest, "CANCELLED",
+                        {"reason": "cancelled_before_spawn", "tree_terminated": True},
+                    )
+                    return d.CancelReceipt(True, False, True)
+                delivered, terminated = self._kill_persisted_session(pid, started)
+                if terminated:
+                    self._persist_terminal(
+                        db, ref, digest, "CANCELLED",
+                        {"reason": "cancelled_after_restart", "tree_terminated": True},
+                    )
+                return d.CancelReceipt(True, delivered, terminated)
+
+    def reconcile(
+        self, ref: d.AgentInvocationRef, *, cancel: bool = False, claim: d.ClaimToken | None = None,
+    ) -> d.AgentObservation:
+        """Reconcile a persisted invocation after restart without double-launching live work."""
+        if cancel:
+            if claim is None:
+                raise ProtocolError(ErrorCode.INVALID_REQUEST, "Post-restart cancellation requires a claim token")
+            self.cancel(ref, claim)
+        with self._lock:
+            if invocation := self._invocations.get(ref):
+                return invocation.observation
+            if self._state_path is None:
+                raise KeyError(ref)
+            with closing(self._connect()) as db, db:
+                row = db.execute(
+                    "SELECT digest, receipt, pid, started, boot_id FROM invocations WHERE action=?",
+                    (ref.invocation_id,),
+                ).fetchone()
+                if row is None:
+                    raise KeyError(ref)
+                digest, raw, pid, started, boot_id = row
+                if raw is not None:
+                    return self._recovered(ref, raw)
+                if boot_id is not None and boot_id != self._boot:
+                    return self._persist_terminal(
+                        db, ref, digest, "FAILED",
+                        {"reason": "host_rebooted_before_receipt", "tree_terminated": True},
+                    )
+                if pid is None or started is None:
+                    return self._persist_terminal(
+                        db, ref, digest, "FAILED",
+                        {"reason": "never_spawned_before_restart", "tree_terminated": True},
+                    )
+                live = _live_session_pids(pid, started)
+                if live:
+                    return d.AgentObservation(
+                        ref, "UNKNOWN",
+                        {"reason": "invocation_running_unattached", "pid": pid, "live_pids": live},
+                    )
+                return self._persist_terminal(
+                    db, ref, digest, "FAILED",
+                    {"reason": "reconciled_exited_invocation", "tree_terminated": True},
+                )
 
     def _execute(self, invocation: _Invocation, request: d.AgentInvocation, spec: BackendSpec, timeout: float) -> None:
         ref = invocation.observation.ref
         deadline = monotonic() + timeout
         try:
-            state, output = self._run(invocation.cancelled, request, spec, deadline)
+            state, output = self._run(ref, invocation.cancelled, request, spec, deadline)
         except (OSError, ValueError, subprocess.SubprocessError):
             state, output = "FAILED", {"reason": "cli_execution_failed"}
         evidence = "agent:" + d.content_digest((ref, invocation.digest, state, output))
@@ -354,8 +550,22 @@ class ExecBackend:
             invocation.observation = receipt
             invocation.completed.set()
 
+    def _record_spawn(self, ref: d.AgentInvocationRef, pid: int) -> None:
+        if self._state_path is None:
+            return
+        try:
+            started = psutil.Process(pid).create_time()
+            with self._lock, closing(self._connect()) as db, db:
+                db.execute(
+                    "UPDATE invocations SET pid=?, started=?, boot_id=? WHERE action=?",
+                    (pid, started, self._boot, ref.invocation_id),
+                )
+        except (psutil.Error, sqlite3.Error):
+            return
+
     def _run(
-        self, cancelled: Event, request: d.AgentInvocation, spec: BackendSpec, deadline: float,
+        self, ref: d.AgentInvocationRef, cancelled: Event, request: d.AgentInvocation,
+        spec: BackendSpec, deadline: float,
     ) -> tuple[str, d.JSONMap]:
         request_json = d.canonical_json(request.envelope).decode("utf-8")
         prompt = request.envelope.context.get("prompt", request_json)
@@ -380,6 +590,7 @@ class ExecBackend:
                 argv, cwd=workdir, env=env, stdin=prompt_file if spec.prompt_stdin else subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
             ) as process:
+                self._record_spawn(ref, process.pid)
                 try:
                     state, stdout, stderr = self._read_output(process, cancelled, deadline)
                 finally:

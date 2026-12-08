@@ -4,10 +4,12 @@ from argparse import ArgumentParser
 from collections import Counter
 from collections.abc import Callable, Mapping
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import closing
 from dataclasses import dataclass, field, replace
 import json
 import logging
 from pathlib import Path
+import sqlite3
 import sys
 from threading import BoundedSemaphore, Event, Lock, Thread
 from time import monotonic
@@ -95,6 +97,7 @@ class WorkerPool:
         worker_memory_bytes: int = 64 * 1024**2, available_memory: Callable[[], int] | None = None,
         family: Callable[[str], str] | None = None, min_families: int | None = None,
         arbiter: Arbiter = _synthesize, arbiter_timeout_s: float = 30, finish_on_quorum: bool = True,
+        state_path: Path | None = None,
     ) -> None:
         if max_workers < 1 or max_retries < 0 or memory_floor_bytes < 0 or worker_memory_bytes < 0:
             raise ValueError("Invalid worker pool capacity")
@@ -130,6 +133,22 @@ class WorkerPool:
         self._lock = Lock()
         self._waves: dict[d.WaveRef, _Wave] = {}
         self._actions: dict[d.ActionKey, d.WaveRef] = {}
+        self._state_path = state_path
+        if state_path is not None:
+            with closing(self._connect()) as db, db:
+                db.execute("PRAGMA journal_mode=WAL")
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS waves ("
+                    "wave_id TEXT PRIMARY KEY, action_id TEXT UNIQUE NOT NULL, digest TEXT NOT NULL, "
+                    "claim_json BLOB NOT NULL, order_json BLOB NOT NULL, "
+                    "receipt_json BLOB NOT NULL, manifest_json BLOB)",
+                )
+
+    def _connect(self) -> sqlite3.Connection:
+        assert self._state_path is not None
+        db = sqlite3.connect(self._state_path)
+        db.execute("PRAGMA synchronous=FULL")
+        return db
 
     def dispatch(self, order: d.WaveOrder, key: d.ActionKey) -> d.WaveRef:
         if not key.action_id or not order.wave_id or not 1 <= order.quorum <= len(order.invocations):
@@ -142,6 +161,16 @@ class WorkerPool:
                 if previous != ref or self._waves[ref].digest != digest:
                     raise ProtocolError(ErrorCode.IDEMPOTENCY_PAYLOAD_MISMATCH, "Wave dispatch payload changed")
                 return ref
+            if self._state_path is not None:
+                with closing(self._connect()) as db:
+                    persisted = db.execute(
+                        "SELECT wave_id, action_id, digest FROM waves WHERE wave_id=? OR action_id=?",
+                        (ref.wave_id, key.action_id),
+                    ).fetchone()
+                if persisted is not None:
+                    if persisted != (ref.wave_id, key.action_id, digest):
+                        raise ProtocolError(ErrorCode.IDEMPOTENCY_PAYLOAD_MISMATCH, "Wave dispatch payload changed")
+                    return ref
             claim = order.invocations[0].claim
             for request in order.invocations:
                 validate_invocation(request)
@@ -163,6 +192,13 @@ class WorkerPool:
             if not all(families) or required > min(order.quorum, distinct):
                 raise ProtocolError(ErrorCode.INVALID_REQUEST, "Wave cannot reach its provider-family requirement")
             wave = _Wave(key, digest, claim, len(order.invocations), d.WaveReceipt(ref, "RUNNING"))
+            if self._state_path is not None:
+                with closing(self._connect()) as db, db:
+                    db.execute(
+                        "INSERT INTO waves VALUES (?, ?, ?, ?, ?, ?, NULL)",
+                        (ref.wave_id, key.action_id, digest, d.canonical_json(claim),
+                         d.canonical_json(order), d.canonical_json(wave.receipt)),
+                    )
             self._waves[ref], self._actions[key] = wave, ref
             try:
                 Thread(target=self._run, args=(wave, order, families, required), daemon=True).start()
@@ -174,33 +210,136 @@ class WorkerPool:
 
     def observe(self, wave: d.WaveRef) -> d.WaveReceipt:
         with self._lock:
-            return self._waves[wave].receipt
+            if wave in self._waves:
+                return self._waves[wave].receipt
+            if self._state_path is not None:
+                with closing(self._connect()) as db:
+                    row = db.execute(
+                        "SELECT receipt_json, manifest_json FROM waves WHERE wave_id=?", (wave.wave_id,),
+                    ).fetchone()
+                if row is not None:
+                    receipt = decode_value(d.WaveReceipt, json.loads(row[0]))
+                    if row[1] is None and receipt.state == "RUNNING":
+                        return d.WaveReceipt(wave, "UNKNOWN", receipt.observations, receipt.manifest_ref)
+                    return receipt
+            raise KeyError(wave)
 
     def wait(self, wave: d.WaveRef, timeout: float | None = None) -> d.WaveReceipt:
         with self._lock:
-            completion = self._waves[wave].complete
-        completion.wait(timeout)
+            entry = self._waves.get(wave)
+            completion = entry.complete if entry is not None else None
+        if completion is not None:
+            completion.wait(timeout)
         return self.observe(wave)
 
     def manifest(self, wave: d.WaveRef) -> WaveManifest | None:
         with self._lock:
-            return self._waves[wave].manifest
+            if wave in self._waves:
+                return self._waves[wave].manifest
+            if self._state_path is not None:
+                with closing(self._connect()) as db:
+                    row = db.execute("SELECT manifest_json FROM waves WHERE wave_id=?", (wave.wave_id,)).fetchone()
+                if row is not None:
+                    return decode_value(WaveManifest, json.loads(row[0])) if row[0] is not None else None
+            raise KeyError(wave)
 
     def cancel(self, wave: d.WaveRef, claim: d.ClaimToken) -> d.CancelReceipt:
         with self._lock:
             entry = self._waves.get(wave)
-            if entry is None:
-                return d.CancelReceipt(False)
-            if claim != entry.claim:
-                raise ProtocolError(ErrorCode.STALE_CLAIM_REV, "Wave cancellation claim does not match")
-            if entry.complete.is_set():
-                confirmed = (entry.receipt.state == "CANCELLED"
-                             and len(entry.receipt.observations) == entry.slot_count and all(
-                    row.state in TERMINAL_AGENT_STATES for row in entry.receipt.observations
-                ))
-                return d.CancelReceipt(True, confirmed, confirmed)
-            entry.cancelled.set()
-            return d.CancelReceipt(True, True)
+            if entry is not None:
+                if (
+                    entry.claim.obligation_id != claim.obligation_id
+                    or entry.claim.holder_principal != claim.holder_principal
+                    or claim.claim_rev < entry.claim.claim_rev
+                ):
+                    raise ProtocolError(ErrorCode.STALE_CLAIM_REV, "Wave cancellation claim does not match")
+                if entry.complete.is_set():
+                    confirmed = (entry.receipt.state == "CANCELLED"
+                                 and len(entry.receipt.observations) == entry.slot_count and all(
+                        row.state in TERMINAL_AGENT_STATES for row in entry.receipt.observations
+                    ))
+                    return d.CancelReceipt(True, confirmed, confirmed)
+                entry.cancelled.set()
+                return d.CancelReceipt(True, True)
+        if self._state_path is None:
+            return d.CancelReceipt(False)
+        reconciled = self.reconcile(wave, cancel=True, claim=claim)
+        confirmed = reconciled.state in {"CANCELLED", "FAILED", "SUCCEEDED"} and all(
+            obs.state in TERMINAL_AGENT_STATES for obs in reconciled.observations
+        )
+        return d.CancelReceipt(True, reconciled.state == "CANCELLED", confirmed)
+
+    def reconcile(
+        self, wave: d.WaveRef, *, cancel: bool = False, claim: d.ClaimToken | None = None,
+    ) -> d.WaveReceipt:
+        """Reconcile a persisted wave after restart by settling or cancelling member sessions."""
+        with self._lock:
+            if wave in self._waves:
+                return self._waves[wave].receipt
+        if self._state_path is None:
+            raise KeyError(wave)
+        with closing(self._connect()) as db:
+            row = db.execute(
+                "SELECT action_id, digest, claim_json, order_json, receipt_json, manifest_json "
+                "FROM waves WHERE wave_id=?",
+                (wave.wave_id,),
+            ).fetchone()
+        if row is None:
+            raise KeyError(wave)
+        action_id, digest, claim_raw, order_raw, receipt_raw, manifest_raw = row
+        stored_claim = decode_value(d.ClaimToken, json.loads(claim_raw))
+        if claim is not None and (
+            stored_claim.obligation_id != claim.obligation_id
+            or stored_claim.holder_principal != claim.holder_principal
+            or claim.claim_rev < stored_claim.claim_rev
+        ):
+            raise ProtocolError(ErrorCode.STALE_CLAIM_REV, "Wave reconciliation claim does not match")
+        if manifest_raw is not None:
+            return decode_value(d.WaveReceipt, json.loads(receipt_raw))
+        order = decode_value(d.WaveOrder, json.loads(order_raw))
+        effective_claim = claim or stored_claim
+        pseudo_wave = _Wave(d.ActionKey(action_id), digest, stored_claim, len(order.invocations),
+                            d.WaveReceipt(wave, "UNKNOWN"))
+        members: list[WaveMember] = []
+        any_unknown = False
+        for slot, inv in enumerate(order.invocations):
+            fam = self._family(inv.provider)
+            last_obs: d.AgentObservation | None = None
+            attempts = 0
+            for attempt in range(1, self._max_retries + 2):
+                ref = d.AgentInvocationRef(self._member_key(pseudo_wave, slot, attempt).action_id)
+                try:
+                    if self._local_backend is not None:
+                        obs = self._local_backend.reconcile(ref, cancel=cancel, claim=effective_claim)
+                    else:
+                        if cancel:
+                            self._backend.cancel(ref, effective_claim)
+                        obs = self._backend.observe(ref)
+                except KeyError:
+                    break
+                attempts = attempt
+                last_obs = obs
+            if last_obs is None:
+                fallback_ref = d.AgentInvocationRef(self._member_key(pseudo_wave, slot, 1).action_id)
+                term_state = "CANCELLED" if cancel else "FAILED"
+                last_obs = d.AgentObservation(fallback_ref, term_state, {"reason": "never_dispatched_before_restart"})
+            if last_obs.state not in TERMINAL_AGENT_STATES:
+                any_unknown = True
+            members.append(WaveMember(slot, inv.provider, fam, inv.model, attempts, last_obs))
+        observations = tuple(item.observation for item in members)
+        if any_unknown:
+            return d.WaveReceipt(wave, "UNKNOWN", observations)
+        distinct = len({self._family(item.provider) for item in order.invocations})
+        required = self._min_families if self._min_families is not None else min(2, distinct, order.quorum)
+        state = "CANCELLED" if cancel else "FAILED"
+        manifest = WaveManifest(wave, digest, order.quorum, required, state, tuple(members), {})
+        receipt = d.WaveReceipt(wave, state, observations, manifest.ref)
+        with self._lock, closing(self._connect()) as db, db:
+            db.execute(
+                "UPDATE waves SET receipt_json=?, manifest_json=? WHERE wave_id=? AND manifest_json IS NULL",
+                (d.canonical_json(receipt), d.canonical_json(manifest), wave.wave_id),
+            )
+        return self.observe(wave)
 
     def _run(
         self, wave: _Wave, order: d.WaveOrder, families: tuple[str, ...], min_families: int,
@@ -216,6 +355,15 @@ class WorkerPool:
             wave.manifest = manifest
             observations = tuple(member.observation for member in manifest.members)
             wave.receipt = d.WaveReceipt(manifest.wave, manifest.state, observations, manifest.ref)
+            if self._state_path is not None:
+                try:
+                    with closing(self._connect()) as db, db:
+                        db.execute(
+                            "UPDATE waves SET receipt_json=?, manifest_json=? WHERE wave_id=?",
+                            (d.canonical_json(wave.receipt), d.canonical_json(manifest), manifest.wave.wave_id),
+                        )
+                except sqlite3.Error:
+                    _LOG.warning("Failed to persist wave manifest for %s", manifest.wave.wave_id)
             wave.complete.set()
 
     def _collect(

@@ -22,6 +22,7 @@ Identifier = Annotated[str, ("minLength", 1), ("maxLength", 256)]
 NonNegative = Annotated[float, ("minimum", 0)]
 PositiveInt = Annotated[int, ("minimum", 1)]
 Timeout = Annotated[float, ("minimum", 0), ("maximum", 3600)]
+LeaseTTL = Annotated[float, ("minimum", 1), ("maximum", 28800)]
 
 
 @dataclass(frozen=True, slots=True)
@@ -266,6 +267,9 @@ class NextCommand(FrozenDTO):
     claim: bool = False
     timeout_s: Timeout = 0
     idempotency_key: Identifier | None = None
+    lease_ttl_s: LeaseTTL | None = None
+    renew_obligation_id: Identifier | None = None
+    claim_rev: PositiveInt | None = None
 
 
 @dataclass(frozen=True, slots=True)

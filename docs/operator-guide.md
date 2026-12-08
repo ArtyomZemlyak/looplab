@@ -1,67 +1,127 @@
 # Operator guide
 
 Start with the [CPU quickstart](../README.md). Use `ll serve` for the protocol
-API and `ll ui` for the same API plus the dashboard and Director. Desktop
-browsers need loopback HTTPS. Point CLI clients to the listener using
-`LOOPLAB_SOCKET` or `LOOPLAB_URL`. Configure trusted agent executables with
-`ll serve --agent-registry /path/to/owner-backends.yaml`.
-The installed protocol metadata advertises `looplab/v2`. HTTP command
-endpoints retain their `/v1/` transport prefix.
+API (`/v1/start`, `/v1/submit`, `/v1/ack`, `/v1/finish`, `/v1/status`,
+`/v1/next`) and `ll ui` for the same protocol API plus the dashboard, Director
+shelves (`ll pipeline`), manual blade triggers, and approval endpoints. Desktop
+browsers require loopback HTTPS (`--cert`, `--key`, and `LOOPLAB_OWNER_TOKEN`).
+Point CLI clients to the listener using `LOOPLAB_SOCKET` (defaults to
+`$LOOPLAB_STATE_DIR/control.sock`) or `LOOPLAB_URL`. Configure trusted agent
+executables with `ll serve --agent-registry /path/to/owner-backends.yaml` (or on
+`ll ui`). The installed protocol schema advertises `looplab/v2`; HTTP command
+routes retain the `/v1/` path prefix for client compatibility.
 
 | Task | Command |
 | --- | --- |
 | Read the installed guide | `ll guide` |
-| Start, submit, acknowledge or finish | `ll start --request @request.json` and the corresponding `submit`, `ack` and `finish` verbs |
-| Inspect a study | `ll status study-id --detail full --json` |
-| Claim an obligation | `ll next study-id --claim` |
-| Wait for settlement | `ll wait target-id --timeout-s 120` |
+| Start, submit, acknowledge, or finish | `ll start --request @request.json` and the corresponding `submit`, `ack`, and `finish` verbs |
+| Inspect compact `<= 2 KiB` meter or full snapshot | `ll status study-id` or `ll status study-id --detail full --json` |
+| Claim an obligation (default 120 s lease or custom up to 8 h) | `ll next study-id --claim --lease-ttl-s 3600` |
+| Renew an active obligation lease | `ll next study-id --claim --renew-obligation-id ob-id --claim-rev 1 --lease-ttl-s 3600` |
+| Wait reactively for settlement | `ll wait target-id --timeout-s 120` |
 | Submit and wait for managed stages | `ll run --study-id study-id --stages-file stages.yaml` |
-| Run a local Stage DAG outside the study ledger | `ll run --study-id study-id --detached --stages-file stages.yaml` |
-| Observe a shell command or adopt existing work | `ll wrap -- bash run.sh` or `ll adopt /path/to/output` |
-| Inspect pinned blades on the dashboard | `ll pipeline --study-id study-id show` |
-| Run an enabled manual blade on the dashboard | `ll pipeline --study-id study-id run blade-id --action-id action-1 --request @inputs.json` |
+| Run or resume a local Stage DAG outside the ledger | `ll run --study-id study-id --detached --stages-file stages.yaml [--resume-of ATTEMPT --resume-from STAGE]` |
+| Observe a shell command or adopt existing work | `ll wrap --study-id study-id -- bash run.sh` or `ll adopt /path/to/output --study-id study-id` |
+| Inspect or toggle pinned blades (requires `ll ui`) | `ll pipeline --study-id study-id show` / `ll pipeline --study-id study-id set blade-id advisory` |
+| Trigger an enabled manual blade (requires `ll ui`) | `ll pipeline --study-id study-id run blade-id --action-id action-1 --request @inputs.json` |
+| Reconcile an interrupted local stage with listener stopped | `ll recover-local INVOCATION [--cancel] [--factory MODULE:CALLABLE]` |
 | Test a built-in port adapter | `ll port-test authority sqlite` |
-| Serve the installed tool surface over stdio | `ll mcp` |
+| Serve the zero-dependency MCP surface over stdio | `ll mcp` |
 
-Keep the exact body, idempotency key, protocol revision, driver term and
-invocation identity with recovery evidence. A lost reply can be replayed with
-the same body and key. To reconcile a specific local invocation with the
-listener stopped, use `ll recover-local INVOCATION`. Add `--cancel` to request
-termination before reconciliation. The supervisor releases custody after
-verifying physical exit. Score-only work can be submitted as `kind=eval` with
-a settled producer and verified prediction artifacts.
+## Acceptance verifiers, leases, and recovery
+
+`build_local_runtime` wires four built-in acceptance verifiers out of the box:
+
+1. `HUMAN_APPROVAL` — owner-authenticated approval checks;
+2. `KERNEL_RECOMPUTE` — deterministic paired Parquet comparison (`LocalComparison`);
+3. `SCHEMA_READBACK` — stdlib JSON Schema subset validation and optional CAS artifact readback (`SchemaReadbackVerifier`; packs register domain schemas via `runtime.register_schema(...)`);
+4. `WAVE_MANIFEST` — heterogeneous quorum, provider-family diversity, and CAS manifest verification (`WaveManifestVerifier`), enabling built-in `research_wave` obligations from `pack:novelty` without external glue.
+
+Blocking domain gates using `BLADE_RECEIPT` require an owner-supplied trusted
+verifier at the composition root (for example, `samokat_ut1.composition.build_runtime`).
+
+Keep the exact request body, idempotency key, `protocol_rev`, `driver_term`,
+`claim_rev`, and invocation identity with recovery evidence. A lost reply can be
+replayed safely with the identical body and key; a mutated payload on the same
+key is rejected with `409 IDEMPOTENCY_PAYLOAD_MISMATCH`.
+
+Obligation claims default to `CLAIM_TTL_S = 120` seconds. Multi-wave agent jobs
+(such as multi-hour review panels) must request `--lease-ttl-s` (up to `28,800`
+seconds) and renew through authority `next(..., claim=True,
+renew_obligation_id=..., claim_rev=...)` before launching each wave; each renewal
+advances `claim_rev` and fences prior claim tokens. `ExecBackend` and
+`WorkerPool` persist native session PIDs, process start times, `boot_id`, and
+`WaveManifest` records in SQLite (`agent_invocations.sqlite` and `waves.sqlite`),
+enabling post-restart process-group cancellation and custody reconciliation
+before admitting retries.
+
+To reconcile a local compute stage while the listener is stopped, run
+`ll recover-local INVOCATION` (add `--cancel` to terminate surviving descendants
+before releasing allocator custody). Managed score-only evaluation submits
+`kind="eval"` bound to a settled parent's verified prediction manifest without
+re-running `fit`.
 
 ## Protected scoring
 
-Configure `verify_protected` at the service composition root and run the
-protected vault and scorer in a separate trusted deployment. Use a single
-durable vault ledger for each physical release, with authorization for admission,
-scoring, invalidation and disclosure. Initialize once with `create=True` and
-reopen the existing ledger subsequently. Bind the registration lookup to the
-authority incarnation, for example with `KernelService.protected_registered`
-and a scoped `protected:verify` principal.
+Configure `verify_protected` at the service composition root and keep the
+`ProtectedVault`, `AlphaSpendingLedger`, signing key, and holdout labels in a
+trusted scorer boundary outside participant workspaces:
 
-Submit the signed admission with frozen predictions under the protected
-contract. The authority registers public inputs without creating local compute,
-budget, progress or publication effects. The vault requires all confirmatory
-slots to be registered before reading, and commits each one-shot burn before
-calling the scorer. Interrupted tickets remain spent. An authorized operator
-can invalidate an unusable registered slot. After every slot is scored or
-invalidated, write the resulting artifact and submit its signed receipt with
-`submit(kind=protected_disclosure)`. `wait` settles that target once the
-authority accepts the disclosure.
+- **Strict private file permissions:** Both `ProtectedVault` and
+  `AlphaSpendingLedger` enforce owner-only `0600` regular-file permissions and
+  reject symlinks (`O_NOFOLLOW`) on the SQLite database and its `-wal`/`-shm`
+  sidecars during initial creation (`create=True`) and on **every** subsequent
+  reopen and transaction. Any `0644` or symlinked vault fails closed immediately.
+- **Unified statistical ledger:** Attach `AlphaSpendingLedger` to
+  `ProtectedVault(..., alpha_ledger=ledger)` to bind physical release
+  disjointness (`development`, `confirmatory`, `lockbox`), sequential 5-wave
+  α-spending (`0.011 + 0.004 + 0.004 + 0.003 + 0.003 = 0.025`), Holm step-down
+  family control, typed `{"score": float, "p_value": float}` validation, and the
+  one-shot `FINAL_LOCKBOX` (`α = 0.025`) in a single non-bypassable workflow.
+- **Embargo, pre-read burn, and concurrent invalidation:** Confirmatory waves
+  require all preregistered slots to be registered before reading. Every ticket
+  commits `PRE_READ_BURNED` durably before invoking the scorer; scorer crashes
+  or invalid outputs never refund the ticket. If an owner invalidates a slot
+  concurrently while a scorer is running, `ProtectedVault.score` detects the
+  state change and raises `503 EXECUTION_UNKNOWN` rather than returning silent
+  success. Once all wave slots are `SCORED` or `INVALIDATED`, submit the signed
+  `protected_disclosure` receipt to settle `wait` targets and unblock
+  `DRAINING -> COMPLETED`.
 
-Public event cursors are contiguous within each namespace. Keep public cursors
-separate from raw operator export positions. When upgrading an existing schema,
-bootstrap translates local knowledge and supervisor checkpoints. External feed
-consumers with pre-upgrade checkpoints should replay the public feed from zero
-and deduplicate by event ID.
+Public event cursors are contiguous per namespace and omit embargoed/restricted
+journal rows. Keep raw operator SQLite backups and direct database file access
+inside the trusted owner boundary.
 
 ## Publication
 
-Approve the exact preview through the dashboard. Delivery checks the scoped
-target and base version, and confirms the published bytes and direct parent
-through readback. After a worker dies, the local outbox recovers by readback
-under its writer lock. If the destination is missing or still has the approved
-base version, the job remains `UNKNOWN` for investigation. Keep the outbox and
-its lock on a shared local filesystem for workers using the same state directory.
+Approve immutable previews through `/api/approvals/publications` (or the UI
+Approvals screen). `PublicationOutbox` serializes delivery with a local file lock
+and records a durable `write_intent` immediately after verifying the remote base
+state and before issuing the network write. `ConfluenceREST` attaches a
+deterministic causal action marker (`LoopLab publication <sha256(action_id)>`) to
+page updates (`version.message`) and new-page creations (`looplab-publication`
+content property).
+
+If a worker crashes during delivery, `PublicationOutbox` reconciles by readback:
+- Updates recover to `PUBLISHED` only when identity, direct parent, incremented
+  version, content SHA-256, and causal marker match.
+- Crashed new-page creations (`page_id=None`) **require** both `write_intent` and
+  the matching causal `action_marker`. A pre-existing foreign page with identical
+  XHTML is flagged `CONFLICT` (if crashed before `write_intent`) or held
+  `UNKNOWN` (if causal marker is unconfirmed), never falsely marked `PUBLISHED`.
+
+## Verification boundaries (CPU vs live infrastructure)
+
+- **Verified end-to-end on CPU:** Microkernel state machines and leases, SQLite
+  authority (`synchronous=FULL` + schema migrations + restore fencing), stage DAG
+  and score-only reuse, simulated `4xH200` (`2+2` and `4`-rank) gang allocation
+  with `CUDA_VISIBLE_DEVICES=""`, `ProtectedVault` + `AlphaSpendingLedger` 5-wave
+  Holm & one-shot lockbox, `ExecBackend` + `WorkerPool` + `ReviewWorker` lease
+  renewal and post-restart process-group cleanup, `SchemaReadbackVerifier` &
+  `WaveManifestVerifier`, `ConfluencePublisher` causal recovery against a REST v2
+  double, and `samokat_ut1` CLI daemon simulation (`ll ui --factory` + `SIGTERM`
+  + `ll recover-local`).
+- **Requires live target environment at cutover:** Physical `4xH200` NVLink/NCCL
+  runs, live PostgreSQL cluster server, live Confluence Cloud space/tokens, live
+  S3 bucket object versioning, OS-level `L2-Host`/`L2-Container` sandboxes, and
+  live external LLM provider credentials.

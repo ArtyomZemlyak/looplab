@@ -1079,8 +1079,39 @@ class KernelService:
 
     def next(self, request: cmd.NextCommand, access: d.AccessContext) -> d.CommandReceipt | dict[str, object]:
         self._require(access, "claim", *(cap for cap in access.capabilities if cap.startswith("claim:")))
+        if (request.renew_obligation_id is not None or request.claim_rev is not None) and (
+            not request.claim or request.renew_obligation_id is None or request.claim_rev is None
+        ):
+            raise ProtocolError(
+                E.INVALID_REQUEST, "Lease renewal requires claim=True, renew_obligation_id, and claim_rev",
+            )
+        if request.lease_ttl_s is not None and not request.claim:
+            raise ProtocolError(E.INVALID_REQUEST, "A custom lease duration requires claim=True")
         if request.claim and not access.session_id:
             raise ProtocolError(E.UNAUTHENTICATED, "Claiming an obligation requires an authenticated session")
+        if request.renew_obligation_id is not None:
+            def renew(snapshot: d.AuthoritySnapshot, time: d.AuthorityTime, key: d.CommandKey) -> _WriteResult:
+                ob = next(
+                    (row for row in snapshot.obligations
+                     if row.obligation_id == request.renew_obligation_id and row.namespace_id == access.namespace_id),
+                    None,
+                )
+                if ob is None or (request.study_id is not None and ob.study_id != request.study_id):
+                    raise ProtocolError(E.INVALID_REQUEST, "Obligation is unavailable")
+                self._require(access, "claim", f"claim:{ob.kind}")
+                if ob.state not in {d.ObligationState.CLAIMED, d.ObligationState.RUNNING}:
+                    raise ProtocolError(E.STALE_CLAIM_REV, "Only an active obligation claim can be renewed")
+                assert request.claim_rev is not None
+                token = self._rules.leases.renew_claim(
+                    ob, request.claim_rev, access, time, ttl_s=request.lease_ttl_s,
+                )
+                ob = replace(ob, claim_rev=token.claim_rev, claim=token)
+                study = self._study(snapshot, ob.study_id) if ob.study_id is not None else None
+                event = self._event(key, access, time, study, "obligation_lease_renewed",
+                                    {"obligation_id": ob.obligation_id, "claim_rev": ob.claim_rev})
+                return {"obligation": ob, "claim": token}, (event,), d.AuthorityChanges(obligations=(ob,)), ()
+
+            return self._write("next", request, access, request.renew_obligation_id, renew).receipt
         deadline = monotonic() + request.timeout_s
         query = d.AuthorityQuery(access.namespace_id, request.study_id)
         while True:
@@ -1089,7 +1120,7 @@ class KernelService:
                     ob = self._eligible(snapshot, request, access, time)
                     if ob is None:
                         return {}, (), d.AuthorityChanges(), ()
-                    token = self._rules.leases.issue_claim(ob, access, time)
+                    token = self._rules.leases.issue_claim(ob, access, time, ttl_s=request.lease_ttl_s)
                     if ob.state != d.ObligationState.PENDING:
                         ob = self._rules.state_machine.transition_obligation(ob, d.ObligationState.PENDING)
                     ob = self._rules.state_machine.transition_obligation(

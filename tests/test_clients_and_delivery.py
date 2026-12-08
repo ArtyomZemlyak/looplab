@@ -382,8 +382,14 @@ class _Confluence:
         return next((page for page in self.pages.values() if (page.space, page.title) == (space, title)), None)
 
     def write(self, preview, storage, base_version, key):
+        from looplab.adapters.delivery.confluence_plugin import publication_action_marker
+
         self.writes.append((preview, base_version, key))
-        page = Page(preview.page_id or "new-id", preview.space, preview.title, str(int(base_version or 0) + 1), storage)
+        page = Page(
+            preview.page_id or "new-id", preview.space, preview.title,
+            str(int(base_version or 0) + 1), storage, preview.expected_parent_id,
+            publication_action_marker(key),
+        )
         self.pages[page.page_id] = replace(page, storage=storage + " changed") if self.mismatch else page
         return page
 

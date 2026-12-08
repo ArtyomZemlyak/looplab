@@ -107,6 +107,7 @@ class PublicationOutbox:
                     namespace TEXT NOT NULL, action TEXT NOT NULL, draft TEXT NOT NULL,
                     status TEXT NOT NULL, revision INTEGER NOT NULL, approval TEXT,
                     receipt TEXT, reason TEXT NOT NULL DEFAULT '',
+                    write_intent INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY (namespace, action)
                 );
                 CREATE TABLE IF NOT EXISTS publication_triggers (
@@ -118,6 +119,9 @@ class PublicationOutbox:
                     ON publication_triggers (namespace, schedule, study, node);
 
             """)
+            columns = {row[1] for row in db.execute("PRAGMA table_info(publications)")}
+            if "write_intent" not in columns:
+                db.execute("ALTER TABLE publications ADD COLUMN write_intent INTEGER NOT NULL DEFAULT 0")
 
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
@@ -316,6 +320,26 @@ class PublicationOutbox:
                 return current
             return self._update(db, job, PublicationStatus.PUBLISHED if verified else PublicationStatus.PARTIAL,
                                 reason="" if verified else "Remote readback differs from the approved publication")
+
+    def record_write_intent(self, namespace: str, key: ActionKey, revision: int) -> None:
+        """Record that destination preconditions were verified immediately before remote write."""
+        with self._transaction() as db:
+            updated = db.execute(
+                "UPDATE publications SET write_intent = 1 "
+                "WHERE namespace = ? AND action = ? AND revision = ? AND status = ?",
+                (namespace, key.action_id, revision, PublicationStatus.WRITING),
+            ).rowcount
+            if updated != 1:
+                raise _conflict("Publication state changed before remote write")
+
+    def has_write_intent(self, namespace: str, key: ActionKey) -> bool:
+        """Return whether the active writer passed destination preconditions before crashing."""
+        with self._transaction() as db:
+            row = db.execute(
+                "SELECT write_intent FROM publications WHERE namespace = ? AND action = ?",
+                (namespace, key.action_id),
+            ).fetchone()
+            return bool(row and row["write_intent"])
 
     def record_write(self, job: PublicationJob, receipt: PublicationReceipt) -> PublicationJob:
         """Store the remote receipt before acknowledging a worker write."""

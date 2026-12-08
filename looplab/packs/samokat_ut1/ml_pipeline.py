@@ -1,22 +1,37 @@
-"""CPU admission, managed stage plans, checkpoint validation and durable export."""
+"""CPU admission, managed stage plans, artifact pinning, checkpoint validation, and durable export."""
+
+from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import closing
 from dataclasses import dataclass, replace
-from hashlib import file_digest
+from hashlib import file_digest, sha256
 import json
 from math import isfinite
 import os
 from pathlib import Path
+import shutil
+import sqlite3
 import subprocess
 from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING
 
-from looplab.protocol import dto as d
+from looplab.adapters.compute.accelerators import AcceleratorVendor, SimulatedAcceleratorProvider
+from looplab.protocol import commands as c, dto as d
 from looplab.protocol.commands import EvalPayload
+from looplab.protocol.errors import ErrorCode, ProtocolError
+
+if TYPE_CHECKING:
+    from looplab.bootstrap import LocalRuntime
 
 PRESETS = {"pilot": 700_000, "full": 7_000_000}
 OPEN_CUTS = ("MB3X:a0", "MB3X:b1", "MB3X:full", "Dated-5k", "Live-Cart:10021",
              "Live-Cart:5060", "Query-OOT", "val_explore")
 PROTECTED_CUTS = {"val_confirm": ("val_confirm",), "NEW19": ("NEW19", "query-992k", "zero-prefix-575k")}
+
+
+def _is_sha256(value: object) -> bool:
+    return isinstance(value, str) and len(value) == 64 and not (set(value) - set("0123456789abcdef"))
 
 
 def h200(count: int, *, paired: bool = False) -> d.ResourceSpec:
@@ -26,6 +41,14 @@ def h200(count: int, *, paired: bool = False) -> d.ResourceSpec:
         cpu_cores=8 if count == 2 else 16, ram_mib=32768 * count, accelerator_vendor="nvidia",
         accelerator_model="H200", accelerator_count=count, accelerator_memory_mib=100 * 1024,
         gang=2 if paired else count, topology="2+2" if paired else None, exclusive=count == 4,
+    )
+
+
+def simulated_h200_inventory(*, count: int = 4, group_sizes: Sequence[int] = (2, 2)) -> SimulatedAcceleratorProvider:
+    """Build a CPU-safe simulated 4xH200 inventory that keeps CUDA_VISIBLE_DEVICES empty."""
+    return SimulatedAcceleratorProvider(
+        AcceleratorVendor.NVIDIA_GPU, count, model="H200", memory_mib=143 * 1024,
+        group_sizes=group_sizes, cpu_cores=32, ram_mib=256 * 1024, cpu_only_bindings=True,
     )
 
 
@@ -70,6 +93,15 @@ def causal_cpu_gate(rows: Sequence[Mapping], required_cases: frozenset[str]) -> 
     return True
 
 
+def _optimizer_mutated(trainable: set[str], steps: object) -> bool:
+    if not trainable or not isinstance(steps, Sequence) or isinstance(steps, (str, bytes)) or len(steps) < 2:
+        return False
+    for step in steps:
+        if not isinstance(step, Mapping) or set(step) != trainable or not all(map(_is_sha256, step.values())):
+            return False
+    return any(steps[-1][name] != steps[0][name] for name in trainable)
+
+
 def cpu_guards(evidence: Mapping) -> d.AcceptanceReceipt:
     """Evaluate the bound CPU run's measured traces. Missing coverage holds admission."""
     try:
@@ -77,6 +109,7 @@ def cpu_guards(evidence: Mapping) -> d.AcceptanceReceipt:
         ranks = sorted(evidence["gloo_ranks"], key=lambda row: row["rank"])
         names = set(evidence["frozen_tensor_names"])
         trainable = set(evidence["optimizer_tensors"])
+        trainable_steps = evidence["trainable_steps"]
         carts, bans = evidence["cart_cases"], evidence["banned_cases"]
         gates = {
             "step_0": bool(evidence["step_0"]["examples"]) and evidence["step_0"]["input_parity"] is True
@@ -85,7 +118,7 @@ def cpu_guards(evidence: Mapping) -> d.AcceptanceReceipt:
             "gloo_ddp": [row["rank"] for row in ranks] == [0, 1] and evidence["ddp_backend"] == "gloo"
                         and all(row["samples"] and row["exit"] == 0 for row in ranks)
                         and set(ranks[0]["samples"]).isdisjoint(ranks[1]["samples"])
-                        and bool(ranks[0]["gradient_digest"] and ranks[0]["weights_digest"])
+                        and _is_sha256(ranks[0]["gradient_digest"]) and _is_sha256(ranks[0]["weights_digest"])
                         and all(ranks[0][key] == ranks[1][key] for key in ("gradient_digest", "weights_digest")),
             "zero_leak": bool(carts) and all(row["before_size"] > 32 and row["after_size"] <= 32
                                            and row["future_hits"] == row["truncated_hits"] == 0 for row in carts)
@@ -93,10 +126,11 @@ def cpu_guards(evidence: Mapping) -> d.AcceptanceReceipt:
                                                 and len(set(row["top5"])) == len(row["top5"])
                                                 == min(5, row["eligible"]) for row in bans),
             "bitwise_frozen": len(names) == 465 and len(frozen) == 4 and set(frozen[0]) == names
-                              and all(isinstance(value, str) and len(value) == 64
-                                      and not set(value) - set("0123456789abcdef") for value in frozen[0].values())
+                              and all(_is_sha256(value) for value in frozen[0].values())
                               and all(step == frozen[0] for step in frozen)
-                              and bool(trainable) and not names & trainable and not evidence["frozen_gradients"]
+                              and bool(trainable) and not names & trainable
+                              and _optimizer_mutated(trainable, trainable_steps)
+                              and not evidence["frozen_gradients"]
                               and not evidence["shared_storage"],
             "data_leak": causal_cpu_gate(evidence["causal_cases"], frozenset({
                 "late_event", "future_label", "future_catalog", "future_join", "test_popularity", "gt_filter",
@@ -114,7 +148,7 @@ def run_cpu_preflight(
     expected_source_digest: str, frozen_sources: Mapping[str, Path],
 ) -> tuple[d.AcceptanceReceipt, Mapping]:
     """Run the pinned ML checkout's CPU guard driver and require a bound evidence file."""
-    if (not argv or not isfinite(timeout_s) or timeout_s <= 0 or len(input_digest) != 64
+    if (not argv or not isfinite(timeout_s) or timeout_s <= 0 or not _is_sha256(input_digest)
         or d.content_digest(sha256_manifest(frozen_sources)) != expected_source_digest):
         raise ValueError("CPU preflight requires exact inputs, source and a finite time budget")
     env = {name: os.environ[name] for name in ("PATH", "LANG", "LC_ALL", "TZ") if name in os.environ}
@@ -137,14 +171,17 @@ def run_cpu_preflight(
     return cpu_guards(bundle), bundle
 
 
-def stage_plan(commands: Mapping[str, Sequence[str]], *, count: int, timeout_s: float) -> tuple[d.StageSpec, ...]:
+def stage_plan(
+    commands: Mapping[str, Sequence[str]], *, count: int, timeout_s: float, paired: bool = False,
+) -> tuple[d.StageSpec, ...]:
     """Freeze real launcher argv. Gates run ahead of this fit plan before admission."""
     if not isfinite(timeout_s) or timeout_s <= 0 or any(not commands.get(role) for role in ("fit", "predict")):
         raise ValueError("The plan requires fit and prediction commands and a bounded deadline")
+    resources = h200(count, paired=paired)
     return (
-        d.StageSpec("fit", role="fit", argv=tuple(commands["fit"]), resources=h200(count),
+        d.StageSpec("fit", role="fit", argv=tuple(commands["fit"]), resources=resources,
                     timeout_s=timeout_s, outputs={"model": "model.pt", "fullstate": "fullstate"}),
-        d.StageSpec("predict", needs=("fit",), role="predict", argv=tuple(commands["predict"]), resources=h200(count),
+        d.StageSpec("predict", needs=("fit",), role="predict", argv=tuple(commands["predict"]), resources=resources,
                     timeout_s=timeout_s, inputs={"model": "stage:fit/model"}, outputs={"predictions": "predictions"}),
     )
 
@@ -152,7 +189,7 @@ def stage_plan(commands: Mapping[str, Sequence[str]], *, count: int, timeout_s: 
 def score_only(
     parent_id: str, attempt_id: str, experiment_id: str, contract_id: str, predictions_ref: str,
 ) -> EvalPayload:
-    if len(predictions_ref) != 64 or set(predictions_ref) - set("0123456789abcdef"):
+    if not _is_sha256(predictions_ref):
         raise ValueError("Score-only requires the frozen prediction digest")
     stage = d.StageSpec("score", role="score", evaluator_ref=f"contract:{contract_id}",
                         inputs={"predictions": f"artifact:{predictions_ref}"}, outputs={"score": "score.json"},
@@ -185,6 +222,46 @@ def profile_gpu(*, samples: int = 5, run: Callable = subprocess.run) -> tuple[st
     devices = run(["nvidia-smi", "--query-gpu=index,uuid,memory.used,memory.total",
                    "--format=csv,noheader,nounits"], text=True, capture_output=True, timeout=10, check=True).stdout
     return dmon, devices
+
+
+def parse_gpu_telemetry(dmon_text: str, devices_text: str) -> dict[str, object]:
+    """Parse raw nvidia-smi dmon and device CSV into structured SM/mem/VRAM evidence."""
+    samples: list[dict[str, int]] = []
+    for line in dmon_text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        parts = stripped.split()
+        if len(parts) >= 3 and all(token.isdigit() for token in parts[:3]):
+            samples.append({"gpu": int(parts[0]), "sm_pct": int(parts[1]), "mem_pct": int(parts[2])})
+    devices: list[dict[str, object]] = []
+    for line in devices_text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        cols = [col.strip() for col in stripped.split(",")]
+        if len(cols) != 4 or not cols[0].isdigit() or not cols[2].isdigit() or not cols[3].isdigit():
+            raise ValueError("Malformed nvidia-smi device query output")
+        devices.append({
+            "index": int(cols[0]), "uuid": cols[1],
+            "vram_used_mib": int(cols[2]), "vram_total_mib": int(cols[3]),
+        })
+    if not devices:
+        raise ValueError("GPU telemetry requires at least one reported device")
+    return {
+        "samples": samples,
+        "devices": devices,
+        "max_sm_pct": max((row["sm_pct"] for row in samples), default=0),
+        "max_mem_pct": max((row["mem_pct"] for row in samples), default=0),
+        "max_vram_used_mib": max(int(row["vram_used_mib"]) for row in devices),
+        "vram_total_mib": sum(int(row["vram_total_mib"]) for row in devices),
+    }
+
+
+def profile_gpu_json(*, samples: int = 5, run: Callable = subprocess.run) -> dict[str, object]:
+    """Collect and parse bounded nvidia-smi dmon + VRAM telemetry into JSON evidence."""
+    dmon, devices = profile_gpu(samples=samples, run=run)
+    return parse_gpu_telemetry(dmon, devices)
 
 
 def sha256_manifest(files: Mapping[str, Path]) -> dict[str, dict[str, int | str]]:
@@ -267,3 +344,258 @@ def resume_plan(
                          cache="disabled", checkpoint={"next_update": next_update,
                                                        "manifest": d.content_digest(previous["files"])})
                  if stage.role == "fit" else stage for stage in stages)
+
+
+class ArtifactPinRegistry:
+    """Durable pin ledger preventing cleanup of active baselines, checkpoints, or pending rescoring artifacts."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path.resolve()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS artifact_pins (
+                    pin_id TEXT PRIMARY KEY, target_id TEXT NOT NULL, target_path TEXT,
+                    holder TEXT NOT NULL, reason TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1
+                )
+            """)
+
+    def pin(
+        self, target_id: str, *, holder: str, reason: str, target_path: Path | None = None,
+        pin_id: str | None = None,
+    ) -> str:
+        if not target_id or not holder or not reason:
+            raise ValueError("Artifact pin requires target_id, holder, and reason")
+        resolved_path = str(target_path.resolve()) if target_path is not None else None
+        identity = pin_id or d.content_digest((target_id, holder, reason, resolved_path))
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute(
+                "INSERT INTO artifact_pins (pin_id, target_id, target_path, holder, reason, active) "
+                "VALUES (?, ?, ?, ?, ?, 1) "
+                "ON CONFLICT(pin_id) DO UPDATE SET active = 1",
+                (identity, target_id, resolved_path, holder, reason),
+            )
+        return identity
+
+    def unpin(self, pin_id: str) -> bool:
+        with closing(sqlite3.connect(self.path)) as db, db:
+            return db.execute(
+                "UPDATE artifact_pins SET active = 0 WHERE pin_id = ? AND active = 1", (pin_id,),
+            ).rowcount == 1
+
+    def active_pins(self, target_id: str | None = None) -> tuple[dict[str, object], ...]:
+        with closing(sqlite3.connect(self.path)) as db:
+            if target_id is None:
+                rows = db.execute(
+                    "SELECT pin_id, target_id, target_path, holder, reason FROM artifact_pins WHERE active = 1",
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    "SELECT pin_id, target_id, target_path, holder, reason FROM artifact_pins "
+                    "WHERE active = 1 AND target_id = ?",
+                    (target_id,),
+                ).fetchall()
+        return tuple(
+            {"pin_id": row[0], "target_id": row[1], "target_path": row[2], "holder": row[3], "reason": row[4]}
+            for row in rows
+        )
+
+    def cleanup_target(self, target_id: str, path: Path) -> bool:
+        """Delete a workspace or checkpoint target only when zero active pins hold it."""
+        resolved = path.resolve()
+        with closing(sqlite3.connect(self.path)) as db:
+            held = db.execute(
+                "SELECT pin_id, holder, reason FROM artifact_pins "
+                "WHERE active = 1 AND (target_id = ? OR target_path = ?)",
+                (target_id, str(resolved)),
+            ).fetchall()
+        if held:
+            pin_id, holder, reason = held[0]
+            raise ProtocolError(
+                ErrorCode.RESOURCE_BUSY,
+                f"Cleanup refused: target {target_id!r} is pinned by {holder} ({reason}, pin={pin_id[:12]})",
+            )
+        if not resolved.exists():
+            return False
+        if resolved.is_dir() and not resolved.is_symlink():
+            shutil.rmtree(resolved)
+        else:
+            resolved.unlink()
+        return True
+
+
+class UT1MLRunner:
+    """End-to-end server runner for CPU preflight gates, H200 stage waves, score-only reuse, and S3 release."""
+
+    def __init__(self, state_dir: Path, pins: ArtifactPinRegistry) -> None:
+        self.state_dir = state_dir.resolve()
+        self.pins = pins
+        self._db_path = self.state_dir / "ut1_cpu_evidence.sqlite"
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(self._db_path)) as db, db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS cpu_evidence (
+                    input_digest TEXT PRIMARY KEY, payload BLOB NOT NULL
+                )
+            """)
+        self._runtime: LocalRuntime | None = None
+
+    def attach(self, runtime: LocalRuntime) -> None:
+        self._runtime = runtime
+
+    def _require_runtime(self) -> LocalRuntime:
+        if self._runtime is None:
+            raise RuntimeError("UT1MLRunner is not attached to a LocalRuntime")
+        return self._runtime
+
+    def read_cpu_evidence(self, input_digest: str) -> Mapping | None:
+        with closing(sqlite3.connect(self._db_path)) as db:
+            row = db.execute(
+                "SELECT payload FROM cpu_evidence WHERE input_digest = ?", (input_digest,),
+            ).fetchone()
+        return json.loads(row[0]) if row is not None else None
+
+    def record_cpu_evidence(self, input_digest: str, evidence: Mapping) -> str:
+        if not _is_sha256(input_digest):
+            raise ValueError("CPU evidence requires a 64-hex stage input_digest")
+        bound = {**evidence, "input_digest": input_digest}
+        raw = d.canonical_json(bound)
+        with closing(sqlite3.connect(self._db_path)) as db, db:
+            db.execute(
+                "INSERT INTO cpu_evidence (input_digest, payload) VALUES (?, ?) "
+                "ON CONFLICT(input_digest) DO UPDATE SET payload = excluded.payload",
+                (input_digest, raw),
+            )
+        return sha256(raw).hexdigest()
+
+    def satisfy_cpu_gates(
+        self, study_id: str, *,
+        evidence_builder: Callable[[d.Obligation], Mapping] | None = None,
+        preflight_argv: Sequence[str] | None = None,
+        cwd: Path | None = None,
+        expected_source_digest: str | None = None,
+        frozen_sources: Mapping[str, Path] | None = None,
+        timeout_s: float = 60.0,
+    ) -> tuple[d.Obligation, ...]:
+        """Claim and acknowledge pending pre-accelerator CPU gates for a study."""
+        runtime = self._require_runtime()
+        actor = runtime.owner
+        settled: list[d.Obligation] = []
+        snapshot = runtime.service.status(c.StatusCommand(study_id, "full"), actor)
+        assert isinstance(snapshot, d.AuthoritySnapshot)
+        pending = [
+            ob for ob in snapshot.obligations
+            if ob.study_id == study_id and ob.kind == "blade_verdict"
+            and ob.state in {d.ObligationState.PENDING, d.ObligationState.RETRY_WAIT}
+        ]
+        for _ in range(len(pending)):
+            claimed = runtime.service.next(c.NextCommand(study_id, ("blade_verdict",), True), actor)
+            if not isinstance(claimed, d.CommandReceipt) or claimed.error is not None or not claimed.response:
+                break
+            obligation: d.Obligation = claimed.response["obligation"]
+            digest = obligation.envelope.input_digest
+            blade_id = obligation.envelope.context.get("blade_id")
+            if blade_id == "ut1-cpu-guards":
+                if preflight_argv is not None:
+                    if cwd is None or expected_source_digest is None or frozen_sources is None:
+                        raise ValueError("Subprocess CPU preflight requires cwd, expected_source_digest, and sources")
+                    _, bundle = run_cpu_preflight(
+                        preflight_argv, cwd=cwd, input_digest=digest, timeout_s=timeout_s,
+                        expected_source_digest=expected_source_digest, frozen_sources=frozen_sources,
+                    )
+                    self.record_cpu_evidence(digest, bundle)
+                elif evidence_builder is not None:
+                    self.record_cpu_evidence(digest, evidence_builder(obligation))
+                payload: dict[str, object] = {"input_digest": digest}
+            else:
+                payload = {"input_digest": digest, "builtin_gate_verified": True}
+            acked = runtime.service.ack(
+                c.AckCommand(obligation.obligation_id, obligation.claim_rev, "ok", obligation.envelope, payload),
+                actor,
+            )
+            if acked.error is not None:
+                raise ProtocolError(acked.error.code, acked.error.message, retryable=acked.error.retryable)
+            settled.append(acked.response["obligation"])
+        return tuple(settled)
+
+    def submit_experiment(
+        self, study_id: str, *, experiment_id: str, attempt_id: str, arm_name: str,
+        commands: Mapping[str, Sequence[str]], workspace: Path, eval_contract_id: str = "open",
+        accelerator_count: int = 2, paired_topology: bool = False, preset_scale: str = "pilot",
+        control_exp_id: str | None = None, scope_key: str = "default", intervention: str = "",
+        timeout_s: float = 600.0, idempotency_key: str | None = None,
+    ) -> d.CommandReceipt:
+        """Freeze workspace source, build H200 fit->predict stages, and submit to authority."""
+        from looplab.runtime.managed_stage import capture_source
+
+        if preset_scale not in PRESETS:
+            raise ValueError(f"Unknown UT1 preset scale {preset_scale!r}")
+        runtime = self._require_runtime()
+        source_ref = capture_source(
+            workspace.resolve(), runtime.artifacts, runtime.owner, excluded={runtime.state_dir},
+        )
+        stages = stage_plan(commands, count=accelerator_count, timeout_s=timeout_s, paired=paired_topology)
+        payload = c.ExperimentPayload(
+            experiment_id=experiment_id,
+            attempt_id=attempt_id,
+            arm_name=arm_name,
+            eval_contract_id=eval_contract_id,
+            source_digest=source_ref.sha256,
+            applied_config_digest=d.content_digest(stages),
+            stages=stages,
+            control_exp_id=control_exp_id,
+            intervention=intervention or f"ut1:{preset_scale}:{PRESETS[preset_scale]}",
+            scope_key=scope_key,
+            source_ref=source_ref,
+        )
+        return runtime.service.submit(
+            c.SubmitExperiment(study_id, payload, idempotency_key=idempotency_key),
+            runtime.owner,
+        )
+
+    def submit_score_only(
+        self, study_id: str, *, parent_attempt_id: str, attempt_id: str,
+        experiment_id: str, eval_contract_id: str, pin_holder: str = "score-only",
+        idempotency_key: str | None = None,
+    ) -> tuple[d.CommandReceipt, str]:
+        """Pin the settled parent prediction manifest and submit a zero-fit score-only evaluation."""
+        runtime = self._require_runtime()
+        snapshot = runtime.service.status(c.StatusCommand(study_id, "full"), runtime.owner)
+        assert isinstance(snapshot, d.AuthoritySnapshot)
+        predict_stage = next(
+            (row for row in snapshot.stages
+             if row.attempt_id == parent_attempt_id and row.role == "predict" and row.output_manifest_ref),
+            None,
+        )
+        if predict_stage is None or not predict_stage.output_manifest_ref:
+            raise ProtocolError(ErrorCode.INVALID_REQUEST, "Settled parent attempt has no prediction manifest")
+        pin_id = self.pins.pin(
+            predict_stage.output_manifest_ref,
+            holder=pin_holder,
+            reason=f"score-only:{attempt_id}",
+        )
+        eval_payload = score_only(
+            parent_attempt_id, attempt_id, experiment_id, eval_contract_id, predict_stage.output_manifest_ref,
+        )
+        receipt = runtime.service.submit(
+            c.SubmitEval(study_id, eval_payload, idempotency_key=idempotency_key),
+            runtime.owner,
+        )
+        return receipt, pin_id
+
+    def export_s3_release(
+        self, destination: str, files: Mapping[str, Path], *,
+        upload: Callable[[str, str, Path, str, int], None],
+        readback: Callable[[str, str], Mapping],
+    ) -> dict[str, str]:
+        """Upload frozen files, verify every remote SHA-256/size/version, and return S3 version IDs."""
+        runtime = self._require_runtime()
+        manifest = sha256_manifest(files)
+        for name, meta in manifest.items():
+            upload(destination, name, files[name], str(meta["sha256"]), int(meta["size"]))
+        approval_digest = d.content_digest((runtime.owner.namespace_id, destination, manifest))
+        return verify_s3_release(
+            runtime.owner, destination, manifest, approval_digest=approval_digest, readback=readback,
+        )

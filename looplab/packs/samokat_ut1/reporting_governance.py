@@ -1,4 +1,6 @@
-"""Report admission, direct-parent routing, append-only projections and workspace memory."""
+"""Report admission, direct-parent routing, publication bundles, append-only projections, and workspace memory."""
+
+from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
@@ -13,9 +15,10 @@ import subprocess
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 from looplab.adapters.delivery.outbox_publisher import (
-    PublicationDraft, PublicationOutbox, PublicationPhase, PublicationPreview,
+    PublicationDraft, PublicationOutbox, PublicationPhase, PublicationPreview, PublicationStatus,
 )
 from looplab.adapters.knowledge.sqlite_kg import SQLiteKnowledgeStore
+from looplab.core.ports import ArtifactStore, Publisher
 from looplab.protocol import dto as d
 
 REDTEAM_PARENT = "4576592951"
@@ -208,10 +211,15 @@ def publication_draft(
     routes: Mapping[str, str] | None = None, connector_id: str = "confluence",
 ) -> PublicationDraft:
     """Tie the measurement's comparison anchor and Confluence's tree parent to separate facts."""
-    configured = {"redteam": REDTEAM_PARENT, "passport": PASSPORT_PARENT} if routes is None else routes
-    if (kind not in configured or expected_parent_id != configured[kind]
-        or not parent_anchor or parent_anchor != approved_anchor):
+    if not parent_anchor or parent_anchor != approved_anchor:
         raise ValueError("RULE-LOCAL-PARENT-ANCHOR or direct page route differs")
+    if routes is None and kind in REGISTRY_PAGES:
+        if page_id != REGISTRY_PAGES[kind] or not expected_parent_id or expected_parent_id == page_id:
+            raise ValueError("Canonical registry page ID or direct page route differs")
+    else:
+        configured = {"redteam": REDTEAM_PARENT, "passport": PASSPORT_PARENT} if routes is None else routes
+        if kind not in configured or expected_parent_id != configured[kind]:
+            raise ValueError("RULE-LOCAL-PARENT-ANCHOR or direct page route differs")
     if sha256(content).hexdigest() != artifact.sha256:
         raise ValueError("Page preview differs from the frozen XHTML")
     verdict = validate(content)
@@ -291,6 +299,163 @@ def sync_mirrors(
         if read() != content:
             raise OSError("Mirror readback differs from the approved publication")
     return sha256(content).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class PublicationBundleStatus(d.FrozenDTO):
+    action_id: str
+    completed: bool
+    state: str
+    page_receipt: d.PublicationReceipt | None = None
+    attachments_digest: str | None = None
+    mirrors_digest: str | None = None
+    registry_head: str | None = None
+    memory_digest: str | None = None
+    error: str = ""
+
+
+class PublicationBundleCoordinator:
+    """Enforce post-approval obligations: Confluence readback, attachments, two mirrors, registries, and memory."""
+
+    def __init__(
+        self, path: Path, outbox: PublicationOutbox, artifacts: ArtifactStore,
+        knowledge: SQLiteKnowledgeStore, owner: d.AccessContext,
+    ) -> None:
+        self.path = path.resolve()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.outbox = outbox
+        self.artifacts = artifacts
+        self.knowledge = knowledge
+        self.owner = owner
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS publication_bundles (
+                    action_id TEXT PRIMARY KEY, namespace TEXT NOT NULL, study_id TEXT NOT NULL,
+                    state TEXT NOT NULL, attachments_digest TEXT, mirrors_digest TEXT,
+                    registry_head TEXT, memory_digest TEXT, error TEXT NOT NULL DEFAULT ''
+                )
+            """)
+
+    def status(self, action_key: d.ActionKey) -> PublicationBundleStatus | None:
+        job = self.outbox.find(self.owner.namespace_id, action_key)
+        with closing(sqlite3.connect(self.path)) as db:
+            row = db.execute(
+                "SELECT state, attachments_digest, mirrors_digest, registry_head, memory_digest, error "
+                "FROM publication_bundles WHERE action_id = ?",
+                (action_key.action_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return PublicationBundleStatus(
+            action_key.action_id,
+            row[0] == "COMPLETED",
+            row[0],
+            job.receipt if job is not None else None,
+            row[1], row[2], row[3], row[4], row[5],
+        )
+
+    def _save(
+        self, action_id: str, study_id: str, state: str, *,
+        attachments_digest: str | None, mirrors_digest: str | None,
+        registry_head: str | None, memory_digest: str | None, error: str = "",
+    ) -> None:
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute(
+                "INSERT INTO publication_bundles VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(action_id) DO UPDATE SET state = excluded.state, "
+                "attachments_digest = excluded.attachments_digest, mirrors_digest = excluded.mirrors_digest, "
+                "registry_head = excluded.registry_head, memory_digest = excluded.memory_digest, "
+                "error = excluded.error",
+                (action_id, self.owner.namespace_id, study_id, state,
+                 attachments_digest, mirrors_digest, registry_head, memory_digest, error),
+            )
+
+    def settle(
+        self, action_key: d.ActionKey, *, study_id: str, publisher: Publisher,
+        mirrors: Sequence[tuple[Callable[[bytes], None], Callable[[], bytes]]],
+        attachments: Mapping[str, Mapping] | None = None,
+        read_attachment: Callable[[str], tuple[str, bytes]] | None = None,
+        registry_journal: RegistryJournal | None = None,
+        registry_bundle: Mapping[str, object] | None = None,
+        verify_ref: Callable[[object], bool] | None = None,
+        memory_path: Path | None = None,
+        memory_block: str | None = None,
+        expected_memory_digest: str | None = None,
+    ) -> PublicationBundleStatus:
+        """Deliver Confluence once, verify attachments and both mirrors, then accept registries and update memory."""
+        prior = self.status(action_key)
+        attachments_digest = prior.attachments_digest if prior else None
+        mirrors_digest = prior.mirrors_digest if prior else None
+        registry_head = prior.registry_head if prior else None
+        memory_digest = prior.memory_digest if prior else None
+
+        job = self.outbox.deliver(self.owner.namespace_id, action_key, publisher)
+        if job.status != PublicationStatus.PUBLISHED or job.receipt is None:
+            self._save(
+                action_key.action_id, study_id, job.status.value,
+                attachments_digest=attachments_digest, mirrors_digest=mirrors_digest,
+                registry_head=registry_head, memory_digest=memory_digest, error=job.reason,
+            )
+            return PublicationBundleStatus(
+                action_key.action_id, False, job.status.value, job.receipt,
+                attachments_digest, mirrors_digest, registry_head, memory_digest, job.reason,
+            )
+
+        with self.artifacts.open(job.draft.content_ref, None, self.owner) as stream:
+            content = stream.read()
+        if sha256(content).hexdigest() != job.draft.content_ref.sha256:
+            raise ValueError("Stored report content failed SHA-256 verification")
+
+        try:
+            if attachments is not None and attachments_digest is None:
+                if read_attachment is None:
+                    raise ValueError("Attachment manifest requires an attachment readback callback")
+                attachments_digest = verify_attachments(attachments, read_attachment)
+            elif attachments is None and attachments_digest is None:
+                attachments_digest = d.content_digest(())
+
+            if mirrors_digest is None:
+                mirrors_digest = sync_mirrors(mirrors, content)
+
+            if registry_bundle is not None and registry_head is None:
+                if registry_journal is None or verify_ref is None:
+                    raise ValueError("Registry bundle settlement requires a RegistryJournal and evidence verifier")
+                pub_ref = f"confluence:{job.receipt.target.remote_id}:v{job.receipt.version}:{job.receipt.digest}"
+                bound_bundle = {**registry_bundle, "publication_ref": registry_bundle.get("publication_ref") or pub_ref}
+
+                def check_ref(ref: object) -> bool:
+                    return ref == pub_ref or bool(verify_ref(ref))
+
+                registry_head = registry_journal.accept(
+                    bound_bundle, verify=check_ref, knowledge=self.knowledge,
+                    access=self.owner, study=study_id,
+                )
+
+            if memory_path is not None and memory_block is not None and memory_digest is None:
+                if expected_memory_digest is None:
+                    raise ValueError("Memory update requires expected_memory_digest for CAS check")
+                memory_digest = update_memory(memory_path, memory_block, expected_digest=expected_memory_digest)
+        except Exception as exc:  # noqa: BLE001 — record partial obligation failure without false success
+            self._save(
+                action_key.action_id, study_id, "PARTIAL_OBLIGATIONS",
+                attachments_digest=attachments_digest, mirrors_digest=mirrors_digest,
+                registry_head=registry_head, memory_digest=memory_digest, error=str(exc),
+            )
+            return PublicationBundleStatus(
+                action_key.action_id, False, "PARTIAL_OBLIGATIONS", job.receipt,
+                attachments_digest, mirrors_digest, registry_head, memory_digest, str(exc),
+            )
+
+        self._save(
+            action_key.action_id, study_id, "COMPLETED",
+            attachments_digest=attachments_digest, mirrors_digest=mirrors_digest,
+            registry_head=registry_head, memory_digest=memory_digest,
+        )
+        return PublicationBundleStatus(
+            action_key.action_id, True, "COMPLETED", job.receipt,
+            attachments_digest, mirrors_digest, registry_head, memory_digest,
+        )
 
 
 def s3_registry_fields(row: Mapping, fields: tuple[str, ...]) -> dict:

@@ -467,8 +467,11 @@ def test_cron_queue_coalesces_and_preserves_active(tmp_path):
     slot = int(scheduled.timestamp() // 60)
     envelope = d.TaskEnvelope("task", "input", 1, "schema", {"namespace_id": "ns", "study_id": "ml", "window": slot})
     first = queue.offer(envelope, {"tag": 1})
-    retry = queue.offer(replace(envelope, protocol_rev=2), {"tag": 2})
+    retry = queue.offer(envelope, {"tag": 1})
     assert retry == first
+    with pytest.raises(ProtocolError) as mismatch:
+        queue.offer(replace(envelope, protocol_rev=2), {"tag": 2})
+    assert mismatch.value.code == ErrorCode.IDEMPOTENCY_PAYLOAD_MISMATCH
     cycle, snapshot = queue.claim("ns", "ml")
     assert snapshot == {"tag": 1, "protocol_rev": 1}
     for hours in (8, 16):
@@ -657,3 +660,640 @@ def test_bad_literature_metadata_refused_before_fetch():
     candidate = {"sources": [{"url": "http://example.test/source", "status": "VERIFIED_PRIMARY"}]}
     assert not research.deep_research((candidate,), active=(), fetch=lambda _: pytest.fail("invalid source fetched"),
                                       decide=lambda *_: "distinct")
+
+
+def test_k01_k02_k05_k09_end_to_end_review_worker_lease_renewal_and_crash_recovery(tmp_path):
+    from datetime import timedelta
+    import os
+    import psutil
+    import sys
+
+    from looplab.adapters.agents.exec_backend import BackendRegistry, BackendSpec, ExecBackend
+    from looplab.adapters.agents.worker_pool import WorkerPool
+    from looplab.packs.samokat_ut1.composition import build_runtime
+
+    launcher = tmp_path / "fake_agent.py"
+    launcher.write_text(
+        "import hashlib, json, os, re, sys\n"
+        "assert os.environ.get('CUDA_VISIBLE_DEVICES') == ''\n"
+        "prompt = sys.stdin.read()\n"
+        "raw = prompt.split('Frozen inputs:\\n', 1)[1].strip()\n"
+        "ctx = json.loads(raw)\n"
+        "sid = hashlib.sha256((ctx['cycle_id'] + ':' + str(ctx['round']) + ':' + ctx['role']).encode()).hexdigest()\n"
+        "out = {\n"
+        "    'schema_version': 'samokat-review/v2',\n"
+        "    'role': ctx['role'],\n"
+        "    'cycle_id': ctx['cycle_id'],\n"
+        "    'round': ctx['round'],\n"
+        "    'input_digest': ctx['input_digest'],\n"
+        "    'session': sid,\n"
+        "    'findings': [{\n"
+        "        'claim': 'verified',\n"
+        "        'evidence_refs': [ctx['evidence_refs'][0]],\n"
+        "        'scope': 'ut1',\n"
+        "        'falsifier': 'step0_diff > 0',\n"
+        "        'uncertainty': 'low',\n"
+        "    }],\n"
+        "    'verification_gaps': [],\n"
+        "}\n"
+        "sys.stdout.write(json.dumps(out))\n",
+        encoding="utf-8",
+    )
+    spec = BackendSpec((sys.executable, str(launcher)), "codex", prompt_stdin=True)
+    registry = BackendRegistry({
+        "codex": spec,
+        "kimi": BackendSpec((sys.executable, str(launcher)), "kimi", prompt_stdin=True),
+        "antigravity": BackendSpec((sys.executable, str(launcher)), "antigravity", prompt_stdin=True),
+    })
+
+    clock_now = [datetime(2026, 12, 8, 8, 0, tzinfo=timezone.utc)]
+    with build_runtime(
+        tmp_path / "engine", studies=frozenset({"ml"}), volatile_demo=True, agent_registry=registry,
+    ) as runtime:
+        assert runtime.ut1_reviews is not None and runtime.ut1_review_worker is not None
+        opened = runtime.service.start(c.StartCommand(
+            create_spec=c.CreateStudySpec("ml", "ranking"), domain="recsys", preset="heavy-gpu-ddp",
+            protocol=c.ProtocolSpec(eval_contracts=(d.EvalContract("open", "c", "open", "ndcg"),)),
+        ), runtime.owner)
+        assert opened.error is None
+        window = int(clock_now[0].timestamp() // 60)
+        deliveries = runtime.supervisor.run_blade(
+            runtime.owner, "ml", "ut1-redteam", "manual-slot-1",
+            {"window": window, "input_hashes": ["h1"], "registry_heads": ["r1"], "evidence_refs": ["ev-1"]},
+        )
+        assert deliveries[0].state == d.ObligationState.SATISFIED
+
+        # Advance simulated review clock by 300s (> 120s default CLAIM_TTL_S) on every lease check
+        def advancing_clock() -> datetime:
+            clock_now[0] = clock_now[0] + timedelta(seconds=300)
+            return clock_now[0]
+
+        worker = research.ReviewWorker(
+            runtime, runtime.ut1_reviews, timeout_s=3600.0, budget_usd=4.0, clock=advancing_clock,
+        )
+        completed = worker.step("ml")
+        assert completed is not None
+        finished_cycle, archive_ref = completed
+        assert archive_ref is not None
+        assert runtime.ut1_reviews.state_of(finished_cycle) == ("ARCHIVED", archive_ref.sha256)
+        with runtime.artifacts.open(archive_ref, None, runtime.owner) as stream:
+            archived_members = json.loads(stream.read().decode("utf-8"))
+        assert len(archived_members) == 10
+        assert len({item["session"] for item in archived_members}) == 10
+
+        # Expired claim token must fail validate_invocation with STALE_CLAIM_REV
+        expired_claim = d.ClaimToken("ob", 1, "owner", datetime.now(timezone.utc) - timedelta(seconds=5), "s", "inc")
+        with pytest.raises(ProtocolError) as stale:
+            from looplab.adapters.agents.exec_backend import validate_invocation
+
+            validate_invocation(d.AgentInvocation(
+                d.TaskEnvelope("ob", "a" * 64, 1, "samokat-review/v2"), "codex", "m", expired_claim, 30.0, 0.1,
+            ))
+        assert stale.value.code == ErrorCode.STALE_CLAIM_REV
+
+    # K-05 & K-09: Post-restart hung agent process group cancellation and ReviewQueue ACTIVE -> NEEDS_BACKFILL
+    sleeper = tmp_path / "sleeper.py"
+    pid_file = tmp_path / "sleeper.pid"
+    sleeper.write_text(
+        f"import os, time, pathlib\npathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\ntime.sleep(60)\n",
+        encoding="utf-8",
+    )
+    hang_reg = BackendRegistry({"codex": BackendSpec((sys.executable, str(sleeper)), "codex", prompt_stdin=True)})
+    agent_db = tmp_path / "hang_agents.sqlite"
+    wave_db = tmp_path / "hang_waves.sqlite"
+    queue_db = tmp_path / "hang_reviews.sqlite"
+
+    backend1 = ExecBackend(hang_reg, state_path=agent_db)
+    pool1 = WorkerPool(backend1, state_path=wave_db, min_families=1)
+    q1 = research.ReviewQueue(queue_db)
+    slot2 = int(datetime(2026, 12, 8, 16, 0, tzinfo=timezone.utc).timestamp() // 60)
+    env2 = d.TaskEnvelope("t2", "i2", 1, "s", {"namespace_id": "local", "study_id": "ml", "window": slot2})
+    q1.offer(env2, {"input_hashes": ["h"], "registry_heads": ["r"], "evidence_refs": ["e"]})
+    lease1 = q1.claim_lease("local", "ml", holder="w1", incarnation="inc-1", lease_ttl_s=60.0)
+    assert lease1 is not None
+    live_claim = d.ClaimToken("ob-hang", 1, "w1", datetime.now(timezone.utc) + timedelta(seconds=300), "s1", "inc-1")
+    wave_order = d.WaveOrder("wave-hang", (
+        d.AgentInvocation(d.TaskEnvelope("ob-hang", "b" * 64, 1, "s"), "codex", "m", live_claim, 60.0, 0.0),
+    ), 1)
+    q1.record_wave_ref(lease1.cycle_id, "wave-hang")
+    pool1.dispatch(wave_order, d.ActionKey("wave-hang"))
+    deadline = monotonic() + 5.0
+    while not pid_file.exists() and monotonic() < deadline:
+        Event().wait(0.02)
+    assert pid_file.exists()
+    hung_pid = int(pid_file.read_text(encoding="utf-8"))
+    assert psutil.pid_exists(hung_pid)
+
+    # Simulate restart on new instances with inc-2: without cancellation, live unattached session holds reconciliation
+    backend2 = ExecBackend(hang_reg, state_path=agent_db)
+    pool2 = WorkerPool(backend2, state_path=wave_db, min_families=1)
+    q2 = research.ReviewQueue(queue_db)
+    with pytest.raises(ProtocolError) as held:
+        q2.reconcile_abandoned("local", "ml", current_incarnation="inc-2", waves=pool2, cancel_live=False)
+    assert held.value.code == ErrorCode.EXECUTION_UNKNOWN
+    assert q2.state_of(lease1.cycle_id) == ("ACTIVE", None)
+
+    # Reconcile with cancel_live=True kills the orphaned process group and moves review to NEEDS_BACKFILL
+    backfilled = q2.reconcile_abandoned("local", "ml", current_incarnation="inc-2", waves=pool2, cancel_live=True)
+    assert backfilled == lease1.cycle_id
+    assert q2.state_of(lease1.cycle_id) == ("NEEDS_BACKFILL", None)
+    assert not (psutil.pid_exists(hung_pid) and psutil.Process(hung_pid).status() != psutil.STATUS_ZOMBIE)
+    assert pool2.observe(d.WaveRef("wave-hang")).state in {"CANCELLED", "FAILED"}
+    os.unlink(pid_file)
+
+
+def test_k06_schema_readback_wave_manifest_and_role_schema_negatives(tmp_path):
+    import sys
+
+    from looplab import build_local_runtime
+    from looplab.adapters.agents.exec_backend import BackendRegistry, BackendSpec
+    from looplab.packs.novelty import lock_in
+
+    agent_script = tmp_path / "wave_echo.py"
+    agent_script.write_text("import sys\nsys.stdout.write('{\"proposal\":\"ok\"}')\n", encoding="utf-8")
+    reg = BackendRegistry({
+        "codex": BackendSpec((sys.executable, str(agent_script)), "codex", prompt_stdin=True),
+        "kimi": BackendSpec((sys.executable, str(agent_script)), "kimi", prompt_stdin=True),
+    })
+
+    with build_local_runtime(tmp_path / "lab", volatile_demo=True, agent_registry=reg) as runtime:
+        actor = runtime.owner
+        runtime.service.start(c.StartCommand(
+            create_spec=c.CreateStudySpec("s1", "task"), domain="recsys",
+            protocol=c.ProtocolSpec(eval_contracts=(d.EvalContract("open", "c", "open", "m"),)),
+        ), actor)
+        study = runtime.service.status(c.StatusCommand("s1", "full"), actor).studies[0]
+        visits = [lock_in.NicheVisit(f"e{i}", ("same-niche",), f"ev{i}") for i in range(6)]
+        wave_ob = lock_in.research_wave_obligation(study, visits)
+        assert wave_ob is not None and wave_ob.acceptance == d.AcceptanceMode.WAVE_MANIFEST
+
+        def insert_ob(view, now):
+            return d.CommitPlan(changes=d.AuthorityChanges(obligations=(wave_ob,)))
+
+        runtime.authority.transact(d.LockScope(runtime.namespace_id, ("namespace",)), insert_ob)
+        claimed = runtime.service.next(c.NextCommand("s1", ("research_wave",), True, lease_ttl_s=300), actor)
+        ob = claimed.response["obligation"]
+        token = claimed.response["claim"]
+
+        # Arbitrary / unverified payload is rejected by WaveManifestVerifier
+        bad_ack = runtime.service.ack(
+            c.AckCommand(ob.obligation_id, token.claim_rev, "ok", ob.envelope, {"wave_id": "missing"}), actor,
+        )
+        assert bad_ack.response["obligation"].state == d.ObligationState.FAILED
+
+        # Dispatch real heterogeneous wave (codex + kimi) and verify WAVE_MANIFEST acceptance passes
+        wave_ob2 = replace(
+            wave_ob, obligation_id="research_wave:valid",
+            envelope=replace(wave_ob.envelope, obligation_id="research_wave:valid"),
+        )
+        runtime.authority.transact(
+            d.LockScope(runtime.namespace_id, ("namespace",)),
+            lambda _v, _t: d.CommitPlan(changes=d.AuthorityChanges(obligations=(wave_ob2,))),
+        )
+        claimed2 = runtime.service.next(c.NextCommand("s1", ("research_wave",), True, lease_ttl_s=300), actor)
+        ob2, token2 = claimed2.response["obligation"], claimed2.response["claim"]
+        invocations = (
+            d.AgentInvocation(ob2.envelope, "codex", "sol", token2, 30.0, 0.1),
+            d.AgentInvocation(ob2.envelope, "kimi", "k3", token2, 30.0, 0.1),
+        )
+        wref = runtime.waves.dispatch(d.WaveOrder("w-valid", invocations, 2), d.ActionKey("w-valid"))
+        assert runtime.waves.wait(wref, 10.0).state == "SUCCEEDED"
+        good_ack = runtime.service.ack(
+            c.AckCommand(
+                ob2.obligation_id, token2.claim_rev, "ok", ob2.envelope,
+                {"wave_id": "w-valid", "input_digest": ob2.envelope.input_digest},
+            ),
+            actor,
+        )
+        assert good_ack.error is None
+        assert good_ack.response["obligation"].state == d.ObligationState.SATISFIED
+
+        # Role output schema negatives (non-JSON, unknown key, empty evidence_refs, secret leak, undisclosed ref)
+        verifier = research.role_output_verifier(
+            runtime.artifacts, actor, allowed_evidence_refs=frozenset({"ev-allowed"}),
+        )
+        role = research.Role("codex", "gpt-6.2-sol", "xhigh", "digest")
+        base_doc = {
+            "schema_version": "samokat-review/v2",
+            "role": "redteam_code",
+            "cycle_id": "c1",
+            "round": 1,
+            "input_digest": "a" * 64,
+            "session": "s-1",
+            "findings": [{
+                "claim": "ok", "evidence_refs": ["ev-allowed"], "scope": "s", "falsifier": "f", "uncertainty": "low",
+            }],
+            "verification_gaps": [],
+        }
+        obs_ok = d.AgentObservation(d.AgentInvocationRef("r1"), "SUCCEEDED", {"text": json.dumps(base_doc)}, "e")
+        assert verifier(obs_ok, role)["role"] == "redteam_code"
+        for broken_text in (
+            "not json at all",
+            json.dumps({**base_doc, "unexpected_extra": 1}),
+            json.dumps({**base_doc, "findings": [{**base_doc["findings"][0], "evidence_refs": []}]}),
+            json.dumps({**base_doc, "findings": [{**base_doc["findings"][0], "evidence_refs": ["undisclosed"]}]}),
+            json.dumps({**base_doc, "verification_gaps": ["OPENAI_API_KEY=sk-secret-value"]}),
+        ):
+            bad_obs = d.AgentObservation(d.AgentInvocationRef("r2"), "SUCCEEDED", {"text": broken_text}, "e")
+            with pytest.raises(ValueError):
+                verifier(bad_obs, role)
+
+
+def test_k03_k10_k14_statistical_vault_five_waves_lockbox_permissions_and_race(tmp_path):
+    import os
+    from decimal import Decimal
+    from looplab.packs.trust.alpha_spending import SEQUENTIAL_ALPHA_SPENDING_FULL_SPLIT, AlphaSpendingLedger
+
+    actor = d.AccessContext("owner", "ns", "sess", "owner")
+    signer = ProtectedSigner(b"k" * 32)
+
+    # K-10: File permissions 0600 on creation, fail-closed on chmod 0644 and symlink
+    perm_path = tmp_path / "perm_vault.sqlite"
+    ProtectedVault(perm_path, signer, registered=lambda _: True, authorize=lambda *_: True, create=True)
+    assert (perm_path.stat().st_mode & 0o777) == 0o600
+    os.chmod(perm_path, 0o644)
+    with pytest.raises(PermissionError):
+        ProtectedVault(perm_path, signer, registered=lambda _: True, authorize=lambda *_: True)
+    os.chmod(perm_path, 0o600)
+    sym_path = tmp_path / "symlink_vault.sqlite"
+    sym_path.symlink_to(perm_path)
+    with pytest.raises(PermissionError):
+        ProtectedVault(sym_path, signer, registered=lambda _: True, authorize=lambda *_: True)
+
+    # K-14: Concurrent scorer <-> invalidate race returns EXECUTION_UNKNOWN instead of silent success
+    race_path = tmp_path / "race_vault.sqlite"
+    preds = b"race-predictions"
+    pred_sha = sha256(preds).hexdigest()
+    race_binding = d.ProtectedBinding(
+        "ns", "study", 1, "inc", "att-race", "c" * 64, "d" * 64, "e" * 64,
+        "slot-1", "t-race", d.InferentialTier.FINAL_LOCKBOX, pred_sha,
+    )
+    v1 = ProtectedVault(race_path, signer, registered=lambda _: True, authorize=lambda *_: True, create=True)
+    v2 = ProtectedVault(race_path, signer, registered=lambda _: True, authorize=lambda *_: True)
+    race_adm = v1.admit(actor, race_binding, prediction_digest=pred_sha, allowed_slots=("slot-1",))
+    entered, proceed = Event(), Event()
+
+    def slow_scorer(*_):
+        entered.set()
+        assert proceed.wait(5)
+        return b'{"score": 0.5}'
+
+    with ThreadPoolExecutor(max_workers=1) as ex:
+        fut = ex.submit(v1.score, actor, race_adm, preds, slow_scorer)
+        assert entered.wait(5)
+        v2.invalidate(actor, race_binding)
+        proceed.set()
+        with pytest.raises(ProtocolError) as race_err:
+            fut.result(timeout=5)
+        assert race_err.value.code == ErrorCode.EXECUTION_UNKNOWN
+
+    # K-03: Unified ProtectedVault + AlphaSpendingLedger across 5 Holm waves + 1 disjoint NEW19 lockbox
+    ledger = AlphaSpendingLedger(tmp_path / "alpha.sqlite", "ut1-family")
+    dev_rel = d.DatasetRelease("val_explore", "1" * 64, "splits:dev")
+    conf_rel = d.DatasetRelease("val_confirm", "2" * 64, "splits:confirm")
+    lock_rel = d.DatasetRelease("NEW19", "3" * 64, "splits:new19")
+    ledger.register_release(dev_rel, "development", ["u-dev"])
+    ledger.register_release(conf_rel, "confirmatory", [f"u-conf-{i}" for i in range(1, 6)])
+    ledger.register_release(lock_rel, "lockbox", ["u-lock-1"])
+
+    vault = ProtectedVault(
+        tmp_path / "unified_vault.sqlite", signer,
+        registered=lambda _: True, authorize=lambda *_: True, create=True, alpha_ledger=ledger,
+    )
+
+    disclosed_blobs: dict[str, bytes] = {}
+
+    def save_blob(raw: bytes) -> d.ArtifactRef:
+        digest = sha256(raw).hexdigest()
+        disclosed_blobs[digest] = raw
+        return d.ArtifactRef(digest)
+
+    for idx, expected_alpha in enumerate(SEQUENTIAL_ALPHA_SPENDING_FULL_SPLIT, start=1):
+        wid = f"wave-{idx}"
+        arms = (f"w{idx}-a", f"w{idx}-b")
+        assert ledger.open_wave(wid, "val_confirm", arms, [f"u-conf-{idx}"]) == expected_alpha
+        b_a = d.ProtectedBinding(
+            "ns", "study", 1, "inc", f"att-{wid}-a", "c" * 64, conf_rel.content_sha256, "e" * 64,
+            arms[0], f"tk-{wid}-a", d.InferentialTier.CONFIRMATORY_WAVE, pred_sha,
+        )
+        b_b = replace(b_a, attempt_id=f"att-{wid}-b", slot_id=arms[1], lockbox_ticket=f"tk-{wid}-b")
+        adm_a = vault.admit(actor, b_a, prediction_digest=pred_sha, allowed_slots=arms, wave_id=wid)
+        adm_b = vault.admit(actor, b_b, prediction_digest=pred_sha, allowed_slots=arms, wave_id=wid)
+        if idx == 1:
+            # Arbitrary non-statistical bytes cannot bypass ledger; burns ticket and requires invalidation/settle
+            vault.score(actor, adm_a, preds, lambda *_: b'{"score": 0.81, "p_value": 0.001}')
+            with pytest.raises(ValueError, match="p_value"):
+                vault.score(actor, adm_b, preds, lambda *_: b'{"value": 7}')
+            vault.invalidate(actor, b_b)
+        else:
+            vault.score(actor, adm_a, preds, lambda *_: b'{"score": 0.82, "p_value": 0.0005}')
+            vault.score(actor, adm_b, preds, lambda *_: b'{"score": 0.75, "p_value": 0.50}')
+        disc_a = vault.disclose(actor, b_a, save_blob)
+        doc_a = json.loads(disclosed_blobs[disc_a.artifact.sha256])
+        assert doc_a["family_id"] == "ut1-family"
+        assert Decimal(doc_a["alpha"]) == expected_alpha
+        assert doc_a["rejected"] is True
+
+    assert ledger.published_budget().confirmatory_spent == Decimal("0.025")
+    with pytest.raises(ProtocolError) as sixth:
+        ledger.open_wave("wave-6", "val_confirm", ("x",), ["u-conf-1"])
+    assert sixth.value.code == ErrorCode.ADMISSION_REFUSED
+
+    # Final one-shot NEW19 lockbox burns irreversibly even when scorer crashes
+    lock_b = d.ProtectedBinding(
+        "ns", "study", 1, "inc", "att-new19", "c" * 64, lock_rel.content_sha256, "e" * 64,
+        "champion", "tk-new19", d.InferentialTier.FINAL_LOCKBOX, pred_sha,
+    )
+    lock_adm = vault.admit(actor, lock_b, prediction_digest=pred_sha, allowed_slots=("champion",))
+    with pytest.raises(RuntimeError):
+        vault.score(actor, lock_adm, preds, lambda *_: (_ for _ in ()).throw(RuntimeError("reader crash")))
+    assert ledger.published_budget().lockbox_spent == Decimal("0.025")
+    assert ledger.lockbox_view().slots[0].state == "OUTCOME_UNKNOWN"
+    with pytest.raises(ProtocolError) as lock_spent:
+        vault.score(actor, lock_adm, preds, lambda *_: b'{"score": 0.9, "p_value": 0.01}')
+    assert lock_spent.value.code == ErrorCode.LOCKBOX_EXHAUSTED
+
+
+def test_k04_k13_ut1_ml_runner_gates_optimizer_proof_pins_and_s3_export(tmp_path):
+    from time import sleep
+    import sys
+
+    from looplab.packs.samokat_ut1.composition import build_runtime
+
+    # K-13: Optimizer mutation and 64-hex DDP digests are mandatory in cpu_guards
+    inert = pack._selftest_context()
+    inert["trainable_steps"] = [{"updated": "1" * 64}, {"updated": "1" * 64}]
+    assert not ml.cpu_guards(inert).accepted
+    non_hex_ddp = pack._selftest_context()
+    non_hex_ddp["gloo_ranks"][0]["gradient_digest"] = "not-sha256"
+    non_hex_ddp["gloo_ranks"][1]["gradient_digest"] = "not-sha256"
+    assert not ml.cpu_guards(non_hex_ddp).accepted
+
+    workspace = tmp_path / "ml_repo"
+    workspace.mkdir()
+    train_py = workspace / "train_sim.py"
+    train_py.write_text(
+        "import os, pathlib, sys\n"
+        "assert os.environ.get('CUDA_VISIBLE_DEVICES') == ''\n"
+        "mode = sys.argv[1]\n"
+        "if mode == 'fit':\n"
+        "    pathlib.Path('model.pt').write_bytes(b'ut1-weights')\n"
+        "    fs = pathlib.Path('fullstate')\n"
+        "    fs.mkdir(exist_ok=True)\n"
+        "    (fs / 'rank0.pt').write_bytes(b'r0')\n"
+        "elif mode == 'predict':\n"
+        "    pathlib.Path('fit_runs.log').open('a').write('predict\\n')\n"
+        "    pathlib.Path('predictions').write_bytes(b'row1,0.9\\n')\n",
+        encoding="utf-8",
+    )
+    preflight_py = tmp_path / "preflight_driver.py"
+    preflight_py.write_text(
+        "import json, os, pathlib\n"
+        "from looplab.packs import samokat_ut1 as p\n"
+        "ev = p._selftest_context()\n"
+        "ev['input_digest'] = os.environ['LOOPLAB_INPUT_DIGEST']\n"
+        "ev['source_digest'] = os.environ['LOOPLAB_SOURCE_DIGEST']\n"
+        "pathlib.Path(os.environ['LOOPLAB_PREFLIGHT_EVIDENCE']).write_text(json.dumps(ev))\n",
+        encoding="utf-8",
+    )
+    fit_counter = tmp_path / "fit_count.txt"
+    commands = {
+        "fit": (
+            sys.executable, "-c",
+            f"import pathlib, subprocess, sys; p=pathlib.Path({str(fit_counter)!r}); "
+            f"p.write_text(str(int(p.read_text())+1) if p.exists() else '1'); "
+            f"subprocess.run([sys.executable, 'train_sim.py', 'fit'], check=True)",
+        ),
+        "predict": (sys.executable, "train_sim.py", "predict"),
+    }
+
+    with build_runtime(
+        tmp_path / "engine",
+        studies=frozenset({"ut1"}),
+        volatile_demo=True,
+        inventory_provider=ml.simulated_h200_inventory(),
+        open_evaluators={
+            "contract:open": ("sh", "-c", 'printf "{\\"ndcg\\":0.74}" > score.json'),
+        },
+    ) as runtime:
+        assert runtime.ut1_ml is not None and runtime.ut1_pins is not None
+        runtime.service.start(c.StartCommand(
+            create_spec=c.CreateStudySpec("ut1", "ranking"), domain="recsys", preset="heavy-gpu-ddp",
+            protocol=c.ProtocolSpec(eval_contracts=(d.EvalContract("open", "c1", "val_explore", "ndcg"),)),
+        ), runtime.owner)
+
+        # First submit holds on ut1-cpu-guards
+        held = runtime.ut1_ml.submit_experiment(
+            "ut1", experiment_id="exp-1", attempt_id="att-1", arm_name="dual-probe",
+            commands=commands, workspace=workspace, accelerator_count=2, idempotency_key="sub-1",
+        )
+        assert held.error is not None and held.error.code == ErrorCode.ADMISSION_REFUSED
+
+        # Satisfy gates using subprocess run_cpu_preflight
+        sources = {"train_sim.py": train_py}
+        src_digest = d.content_digest(ml.sha256_manifest(sources))
+        settled_gates = runtime.ut1_ml.satisfy_cpu_gates(
+            "ut1", preflight_argv=(sys.executable, str(preflight_py)),
+            cwd=workspace, expected_source_digest=src_digest, frozen_sources=sources,
+        )
+        assert settled_gates and all(ob.state == d.ObligationState.SATISFIED for ob in settled_gates)
+
+        # Resubmit with new key admits and settles fit -> predict on simulated 2xH200 with 0% real GPU
+        admitted = runtime.ut1_ml.submit_experiment(
+            "ut1", experiment_id="exp-1", attempt_id="att-1", arm_name="dual-probe",
+            commands=commands, workspace=workspace, accelerator_count=2, idempotency_key="sub-2",
+        )
+        assert admitted.error is None, admitted.error
+        deadline = monotonic() + 10.0
+        while monotonic() < deadline:
+            runtime.tick()
+            snap = runtime.service.status(c.StatusCommand("ut1", "full"), runtime.owner)
+            att = next(row for row in snap.attempts if row.attempt_id == "att-1")
+            if att.state in {d.AttemptState.SUCCEEDED, d.AttemptState.FAILED}:
+                break
+            sleep(0.04)
+        assert att.state == d.AttemptState.SUCCEEDED
+        assert fit_counter.read_text(encoding="utf-8") == "1"
+
+        # Score-only reuse pins parent predictions and runs 0 additional fits
+        score_receipt, pin_id = runtime.ut1_ml.submit_score_only(
+            "ut1", parent_attempt_id="att-1", attempt_id="att-1-eval",
+            experiment_id="exp-1", eval_contract_id="open",
+        )
+        assert score_receipt.error is None, score_receipt.error
+        while monotonic() < deadline:
+            runtime.tick()
+            snap = runtime.service.status(c.StatusCommand("ut1", "full"), runtime.owner)
+            eval_att = next(row for row in snap.attempts if row.attempt_id == "att-1-eval")
+            if eval_att.state in {d.AttemptState.SUCCEEDED, d.AttemptState.FAILED}:
+                break
+            sleep(0.04)
+        assert eval_att.state == d.AttemptState.SUCCEEDED
+        assert fit_counter.read_text(encoding="utf-8") == "1"
+
+        # Active pin refuses cleanup; unpin permits cleanup
+        pinned_dir = tmp_path / "pinned_ckpt"
+        pinned_dir.mkdir()
+        (pinned_dir / "rank0.pt").write_bytes(b"ckpt")
+        ckpt_pin = runtime.ut1_pins.pin("ckpt-1", holder="resume", reason="changeover", target_path=pinned_dir)
+        with pytest.raises(ProtocolError) as busy:
+            runtime.ut1_pins.cleanup_target("ckpt-1", pinned_dir)
+        assert busy.value.code == ErrorCode.RESOURCE_BUSY and pinned_dir.exists()
+        assert runtime.ut1_pins.unpin(ckpt_pin)
+        assert runtime.ut1_pins.cleanup_target("ckpt-1", pinned_dir) and not pinned_dir.exists()
+
+        # Structured GPU telemetry & S3 verified release export
+        def fake_smi(argv, **_kw):
+            class Out:
+                stdout = (
+                    "# gpu sm mem\n0 94 78\n1 92 76\n"
+                    if "dmon" in argv
+                    else "0, GPU-0001, 118000, 143771\n1, GPU-0002, 117500, 143771\n"
+                )
+            return Out()
+
+        telemetry = ml.profile_gpu_json(samples=2, run=fake_smi)
+        assert telemetry["max_sm_pct"] == 94 and telemetry["vram_total_mib"] == 287542
+
+        s3_store: dict[tuple[str, str], dict[str, object]] = {}
+
+        def upload(dest, name, path, sha, size):
+            s3_store[dest, name] = {"version": "v1", "sha256": sha, "size": size}
+
+        versions = runtime.ut1_ml.export_s3_release(
+            "s3://ut1-releases/w23", {"train_sim.py": train_py},
+            upload=upload, readback=lambda dest, name: s3_store[dest, name],
+        )
+        assert versions == {"train_sim.py": "v1"}
+
+
+def test_k07_k08_confluence_create_causality_and_full_publication_bundle(tmp_path):
+    from looplab.packs.samokat_ut1.composition import build_runtime
+
+    # K-07: Pre-existing identical foreign page on crashed CREATE must NOT recover as PUBLISHED
+    content = b"<p>new cycle report</p>"
+    ref = d.ArtifactRef(sha256(content).hexdigest())
+    outbox = PublicationOutbox(tmp_path / "k07.sqlite")
+    draft = reporting.publication_draft(
+        namespace="ns", space="SP", title="New RedTeam Report", kind="redteam", page_id=None,
+        expected_parent_id=reporting.REDTEAM_PARENT, base_version=None,
+        content=content, artifact=ref, parent_anchor="a1", approved_anchor="a1",
+        validate=lambda _: {"errors": 0},
+    )
+    key = reporting.enqueue_report(outbox, draft)
+    actor = d.AccessContext("owner", "ns", "sess", "owner")
+    job = outbox.approve(ApprovalSelection(key, 1, draft.digest), actor)
+    with outbox._transaction() as db:
+        outbox._update(db, job, PublicationStatus.WRITING)
+
+    foreign_remote = _Confluence()
+    foreign_remote.pages[reporting.REDTEAM_PARENT] = Page(reporting.REDTEAM_PARENT, "SP", "Parent", "1")
+    foreign_remote.pages["pre-existing"] = Page(
+        "pre-existing", "SP", "New RedTeam Report", "1", content.decode("utf-8"), reporting.REDTEAM_PARENT, None,
+    )
+    pub = ConfluencePublisher(outbox, foreign_remote, lambda *_: content, namespace_id="ns")
+    recovered = outbox.deliver("ns", key, pub)
+    assert recovered.status == PublicationStatus.CONFLICT
+    assert len(foreign_remote.writes) == 0
+
+    # K-08: Full publication bundle (Confluence + attachments + 2 mirrors with partial repair + registries + current.md)
+    remote = _Confluence()
+    remote.pages[reporting.REDTEAM_PARENT] = Page(reporting.REDTEAM_PARENT, "SP", "Red-Team Root", "1")
+    with build_runtime(tmp_path / "bundle_engine", studies=frozenset({"ut1"}), volatile_demo=True) as runtime:
+        assert runtime.ut1_bundles is not None and runtime.ut1_registries is not None
+        runtime.service.start(c.StartCommand(
+            create_spec=c.CreateStudySpec("ut1", "ranking"), domain="recsys", preset="heavy-gpu-ddp",
+            protocol=c.ProtocolSpec(eval_contracts=(d.EvalContract("open", "c", "open", "ndcg"),)),
+        ), runtime.owner)
+
+        # REGISTRY_PAGES guard requires canonical page ID
+        with pytest.raises(ValueError, match="Canonical registry page ID"):
+            reporting.publication_draft(
+                namespace=runtime.namespace_id, space="SP", title="Bugs", kind="bugs", page_id="wrong-id",
+                expected_parent_id=reporting.REDTEAM_PARENT, base_version="1",
+                content=content, artifact=ref, parent_anchor="a", approved_anchor="a",
+                validate=lambda _: {"errors": 0},
+            )
+
+        deliveries = runtime.supervisor.run_blade(
+            runtime.owner, "ut1", "ut1-reporting", "rep-bundle-1",
+            {
+                "space": "SP", "title": "Cycle 43 Verdict", "kind": "redteam",
+                "expected_parent_id": reporting.REDTEAM_PARENT,
+                "parent_anchor": "ut1-v3", "approved_anchor": "ut1-v3",
+                "content": "<p>Cycle 43 verified findings</p>",
+            },
+        )
+        rep_key = d.ActionKey(deliveries[0].receipt.evidence_ref)
+        queued_job = runtime.publications.get(runtime.namespace_id, rep_key)
+        runtime.publications.approve(
+            ApprovalSelection(rep_key, queued_job.revision, queued_job.draft.digest), runtime.owner,
+        )
+
+        def read_cas(aref, _ns):
+            with runtime.artifacts.open(aref, None, runtime.owner) as s:
+                return s.read()
+
+        publisher = ConfluencePublisher(runtime.publications, remote, read_cas, namespace_id=runtime.namespace_id)
+        png_bytes = b"\x89PNG-diagram-bytes"
+        attachments = {
+            "arch.png": {
+                "mime": "image/png", "size": len(png_bytes),
+                "sha256": sha256(png_bytes).hexdigest(), "local_validation_ref": "dpi-300-ok",
+            },
+        }
+        mirror_data: list[bytes | None] = [None, None]
+        mirror_writes: list[int] = []
+
+        def make_mirror(idx: int):
+            def write_m(raw: bytes) -> None:
+                mirror_writes.append(idx)
+                if idx == 1 and mirror_writes.count(1) == 1:
+                    raise OSError("mirror 2 transient outage")
+                mirror_data[idx] = raw
+
+            def read_m() -> bytes:
+                if mirror_data[idx] is None:
+                    raise FileNotFoundError
+                return mirror_data[idx]
+
+            return write_m, read_m
+
+        mirrors = (make_mirror(0), make_mirror(1))
+        current_md = tmp_path / "current.md"
+        current_md.write_text("# Memory\n", encoding="utf-8")
+        mem_before = sha256(current_md.read_bytes()).hexdigest()
+        reg_bundle = {
+            "parent": "", "cycle_id": "c43", "archive_ref": "arch-ok",
+            "source_manifest_ref": "src-ok",
+            "events": [
+                {"registry": "problems", "id": "P-QUERY-CONFLICT", "state": "OPEN", "revision": 1,
+                 "scope": "search", "reason": "cos=-0.715", "evidence": ["arch-ok"]},
+            ],
+        }
+
+        # First pass: Confluence publishes once, mirror 0 writes, mirror 1 fails -> PARTIAL_OBLIGATIONS
+        first = runtime.ut1_bundles.settle(
+            rep_key, study_id="ut1", publisher=publisher, mirrors=mirrors,
+            attachments=attachments, read_attachment=lambda _: ("image/png", png_bytes),
+            registry_journal=runtime.ut1_registries["ut1"], registry_bundle=reg_bundle,
+            verify_ref=lambda r: r in {"arch-ok", "src-ok"},
+            memory_path=current_md, memory_block="Cycle 43 active", expected_memory_digest=mem_before,
+        )
+        assert not first.completed and first.state == "PARTIAL_OBLIGATIONS"
+        assert len(remote.writes) == 1
+        assert runtime.ut1_registries["ut1"].snapshot()[0] == ""
+
+        # Retry: 0 new Confluence writes, 0 new mirror 0 writes, repairs mirror 1, accepts registry & updates memory
+        second = runtime.ut1_bundles.settle(
+            rep_key, study_id="ut1", publisher=publisher, mirrors=mirrors,
+            attachments=attachments, read_attachment=lambda _: ("image/png", png_bytes),
+            registry_journal=runtime.ut1_registries["ut1"], registry_bundle=reg_bundle,
+            verify_ref=lambda r: r in {"arch-ok", "src-ok"},
+            memory_path=current_md, memory_block="Cycle 43 active", expected_memory_digest=mem_before,
+        )
+        assert second.completed and second.state == "COMPLETED"
+        assert len(remote.writes) == 1
+        assert mirror_writes == [0, 1, 1]
+        assert second.registry_head and runtime.ut1_registries["ut1"].snapshot()[0] == second.registry_head
+        assert current_md.stat().st_size <= 12_000 and "Cycle 43 active" in current_md.read_text(encoding="utf-8")

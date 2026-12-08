@@ -1,0 +1,353 @@
+"""Deterministic stdlib JSON Schema, CAS readback, and wave manifest acceptance verifiers."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from hashlib import sha256
+import json
+from math import isfinite
+import re
+from threading import RLock
+from typing import TYPE_CHECKING
+
+from looplab.adapters.agents.worker_pool import WaveManifest, WorkerPool
+from looplab.protocol import dto as d
+from looplab.protocol.commands import decode_value
+
+if TYPE_CHECKING:
+    from looplab.core.ports import ArtifactStore
+
+_HEX64 = r"^[0-9a-f]{64}$"
+
+BUILTIN_SCHEMAS: dict[str, dict[str, object]] = {
+    "looplab.schema_readback/v1": {
+        "type": "object",
+        "required": ["input_digest"],
+        "properties": {
+            "input_digest": {"type": "string", "minLength": 1},
+            "artifact_ref": {"type": "string", "pattern": _HEX64},
+            "summary": {"type": "string"},
+            "data": {"type": "object"},
+        },
+        "additionalProperties": True,
+    },
+    "looplab.prepare_card/v1": {
+        "type": "object",
+        "required": ["card_id", "input_digest"],
+        "properties": {
+            "card_id": {"type": "string", "minLength": 1},
+            "input_digest": {"type": "string", "minLength": 1},
+            "workspace_ref": {"type": "string", "minLength": 1},
+            "artifact_ref": {"type": "string", "pattern": _HEX64},
+        },
+        "additionalProperties": False,
+    },
+    "looplab.research-wave/v1": {
+        "type": "object",
+        "required": ["wave_id"],
+        "properties": {
+            "wave_id": {"type": "string", "minLength": 1},
+            "input_digest": {"type": "string", "minLength": 1},
+            "artifact_ref": {"type": "string", "pattern": _HEX64},
+            "manifest": {"type": "object"},
+        },
+        "additionalProperties": False,
+    },
+}
+
+
+def _matches_type(value: object, expected: str) -> bool:
+    if expected == "null":
+        return value is None
+    if expected == "boolean":
+        return type(value) is bool
+    if expected == "integer":
+        return type(value) is int
+    if expected == "number":
+        return type(value) in (int, float) and isfinite(value)
+    if expected == "string":
+        return type(value) is str
+    if expected == "array":
+        return isinstance(value, (list, tuple))
+    if expected == "object":
+        return isinstance(value, Mapping)
+    raise ValueError(f"Unsupported JSON Schema type {expected!r}")
+
+
+def validate_json_schema(instance: object, schema: Mapping[str, object], path: str = "$") -> None:
+    """Validate a JSON-compatible value against a deterministic JSON Schema subset."""
+    if not isinstance(schema, Mapping):
+        raise ValueError(f"{path}: schema definition must be an object")
+    expected_type = schema.get("type")
+    if expected_type is not None:
+        allowed = (expected_type,) if isinstance(expected_type, str) else tuple(expected_type)
+        if not any(_matches_type(instance, item) for item in allowed):
+            raise ValueError(f"{path}: value does not match expected type {expected_type!r}")
+    if "const" in schema and instance != schema["const"]:
+        raise ValueError(f"{path}: value does not match required constant")
+    if "enum" in schema and instance not in schema["enum"]:
+        raise ValueError(f"{path}: value is outside allowed enum")
+    if "anyOf" in schema:
+        branches = schema["anyOf"]
+        if not isinstance(branches, (list, tuple)) or not any(
+            _try_schema(instance, branch, path) for branch in branches
+        ):
+            raise ValueError(f"{path}: value did not match anyOf branches")
+    if type(instance) is str:
+        _validate_string(instance, schema, path)
+    elif type(instance) in (int, float):
+        _validate_number(instance, schema, path)
+    elif isinstance(instance, (list, tuple)):
+        _validate_array(instance, schema, path)
+    elif isinstance(instance, Mapping):
+        _validate_object(instance, schema, path)
+
+
+def _try_schema(instance: object, schema: object, path: str) -> bool:
+    if not isinstance(schema, Mapping):
+        return False
+    try:
+        validate_json_schema(instance, schema, path)
+    except ValueError:
+        return False
+    return True
+
+
+def _validate_string(value: str, schema: Mapping[str, object], path: str) -> None:
+    if "minLength" in schema and len(value) < int(schema["minLength"]):
+        raise ValueError(f"{path}: string shorter than minLength")
+    if "maxLength" in schema and len(value) > int(schema["maxLength"]):
+        raise ValueError(f"{path}: string exceeds maxLength")
+    if "pattern" in schema and re.search(str(schema["pattern"]), value) is None:
+        raise ValueError(f"{path}: string failed pattern constraint")
+
+
+def _validate_number(value: int | float, schema: Mapping[str, object], path: str) -> None:
+    if not isfinite(value):
+        raise ValueError(f"{path}: number must be finite")
+    if "minimum" in schema and value < float(schema["minimum"]):
+        raise ValueError(f"{path}: number below minimum")
+    if "maximum" in schema and value > float(schema["maximum"]):
+        raise ValueError(f"{path}: number above maximum")
+    if "exclusiveMinimum" in schema and value <= float(schema["exclusiveMinimum"]):
+        raise ValueError(f"{path}: number not above exclusiveMinimum")
+    if "exclusiveMaximum" in schema and value >= float(schema["exclusiveMaximum"]):
+        raise ValueError(f"{path}: number not below exclusiveMaximum")
+
+
+def _validate_array(items: list[object] | tuple[object, ...], schema: Mapping[str, object], path: str) -> None:
+    if "minItems" in schema and len(items) < int(schema["minItems"]):
+        raise ValueError(f"{path}: array has fewer than minItems elements")
+    if "maxItems" in schema and len(items) > int(schema["maxItems"]):
+        raise ValueError(f"{path}: array exceeds maxItems elements")
+    if schema.get("uniqueItems") is True:
+        encoded = [d.canonical_json(item) for item in items]
+        if len(set(encoded)) != len(encoded):
+            raise ValueError(f"{path}: array contains duplicate elements")
+    item_schema = schema.get("items")
+    if isinstance(item_schema, Mapping):
+        for index, element in enumerate(items):
+            validate_json_schema(element, item_schema, f"{path}[{index}]")
+
+
+def _validate_object(mapping: Mapping[str, object], schema: Mapping[str, object], path: str) -> None:
+    if any(type(key) is not str for key in mapping):
+        raise ValueError(f"{path}: object keys must be strings")
+    required = schema.get("required", ())
+    if isinstance(required, (list, tuple)):
+        missing = [field for field in required if field not in mapping]
+        if missing:
+            raise ValueError(f"{path}: missing required fields {missing}")
+    if "minProperties" in schema and len(mapping) < int(schema["minProperties"]):
+        raise ValueError(f"{path}: object has fewer than minProperties keys")
+    if "maxProperties" in schema and len(mapping) > int(schema["maxProperties"]):
+        raise ValueError(f"{path}: object exceeds maxProperties keys")
+    properties = schema.get("properties", {})
+    additional = schema.get("additionalProperties", True)
+    known = set(properties) if isinstance(properties, Mapping) else set()
+    for key, value in mapping.items():
+        if key in known and isinstance(properties, Mapping):
+            sub_schema = properties[key]
+            if isinstance(sub_schema, Mapping):
+                validate_json_schema(value, sub_schema, f"{path}.{key}")
+        elif additional is False:
+            raise ValueError(f"{path}.{key}: unexpected field")
+        elif isinstance(additional, Mapping):
+            validate_json_schema(value, additional, f"{path}.{key}")
+
+
+def _read_verified_json(
+    artifacts: ArtifactStore | None, access: d.AccessContext, digest: str,
+) -> tuple[d.ArtifactRef, object]:
+    if artifacts is None or type(digest) is not str or re.fullmatch(_HEX64, digest) is None:
+        raise ValueError("Verified CAS readback requires an artifact store and 64-hex SHA-256 digest")
+    ref = d.ArtifactRef(digest)
+    receipt = artifacts.verify(ref, access)
+    if not receipt.verified or receipt.ref != ref:
+        raise ValueError("Referenced CAS artifact could not be verified")
+    with artifacts.open(ref, None, access) as stream:
+        raw = stream.read()
+    if sha256(raw).hexdigest() != digest:
+        raise ValueError("CAS artifact bytes differed from declared SHA-256")
+    return ref, json.loads(raw.decode("utf-8"))
+
+
+class SchemaReadbackVerifier:
+    """Acceptance verifier for SCHEMA_READBACK obligations with optional CAS readback."""
+
+    def __init__(
+        self, artifacts: ArtifactStore | None, access: d.AccessContext,
+        schemas: Mapping[str, Mapping[str, object]] | None = None,
+    ) -> None:
+        self._artifacts = artifacts
+        self._access = access
+        self._lock = RLock()
+        self._schemas: dict[str, dict[str, object]] = {
+            name: dict(spec) for name, spec in BUILTIN_SCHEMAS.items()
+        }
+        if schemas is not None:
+            for name, spec in schemas.items():
+                self.register(name, spec)
+
+    def register(self, schema_ref: str, schema: Mapping[str, object]) -> None:
+        """Register or update a named JSON Schema definition."""
+        if not schema_ref or not isinstance(schema, Mapping):
+            raise ValueError("Schema registration requires a nonempty identifier and mapping")
+        d.canonical_json(schema)
+        with self._lock:
+            self._schemas[schema_ref] = dict(schema)
+
+    def resolve(self, envelope: d.TaskEnvelope) -> Mapping[str, object] | None:
+        """Resolve an obligation's output schema by registered ID, inline context, or CAS digest."""
+        ref = envelope.output_schema_ref
+        with self._lock:
+            if ref in self._schemas:
+                return self._schemas[ref]
+        inline = envelope.context.get("output_schema")
+        if isinstance(inline, Mapping):
+            return inline
+        if ref.startswith("artifact:"):
+            _, loaded = _read_verified_json(self._artifacts, self._access, ref.removeprefix("artifact:"))
+            if isinstance(loaded, Mapping):
+                return loaded
+        return None
+
+    def __call__(self, obligation: d.Obligation, payload: d.JSONMap) -> d.AcceptanceReceipt:
+        envelope = obligation.envelope
+        try:
+            schema = self.resolve(envelope)
+            if schema is None:
+                return d.AcceptanceReceipt(
+                    False, reason=f"Output schema {envelope.output_schema_ref!r} is unavailable",
+                )
+            if not isinstance(payload, Mapping):
+                return d.AcceptanceReceipt(False, reason="Acknowledgement payload must be an object")
+            target: object = payload
+            evidence_ref: str | None = None
+            raw_ref = payload.get("artifact_ref")
+            if raw_ref is not None:
+                digest = raw_ref.get("sha256") if isinstance(raw_ref, Mapping) else raw_ref
+                ref, stored = _read_verified_json(self._artifacts, self._access, str(digest))
+                if not isinstance(stored, Mapping):
+                    return d.AcceptanceReceipt(False, reason="Stored CAS document must be a JSON object")
+                if "document" in payload and d.canonical_json(payload["document"]) != d.canonical_json(stored):
+                    return d.AcceptanceReceipt(False, reason="Inline payload differs from stored CAS bytes")
+                target = stored
+                evidence_ref = ref.sha256
+            validate_json_schema(target, schema)
+            assert isinstance(target, Mapping)
+            if "input_digest" in target and target["input_digest"] != envelope.input_digest:
+                return d.AcceptanceReceipt(False, reason="Output input_digest does not bind the frozen envelope")
+            if "input_digest" in payload and payload["input_digest"] != envelope.input_digest:
+                return d.AcceptanceReceipt(False, reason="Payload input_digest does not bind the frozen envelope")
+            if evidence_ref is None:
+                raw_bytes = d.canonical_json(target)
+                if self._artifacts is not None:
+                    stored_receipt = self._artifacts.put(
+                        d.BlobPut(media_type="application/json"), (raw_bytes,), self._access,
+                    )
+                    if not stored_receipt.verified:
+                        return d.AcceptanceReceipt(False, retryable=True, reason="Schema artifact readback failed")
+                    evidence_ref = stored_receipt.ref.sha256
+                else:
+                    evidence_ref = "schema:" + sha256(raw_bytes).hexdigest()
+            return d.AcceptanceReceipt(True, evidence_ref, payload={"schema_ref": envelope.output_schema_ref})
+        except (OSError, TypeError, ValueError, RecursionError) as exc:
+            return d.AcceptanceReceipt(False, reason=f"Schema validation failed: {exc}")
+
+
+class WaveManifestVerifier:
+    """Acceptance verifier for WAVE_MANIFEST obligations such as research_wave."""
+
+    def __init__(
+        self, waves: WorkerPool | None, artifacts: ArtifactStore | None, access: d.AccessContext,
+    ) -> None:
+        self._waves = waves
+        self._artifacts = artifacts
+        self._access = access
+
+    def __call__(self, obligation: d.Obligation, payload: d.JSONMap) -> d.AcceptanceReceipt:
+        envelope = obligation.envelope
+        try:
+            validate_json_schema(payload, BUILTIN_SCHEMAS["looplab.research-wave/v1"])
+            if "input_digest" in payload and payload["input_digest"] != envelope.input_digest:
+                return d.AcceptanceReceipt(False, reason="Wave payload input_digest does not match frozen envelope")
+            wave_ref = d.WaveRef(str(payload["wave_id"]))
+            observed_manifest: WaveManifest | None = None
+            if self._waves is not None:
+                try:
+                    observed_manifest = self._waves.manifest(wave_ref)
+                except KeyError:
+                    observed_manifest = None
+            cas_manifest: WaveManifest | None = None
+            evidence_ref: str | None = None
+            if "artifact_ref" in payload:
+                ref, stored = _read_verified_json(self._artifacts, self._access, str(payload["artifact_ref"]))
+                cas_manifest = decode_value(WaveManifest, stored)
+                evidence_ref = ref.sha256
+            elif "manifest" in payload:
+                cas_manifest = decode_value(WaveManifest, payload["manifest"])
+            if observed_manifest is not None and cas_manifest is not None and observed_manifest != cas_manifest:
+                return d.AcceptanceReceipt(False, reason="Submitted wave manifest differs from recorded wave state")
+            manifest = observed_manifest or cas_manifest
+            if manifest is None or manifest.wave != wave_ref:
+                return d.AcceptanceReceipt(False, reason="Wave manifest is unavailable or mismatched")
+            if manifest.state != "SUCCEEDED" or manifest.quorum < 1 or manifest.min_families < 1:
+                return d.AcceptanceReceipt(False, reason="Wave did not reach SUCCEEDED quorum state")
+            slots = [member.slot for member in manifest.members]
+            if len(set(slots)) != len(slots):
+                return d.AcceptanceReceipt(False, reason="Wave manifest contains duplicate member slots")
+            succeeded = tuple(
+                member for member in manifest.members
+                if member.observation.state == "SUCCEEDED"
+                and bool(member.observation.evidence_ref)
+                and bool(member.observation.output)
+            )
+            families = {member.family for member in succeeded if member.family}
+            if len(succeeded) < manifest.quorum or len(families) < manifest.min_families:
+                return d.AcceptanceReceipt(False, reason="Wave manifest lacks verified quorum or provider diversity")
+            if evidence_ref is None:
+                raw_bytes = d.canonical_json(manifest)
+                if self._artifacts is not None:
+                    put_receipt = self._artifacts.put(
+                        d.BlobPut(media_type="application/json"), (raw_bytes,), self._access,
+                    )
+                    if not put_receipt.verified:
+                        return d.AcceptanceReceipt(False, retryable=True, reason="Wave manifest CAS write failed")
+                    evidence_ref = put_receipt.ref.sha256
+                else:
+                    evidence_ref = manifest.ref
+            return d.AcceptanceReceipt(
+                True, evidence_ref,
+                payload={"wave_id": wave_ref.wave_id, "accepted_slots": len(succeeded), "families": sorted(families)},
+            )
+        except (OSError, TypeError, ValueError, RecursionError) as exc:
+            return d.AcceptanceReceipt(False, reason=f"Wave manifest verification failed: {exc}")
+
+
+__all__ = [
+    "BUILTIN_SCHEMAS",
+    "SchemaReadbackVerifier",
+    "WaveManifestVerifier",
+    "validate_json_schema",
+]

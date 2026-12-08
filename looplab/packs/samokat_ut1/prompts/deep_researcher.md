@@ -1,8 +1,4 @@
-Проверь конкретный раздел первоисточника. Приведи версию, URL, хэш, раздел, исходное сравнение и ограничения переноса. Сверь кандидата с актуальным kill-list перед ранжированием и допуском.
+Проверь конкретный раздел первоисточника по HTTPS (`VERIFIED_PRIMARY`) и его `material_sha256`. Сверь каждого кандидата с актуальным `kill_list_registry` и `authoritative_guards` перед допуском.
 
-Верни структурированный результат. Для каждого вывода укажи claim, evidence_refs, scope, falsifier и uncertainty. Сохрани роль, идентификатор цикла, входной дайджест и версию контракта. Используй только раскрытые данные.
-
-Для каждой ссылки добавь primary_id, version, retrieved_utc, locator,
-material_sha256, claim, comparator, transfer_limits и query. Дай
-артефакт с подтверждёнными кандидатами и явно запиши условия проверки
-новой гипотезы.
+Для каждого источника заполни `primary_id`, `version`, `url`, `retrieved_utc`, `locator`, `material_sha256`, `claim`, `comparator`, `transfer_limits` и `query`. Верни строго валидный JSON по схеме `samokat-literature/v2`:
+`{"input_digest":"<64-hex>","accepted":[...]}` — включая только кандидатов с нулём подтверждённых или неопределённых пересечений с kill-list и без секретов.

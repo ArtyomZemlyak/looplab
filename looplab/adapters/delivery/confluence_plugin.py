@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from email.message import Message
 from hashlib import sha256
 import json
@@ -22,6 +22,11 @@ from looplab.protocol.dto import (
 from looplab.protocol.errors import ErrorCode, ProtocolError
 
 
+def publication_action_marker(key: ActionKey) -> str:
+    """Deterministic causal idempotency stamp attached to remote Confluence writes."""
+    return "LoopLab publication " + sha256(key.action_id.encode("utf-8")).hexdigest()
+
+
 @dataclass(frozen=True, slots=True)
 class Page:
     page_id: str
@@ -30,6 +35,7 @@ class Page:
     version: str
     storage: str | None = None
     parent_id: str | None = None
+    action_marker: str | None = None
 
     @property
     def digest(self) -> str:
@@ -105,22 +111,45 @@ class ConfluenceREST:
             if not isinstance(data, Mapping):
                 raise ValueError("Expected a page object")
             page_id, space, title = data["id"], data["spaceId"], data["title"]
-            version = data["version"]["number"]
+            version_obj = data["version"]
+            version = version_obj["number"]
+            message = version_obj.get("message") if isinstance(version_obj, Mapping) else None
             parent = data.get("parentId")
             storage = data.get("body", {}).get("storage", {}).get("value")
             if (not all(type(value) in {str, int} and value for value in (page_id, space))
                 or not isinstance(title, str) or not title or type(version) is not int or version < 1
                 or storage is not None and not isinstance(storage, str)
+                or message is not None and not isinstance(message, str)
                 or parent is not None and (type(parent) not in {str, int} or not parent)):
                 raise ValueError("Invalid page data")
+            marker = message if isinstance(message, str) and message else None
             return Page(str(page_id), str(space), title, str(version), storage,
-                        str(parent) if parent is not None else None)
+                        str(parent) if parent is not None else None, marker)
         except (KeyError, TypeError, AttributeError, ValueError):
             raise OSError("The Confluence page response was incomplete") from None
 
+    def _read_action_property(self, page_id: str) -> str | None:
+        query = urlencode({"key": "looplab-publication", "limit": 2})
+        data = self._request("GET", f"/pages/{quote(page_id, safe='')}/properties?" + query)
+        if data is None:
+            return None
+        results = data.get("results")
+        if not isinstance(results, list) or not results:
+            return None
+        first = results[0]
+        value = first.get("value") if isinstance(first, Mapping) else None
+        return value if isinstance(value, str) and value else None
+
     def get(self, page_id: str) -> Page | None:
         data = self._request("GET", f"/pages/{quote(page_id, safe='')}?body-format=storage")
-        return self._page(data) if data is not None else None
+        if data is None:
+            return None
+        page = self._page(data)
+        if page.action_marker is None:
+            prop = self._read_action_property(page.page_id)
+            if prop is not None:
+                page = replace(page, action_marker=prop)
+        return page
 
     def find(self, space: str, title: str) -> Page | None:
         query = urlencode({"space-id": space, "title": title, "status": "current", "limit": 2})
@@ -134,23 +163,29 @@ class ConfluenceREST:
         return matches[0] if matches else None
 
     def write(self, preview: PublicationPreview, storage: str, base_version: str | None, key: ActionKey) -> Page:
-        body = {"spaceId": preview.space, "title": preview.title, "status": "current",
-                "body": {"representation": "storage", "value": storage}}
+        marker = publication_action_marker(key)
+        body: dict[str, object] = {"spaceId": preview.space, "title": preview.title, "status": "current",
+                                   "body": {"representation": "storage", "value": storage}}
         if preview.expected_parent_id is not None:
             body["parentId"] = preview.expected_parent_id
         if preview.page_id is None:
             data = self._request("POST", "/pages", body)
-        else:
-            if base_version is None:
-                raise ProtocolError(
-                    ErrorCode.INVALID_REQUEST, "Updating an existing Confluence page requires its base version",
-                )
-            body.update(id=preview.page_id, version={
-                "number": _next_version(base_version),
-                "message": "LoopLab publication " + sha256(key.action_id.encode()).hexdigest(),
-            })
-            data = self._request("PUT", f"/pages/{quote(preview.page_id, safe='')}", body)
-        return self._page(data)
+            created = self._page(data)
+            self._request(
+                "POST", f"/pages/{quote(created.page_id, safe='')}/properties",
+                {"key": "looplab-publication", "value": marker},
+            )
+            return replace(created, action_marker=marker)
+        if base_version is None:
+            raise ProtocolError(
+                ErrorCode.INVALID_REQUEST, "Updating an existing Confluence page requires its base version",
+            )
+        body.update(id=preview.page_id, version={
+            "number": _next_version(base_version),
+            "message": marker,
+        })
+        data = self._request("PUT", f"/pages/{quote(preview.page_id, safe='')}", body)
+        return replace(self._page(data), action_marker=marker)
 
 
 class ConfluenceSchedule:
@@ -219,7 +254,7 @@ class ConfluencePublisher:
         return page
 
     def reconcile_publication(self, job: PublicationJob) -> PublicationReceipt | None:
-        """Resolve a lost write response by comparing the live page to the approved result."""
+        """Resolve a lost write response by comparing the live page and causal action stamp."""
         plan = job.plan()
         self._scope(plan.target)
         preview = job.draft.preview
@@ -236,6 +271,18 @@ class ConfluencePublisher:
             raise ProtocolError(
                 ErrorCode.PROTOCOL_REV_CONFLICT, "Live Confluence page differs from the approved result",
             )
+        expected_marker = publication_action_marker(job.key)
+        if page.action_marker is not None and page.action_marker != expected_marker:
+            raise ProtocolError(
+                ErrorCode.PROTOCOL_REV_CONFLICT, "Live Confluence page belongs to a different publication action",
+            )
+        if preview.page_id is None:
+            if not self.outbox.has_write_intent(self.namespace_id, job.key):
+                raise ProtocolError(
+                    ErrorCode.PROTOCOL_REV_CONFLICT, "A pre-existing Confluence page already occupies this destination",
+                )
+            if page.action_marker != expected_marker:
+                return None
         return PublicationReceipt(PublicationTarget(self.connector_id, page.page_id, self.namespace_id),
                                   page.version, page.digest)
 
@@ -283,6 +330,7 @@ class ConfluencePublisher:
             raise ProtocolError(ErrorCode.INVALID_REQUEST, "The approved content is unavailable or invalid") from None
         if sha256(raw).hexdigest() != plan.content_ref.sha256:
             raise ProtocolError(ErrorCode.INVALID_REQUEST, "Publication content failed SHA-256 verification")
+        self.outbox.record_write_intent(self.namespace_id, key, job.revision)
         expected_version = str(_next_version(plan.base_version))
         page = self.remote.write(preview, storage, plan.base_version, key)
         identity_ok = (page.space, page.title) == (preview.space, preview.title) and (

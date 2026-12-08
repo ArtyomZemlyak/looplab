@@ -149,6 +149,7 @@ def _parser() -> argparse.ArgumentParser:
         serve.add_argument("--namespace", default=os.getenv("LOOPLAB_NAMESPACE", "local"))
     recover = verbs.add_parser("recover-local", help="Reconcile an exact local invocation with the listener stopped")
     recover.add_argument("invocation")
+    recover.add_argument("--factory", default=os.getenv("LOOPLAB_SERVICE_FACTORY"), metavar="MODULE:CALLABLE")
     recover.add_argument("--cancel", action="store_true", help="Request cancellation before reconciliation")
     recover.add_argument("--state-dir", type=Path, default=_state_dir())
     recover.add_argument("--namespace", default=os.getenv("LOOPLAB_NAMESPACE", "local"))
@@ -699,15 +700,24 @@ def _serve(options: argparse.Namespace) -> int:
 
 
 def _recover_local(options: argparse.Namespace) -> Reply:
-    from looplab.bootstrap import build_local_runtime
+    from looplab.bootstrap import LocalRuntime, build_local_runtime
     from looplab.clients.http_server import _socket_lock
 
+    def open_runtime() -> LocalRuntime:
+        if options.factory:
+            if options.factory.count(":") != 1:
+                raise ProtocolError(ErrorCode.INVALID_REQUEST, "Use module:callable for the service factory")
+            module, factory = options.factory.split(":")
+            target = getattr(import_module(module), factory)()
+            if not isinstance(target, LocalRuntime):
+                raise ProtocolError(ErrorCode.INVALID_REQUEST, "recover-local factory must return a LocalRuntime")
+            return target
+        return build_local_runtime(
+            options.state_dir, namespace_id=options.namespace, volatile_demo=options.volatile_demo,
+        )
+
     address = Path(options.socket) if options.socket else options.state_dir / "control.sock"
-    with (
-        _socket_lock(address),
-        build_local_runtime(options.state_dir, namespace_id=options.namespace,
-                            volatile_demo=options.volatile_demo) as runtime,
-    ):
+    with _socket_lock(address), open_runtime() as runtime:
         stage = runtime.supervisor.recover_local_execution(options.invocation, cancel=options.cancel)
         return Reply(200, {"stage": json_object(canonical_json(stage))})
 

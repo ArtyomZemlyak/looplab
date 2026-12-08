@@ -1,10 +1,12 @@
 # LoopLab 2.0
 
-LoopLab records experiments, runs declared stages and keeps verified results,
-resource custody and approvals in a transactional ledger. Both `looplab` and
-`ll` invoke the same CLI. The kernel and protocol use the Python standard
-library. The local service adds SQLite, the stage supervisor, artifact storage,
-knowledge projections and optional blades.
+LoopLab records experiments, runs declared stages, and keeps verified results,
+resource custody, statistical holdout tickets, and human approvals in a
+transactional ledger. Both `looplab` and `ll` invoke the same CLI.
+`looplab/core/` and `looplab/protocol/` use only the Python standard library and
+contain zero LLM or domain-specific imports. The local service wires SQLite, the
+stage supervisor, content-addressed artifacts, cross-domain knowledge
+projections, acceptance verifiers, and optional blade packs.
 
 ## Local CPU quickstart
 
@@ -27,12 +29,19 @@ ll finish --request '{"study_id":"cpu-demo","intent":"complete","summary":"","fa
 ```
 
 The service defaults to the same-UID Unix socket at
-`$LOOPLAB_STATE_DIR/control.sock`. Use `ll ui` for the dashboard. For a loopback
-HTTPS listener, supply `--cert`, `--key` and `LOOPLAB_OWNER_TOKEN`. Persistent
-SQLite authority requires SQLite 3.45+ and local disk. The volatile flag is for
-disposable state and selects CPU-only default inventory.
+`$LOOPLAB_STATE_DIR/control.sock`. Use `ll ui` for the protocol API plus the
+dashboard, `ll pipeline` controls, and approval endpoints (`/api/approvals/*`).
+To serve the turnkey Unified-OneRec server pack on CPU or with a simulated
+`4xH200` inventory, run
+`ll ui --factory looplab.packs.samokat_ut1.composition:from_env`. For a loopback
+HTTPS listener, supply `--cert`, `--key`, and `LOOPLAB_OWNER_TOKEN`. Durable
+SQLite authority requires SQLite 3.45+ and a local non-volatile filesystem;
+`--volatile-demo` enables disposable state (such as `/dev/shm`) and CPU-only
+default inventory.
 
-Use `ll guide` and `ll <command> --help` for the installed CLI. See the [operator
-guide](docs/operator-guide.md) for recovery, [packs and plugins](docs/packs-and-plugins.md)
-for extension contracts and the [Unified-OneRec pipeline](docs/samokat-pipeline.md)
-for the opt-in deployment.
+Use `ll guide` and `ll <command> --help` for the installed CLI. See the
+[operator guide](docs/operator-guide.md) for operations and recovery,
+[packs and plugins](docs/packs-and-plugins.md) for extension contracts,
+[Unified-OneRec pipeline](docs/samokat-pipeline.md) for the server pack, and
+[Architecture 92](docs/92-looplab-2-master-architecture-2026-12-08.md) for
+invariants and verification boundaries.

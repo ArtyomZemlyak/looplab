@@ -60,7 +60,9 @@ def _selftest_context() -> d.JSONMap:
             for rank in range(2)
         ],
         "ddp_backend": "gloo", "frozen_steps": [dict.fromkeys(tensor_names, digest)] * 4,
-        "frozen_tensor_names": tensor_names, "optimizer_tensors": ["updated"], "frozen_gradients": [],
+        "frozen_tensor_names": tensor_names, "optimizer_tensors": ["updated"],
+        "trainable_steps": [{"updated": "1" * 64}, {"updated": "2" * 64}],
+        "frozen_gradients": [],
         "shared_storage": [], "head_intersections": [], "composition_case": True,
         "cart_cases": [{"before_size": 33, "after_size": 32, "future_hits": 0, "truncated_hits": 0}],
         "banned_cases": [{"eligible": 1, "banned": ["x"], "top5": ["y"]}],
