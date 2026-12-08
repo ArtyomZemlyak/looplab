@@ -8,7 +8,9 @@ from types import UnionType
 from typing import Annotated, Literal, Union, get_args, get_origin
 
 from looplab_v2.protocol import SCHEMA_VERSION
-from looplab_v2.protocol.commands import COMMANDS, NextCommand, StartCommand, WaitCommand, request_fields, verb_spec
+from looplab_v2.protocol.commands import (
+    COMMANDS, NextCommand, StartCommand, SubmitCommand, WaitCommand, request_fields, verb_spec,
+)
 from looplab_v2.protocol.dto import FrozenDTO, to_wire
 from looplab_v2.protocol.errors import HTTP_STATUS
 
@@ -20,10 +22,8 @@ def _schema(model: object) -> dict:
     if origin is Annotated:
         return {**_schema(args[0]), **dict(args[1:])}
     if origin in (UnionType, Union):
-        return {"oneOf" if args == (NextCommand, WaitCommand) or all(
-            isinstance(t, type) and issubclass(t, FrozenDTO) and "kind" in t.__dataclass_fields__
-            for t in args
-        ) else "anyOf": [_schema(t) for t in args]}
+        union = "oneOf" if model == SubmitCommand or args == (NextCommand, WaitCommand) else "anyOf"
+        return {union: [_schema(t) for t in args]}
     if origin is Literal:
         if len(args) == 1:
             return {"const": args[0]}

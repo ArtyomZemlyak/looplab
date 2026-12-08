@@ -158,15 +158,16 @@ def _darwin_pids(parent: int | None = None) -> tuple[int, ...]:
     query = native.proc_listpids if parent is None else native.proc_listchildpids
     args = (1, 0) if parent is None else (parent,)  # PROC_ALL_PIDS
     width = ctypes.sizeof(ctypes.c_int)
-    needed = query(*args, None, 0)
-    capacity = max(64, needed + 32)
+    units = width if parent is None else 1  # proc_listpids returns bytes, proc_listchildpids returns PIDs.
+    capacity = max(64, query(*args, None, 0) // units + 32)
     while True:
         buffer = (ctypes.c_int * capacity)()
+        ctypes.set_errno(0)
         written = query(*args, buffer, ctypes.sizeof(buffer))
-        if written < 0:
-            error = ctypes.get_errno()
+        error = ctypes.get_errno()
+        if written < 0 or written == 0 and error:
             raise OSError(error, os.strerror(error))
-        count = written // width
+        count = written // units
         if count < capacity:
             return tuple(pid for pid in buffer[:count] if pid > 0)
         capacity *= 2
@@ -375,18 +376,31 @@ class LocalProcessBackend:
             self._allocator.validate_fence(invocation, fence)
 
     def launch(self, grant: ExecutionGrant) -> LaunchReceipt:
+        return self._launch(grant)
+
+    def _launch(
+        self, grant: ExecutionGrant, *, assigned_devices: tuple[dict, ...] | None = None,
+        rank_environment: dict[str, str] | None = None,
+    ) -> LaunchReceipt:
+        # Remote coordinators use native scheduler bindings under their own custody.
+        if self._allocator is not None and assigned_devices is not None:
+            raise ValueError("A local allocator owns the device binding")
         _check_grant(grant)
         self._validate_fence(grant.invocation_key, grant.fence)
         with self._custody.locked(grant.invocation_key) as path:
             previous = _read(path)
-            digest = content_digest(grant)
+            digest = content_digest(grant if assigned_devices is None else (grant, assigned_devices, rank_environment))
             if previous is not None:
                 if previous["grant_digest"] != digest or previous["boot_id"] != self._boot or not previous.get("ref"):
                     raise _unknown("Stored invocation requires reconciliation before launch")
                 return LaunchReceipt(ExecutionRef(**previous["ref"]), grant.fence)
             needs = _requirements(grant.stage.resources)
-            devices = () if self._allocator is None else self._allocator.leased_devices(grant.reservation)
-            if len(devices) != needs.count or any(row["node"] != "local" for row in devices):
+            devices = assigned_devices
+            if devices is None:
+                devices = () if self._allocator is None else self._allocator.leased_devices(grant.reservation)
+            if len(devices) != needs.count or any(row["node"] != "local" for row in devices) or (
+                needs.vendor is not None and any(row["vendor"] != needs.vendor for row in devices)
+            ):
                 raise ProtocolError(ErrorCode.ISOLATION_UNENFORCEABLE, "This host cannot bind the reserved devices")
 
             record = {"invocation_key": grant.invocation_key, "grant_digest": digest, "fence": grant.fence,
@@ -406,7 +420,7 @@ class LocalProcessBackend:
                         (sys.executable, "-c", _BOOTSTRAP, str(Path(__file__).resolve().parents[3]),
                          str(path.with_suffix(".result"))),
                         stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
-                        env=accelerator_environment(devices),
+                        env={**accelerator_environment(devices), **(rank_environment or {})},
                     )
             except OSError as exc:
                 raise _unknown("The supervisor could not start") from exc
@@ -424,6 +438,24 @@ class LocalProcessBackend:
             except (OSError, psutil.Error) as exc:
                 raise _unknown("Supervisor launch requires reconciliation") from exc
             return LaunchReceipt(native, grant.fence)
+
+    def _stop_by_invocation(self, lookup: ExecutionLookup) -> ExecutionObservation:
+        """Stop an authenticated remote invocation across a lost launch reply."""
+        self._validate_fence(lookup.invocation_key, lookup.fence)
+        with self._custody.locked(lookup.invocation_key) as path:
+            record = self._checked(path, lookup)
+            if record is None:
+                if lookup.native_ref is not None:
+                    return ExecutionObservation(lookup.invocation_key, lookup.fence, StageState.UNKNOWN)
+                record = {"invocation_key": lookup.invocation_key, "grant_digest": None,
+                          "fence": lookup.fence, "boot_id": self._boot,
+                          "settled": {"state": StageState.CANCELLED, "never_spawned": True}}
+                _write(path, record)
+            observation = self._observe(path, lookup, record, announce_unknown=False)
+            if observation.ref is None or observation.release_proof is not None:
+                return observation
+        self.cancel(observation.ref, lookup.fence)
+        return self.reconcile(lookup)
 
     @staticmethod
     def _native(record: dict) -> ExecutionRef | None:
@@ -613,14 +645,20 @@ def _ssh_worker() -> None:
     if method == "launch":
         stage = dict(payload["stage"])
         stage["resources"] = ResourceSpec(**stage["resources"])
-        reply = backend.launch(ExecutionGrant(
+        grant = ExecutionGrant(
             payload["invocation_key"], payload["request_digest"], fence,
             ReservationRef(**payload["reservation"]), BoundaryRef(**payload["boundary"]),
             StageSpec(**stage),
-        ))
-    elif method == "reconcile":
+        )
+        if "assigned_devices" in request:
+            reply = backend._launch(grant, assigned_devices=tuple(request["assigned_devices"]),
+                                    rank_environment=request["rank_environment"])
+        else:
+            reply = backend.launch(grant)
+    elif method in ("reconcile", "stop"):
         ref = ExecutionRef(**payload["native_ref"]) if payload["native_ref"] else None
-        reply = backend.reconcile(ExecutionLookup(payload["invocation_key"], fence, ref))
+        lookup = ExecutionLookup(payload["invocation_key"], fence, ref)
+        reply = backend._stop_by_invocation(lookup) if method == "stop" else backend.reconcile(lookup)
     elif method == "cancel":
         reply = backend.cancel(ExecutionRef(**payload["target"]), fence)
     else:

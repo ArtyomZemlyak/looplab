@@ -10,9 +10,9 @@ from types import MappingProxyType, UnionType
 from typing import Annotated, Literal, NamedTuple, Union, get_args, get_origin, get_type_hints
 
 from looplab_v2.protocol.dto import (
-    AgentGuidanceDial, ArtifactRef, CardDependencies, Cursor, EvalContract,
-    FrozenDTO, InferentialTier, IsolationContour, JSONMap, ScientificPolicy,
-    StageSpec, TaskEnvelope, canonical_json,
+    AgentGuidanceDial, ArtifactRef, CardDependencies, Cursor, DirectionAssessment, EvalContract,
+    FrozenDTO, ImplementationStatus, InferentialTier, IsolationContour, JSONMap, ProblemState,
+    ScientificPolicy, StageSpec, TaskEnvelope, canonical_json,
 )
 from looplab_v2.protocol.errors import ErrorCode, ProtocolError
 
@@ -125,6 +125,26 @@ class AdoptPayload(FrozenDTO):
 
 
 @dataclass(frozen=True, slots=True)
+class ProblemPayload(FrozenDTO):
+    problem_id: Identifier
+    state: ProblemState = ProblemState.SUSPECTED
+    resolution_criteria: Annotated[str, ("minLength", 1)] | None = None
+    severity: Literal["low", "medium", "high", "critical"] | None = None
+    evidence_ref: Identifier | None = None
+    criteria_met: bool = False
+    question_ids: tuple[Identifier, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class LessonPayload(FrozenDTO):
+    lesson_id: Identifier
+    direction_assessment: DirectionAssessment
+    implementation_status: ImplementationStatus
+    applicability_scope: Annotated[JSONMap, ("minProperties", 1)]
+    evidence_refs: Annotated[tuple[Identifier, ...], ("minItems", 1)]
+
+
+@dataclass(frozen=True, slots=True)
 class _Submit(FrozenDTO):
     study_id: Identifier
     idempotency_key: Identifier | None = field(default=None, kw_only=True)
@@ -168,7 +188,22 @@ class SubmitAdopt(_Submit):
     kind: Literal["adopt"] = "adopt"
 
 
-SubmitCommand = SubmitCard | SubmitArtifact | SubmitExperiment | SubmitEval | SubmitAmend | SubmitAdopt
+@dataclass(frozen=True, slots=True)
+class SubmitProblem(_Submit):
+    payload: ProblemPayload
+    kind: Literal["problem"] = "problem"
+
+
+@dataclass(frozen=True, slots=True)
+class SubmitLesson(_Submit):
+    payload: LessonPayload
+    kind: Literal["lesson"] = "lesson"
+
+
+SubmitCommand = (
+    SubmitCard | SubmitArtifact | SubmitExperiment | SubmitEval | SubmitAmend | SubmitAdopt
+    | SubmitProblem | SubmitLesson
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -205,6 +240,7 @@ class StatusCommand(FrozenDTO):
     study_id: Identifier | None = None
     detail: Literal["meter", "full"] = "meter"
     cursor: Cursor | None = None
+    scope_key: Identifier = "default"
 
 
 @dataclass(frozen=True, slots=True)
@@ -234,7 +270,9 @@ class CommandSpec(NamedTuple):
 
 COMMANDS = MappingProxyType({
     "start": CommandSpec(StartCommand, "Create or join an explicit study and acquire its driver seat.", True),
-    "submit": CommandSpec(SubmitCommand, "Submit a card, artifact, experiment, evaluation, amendment, or adoption.", True),
+    "submit": CommandSpec(
+        SubmitCommand, "Submit a card, artifact, experiment, evaluation, amendment, adoption, problem, or lesson.", True,
+    ),
     "ack": CommandSpec(AckCommand, "Acknowledge a claimed obligation with acceptance evidence.", True),
     "finish": CommandSpec(FinishCommand, "Request study completion or abort.", True),
     "status": CommandSpec(StatusCommand, "Read the compact meter or a full projection.", False),
@@ -265,7 +303,7 @@ def _check_bound(value: object, rule: str, limit: int) -> bool:
         return value >= limit
     if rule == "maximum":
         return value <= limit
-    if rule in {"minLength", "minItems"}:
+    if rule in {"minLength", "minItems", "minProperties"}:
         return len(value) >= limit
     if rule == "maxLength":
         return len(value) <= limit
@@ -282,7 +320,7 @@ def decode_value(model: object, value: object, path: str = "$") -> object:
                 raise ValueError(f"{path} violates {rule} {limit}")
         return decoded
     if origin in (UnionType, Union):
-        if isinstance(value, Mapping) and all(isinstance(t, type) and issubclass(t, _Submit) for t in args):
+        if model == SubmitCommand and isinstance(value, Mapping):
             for variant in args:
                 if value.get("kind") == get_args(get_type_hints(variant)["kind"])[0]:
                     return decode_value(variant, value, path)

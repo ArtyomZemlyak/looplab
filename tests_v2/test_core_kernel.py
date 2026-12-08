@@ -122,7 +122,7 @@ def test_same_command_shapes_for_every_transport():
         assert generated == request
         assert tool["inputSchema"] == {"type": "object", **request}
     assert [row["properties"]["kind"]["const"] for row in command_schema("submit")["oneOf"]] == [
-        "card", "artifact", "experiment", "eval", "amend", "adopt",
+        "card", "artifact", "experiment", "eval", "amend", "adopt", "problem", "lesson",
     ]
     assert isinstance(c.parse_command("next", {"targets": ["attempt"]}), c.WaitCommand)
     assert isinstance(c.parse_command("wait", {"targets": ["attempt"]}), c.WaitCommand)
@@ -134,6 +134,11 @@ def test_same_command_shapes_for_every_transport():
     ("start", {"study_id": "s", "create_spec": {"study_id": "s", "task_key": "t"}, "domain": "d"}),
     ("start", {"create_spec": {"study_id": "s", "task_key": "t"}}),
     ("submit", {"study_id": "s", "kind": "card", "payload": {"reason": "other variant"}}),
+    ("submit", {"study_id": "s", "kind": "problem", "payload": {"problem_id": "p", "state": "unknown"}}),
+    ("submit", {"study_id": "s", "kind": "lesson", "payload": {
+        "lesson_id": "l", "direction_assessment": "REFUTED", "implementation_status": "VALID_IMPL",
+        "applicability_scope": {}, "evidence_refs": ["ref"],
+    }}),
     ("next", {"targets": ["a"], "claim": True}),
     ("next", {"claim": 1}),
     ("next", {"timeout_s": float("inf")}),
@@ -440,8 +445,121 @@ def test_problem_resolution_requires_evidence_and_scoped_occurrence_remains_inde
     assert sm.transition_problem(p, d.ProblemState.REOPENED, evidence_ref="regression").state == d.ProblemState.REOPENED
 
 
+def test_study_problem_and_lesson_commands_project_from_durable_journal(tmp_path):
+    from looplab_v2 import create_kernel
+    from looplab_v2.adapters.authority.sqlite_store import SQLiteAuthorityStore
+    from looplab_v2.adapters.knowledge.sqlite_kg import SQLiteKnowledgeStore
+
+    authority_path = tmp_path / "authority.sqlite"
+    authority = SQLiteAuthorityStore(authority_path, volatile_demo=True)
+    kernel = create_kernel(authority)
+    owner = d.AccessContext("owner", "ns", "owner-session", "owner")
+    grant = d.AuthorityEvent("grant", "ns", "acl.granted", "owner", {"acl_grant": {
+        "acl_policy_id": "default", "principal_pattern": "owner", "permission": "read",
+    }})
+    authority.transact(d.LockScope("ns", ("namespace",)), lambda *_: d.CommitPlan(events=(grant,)))
+    started = kernel.dispatch("start", {
+        "create_spec": {"study_id": "study", "task_key": "task"}, "domain": "recsys", "preset": "heavy-gpu-ddp",
+    }, owner)
+    assert started.error is None, started.error
+
+    def problem(**payload):
+        return kernel.dispatch("submit", {"study_id": "study", "kind": "problem", "payload": {
+            "problem_id": "leakage", **payload,
+        }}, owner)
+
+    assert problem(state="PROVEN", evidence_ref="test").error.code == E.INVALID_REQUEST
+    assert problem(resolution_criteria="Protected replay finds no overlap").error is None
+    assert kernel.dispatch("status", {"study_id": "study"}, owner)["guards"]["open_problems"] == ["leakage"]
+    assert problem(state="PROVEN", evidence_ref=" ").error.code == E.INVALID_REQUEST
+    assert problem(state="PROVEN", evidence_ref="test", resolution_criteria="Changed criteria").error.code == E.INVALID_REQUEST
+    assert problem(state="PROVEN", evidence_ref="test").response["problem"].state == d.ProblemState.PROVEN
+    assert problem(state="RESOLVED", evidence_ref="report", criteria_met=True).error.code == E.INVALID_REQUEST
+    assert problem(state="PARTIALLY_MITIGATED", evidence_ref="partial").error is None
+    assert problem(state="RESOLVED", evidence_ref="report").error.code == E.INVALID_REQUEST
+    assert problem(state="RESOLVED", evidence_ref="report", criteria_met=True).error is None
+
+    lesson_request = {"study_id": "study", "kind": "lesson", "idempotency_key": "lesson-key", "payload": {
+        "lesson_id": "implementation-fault", "direction_assessment": "UNTESTED_DUE_TO_IMPL",
+        "implementation_status": "REFUTED_DESIGN_INSTANCE", "applicability_scope": {"scope_key": "default"},
+        "evidence_refs": ["report"],
+    }}
+    conflicting = {**lesson_request, "idempotency_key": "invalid-lesson", "payload": {
+        **lesson_request["payload"], "direction_assessment": "REFUTED",
+    }}
+    assert kernel.dispatch("submit", conflicting, owner).error.code == E.INVALID_REQUEST
+    receipt = kernel.dispatch("submit", lesson_request, owner)
+    assert receipt.error is None
+    restarted = create_kernel(SQLiteAuthorityStore(authority_path, volatile_demo=True))
+    assert restarted.dispatch("submit", lesson_request, owner) == receipt
+    snapshot = restarted.status(c.StatusCommand("study", "full"), owner)
+    assert snapshot.problems[0].evidence_refs == ("test", "partial", "report")
+    assert snapshot.occurrences[0].state == d.ProblemState.SUSPECTED
+    assert snapshot.guards == ()
+
+    events = authority.events(None, 100, owner).items
+    assert [row.event_type for row in events] == [
+        "acl.granted", "study.started", "problem.recorded", "problem.transitioned", "problem.transitioned",
+        "problem.transitioned", "lesson.recorded",
+    ]
+    watermark = d.ProjectionWatermark("ns", events[-1].seq)
+    with SQLiteKnowledgeStore() as knowledge:
+        query = d.GraphQuery("ns", domain_ids=("recsys",))
+        proven_watermark = d.ProjectionWatermark("ns", events[3].seq)
+        knowledge.apply(d.ProjectionBatch("ns", events[:4], proven_watermark), d.ProjectionWatermark("ns"))
+        proven, = knowledge.proven_problems(query, owner).items
+        assert proven["entity_id"] == "leakage"
+        knowledge.apply(d.ProjectionBatch("ns", events[4:], watermark), proven_watermark)
+        assert not knowledge.proven_problems(query, owner).items
+        graph = knowledge.query(query, owner)
+        records = {row["entity_id"]: row["payload"] for row in graph.items}
+        assert records["study"]["namespace_id"] == "ns"
+        assert records["study"]["preset_id"] == "heavy-gpu-ddp"
+        assert records["leakage"]["state"] == "RESOLVED"
+        assert records["implementation-fault"]["direction_assessment"] == "UNTESTED_DUE_TO_IMPL"
+        assert records["implementation-fault"]["implementation_status"] == "REFUTED_DESIGN_INSTANCE"
+
+
+def test_meter_reports_slots_prefetch_control_delta_and_resume_hints(lab):
+    study = _start(lab, protocol=replace(PROTOCOL, prefetch_depth=3, device_hours_cap=20))
+    _settle(lab, _experiment(lab, "control").response["stages"][0], 0.6)
+    _settle(lab, _experiment(lab, "best", control="exp-control").response["stages"][0], 0.8)
+    snapshot = _snapshot(lab)
+    running = replace(snapshot.attempts[0], attempt_id="running", state=d.AttemptState.RUNNING)
+    fit = d.StageRun("running", "fit", 1, "fit", "fit-run", state=d.StageState.SUCCEEDED, output_manifest_ref="fit-out")
+    evaluate = d.StageRun("running", "eval", 1, "score", "eval-run", state=d.StageState.READY, checkpoint_ref="check")
+    other = d.StageRun("running", "post", 1, "postprocess", "post-run", state=d.StageState.UNKNOWN)
+    preparation = [row for row in snapshot.obligations if row.kind == "prepare_card"]
+    assert len(preparation) == 3
+    prepared_obligation = replace(preparation[0], state=d.ObligationState.SATISFIED)
+    snapshot = replace(
+        snapshot, attempts=(*snapshot.attempts, running), stages=(*snapshot.stages, fit, evaluate, other),
+        cards=(d.Card("card", study.study_id, "h", state=d.CardState.PREPARED),),
+        obligations=tuple(prepared_obligation if row == preparation[0] else row for row in snapshot.obligations),
+        science_meter={"alpha_remaining": 0.014, "lockbox": "sealed"},
+        guards=(
+            d.Guard("g1", "ns", "recsys", "default", "KILL_LIST_BAN", "fp"),
+            d.Guard("g2", "ns", "recsys", "other", "KILL_LIST_BAN", "fp"),
+            d.Guard("g3", "ns", "recsys", "other", "KILL_LIST_BAN", "fp2"),
+        ),
+    )
+    lab.authority.rows["ns"] = snapshot
+    result = lab.service.dispatch("status", {"study_id": "study", "scope_key": "other"}, lab.owner)
+    assert result["resources"]["active_slots"] == 1
+    assert result["resources"]["gpu_h_cap"] == 20
+    assert result["queue"]["prefetch_depth"] == 3
+    assert result["queue"]["prefetch_queued"] == 3
+    assert result["guards"]["kill_list_active"] == 2
+    assert result["science"]["best"]["delta_vs_ctrl"] == pytest.approx(0.2)
+    assert result["science"]["alpha_remaining"] == 0.014
+    assert result["science"]["lockbox"] == "sealed"
+    assert result["resumable"] == [{"attempt": "running", "next": "eval", "stages_cached": ["fit"],
+                                    "checkpoint_ref": "check"}]
+    assert len(d.canonical_json(result)) <= 2048
+
+
 def test_meter_remains_deterministic_and_bounded_under_unicode_overflow():
-    study = d.Study("🧪" * 1000, "ns", "测" * 1000, "task")
+    study = d.Study("🧪" * 1000, "ns", "测\0" * 1000, "task")
     attempts = tuple(d.Attempt(f"a-{i}", f"e-{i}", study.study_id, 1, 1, "source", "cfg")
                      for i in range(1300))
     ob = tuple(d.Obligation(f"o-{i}-" + "🧪" * 500, "ns", study.study_id, "検証", d.TaskEnvelope(

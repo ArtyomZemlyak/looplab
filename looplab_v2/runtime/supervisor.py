@@ -1,0 +1,781 @@
+"""Consume committed authority work outside the kernel and agent transports."""
+
+from __future__ import annotations
+
+import asyncio
+from collections import Counter
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
+import json
+import logging
+from math import isfinite
+from pathlib import Path
+import sqlite3
+from threading import Lock, Thread, current_thread
+from typing import TYPE_CHECKING, Protocol
+from uuid import uuid4
+
+from looplab_v2.adapters.delivery.outbox_publisher import (
+    PublicationDraft, PublicationOutbox, PublicationPhase, PublicationPreview, PublicationStatus,
+)
+from looplab_v2.adapters.isolation.profiles import ProfileIsolationProvider
+from looplab_v2.blades.dispatcher import BladeDispatcher, DispatchReport
+from looplab_v2.core import leases
+from looplab_v2.core.ports import AuthorityStore, ComputeBackend
+from looplab_v2.core.state_machine import TERMINAL_ATTEMPTS, TERMINAL_STAGES
+from looplab_v2.protocol import dto as d
+from looplab_v2.protocol.errors import ErrorCode, ProtocolError
+
+if TYPE_CHECKING:
+    from looplab_v2.bootstrap import LocalRuntime
+    from looplab_v2.core.service import KernelService
+
+_LOG = logging.getLogger(__name__)
+_STAGE_EFFECTS = ("release_stage", "cancel_stage", "place_stage", "launch_stage")
+_TIMER_STATES = {d.StudyState.OPEN, d.StudyState.PAUSED, d.StudyState.DRAINING}
+
+
+class _OutboxAuthority(AuthorityStore, Protocol):
+    """The durable consumer operations exposed by the SQL authorities."""
+
+    def pending_outbox(
+        self, access: d.AccessContext, *, expected_incarnation: str, limit: int,
+    ) -> tuple[d.OutboxItem, ...]: ...
+
+    def acknowledge_outbox(
+        self, access: d.AccessContext, key: d.ActionKey, *, expected_incarnation: str,
+    ) -> bool: ...
+
+
+@dataclass(frozen=True, slots=True)
+class SupervisorTickReport:
+    """One bounded event pass. A queued sink delivery may still await remote delivery."""
+
+    watermark: d.ProjectionWatermark
+    projected_events: int = 0
+    sink_events_queued: int = 0
+    blade_events_queued: int = 0
+    timer_dispatches: int = 0
+    outbox_acknowledged: int = 0
+    outbox_deferred: int = 0
+    stage_observations: int = 0
+    errors: tuple[str, ...] = ()
+
+
+class _Journal:
+    """Consumer state on the same local durable storage as the adapters."""
+
+    def __init__(self, path: str | Path, namespace: str) -> None:
+        self.path = Path(path).resolve()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.namespace = namespace
+        with self.connect() as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS consumer_state (
+                    namespace TEXT NOT NULL, kind TEXT NOT NULL, identity TEXT NOT NULL,
+                    value TEXT NOT NULL, PRIMARY KEY (namespace, kind, identity)
+                )
+            """)
+
+    @contextmanager
+    def connect(self) -> Iterator[sqlite3.Connection]:
+        db = sqlite3.connect(self.path)
+        try:
+            db.execute("PRAGMA synchronous=FULL")
+            with db:
+                yield db
+        finally:
+            db.close()
+
+    def get(self, kind: str, identity: str = "") -> str | None:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT value FROM consumer_state WHERE namespace=? AND kind=? AND identity=?",
+                (self.namespace, kind, identity),
+            ).fetchone()
+        return row[0] if row else None
+
+    def remember(self, kind: str, identity: str, value: str) -> bool:
+        with self.connect() as db:
+            return db.execute(
+                "INSERT OR IGNORE INTO consumer_state VALUES (?, ?, ?, ?)",
+                (self.namespace, kind, identity, value),
+            ).rowcount == 1
+
+    def forget(self, kind: str, identity: str, value: str) -> None:
+        with self.connect() as db:
+            db.execute(
+                "DELETE FROM consumer_state WHERE namespace=? AND kind=? AND identity=? AND value=?",
+                (self.namespace, kind, identity, value),
+            )
+
+    def advance(self, consumer: str, seq: int) -> None:
+        with self.connect() as db:
+            db.execute("""
+                INSERT INTO consumer_state VALUES (?, 'cursor', ?, ?)
+                ON CONFLICT(namespace, kind, identity) DO UPDATE SET value=excluded.value
+                WHERE CAST(value AS INTEGER) < CAST(excluded.value AS INTEGER)
+            """, (self.namespace, consumer, str(seq)))
+
+
+def _unknown(message: str) -> ProtocolError:
+    return ProtocolError(ErrorCode.EXECUTION_UNKNOWN, message, retryable=True)
+
+
+def _require_receipt(receipt: d.CommandReceipt) -> None:
+    if error := receipt.error:
+        raise ProtocolError(error.code, error.message, retryable=error.retryable)
+    if not 200 <= receipt.http_status < 300:
+        raise _unknown("Authority did not confirm the command")
+
+
+class RuntimeSupervisor:
+    """Run one consumer per namespace and share its journal across restarts.
+
+    The caller supplies a trusted runtime principal. Physical actions use
+    committed grants and backend custody. Interrupting the supervisor leaves
+    active stages available for reconciliation by the next supervisor.
+    """
+
+    def __init__(
+        self, service: KernelService, access: d.AccessContext, *, state_path: str | Path,
+        dispatcher: BladeDispatcher | None = None, publications: PublicationOutbox | None = None,
+        page_size: int = 100, poll_interval_s: float = 0.25, pool: d.PoolRef = d.PoolRef("local"),
+        utcnow: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+        stage_evidence: Callable[[d.ExecutionObservation], d.StageEvidence] | None = None,
+    ) -> None:
+        if type(page_size) is not int or page_size < 1:
+            raise ValueError("Supervisor page size must be a positive integer")
+        if not isfinite(poll_interval_s) or poll_interval_s <= 0:
+            raise ValueError("Supervisor poll interval must be finite and positive")
+        self.service = service
+        self.access = access
+        self.authority: _OutboxAuthority = service.authority
+        self.dispatcher = dispatcher
+        self.publications = publications
+        self.pool = pool
+        self._journal = _Journal(state_path, access.namespace_id)
+        self._page_size = page_size
+        self._outbox_limit = page_size
+        self._interval = poll_interval_s
+        self._utcnow = utcnow
+        self._evidence = stage_evidence
+        self._lifecycle = Lock()
+        self._thread: Thread | None = None
+        self._closing = False
+        self._loop: asyncio.AbstractEventLoop
+        self._tick_lock: asyncio.Lock
+        self._wake: asyncio.Event
+        self._daemon: asyncio.Task | None = None
+        self._blades: asyncio.Task | None = None
+        self._publishing: asyncio.Task[tuple[str, ...]] | None = None
+
+    @classmethod
+    def from_runtime(
+        cls, runtime: LocalRuntime, access: d.AccessContext, **options,
+    ) -> RuntimeSupervisor:
+        """Attach to the existing local composition root and its adapter instances."""
+        if access.namespace_id != runtime.namespace_id:
+            raise ValueError("Supervisor access must bind the local runtime namespace")
+        options.setdefault("state_path", runtime.state_dir / "supervisor.sqlite")
+        options.setdefault("dispatcher", runtime.dispatcher)
+        options.setdefault("publications", runtime.publications)
+        return cls(runtime.service, access, **options)
+
+    def _ensure_loop(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            if self._closing:
+                raise RuntimeError("The supervisor is stopping")
+            return
+        self._closing = False
+        self._loop = asyncio.new_event_loop()
+        self._tick_lock = asyncio.Lock()
+        self._wake = asyncio.Event()
+        self._daemon = self._blades = self._publishing = None
+        self._thread = Thread(target=self._serve, name="looplab-supervisor", daemon=True)
+        self._thread.start()
+
+    def _serve(self) -> None:
+        try:
+            self._loop.run_forever()
+            self._loop.run_until_complete(self._loop.shutdown_default_executor())
+        finally:
+            self._loop.close()
+
+    def tick(self) -> SupervisorTickReport:
+        """Run one pass and return before background blades finish."""
+        with self._lifecycle:
+            if current_thread() is self._thread:
+                raise RuntimeError("A supervisor callback cannot run a synchronous tick")
+            self._ensure_loop()
+            result = asyncio.run_coroutine_threadsafe(self._tick(), self._loop)
+        return result.result()
+
+    def start(self) -> None:
+        """Begin periodic ticks. Calling start again keeps the existing daemon."""
+        with self._lifecycle:
+            self._ensure_loop()
+            self._loop.call_soon_threadsafe(self._start_daemon)
+
+    def _start_daemon(self) -> None:
+        if self._daemon is None:
+            self._daemon = asyncio.create_task(self._run_daemon())
+
+    async def _run_daemon(self) -> None:
+        while not self._wake.is_set():
+            try:
+                report = await self._tick()
+                for error in report.errors:
+                    _LOG.warning("%s", error)
+            except Exception:  # noqa: BLE001 — an adapter outage must leave the daemon available for retry
+                _LOG.exception("Supervisor tick failed")
+            try:
+                await asyncio.wait_for(self._wake.wait(), self._interval)
+            except TimeoutError:
+                continue
+
+    def stop(self, timeout_s: float | None = None) -> bool:
+        """Drain in-flight work. Return false if shutdown is still running at the deadline."""
+        if timeout_s is not None and (not isfinite(timeout_s) or timeout_s < 0):
+            raise ValueError("Supervisor stop timeout must be finite and nonnegative")
+        with self._lifecycle:
+            thread = self._thread
+            if thread is None or not thread.is_alive():
+                return True
+            if thread is current_thread():
+                raise RuntimeError("A supervisor callback cannot synchronously stop its loop")
+            if not self._closing:
+                self._closing = True
+                self._loop.call_soon_threadsafe(self._begin_shutdown)
+        thread.join(timeout_s)
+        return not thread.is_alive()
+
+    def _begin_shutdown(self) -> None:
+        task = asyncio.create_task(self._shutdown())
+        task.add_done_callback(lambda _: self._loop.stop())
+
+    async def _shutdown(self) -> None:
+        self._wake.set()
+        if self._daemon is not None:
+            await self._daemon
+        async with self._tick_lock:
+            if self._blades is not None:
+                await self._blades
+            if self.dispatcher is not None:
+                await self.dispatcher.drain()
+            if self._publishing is not None:
+                for error in await self._publishing:
+                    _LOG.warning("%s", error)
+
+    def _snapshot(self, study_id: str | None = None) -> d.AuthoritySnapshot:
+        return self.authority.snapshot(d.AuthorityQuery(self.access.namespace_id, study_id), self.access)
+
+    def _events(self, after: int) -> tuple[d.AuthorityEvent, ...]:
+        items = self.authority.events(d.Cursor(after), self._page_size, self.access).items
+        for event in items:
+            if event.namespace_id != self.access.namespace_id or event.seq <= after or event.visibility_class != "normal":
+                raise _unknown("Authority supplied an invalid event page")
+            after = event.seq
+        return items
+
+    def _project(self, expected: d.ProjectionWatermark) -> d.ProjectionReceipt:
+        events = self._events(expected.last_authority_seq)
+        if not events:
+            return d.ProjectionReceipt(expected)
+        target = d.ProjectionWatermark(expected.namespace_id, events[-1].seq)
+        receipt = self.service.knowledge.apply(d.ProjectionBatch(expected.namespace_id, events, target), expected)
+        if receipt.watermark != target:
+            raise _unknown("Knowledge projection did not acknowledge the event watermark")
+        return receipt
+
+    def _sink(self, incarnation: str) -> int:
+        after = int(self._journal.get("cursor", "sink") or 0)
+        events = self._events(after)
+        if not events:
+            return 0
+        end = events[-1].seq
+        key = d.ActionKey(d.content_digest(("event-sink", incarnation, self.access.namespace_id, after, end)))
+        receipt = self.service.event_sink.deliver(d.DeliveryBatch(events, d.Cursor(end)), key)
+        if receipt.cursor not in (d.Cursor(), d.Cursor(end)) or not 0 <= receipt.delivered <= len(events):
+            raise _unknown("Event sink did not acknowledge the submitted batch")
+        # MLflowSink durably spools the batch before returning. Its delivery
+        # receipt may stay at zero until the separate tracker process runs.
+        self._journal.advance("sink", end)
+        return len(events)
+
+    async def _tick(self) -> SupervisorTickReport:
+        async with self._tick_lock:
+            report, snapshot, blade_events = await asyncio.to_thread(self._step)
+            if snapshot is None:
+                return report
+            if self._publishing is not None and self._publishing.done():
+                report = replace(report, errors=(*report.errors, *self._publishing.result()))
+                self._publishing = None
+            if self._publishing is None and self.publications is not None and self.service.publisher is not None:
+                self._publishing = asyncio.create_task(asyncio.to_thread(self._drain_publications))
+            if self.dispatcher is None:
+                return report
+            offered = 0
+            if blade_events and (self._blades is None or self._blades.done()):
+                self._blades = asyncio.create_task(self._dispatch_events(blade_events, snapshot))
+                offered = len(blade_events)
+            try:
+                timers = await self._run_timers(snapshot)
+            except Exception as error:  # noqa: BLE001 — timer failure cannot undo the committed pass
+                return replace(report, blade_events_queued=offered, errors=(*report.errors, f"Blade timers: {error}"))
+            return replace(report, blade_events_queued=offered, timer_dispatches=timers)
+
+    def _step(self) -> tuple[SupervisorTickReport, d.AuthoritySnapshot | None, tuple[d.AuthorityEvent, ...]]:
+        ns = self.access.namespace_id
+        knowledge = self.service.knowledge
+        watermark = knowledge.watermark(ns) if knowledge is not None else d.ProjectionWatermark(ns)
+        health = self.authority.health()
+        incarnation = health.store_incarnation_id
+        if not health.healthy or health.reconciliation_required or not incarnation:
+            return SupervisorTickReport(watermark, errors=("Authority reconciliation or recovery is required",)), None, ()
+        self._journal.remember("authority", "", incarnation)
+        if self._journal.get("authority") != incarnation:
+            return SupervisorTickReport(watermark, errors=("Supervisor state belongs to another authority incarnation",)), None, ()
+
+        errors: list[str] = []
+        projected = queued = 0
+        if knowledge is not None:
+            try:
+                projection = self._project(watermark)
+                watermark, projected = projection.watermark, projection.applied
+            except Exception as error:  # noqa: BLE001 — isolate projection failure from physical work
+                errors.append(f"Knowledge projection: {error}")
+        if self.service.event_sink is not None:
+            try:
+                queued = self._sink(incarnation)
+            except Exception as error:  # noqa: BLE001 — retry the same unadvanced sink cursor
+                errors.append(f"Event sink: {error}")
+
+        snapshot = self._snapshot()
+        acknowledged, deferred, observations = self._drain(incarnation, snapshot, watermark, errors)
+        blade_events = ()
+        if self.dispatcher is not None:
+            try:
+                blade_events = self._events(int(self._journal.get("cursor", "blades") or 0))
+                for event in blade_events:
+                    clock = {"study.started": "study_start", "run_finished": "study_end"}.get(event.event_type)
+                    if clock and event.study_id and event.created_at_utc:
+                        self._journal.remember(clock, event.study_id, event.created_at_utc.isoformat())
+            except Exception as error:  # noqa: BLE001 — a blade intake failure may be retried on the next tick
+                blade_events = ()
+                errors.append(f"Blade event intake: {error}")
+        return (
+            SupervisorTickReport(watermark, projected, queued, outbox_acknowledged=acknowledged,
+                                 outbox_deferred=deferred, stage_observations=observations, errors=tuple(errors)),
+            snapshot, blade_events,
+        )
+
+    @staticmethod
+    def _log_blades(reports: tuple[DispatchReport, ...]) -> None:
+        for report in reports:
+            for task in report.background:
+                task.add_done_callback(RuntimeSupervisor._log_blade_result)
+
+    @staticmethod
+    def _log_blade_result(task: asyncio.Task) -> None:
+        if not task.cancelled() and (error := task.exception()) is not None:
+            _LOG.warning("Blade execution failed: %s", error)
+
+    async def _dispatch_events(
+        self, events: tuple[d.AuthorityEvent, ...], snapshot: d.AuthoritySnapshot,
+    ) -> None:
+        assert self.dispatcher is not None
+        studies = {study.study_id: study for study in snapshot.studies}
+        revisions = {(row.study_id, row.protocol_rev): row for row in snapshot.revisions}
+        try:
+            for event in events:
+                if event.study_id is not None:
+                    study = studies[event.study_id]
+                    revision = revisions[(study.study_id, event.protocol_rev or study.protocol_rev)]
+                    attempt = event.payload.get("attempt")
+                    context = self._blade_context(study)
+                    if isinstance(attempt, d.Attempt):
+                        context["subject_id"] = attempt.attempt_id
+                    report = await self.dispatcher.dispatch(event, d.PolicySnapshot(revision), context=context)
+                    if report.background:
+                        await asyncio.gather(*(asyncio.shield(task) for task in report.background))
+                await asyncio.to_thread(self._journal.advance, "blades", event.seq)
+        except Exception:  # noqa: BLE001 — keep the cursor at the last settled event for retry
+            _LOG.exception("Authority event blade dispatch failed")
+
+    @staticmethod
+    def _blade_context(study: d.Study) -> dict[str, object]:
+        return {"domain": study.domain_id, "preset": study.preset_id}
+
+    async def _run_timers(self, snapshot: d.AuthoritySnapshot) -> int:
+        assert self.dispatcher is not None
+        counts = Counter(row.study_id for row in snapshot.attempts if row.state in TERMINAL_ATTEMPTS)
+        active = {(row.study_id, row.protocol_rev): row for row in snapshot.revisions}
+        total = 0
+        now = self._utcnow()
+        for study in snapshot.studies:
+            due_at = now
+            if study.state not in _TIMER_STATES:
+                ended = await asyncio.to_thread(self._journal.get, "study_end", study.study_id)
+                if ended is None:
+                    continue
+                # Offer any last cadence window once, then freeze the timer.
+                due_at = min(now, datetime.fromisoformat(ended))
+            started = await asyncio.to_thread(self._journal.get, "study_start", study.study_id)
+            revision = active.get((study.study_id, study.protocol_rev))
+            if started is None or revision is None:
+                continue
+            reports = await self.dispatcher.tick(
+                d.PolicySnapshot(revision), namespace_id=study.namespace_id, now=due_at,
+                study_started_at=datetime.fromisoformat(started), settled_nodes=counts[study.study_id],
+                context=self._blade_context(study),
+            )
+            self._log_blades(reports)
+            total += len(reports)
+        return total
+
+    def _drain(
+        self, incarnation: str, snapshot: d.AuthoritySnapshot, watermark: d.ProjectionWatermark, errors: list[str],
+    ) -> tuple[int, int, int]:
+        items = self.authority.pending_outbox(self.access, expected_incarnation=incarnation, limit=self._outbox_limit)
+        priority = {kind: i for i, kind in enumerate((*_STAGE_EFFECTS, "publish", "deliver_publication"))}
+        acknowledged = 0
+        for item in sorted(items, key=lambda row: priority.get(row.kind, len(priority))):
+            try:
+                if not self._consume(item, incarnation, snapshot, watermark):
+                    continue
+                if not self.authority.acknowledge_outbox(self.access, item.key, expected_incarnation=incarnation):
+                    raise _unknown("Authority did not acknowledge the outbox action")
+                acknowledged += 1
+            except Exception as error:  # noqa: BLE001 — leave unconfirmed effects pending for recovery
+                errors.append(f"{item.kind} {item.key.action_id}: {error}")
+        if len(items) == self._outbox_limit and acknowledged < len(items):
+            # The authority interface has no pagination cursor. Widen the next
+            # read so waiting or broken actions cannot hide later cancellations.
+            self._outbox_limit += self._page_size
+        elif len(items) < self._outbox_limit:
+            self._outbox_limit = max(self._page_size, len(items) + self._page_size)
+        observations = self._observe_active(incarnation, errors)
+        return acknowledged, len(items) - acknowledged, observations
+
+    def _consume(
+        self, item: d.OutboxItem, incarnation: str, snapshot: d.AuthoritySnapshot, watermark: d.ProjectionWatermark,
+    ) -> bool:
+        if item.namespace_id != self.access.namespace_id:
+            raise _unknown("Outbox action is beyond the consumer namespace")
+        if item.kind == "project_knowledge":
+            return self.service.knowledge is not None and watermark.last_authority_seq >= snapshot.cursor.seq
+        if item.kind == "obligation_available":
+            # Availability is already committed and exposed by next/wait.
+            return True
+        if item.kind in {"publish", "deliver_publication"}:
+            return self._publish(item, snapshot)
+        if item.kind not in _STAGE_EFFECTS:
+            raise ValueError(f"Unsupported outbox action {item.kind!r}")
+        if item.study_id is None:
+            raise _unknown("Stage action has no study scope")
+        scoped = self._snapshot(item.study_id)
+        stage = next(row for row in scoped.stages if row.invocation_key == item.subject_id)
+        if scoped.store_incarnation_id != incarnation or scoped.reconciliation_required:
+            raise _unknown("The execution action belongs to a prior or held authority incarnation")
+        if item.kind == "place_stage":
+            return self._place(item, scoped, stage, incarnation)
+        if stage.execution_fence is None or stage.execution_fence.store_incarnation_id != incarnation:
+            raise _unknown("Stage has no current execution fence")
+        if item.kind == "launch_stage":
+            return self._launch(item, scoped, stage)
+        if item.kind == "cancel_stage":
+            return self._cancel(stage)
+        return self._release(item, scoped, stage)
+
+    @staticmethod
+    def _boundary_plan(snapshot: d.AuthoritySnapshot, stage: d.StageRun, fence: d.ExecutionFence) -> d.BoundaryPlan:
+        attempt = next(row for row in snapshot.attempts if row.attempt_id == stage.attempt_id)
+        revision = next(row for row in snapshot.revisions
+                        if (row.study_id, row.protocol_rev) == (attempt.study_id, attempt.protocol_rev))
+        request = d.IsolationRequest(revision.isolation_minimum, revision.required_capabilities, stage.spec.resources)
+        return d.BoundaryPlan(request, stage.invocation_key, fence)
+
+    def _boundary_key(self, plan: d.BoundaryPlan) -> d.ActionKey:
+        return d.ActionKey(d.content_digest(("boundary", self.access.namespace_id, plan.invocation_key, plan.fence)))
+
+    def _compute_for(self, snapshot: d.AuthoritySnapshot, plan: d.BoundaryPlan) -> ComputeBackend:
+        compute = self.service.compute
+        if compute is None:
+            raise _unknown("Stage launch requires a compute backend")
+        # Preparing a boundary alone does not put a process inside it. A
+        # backend advertising isolated_launch must bind the grant's boundary
+        # into its physical execution path.
+        isolated = (any(study.mode == "isolated" for study in snapshot.studies)
+                    or plan.request.contour != d.IsolationContour.L0 or plan.request.required_capabilities)
+        if isolated and "isolated_launch" not in compute.capabilities().features:
+            raise ProtocolError(ErrorCode.ISOLATION_UNENFORCEABLE, "Compute backend cannot launch in the prepared boundary")
+        return compute
+
+    def _place(self, item: d.OutboxItem, snapshot: d.AuthoritySnapshot, stage: d.StageRun, incarnation: str) -> bool:
+        if stage.execution_fence is not None:
+            return True  # A previous pass committed the grant before acknowledging placement.
+        study = next(row for row in snapshot.studies if row.study_id == item.study_id)
+        key = item.key.action_id
+        saved = self._journal.get("placement", key)
+        terminal = stage.state in TERMINAL_STAGES
+        if terminal and saved is None:
+            return True
+        if not terminal and (stage.state != d.StageState.READY or study.state not in {d.StudyState.OPEN, d.StudyState.DRAINING}):
+            return False
+        allocator = self.service.allocator
+        isolation = self.service.isolation
+        if allocator is None or isolation is None or stage.spec is None:
+            raise _unknown("Placement requires an allocator, isolation provider, and frozen stage")
+        fence = leases.issue_execution_fence(d.StoreHealth(incarnation))
+        boundary_plan = self._boundary_plan(snapshot, stage, fence)
+        if not terminal:
+            self._compute_for(snapshot, boundary_plan)
+        if saved is None:
+            plan = allocator.plan(stage.spec.resources, allocator.inventory(self.pool))
+            if isinstance(plan, d.NoPlacement):
+                if not plan.retryable:
+                    raise ValueError(plan.reason)
+                return False
+            self._journal.remember("placement", key, d.canonical_json(plan).decode())
+            saved = self._journal.get("placement", key)
+        raw = json.loads(saved)
+        plan = d.AllocationPlan(d.PoolRef(**raw["pool"]), raw["inventory_rev"], tuple(raw["resource_ids"]),
+                                d.ResourceSpec(**raw["request"]))
+        try:
+            reservation = allocator.reserve(plan, item.key)
+        except ProtocolError as error:
+            if error.code != ErrorCode.RESOURCE_BUSY:
+                raise
+            self._journal.forget("placement", key, saved)
+            return terminal
+
+        known_boundary = self._journal.get("placement_boundary", key)
+        if terminal:
+            proof = self._no_spawn_proof(stage, fence, "placement_cancelled")
+            if known_boundary is None:
+                prepared = isolation.prepare(boundary_plan, self._boundary_key(boundary_plan))
+                known_boundary = prepared.ref.boundary_id
+                self._journal.remember("placement_boundary", key, known_boundary)
+            return self._teardown(boundary_plan, d.BoundaryRef(known_boundary)) and self._free(
+                reservation.ref, proof, bind=True,
+            )
+        boundary = isolation.prepare(boundary_plan, self._boundary_key(boundary_plan))
+        if known_boundary is not None and known_boundary != boundary.ref.boundary_id:
+            raise _unknown("Placement recovered a different isolation boundary")
+        self._journal.remember("placement_boundary", key, boundary.ref.boundary_id)
+        attestation = isolation.attest(boundary.ref, boundary.nonce)
+        command_key = "supervisor:grant:" + d.content_digest((item.key, reservation, boundary, attestation))
+        _require_receipt(self.service.grant_stage(d.StagePlacement(
+            stage.invocation_key, reservation, boundary, attestation, incarnation, command_key,
+        ), self.access))
+        return True
+
+    @staticmethod
+    def _lookup(stage: d.StageRun) -> d.ExecutionLookup:
+        ref = d.ExecutionRef(**stage.native_handle) if stage.native_handle else None
+        return d.ExecutionLookup(stage.invocation_key, stage.execution_fence, ref)
+
+    def _launch_state(self, stage: d.StageRun, mode: str) -> bool:
+        return self._journal.remember("launch", stage.invocation_key, mode)
+
+    def _launch(self, item: d.OutboxItem, snapshot: d.AuthoritySnapshot, stage: d.StageRun) -> bool:
+        grant = item.payload.get("grant")
+        if not isinstance(grant, d.ExecutionGrant) or (
+            grant.invocation_key, grant.fence, grant.reservation, grant.boundary, grant.stage, grant.request_digest
+        ) != (stage.invocation_key, stage.execution_fence, stage.reservation_ref, stage.boundary, stage.spec,
+              d.content_digest(stage.spec)):
+            raise _unknown("Launch action differs from the committed execution grant")
+        if stage.state in TERMINAL_STAGES:
+            return True
+        if stage.cancel_requested:
+            return False  # The cancel outbox action owns cancellation and suppression.
+        compute = self._compute_for(snapshot, self._boundary_plan(snapshot, stage, grant.fence))
+        if stage.state == d.StageState.GRANTED and self._launch_state(stage, "started"):
+            try:
+                launch = compute.launch(grant)
+                if (launch.fence != grant.fence or launch.ref.invocation_key != grant.invocation_key
+                        or launch.state not in {d.StageState.STARTING, d.StageState.RUNNING}
+                        or not launch.ref.native_id or not launch.ref.boot_id):
+                    raise _unknown("Compute launch receipt does not bind the grant")
+            except Exception:  # noqa: BLE001 — crossing the launch boundary without a receipt creates unknown custody
+                self._observe(stage, d.ExecutionObservation(grant.invocation_key, grant.fence, d.StageState.UNKNOWN))
+                raise
+            self._observe(stage, d.ExecutionObservation(grant.invocation_key, grant.fence, d.StageState.STARTING, launch.ref))
+            return True
+        if stage.native_handle:
+            return True  # The launch receipt was committed in an earlier pass.
+        current, _ = self._reconcile(stage)
+        return current.state in TERMINAL_STAGES or bool(current.native_handle)
+
+    @staticmethod
+    def _no_spawn_proof(stage: d.StageRun, fence: d.ExecutionFence, reason: str) -> d.ReleaseProof:
+        evidence = "supervisor:" + d.content_digest((reason, stage.invocation_key, fence, stage.state))
+        return d.ReleaseProof(stage.invocation_key, fence, evidence, never_spawned=True)
+
+    def _cancel(self, stage: d.StageRun) -> bool:
+        if stage.state in TERMINAL_STAGES:
+            return True
+        if not stage.cancel_requested:
+            raise _unknown("Cancellation has no matching authority request")
+        if stage.state == d.StageState.GRANTED:
+            self._launch_state(stage, "suppressed")
+        if self._journal.get("launch", stage.invocation_key) == "suppressed":
+            proof = self._no_spawn_proof(stage, stage.execution_fence, "launch_suppressed")
+            self._accept_observation(stage, d.ExecutionObservation(
+                stage.invocation_key, stage.execution_fence, d.StageState.CANCELLED, release_proof=proof,
+            ))
+            return True
+        current, _ = self._reconcile(stage)
+        if current.state in TERMINAL_STAGES:
+            return True
+        lookup = self._lookup(current)
+        if lookup.native_ref is None:
+            return False
+        cancel = self.service.compute.cancel(lookup.native_ref, lookup.fence)
+        current, _ = self._reconcile(current)
+        return current.state in TERMINAL_STAGES or cancel.requested and cancel.delivered
+
+    def _release(self, item: d.OutboxItem, snapshot: d.AuthoritySnapshot, stage: d.StageRun) -> bool:
+        proof = item.payload.get("proof")
+        if not isinstance(proof, d.ReleaseProof) or item.payload.get("reservation") != stage.reservation_ref:
+            raise _unknown("Release action lacks the committed reservation and proof")
+        if not stage.termination_confirmed or stage.reservation_ref is None or stage.boundary is None:
+            raise _unknown("Release requires confirmed stage termination and custody")
+        leases.require_release_proof(stage, proof, snapshot.store_incarnation_id)
+        plan = self._boundary_plan(snapshot, stage, proof.fence)
+        return self._teardown(plan, stage.boundary) and self._free(
+            stage.reservation_ref, proof, bind=self._journal.get("launch", stage.invocation_key) == "suppressed",
+        )
+
+    def _teardown(self, plan: d.BoundaryPlan, boundary: d.BoundaryRef) -> bool:
+        isolation = self.service.isolation
+        if isolation is None:
+            raise _unknown("Release requires an isolation provider")
+        try:
+            teardown = isolation.destroy(boundary, plan.fence)
+        except ProtocolError as error:
+            if (error.code != ErrorCode.EXECUTION_UNKNOWN or type(isolation) is not ProfileIsolationProvider
+                    or plan.request != d.IsolationRequest(resources=plan.request.resources)):
+                raise
+            # L0 has no physical boundary. Restore its local handle on reopen.
+            recovered = isolation.prepare(plan, self._boundary_key(plan))
+            if recovered.ref != boundary:
+                raise _unknown("Recovered L0 boundary does not match the grant")
+            teardown = isolation.destroy(boundary, plan.fence)
+        return teardown.ref == boundary and teardown.destroyed
+
+    def _free(self, reservation: d.ReservationRef, proof: d.ReleaseProof, *, bind: bool) -> bool:
+        allocator = self.service.allocator
+        if allocator is None:
+            raise _unknown("Release requires a resource allocator")
+        # The local allocator ordinarily binds through launch. An invocation
+        # prevented from spawning still needs a reservation binding for release.
+        bind_execution = getattr(allocator, "bind_execution", None)
+        if bind and bind_execution is not None and allocator.reconcile(reservation).state != "RELEASED":
+            bind_execution(reservation, proof.invocation_key, proof.fence)
+        released = allocator.release(reservation, proof)
+        return released.ref == reservation and released.released
+
+    def _observe(self, stage: d.StageRun, observed: d.ExecutionObservation) -> d.StageRun:
+        evidence = d.StageEvidence()
+        if observed.state in TERMINAL_STAGES and self._evidence is not None:
+            evidence = self._evidence(observed)
+        # A runner may legitimately cross RUNNING → UNKNOWN → RUNNING more
+        # than once. Each observed transition gets its own authority receipt.
+        receipt = self.service.observe_stage(d.StageUpdate(observed, "supervisor:observe:" + uuid4().hex, evidence),
+                                             self.access)
+        _require_receipt(receipt)
+        return receipt.response["stage"]
+
+    def _accept_observation(
+        self, stage: d.StageRun, observed: d.ExecutionObservation,
+    ) -> tuple[d.StageRun, int]:
+        state = d.StageState
+        if observed.invocation_key != stage.invocation_key or observed.fence != stage.execution_fence:
+            raise _unknown("Runner observation does not bind the committed stage")
+        if observed.state == stage.state:
+            if observed.ref is not None and stage.native_handle and d.to_wire(observed.ref) != stage.native_handle:
+                raise _unknown("Runner identity changed for the same stage")
+            return stage, 0
+        if observed.state == state.STARTING and stage.state in {state.RUNNING, state.UNKNOWN}:
+            return stage, 0
+        intermediate = None
+        if observed.state == state.CRASHED and stage.state != state.UNKNOWN:
+            intermediate = state.UNKNOWN
+        elif stage.state == state.GRANTED and observed.state not in {state.STARTING, state.UNKNOWN}:
+            intermediate = state.STARTING if observed.ref else state.UNKNOWN
+        count = 0
+        if intermediate is not None:
+            stage = self._observe(stage, d.ExecutionObservation(observed.invocation_key, observed.fence,
+                                                                intermediate, observed.ref))
+            count += 1
+        return self._observe(stage, observed), count + 1
+
+    def _reconcile(self, stage: d.StageRun) -> tuple[d.StageRun, int]:
+        compute = self.service.compute
+        if compute is None:
+            raise _unknown("Execution reconciliation requires a compute backend")
+        return self._accept_observation(stage, compute.reconcile(self._lookup(stage)))
+
+    def _observe_active(self, incarnation: str, errors: list[str]) -> int:
+        snapshot = self._snapshot()
+        if snapshot.store_incarnation_id != incarnation or snapshot.reconciliation_required:
+            return 0
+        count = 0
+        for stage in snapshot.stages:
+            if stage.state not in leases.OCCUPIED_STAGES or stage.state == d.StageState.GRANTED:
+                continue
+            if stage.execution_fence is None or stage.execution_fence.store_incarnation_id != incarnation:
+                continue
+            # Cancellation will finish the deterministic no-spawn path.
+            if self._journal.get("launch", stage.invocation_key) == "suppressed":
+                continue
+            try:
+                _, observed = self._reconcile(stage)
+                count += observed
+            except Exception as error:  # noqa: BLE001 — keep unknown execution occupancy available for reconciliation
+                errors.append(f"Observe stage {stage.invocation_key}: {error}")
+        return count
+
+    def _publish(self, item: d.OutboxItem, snapshot: d.AuthoritySnapshot) -> bool:
+        if self.publications is None:
+            return False
+        if item.kind == "publish" and (draft := item.payload.get("draft")) is not None:
+            if not isinstance(draft, PublicationDraft):
+                fields = dict(draft)
+                fields["target"] = d.PublicationTarget(**fields["target"])
+                fields["preview"] = PublicationPreview(**fields["preview"])
+                fields["content_ref"] = d.ArtifactRef(**fields["content_ref"])
+                fields["phase"] = PublicationPhase(fields["phase"])
+                draft = PublicationDraft(**fields)
+            if draft.target.namespace_id != item.namespace_id or draft.study_id != item.study_id:
+                raise _unknown("Publication draft differs from its authority scope")
+            self.publications.enqueue(draft, item.key)
+            return True
+        key = item.payload.get("publication_key")
+        if key is None:
+            obligation = next((row for row in snapshot.obligations if row.obligation_id == item.subject_id), None)
+            if obligation is not None and obligation.receipt is not None and obligation.receipt.accepted:
+                key = obligation.receipt.payload.get("publication_key", obligation.envelope.context.get("action_id"))
+        if key is None:
+            key = item.subject_id
+        key = key if isinstance(key, d.ActionKey) else d.ActionKey(key)
+        job = self.publications.get(item.namespace_id, key)
+        if job.draft.study_id != item.study_id:
+            raise _unknown("Publication action differs from its approval scope")
+        if job.status in {PublicationStatus.PARTIAL, PublicationStatus.CONFLICT}:
+            # PublicationOutbox owns the durable terminal failure evidence.
+            _LOG.warning("Publication %s settled as %s: %s", key.action_id, job.status, job.reason)
+        return job.status in {PublicationStatus.PUBLISHED, PublicationStatus.PARTIAL, PublicationStatus.CONFLICT}
+
+    def _drain_publications(self) -> tuple[str, ...]:
+        try:
+            return tuple(f"Publication {job.key.action_id}: {job.reason}"
+                         for job in self.publications.drain(self.access.namespace_id, self.service.publisher)
+                         if job.reason)
+        except Exception as error:  # noqa: BLE001 — preserve publication write fencing and retryable readbacks
+            return (f"Publication outbox: {error}",)

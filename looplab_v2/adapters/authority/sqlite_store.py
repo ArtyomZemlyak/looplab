@@ -24,7 +24,7 @@ from looplab_v2.core.ports import AuthorityView
 from looplab_v2.protocol import dto as d
 from looplab_v2.protocol.errors import ErrorCode as E, ErrorDetail, ProtocolError
 
-from .migrations import Migration, SQL, get_meta, migrations_for, require_schema, run_migrations, set_meta
+from .migrations import KIND_REGISTRIES, Migration, SQL, get_meta, migrations_for, require_schema, run_migrations, set_meta
 
 _T = TypeVar("_T")
 _LOCAL_FILESYSTEMS = frozenset({
@@ -59,17 +59,20 @@ def check_local_filesystem(path: str | os.PathLike[str], *, volatile_demo: bool 
     """Refuse remote, FUSE, volatile and unidentified authority storage."""
     if volatile_demo:
         return
+    remediation = "Place authority.sqlite and its WAL on a persistent local disk"
     try:
         resolved = Path(path).resolve()
         candidates = [
-            (len(mount.parts), index, kind) for index, (mount, kind) in enumerate(_mounts())
+            (len(mount.parts), kind) for mount, kind in _mounts()
             if resolved.is_relative_to(mount)
         ]
-        filesystem = max(candidates, default=(0, 0, ""))[2]
+        depth = max((depth for depth, _ in candidates), default=0)
+        filesystems = {kind for candidate_depth, kind in candidates if candidate_depth == depth}
     except (OSError, RuntimeError, ValueError, IndexError, subprocess.SubprocessError) as error:
-        raise ProtocolError(E.ISOLATION_UNENFORCEABLE, "Cannot verify the authority filesystem") from error
-    if filesystem not in _LOCAL_FILESYSTEMS or resolved.is_relative_to("/dev/shm"):
-        raise ProtocolError(E.ISOLATION_UNENFORCEABLE, "Authority requires a persistent local filesystem")
+        raise ProtocolError(E.ISOLATION_UNENFORCEABLE, f"Cannot verify the authority filesystem. {remediation}.") from error
+    if not filesystems or filesystems - _LOCAL_FILESYSTEMS or resolved.is_relative_to("/dev/shm"):
+        detected = ", ".join(sorted(filesystems)) or "unknown"
+        raise ProtocolError(E.ISOLATION_UNENFORCEABLE, f"Authority filesystem refused ({detected}). {remediation}.")
 
 
 # The wire format omits types nested in JSONMap. Keep those types on disk so an
@@ -209,18 +212,21 @@ def _project_columns(row: d.FrozenDTO) -> dict[str, object]:
 
 def _insert(sql: SQL, table: str, values: Mapping[str, object], suffix: str = "") -> None:
     placeholders = ", ".join("?" for _ in values)
-    sql.execute(f"INSERT INTO {table} ({', '.join(values)}) VALUES ({placeholders}) {suffix}", tuple(values.values()))
+    arguments = tuple(value.value if isinstance(value, StrEnum) else value for value in values.values())
+    sql.execute(f"INSERT INTO {table} ({', '.join(values)}) VALUES ({placeholders}) {suffix}", arguments)
 
 
 def _append_event(sql: SQL, event: d.AuthorityEvent, now: datetime) -> int:
     timestamp = (event.created_at_utc or now).astimezone(timezone.utc)
     record = replace(event, seq=0, created_at_utc=timestamp)
-    # The sequence is always read from the database, never from a caller's event.
+    # Both writers hold the store-wide write fence. A rolled-back commit must
+    # roll back its sequence allocation too, including on PostgreSQL.
     fact = event.payload.get("fact_ref")
     row = sql.execute(
-        "INSERT INTO journal_events (event_id, namespace_id, study_id, event_type, schema_version, authority_class, "
+        "INSERT INTO journal_events (seq, event_id, namespace_id, study_id, event_type, schema_version, authority_class, "
         "actor_principal, protocol_rev, payload_json, fact_ref, visibility_class, created_at_utc, record_json) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING seq",
+        "VALUES ((SELECT COALESCE(MAX(seq), 0) + 1 FROM journal_events), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+        "RETURNING seq",
         (record.event_id, record.namespace_id, record.study_id, record.event_type, record.schema_version,
          record.authority_class, record.actor_principal, record.protocol_rev, _wire(record.payload),
          fact if isinstance(fact, str) and fact else None, record.visibility_class, _utc_text(timestamp), _record(record)),
@@ -241,6 +247,14 @@ def _authenticated(access: d.AccessContext) -> None:
 def _require_incarnation(current: str, presented: str) -> None:
     if not presented or current != presented:
         raise ProtocolError(E.EXECUTION_UNKNOWN, "Authority capability belongs to a prior store incarnation")
+
+
+def _event_cursor(cursor: d.Cursor | None) -> int:
+    if cursor is None:
+        return 0
+    if type(cursor.seq) is not int or not 0 <= cursor.seq < 2**63:
+        raise ProtocolError(E.INVALID_REQUEST, "Invalid authority event cursor")
+    return cursor.seq
 
 
 def _health(sql: SQL, schema: int) -> d.StoreHealth:
@@ -382,6 +396,9 @@ class _AuthorityView:
         old = self.sql.execute(f"SELECT record_json FROM {entity.table} WHERE {where}", keys).fetchone()
         if old is not None:
             self._validate_replacement(row, _read_record(entity.model, old[0]))
+        if entity.table in KIND_REGISTRIES:
+            column, registry = KIND_REGISTRIES[entity.table]
+            _insert(self.sql, registry, {"kind_id": values[column]}, "ON CONFLICT (kind_id) DO NOTHING")
         stamp = _utc_text(self.now)
         if entity.name == "drivers":
             values["acquired_at_utc"] = stamp
@@ -513,12 +530,16 @@ class _AuthorityView:
     def _apply_outbox_custody(self, items: tuple[d.OutboxItem, ...]) -> None:
         for item in items:
             grant = item.payload.get("grant")
-            if item.kind == "launch_stage" and self.reservation_lookup is not None:
+            if item.kind == "launch_stage":
                 if not isinstance(grant, d.ExecutionGrant) or grant.invocation_key != item.subject_id:
                     raise ProtocolError(E.EXECUTION_UNKNOWN, "Launch custody requires a matching execution grant")
+                _require_incarnation(self.health.store_incarnation_id, grant.fence.store_incarnation_id)
                 stage = self._stage(grant.invocation_key)
-                if stage.execution_fence != grant.fence or stage.spec != grant.stage:
+                if (stage.execution_fence != grant.fence or stage.spec != grant.stage
+                        or stage.reservation_ref != grant.reservation or stage.boundary != grant.boundary):
                     raise ProtocolError(E.EXECUTION_UNKNOWN, "The launch grant differs from its stored stage")
+                if self.reservation_lookup is None:
+                    continue
                 receipt = self.reservation_lookup(grant.reservation)
                 if receipt is None or receipt.ref != grant.reservation:
                     raise ProtocolError(E.EXECUTION_UNKNOWN, "The allocator's reservation receipt is unavailable")
@@ -691,46 +712,59 @@ class _SQLAuthorityStore:
 
     def events(self, cursor: d.Cursor | None, limit: int, access: d.AccessContext) -> d.EventPage:
         _authenticated(access)
-        if limit < 1 or limit >= 2**63 - 1 or cursor is not None and not 0 <= cursor.seq < 2**63:
+        if limit < 1 or limit >= 2**63 - 1:
             raise ProtocolError(E.INVALID_REQUEST, "Invalid authority event page")
+        after = _event_cursor(cursor)
 
         def operation(sql: SQL) -> d.EventPage:
             self._current_health(sql)
             rows = sql.execute(
                 "SELECT seq, record_json FROM journal_events WHERE namespace_id = ? AND visibility_class = 'normal' "
-                "AND seq > ? ORDER BY seq LIMIT ?", (access.namespace_id, cursor.seq if cursor else 0, limit + 1),
+                "AND seq > ? ORDER BY seq LIMIT ?", (access.namespace_id, after, limit + 1),
             ).fetchall()
             next_cursor = d.Cursor(rows[limit - 1][0]) if len(rows) > limit else None
             return d.EventPage(_events(rows[:limit]), next_cursor)
 
         return self._run(operation)
 
-    def export_events_jsonl(self, destination: str | os.PathLike[str], access: d.AccessContext | None = None) -> int:
-        """Export a consistent committed snapshot. Omit access only for an operator's raw export."""
+    def export_events_jsonl(
+        self, destination: str | os.PathLike[str], access: d.AccessContext | None = None, *,
+        after: d.Cursor | None = None, expected_incarnation: str | None = None,
+    ) -> int:
+        """Export one committed snapshot, starting strictly after the supplied sequence.
+
+        Omit access only for an operator's raw export. Supply the checkpoint's
+        incarnation to reject incremental exports across a restore.
+        """
         if access is not None:
             _authenticated(access)
+        start = _event_cursor(after)
         target = Path(destination).absolute()
         if target.exists() or target.is_symlink():
             raise FileExistsError(target)
+        filters = " AND namespace_id = ? AND visibility_class = 'normal'" if access is not None else ""
         with _temporary_sibling(target) as temporary:
-            filters = " AND namespace_id = ? AND visibility_class = 'normal'" if access is not None else ""
-            after, count = 0, 0
-            with self._transaction(write=False) as sql, temporary.open("wb") as stream:
-                self._current_health(sql)
-                while True:
-                    arguments = (after,) if access is None else (after, access.namespace_id)
-                    rows = sql.execute(
-                        f"SELECT seq, record_json FROM journal_events WHERE seq > ?{filters} ORDER BY seq LIMIT 1000",
-                        arguments,
-                    ).fetchall()
-                    if not rows:
-                        break
-                    for event in _events(rows):
-                        stream.write(d.canonical_json(event) + b"\n")
-                    after = rows[-1][0]
-                    count += len(rows)
-                stream.flush()
-                os.fsync(stream.fileno())
+            def export(sql: SQL) -> int:
+                health = self._current_health(sql)
+                if expected_incarnation is not None:
+                    _require_incarnation(health.store_incarnation_id, expected_incarnation)
+                last_seq, count = start, 0
+                with temporary.open("wb") as stream:
+                    while True:
+                        arguments = (last_seq,) if access is None else (last_seq, access.namespace_id)
+                        rows = sql.execute(
+                            f"SELECT seq, record_json FROM journal_events WHERE seq > ?{filters} ORDER BY seq LIMIT 1000",
+                            arguments,
+                        ).fetchall()
+                        if not rows:
+                            break
+                        for event in _events(rows):
+                            stream.write(d.canonical_json(event) + b"\n")
+                        last_seq = rows[-1][0]
+                        count += len(rows)
+                return count
+
+            count = self._run(export)
             _publish_file(temporary, target)
             return count
 
@@ -831,7 +865,7 @@ class _SQLAuthorityStore:
             _require_incarnation(expected_incarnation, execution.store_incarnation_id)
             if not execution.inventory_evidence_ref or execution.occupied_invocations:
                 raise ProtocolError(E.EXECUTION_UNKNOWN, "Prior execution custody remains occupied or unverified")
-            _reconcile_execution(sql, health, now, execution)
+            _reconcile_execution(sql, health, now, execution, vault.ledger_evidence_ref)
             set_meta(sql, "vault_reconciliation_evidence_ref", vault.ledger_evidence_ref)
             set_meta(sql, "reconciliation_required", "0")
 
@@ -876,7 +910,7 @@ def _mark_restored(sql: SQL, old_health: d.StoreHealth, now: datetime) -> None:
 
 
 def _reconcile_execution(
-    sql: SQL, health: d.StoreHealth, now: datetime, execution: ExecutionReadback,
+    sql: SQL, health: d.StoreHealth, now: datetime, execution: ExecutionReadback, vault_evidence_ref: str,
 ) -> None:
     proofs = {proof.invocation_key: proof for proof in execution.release_proofs}
     if len(proofs) != len(execution.release_proofs):
@@ -915,6 +949,7 @@ def _reconcile_execution(
         seq = _recovery_event(sql, namespace, current, now, "authority.reconciled", {
             "store_incarnation_id": current, "resolved_invocations": tuple(sorted(set(uncertain) | rolled_back_keys)),
             "inventory_evidence_ref": execution.inventory_evidence_ref,
+            "vault_ledger_evidence_ref": vault_evidence_ref,
         })
         ready = {attempt.attempt_id: attempt for attempt in snapshot.attempts}
         for stage in snapshot.stages:
@@ -1017,18 +1052,18 @@ class SQLiteAuthorityStore(_SQLAuthorityStore):
         return {**super().capabilities(), "online_backup": True, "restore_fencing": True}
 
     def backup(self, destination: str | os.PathLike[str]) -> Path:
-        """Take an online snapshot through SQLite's backup API and publish it durably."""
+        """Take an online snapshot in a separate process and publish it durably."""
         target = Path(destination).absolute()
         check_local_filesystem(target, volatile_demo=self._volatile_demo)
         _require_new_database(target)
         with _temporary_sibling(target) as temporary:
-            with closing(self._connect()) as source, closing(sqlite3.connect(temporary)) as copy:
-                self._current_health(source)
-                source.backup(copy, pages=128)
-                copy.execute("PRAGMA journal_mode = DELETE")
-                copy.execute("PRAGMA synchronous = FULL")
-                set_meta(copy, "backup_only", "1")
-                copy.commit()
+            result = subprocess.run(
+                [sys.executable, "-m", "looplab_v2.adapters.authority._sqlite_backup",
+                 str(self.path), str(temporary), str(self._busy_timeout)],
+                capture_output=True, check=False,
+            )
+            if result.returncode:
+                raise ProtocolError(E.EXECUTION_UNKNOWN, "The SQLite authority backup worker could not take a snapshot")
             _publish_file(temporary, target)
         return target
 
@@ -1046,7 +1081,6 @@ class SQLiteAuthorityStore(_SQLAuthorityStore):
         with _temporary_sibling(target) as temporary:
             with (closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as old,
                   closing(sqlite3.connect(temporary)) as copy):
-                require_schema(old, len(migrations_for("sqlite")))
                 if get_meta(old, "backup_only") != "1":
                     raise ProtocolError(E.INVALID_REQUEST, "Restore requires a managed authority backup")
                 old.backup(copy, pages=128)
@@ -1059,8 +1093,10 @@ class SQLiteAuthorityStore(_SQLAuthorityStore):
                     raise ProtocolError(E.EXECUTION_UNKNOWN, "The authority backup failed integrity verification")
                 copy.execute("BEGIN IMMEDIATE")
                 set_meta(copy, "backup_only", "0")
+                now = (clock or _utc_now)().astimezone(timezone.utc)
+                run_migrations(copy, migrations_for("sqlite"), now)
                 state = _health(copy, len(migrations_for("sqlite")))
-                _mark_restored(copy, state, (clock or _utc_now)().astimezone(timezone.utc))
+                _mark_restored(copy, state, now)
                 copy.commit()
             _publish_file(temporary, target)
         return cls(target, busy_timeout=busy_timeout, volatile_demo=volatile_demo, clock=clock,

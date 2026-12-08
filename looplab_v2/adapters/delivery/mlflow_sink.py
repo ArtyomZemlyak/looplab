@@ -7,6 +7,7 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import datetime
 from hashlib import sha256
+from importlib import import_module
 import json
 import logging
 from math import isfinite
@@ -20,7 +21,7 @@ from urllib.parse import quote, urlencode
 
 from looplab_v2.clients.sdk import HTTPTransport
 from looplab_v2.protocol.dto import (
-    AccessContext, ActionKey, ArtifactRef, Cursor, DeliveryBatch, DeliveryReceipt, canonical_json, content_digest,
+    AccessContext, ActionKey, ArtifactRef, AuthorityEvent, Cursor, DeliveryBatch, DeliveryReceipt, canonical_json, content_digest,
     to_wire,
 )
 from looplab_v2.protocol.errors import ErrorCode, ProtocolError
@@ -30,6 +31,10 @@ _LOG = logging.getLogger(__name__)
 
 class Tracker(Protocol):
     def record(self, event: Mapping) -> None: ...
+
+
+class EventObserver(Protocol):
+    def record(self, event: AuthorityEvent) -> object: ...
 
 
 def tracking_record(event: Mapping) -> dict:
@@ -202,7 +207,7 @@ class MLflowSink:
                 db.execute("UPDATE batches SET delivered = ?, payload = '[]' WHERE action = ?", (count, row["action"]))
         return delivered
 
-    def poll(self, transport: HTTPTransport, *, source: str) -> int:
+    def poll(self, transport: HTTPTransport, *, source: str, publication_schedule: EventObserver | None = None) -> int:
         """Pull one scoped HTTP event page and commit its cursor with the queued batch."""
         with self._db() as db:
             saved = db.execute("SELECT cursor FROM tail WHERE source = ?", (source,)).fetchone()
@@ -225,6 +230,18 @@ class MLflowSink:
         if (type(end) is not int or any(type(seq) is not int for seq in seqs)
             or end <= cursor or seqs and (seqs != sorted(set(seqs)) or seqs[0] <= cursor or end < seqs[-1])):
             raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "The event feed returned an invalid cursor")
+        # A draft trigger is idempotent. Persist it before advancing the shared feed
+        # cursor so a restart can resume after any interrupted schedule or spool write.
+        if publication_schedule is not None:
+            for row in event_rows:
+                if row.get("visibility_class") != "normal":
+                    continue
+                try:
+                    timestamp = row.get("created_at_utc")
+                    event = AuthorityEvent(**{**row, "created_at_utc": datetime.fromisoformat(timestamp) if timestamp else None})
+                except (TypeError, ValueError):
+                    raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "The publication feed returned an invalid event") from None
+                publication_schedule.record(event)
         key = ActionKey(content_digest((source, cursor, end)))
         with self._db() as db:
             self._enqueue(db, event_rows, end, key)
@@ -236,21 +253,28 @@ class MLflowSink:
 
     def serve(
         self, tracker: Tracker, *, source: str | None = None, transport: HTTPTransport | None = None,
-        interval_s: float = 1, stop: Event | None = None,
+        interval_s: float = 1, stop: Event | None = None, publication_schedule: EventObserver | None = None,
+        deliver_publications: Callable[[], object] | None = None,
     ) -> None:
-        if (source is None) != (transport is None) or interval_s <= 0:
+        if ((source is None) != (transport is None) or interval_s <= 0
+            or publication_schedule is not None and transport is None):
             raise ValueError("Configure both the event source and its transport, and a positive interval")
         stopping = stop or Event()
         while not stopping.is_set():
             try:
                 if transport is not None and source is not None:
-                    self.poll(transport, source=source)
+                    self.poll(transport, source=source, publication_schedule=publication_schedule)
             except (OSError, ProtocolError) as error:
                 _LOG.warning("Event polling deferred (%s)", type(error).__name__)
             try:
                 self.drain(tracker)
             except (OSError, ProtocolError) as error:
                 _LOG.warning("Tracking delivery deferred (%s)", type(error).__name__)
+            if deliver_publications is not None:
+                try:
+                    deliver_publications()
+                except (OSError, ProtocolError) as error:
+                    _LOG.warning("Publication delivery deferred (%s)", type(error).__name__)
             stopping.wait(interval_s)
 
 
@@ -266,12 +290,30 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--event-url")
     parser.add_argument("--event-socket")
     parser.add_argument("--source")
+    parser.add_argument("--confluence-factory", metavar="MODULE:CALLABLE",
+                        help="Load an operator-configured ConfluenceSchedule and ConfluencePublisher")
     parser.add_argument("--once", action="store_true", help="Process one event page and drain pending batches")
     options = parser.parse_args(argv)
     if options.mlflow_url and not (options.run_id and options.artifact_path):
         parser.error("--mlflow-url requires --run-id and --artifact-path")
     if bool(options.event_url or options.event_socket) != bool(options.source):
         parser.error("Use --source with --event-url or --event-socket")
+    schedule = deliver_publications = None
+    if options.confluence_factory:
+        module, separator, factory = options.confluence_factory.partition(":")
+        if not (options.source and module and separator and factory):
+            parser.error("--confluence-factory needs module:callable and a scoped event source")
+        from looplab_v2.adapters.delivery.confluence_plugin import ConfluencePublisher, ConfluenceSchedule
+
+        schedule, publisher = getattr(import_module(module), factory)()
+        if (not isinstance(schedule, ConfluenceSchedule) or not isinstance(publisher, ConfluencePublisher)
+            or (publisher.namespace_id, publisher.connector_id, publisher.outbox.path) !=
+            (schedule.namespace_id, schedule.connector_id, schedule.outbox.path)):
+            parser.error("The factory must return a schedule and publisher for the same connector, namespace, and outbox")
+
+        def deliver_publications():
+            return schedule.outbox.drain(schedule.namespace_id, publisher)
+
     read_artifact = None
     if options.cas_root:
         if not options.mlflow_url:
@@ -295,10 +337,13 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if options.once:
             if transport:
-                sink.poll(transport, source=options.source)
+                sink.poll(transport, source=options.source, publication_schedule=schedule)
             sink.drain(tracker)
+            if deliver_publications is not None:
+                deliver_publications()
         else:
-            sink.serve(tracker, source=options.source, transport=transport)
+            sink.serve(tracker, source=options.source, transport=transport, publication_schedule=schedule,
+                       deliver_publications=deliver_publications)
     except KeyboardInterrupt:
         return 0
     return 0

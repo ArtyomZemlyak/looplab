@@ -7,76 +7,110 @@ from pathlib import Path
 import sys
 from typing import TextIO
 
+from looplab_v2.protocol.dto import AgentGuidanceDial
+
 GUIDE = """# LoopLab FreeHand guide
 
-Use ordinary bash for a quick debug probe, inspecting files, or testing a command.
-If you want to keep evidence from unmanaged work, use `ll adopt <dir>`. Adopted
-metrics retain their self-reported provenance.
+Use ordinary Bash to inspect files, debug a script, or run a quick probe. Keep
+useful unmanaged evidence with `ll adopt <dir> --study-id <id>`. Put numeric
+metrics in `metrics.json` and artifacts under `artifacts/`. Adopt a live PID
+to observe it in place. These metrics remain self-reported.
 
-Open one explicit study with `ll start` and keep related arms in it. Register a
-control and use the same evaluation contract for each comparison. For a real
-experiment, use `ll wrap -- bash train.sh` or `ll submit --stages stages.yaml`.
-Managed stages unlock device leasing, immutable evidence, content-addressed
-caching, resumable attempts, scope-aware Kill-List checks, and paired comparisons.
-Use the isolated mode when the protocol requires protected scoring.
+Open a study with `ll start`, register a control, and keep related arms on
+the same evaluation contract. Queue an experiment with
+`ll submit --study-id <id> --cmd "bash train.sh"` or use `--stages-file` for a
+Stage DAG. Use `ll wrap --study-id <id> -- bash train.sh` to capture a shell
+command's logs and outputs under `$LOOPLAB_OUT_DIR` and attach the observation.
+Use the same `LOOPLAB_STATE_DIR` for the CLI and the local control plane.
 
-Put plain argument vectors in steps such as prep, train, eval, and post. Declare
-each step's prerequisites, inputs, and outputs. Keep the scorer bound to its
-evaluation contract. Use `ll stage begin`, `ll stage checkpoint`, and
-`ll stage done` inside managed scripts. Write per-query predictions as Parquet
-with stable row identities for paired analysis. Reuse earlier work only when
-the runtime can verify the producer and its artifacts.
+Declare inputs, outputs, and prerequisites for prep, train, eval, and post.
+Use `ll stage begin`, `ll stage checkpoint`, and `ll stage done` inside managed
+scripts. Execute a local DAG with `ll run`. Repeat a stage with
+`--resume-from eval --resume-of <attempt_id>` to reuse verified prerequisites.
+Use `ll run --isolated` with a configured physical boundary when required.
+Bind protected scorers to the authority's evaluation contract. Stable Parquet
+row IDs let the scorer compare predictions against paired controls.
 
-Read `ll status` for the compact science, resource, and obligation meter. Use
-`ll wait <target>` to receive settlement instead of polling with sleeps. Use
-`ll next` to see available work and claim it only when you're ready to act.
-Acknowledge obligations with their frozen envelope and evidence.
+Read `ll status` for budgets, active slots, comparisons, and Kill-List context.
+Use `ll wait <target>` for settlement. Claim work with `ll next` when you can
+act, then acknowledge its frozen envelope with evidence. Request completion
+with `ll finish` and verify the study reaches COMPLETED before reporting it.
 
-Use `ll finish` to request completion with evidence references. Wait for
-COMPLETED before presenting the study as finished. Publish only after a human
-has reviewed the exact destination and approved the draft.
+Choose `--guidance freehand` for shell-first work, `advisory` for prompts
+around preflight, or `strict` for an obligation checklist. Study policies control
+enforcement for every guidance setting.
 """
 
+_ADVICE = {
+    AgentGuidanceDial.FREEHAND: "",
+    AgentGuidanceDial.ADVISORY: (
+        "\nBefore submitting, use `ll next --study-id <id>` to check for preflight work. "
+        "Read the study's active problems and scope guards when choosing the next arm.\n"
+    ),
+    AgentGuidanceDial.STRICT: (
+        "\nFor each obligation, read its scoped inputs and output schema. Run the required "
+        "syntax, leakage, and activation checks, attach evidence, then acknowledge the claim. "
+        "Use `ll wait <target>` to confirm blocking checks settled before proceeding.\n"
+    ),
+}
 
-def skill_markdown() -> str:
+
+def skill_markdown(guidance: AgentGuidanceDial = AgentGuidanceDial.FREEHAND) -> str:
     return (
         "---\nname: looplab-freehand\n"
         "description: Run and assess experiments with the LoopLab command protocol.\n---\n\n"
-        + GUIDE
+        + agents_markdown(guidance)
     )
 
 
-def agents_markdown() -> str:
-    return GUIDE
+def agents_markdown(guidance: AgentGuidanceDial = AgentGuidanceDial.FREEHAND) -> str:
+    return GUIDE + _ADVICE[guidance]
 
 
-def hook_settings(*, command: str = "python -m looplab_v2.clients.cli guide") -> dict:
+def hook_settings(*, command: str = "python -m looplab_v2.clients.cli guide",
+                  guidance: AgentGuidanceDial = AgentGuidanceDial.FREEHAND) -> dict:
     """Generate handler settings for agents supporting JSON command hooks."""
+    if guidance != AgentGuidanceDial.FREEHAND:
+        command += " --guidance " + guidance
     return {"hooks": {
         "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": command + " --hook PreToolUse"}]}],
         "Stop": [{"hooks": [{"type": "command", "command": command + " --hook Stop"}]}],
     }}
 
 
-def generate(destination: Path) -> tuple[Path, ...]:
+def render(format_name: str, guidance: AgentGuidanceDial = AgentGuidanceDial.FREEHAND) -> str:
+    if format_name == "skill":
+        return skill_markdown(guidance)
+    if format_name == "hooks":
+        return json.dumps(hook_settings(guidance=guidance), indent=2) + "\n"
+    return agents_markdown(guidance)
+
+
+def write(path: Path, content: str) -> None:
+    """Create an onboarding file or confirm that it already holds the same content."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with path.open("x", encoding="utf-8") as file:
+            file.write(content)
+    except FileExistsError:
+        if path.read_text(encoding="utf-8") != content:
+            raise
+
+
+def generate(destination: Path, *, guidance: AgentGuidanceDial = AgentGuidanceDial.FREEHAND) -> tuple[Path, ...]:
     """Create missing files in a destination without replacing its existing instructions."""
     paths = {
-        destination / "SKILL.md": skill_markdown(),
-        destination / "AGENTS.md": agents_markdown(),
-        destination / "hooks.json": json.dumps(hook_settings(), indent=2) + "\n",
+        destination / "SKILL.md": render("skill", guidance),
+        destination / "AGENTS.md": render("agents-md", guidance),
+        destination / "hooks.json": render("hooks", guidance),
     }
-    destination.mkdir(parents=True, exist_ok=True)
     for path, content in paths.items():
-        try:
-            with path.open("x", encoding="utf-8") as file:
-                file.write(content)
-        except FileExistsError:
-            if path.read_text(encoding="utf-8") != content:
-                raise
+        write(path, content)
     return tuple(paths)
 
 
-def run_hook(event: str, stdin: TextIO | None = None, stdout: TextIO | None = None) -> None:
+def run_hook(event: str, stdin: TextIO | None = None, stdout: TextIO | None = None, *,
+             guidance: AgentGuidanceDial = AgentGuidanceDial.FREEHAND) -> None:
     source, target = stdin or sys.stdin, stdout or sys.stdout
     try:
         payload = json.load(source)
@@ -87,6 +121,7 @@ def run_hook(event: str, stdin: TextIO | None = None, stdout: TextIO | None = No
     if event == "PreToolUse":
         output = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": (
             "Plain bash is fine for probes. For study evidence, submit a staged attempt or use ll wrap."
+            + _ADVICE[guidance]
         )}}
     else:
         output = {"systemMessage": "Use ll wait for outstanding targets and confirm COMPLETED before reporting a finished study."}

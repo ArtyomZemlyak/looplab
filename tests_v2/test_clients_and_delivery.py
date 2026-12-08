@@ -454,6 +454,7 @@ def test_fastapi_ui_screens_and_controls(lab, tmp_path):
     outbox = PublicationOutbox(tmp_path / "outbox.sqlite")
     job = _publication(outbox, PublicationPhase.POST_RUN, "final")
     director = _Director()
+    lab.service._accept.pop(d.AcceptanceMode.HUMAN_APPROVAL)
     app = create_app(lab.service, auth=_auth(lab), publications=outbox, director=director,
                      attempt_detail=lambda row, actor: {"diff": row.source_digest, "logs": ["finished"], "cohorts": []},
                      approve_obligation=lambda ob, actor, args: {"recorded": ob.obligation_id})
@@ -490,3 +491,330 @@ def test_fastapi_ui_screens_and_controls(lab, tmp_path):
         for kind in ("Problem", "Concept", "Kill-List"):
             items = http.get("/api/knowledge", headers=_OWNER, params={"kind": kind, "domain": ""}).json()["items"]
             assert len(items) == int(kind == "Kill-List")
+
+
+def test_dashboard_decides_exact_obligation_and_replays_its_receipt(lab, monkeypatch):
+    client = LoopLabClient(lab.service, lab.owner)
+    client.start(_START)
+    lab.service._accept.pop(d.AcceptanceMode.HUMAN_APPROVAL)
+    for name in ("lockbox/a", "lockbox/b", "rsi"):
+        kind = "rsi_promotion" if name == "rsi" else "lockbox_reveal"
+        lab.authority.add_obligation(d.Obligation(
+            name, "ns", "ranking", kind, d.TaskEnvelope(name, "frozen", 1, "human/v1", {"release": name}),
+            acceptance=d.AcceptanceMode.HUMAN_APPROVAL,
+        ))
+    real_ack, calls = lab.service.ack, []
+
+    def spy(command, access):
+        calls.append((command.obligation_id, command.claim_rev, command.status, access))
+        return real_ack(command, access)
+
+    monkeypatch.setattr(lab.service, "ack", spy)
+    with TestClient(create_app(lab.service, auth=_auth(lab))) as http:
+        inbox = http.get("/api/approvals", headers=_OWNER).json()
+        previews = {row["obligation"]["obligation_id"]: row["preview_digest"] for row in inbox["obligations"]}
+        route = "/api/approvals/lockbox/b/decision"
+        approve = {"preview_digest": previews["lockbox/b"], "decision": "approve"}
+        assert http.post(route, json=approve, headers={WORKER_HEADER: "worker-key"}).status_code == 403
+        assert http.post(route, json={**approve, "preview_digest": "stale"}, headers=_OWNER).status_code == 409
+        assert calls == []
+        response = http.post(route, json=approve, headers=_OWNER)
+        assert response.status_code == 200 and response.json()["response"]["obligation"]["state"] == "SATISFIED"
+        assert http.post(route, json=approve, headers=_OWNER).json() == response.json()
+        assert http.post(route, json={**approve, "decision": "reject"}, headers=_OWNER).status_code == 409
+        rejected = http.post("/api/approvals/rsi/decision", headers=_OWNER,
+                             json={"preview_digest": previews["rsi"], "decision": "reject"})
+        assert rejected.json()["response"]["obligation"]["state"] == "FAILED"
+        assert [row["obligation"]["obligation_id"] for row in
+                http.get("/api/approvals", headers=_OWNER).json()["obligations"]] == ["lockbox/a"]
+    assert calls == [("lockbox/b", 1, "ok", lab.owner)] * 2 + [("rsi", 1, "failed", lab.owner)]
+    events = [row for row in lab.authority.journal if row.event_type == "obligation_acknowledged"]
+    assert len(events) == 2
+
+
+def test_default_attempt_details_show_runner_log_source_diff_and_weighted_cohorts(lab, tmp_path):
+    from time import monotonic, sleep
+
+    from looplab_v2.adapters.artifacts.local_cas import LocalCASArtifactStore
+    from looplab_v2.adapters.artifacts.parquet_store import ParquetStore
+    from looplab_v2.adapters.compute.local_process import LocalProcessBackend
+
+    artifacts = LocalCASArtifactStore(tmp_path / "artifacts")
+    lab.service.artifacts = artifacts
+    compute = LocalProcessBackend(tmp_path / "processes")
+    lab.service.compute = compute
+    closure = sha256(b"scorer").hexdigest()
+    start = {**_START, "protocol": {"eval_contracts": [
+        {**_START["protocol"]["eval_contracts"][0], "closure_sha256": closure},
+    ]}}
+    client = LoopLabClient(lab.service, lab.owner)
+    client.start(start)
+    query_rows = [
+        {"query_id": "q1", "cluster_id": "q1", "cohort": "head", "weight": 1.0, "eligible": True,
+         "metric_name": "ndcg", "value": 0.6, "baseline_value": 0.5},
+        {"query_id": "q2", "cluster_id": "q2", "cohort": "head", "weight": 3.0, "eligible": True,
+         "metric_name": "ndcg", "value": 0.8, "baseline_value": 0.7},
+        {"query_id": "q3", "cluster_id": "q2", "cohort": "head", "weight": 10.0, "eligible": False,
+         "metric_name": "ndcg", "value": 0.0, "baseline_value": None},
+    ]
+    parquet = ParquetStore(artifacts).write_per_query(
+        query_rows, expected_row_ids=["q1", "q2", "q3"], release_id="r1",
+        scorer_closure_sha256=closure, attempt_id="fit", access=lab.owner,
+    )
+    patch = artifacts.put(d.BlobPut("text/plain", metadata={"kind": "source_diff"}),
+                          [b"+set learning_rate = 0.01"], lab.owner).ref
+    client.submit(_submit("fit", artifacts=[d.to_wire(parquet), d.to_wire(patch)]))
+    spec = d.StageSpec("train", "training", (sys.executable, "-c", "print('fit completed')"), str(tmp_path))
+    stage = d.StageRun("fit", "train", 1, "training", "invocation-fit", d.StageState.RUNNING, spec)
+    fence = d.ExecutionFence("runner-incarnation", 1)
+    launch = compute.launch(d.ExecutionGrant(stage.invocation_key, d.content_digest(spec), fence,
+                                            d.ReservationRef("test"), d.BoundaryRef("test"), spec))
+    deadline = monotonic() + 5
+    lookup = d.ExecutionLookup(stage.invocation_key, fence, launch.ref)
+    while compute.reconcile(lookup).state != d.StageState.SUCCEEDED and monotonic() < deadline:
+        sleep(0.01)
+    assert compute.reconcile(lookup).state == d.StageState.SUCCEEDED
+    snap = lab.authority.rows["ns"]
+    lab.authority.rows["ns"] = replace(snap, stages=(replace(stage, state=d.StageState.SUCCEEDED),))
+    with TestClient(create_app(lab.service, auth=_auth(lab))) as http:
+        assert http.get("/api/attempts/missing", headers=_OWNER).status_code == 400
+        payload = http.get("/api/attempts/fit", headers=_OWNER).json()
+        assert payload["badges"]["provenance"] == "UNMANAGED_ADOPTED"
+        assert payload["stages"][0]["stage_id"] == "train"
+        assert payload["diff"]["patch"] == "+set learning_rate = 0.01"
+        log, = payload["logs"]
+        assert log["text"] == "fit completed\n" and log["stage_id"] == "train"
+        cohort, = payload["cohorts"]
+        assert (cohort["cohort"], cohort["metric"], cohort["rows"], cohort["eligible_rows"]) == ("head", "ndcg", 3, 2)
+        assert (cohort["mean"], cohort["baseline_mean"]) == pytest.approx((0.75, 0.65))
+        scoped = http.get("/api/attempts/fit", headers={WORKER_HEADER: "worker-key"}).json()
+        assert scoped["logs"] == scoped["cohorts"] == [] and "patch" not in scoped["diff"]
+
+
+def test_live_pipeline_toggle_moves_real_registry_row_and_exposes_telemetry(lab, tmp_path):
+    from looplab_v2.blades import SQLiteBladeRegistry, parse_manifest
+
+    manifest = parse_manifest("""
+api_version: looplab.blade/v1
+id: audit
+version: 1.0.0
+kind: validator
+on: {events: [study.started], every_nodes: 3}
+blocks: []
+enforcement: advisory
+origin: {type: incident, ref: 'issue:9'}
+selftest:
+  positive: [{input: {bad: true}, expected: fail}]
+  negative: [{input: {bad: false}, expected: pass}]
+implementation: {adapter: python-pure, entry: 'local:run', digest: '""" + "a" * 64 + """'}
+""")
+    client = LoopLabClient(lab.service, lab.owner)
+    client.start(_START)
+    grant = d.OwnerGrant(lab.owner)
+    policy = d.PolicySnapshot(lab.authority.rows["ns"].revisions[0])
+    with SQLiteBladeRegistry(tmp_path / "blades.sqlite") as registry:
+        revision = registry.install(d.VerifiedBundle(manifest, d.ArtifactRef(manifest.manifest_digest)), grant)
+        registry.activate(revision.selection, policy, grant)
+        lab.service.blades = registry
+        with TestClient(create_app(lab.service, auth=_auth(lab))) as http:
+            before = http.get("/api/pipeline", headers=_OWNER).json()
+            row, = before["shelves"][1]["blades"]
+            assert row["id@version"] == "audit@1.0.0"
+            assert row["on"]["every_nodes"] == 3 and row["origin"]["ref"] == "issue:9"
+            assert {"caught", "false_alarms", "p95_ms", "usd"} <= row["telemetry_30d"].keys()
+            route = "/api/pipeline/audit/enforcement"
+            assert http.post(route, json={"enforcement": "async"}, headers={WORKER_HEADER: "worker-key"}).status_code == 403
+            changed = http.post(route, json={"enforcement": "async"}, headers=_OWNER)
+            assert changed.status_code == 200 and changed.json()["enforcement"] == "async"
+            after = http.get("/api/pipeline", headers=_OWNER).json()
+            assert after["shelves"][1]["blades"] == []
+            assert after["shelves"][2]["blades"][0]["enforcement"] == "async"
+
+
+def test_confluence_feed_schedules_three_timings_and_dashboard_acks_each_page(lab, tmp_path):
+    from looplab_v2.adapters.delivery.confluence_plugin import ConfluenceSchedule
+
+    remote = _Confluence()
+    outbox = PublicationOutbox(tmp_path / "publications.sqlite")
+    sink = MLflowSink(tmp_path / "events.sqlite")
+    tracker = FileTracker(tmp_path / "tracker")
+    client = LoopLabClient(lab.service, lab.owner)
+    lab.service._accept.pop(d.AcceptanceMode.HUMAN_APPROVAL)
+
+    def render(phase, source):
+        labels = ["Overview", "Evidence"] if phase == PublicationPhase.POST_RUN else ["Overview"]
+        return tuple(PublicationDraft(
+            d.PublicationTarget("confluence", "new/" + phase + "/" + label, source.namespace_id),
+            PublicationPreview("712", phase + " " + label), d.ArtifactRef(sha256(_CONTENT).hexdigest()),
+            phase, study_id=source.study_id,
+        ) for label in labels)
+
+    scope = ConfluenceSchedule(outbox, schedule_id="rank-report", namespace_id="ns", render=render, every_nodes=2)
+    publisher = ConfluencePublisher(outbox, remote, lambda ref, ns: _CONTENT, namespace_id="ns")
+    with TestClient(create_app(lab.service, auth=_auth(lab), publications=outbox)) as http:
+        class Feed:
+            def request(self, method, path):
+                response = http.request(method, path, headers={WORKER_HEADER: "event-key"})
+                return Reply(response.status_code, response.json())
+
+        def poll():
+            return sink.poll(Feed(), source="ranking", publication_schedule=scope)
+
+        def pending():
+            return http.get("/api/approvals", headers=_OWNER).json()["publications"]
+
+        client.start(_START)
+        assert poll() == 1
+        assert [row["job"]["draft"]["phase"] for row in pending()] == ["pre_run"]
+        client.submit(_submit("n1"))
+        assert poll() == 1 and len(pending()) == 1
+        client.submit(_submit("n2"))
+        assert poll() == 1 and len(pending()) == 2
+        client.finish(study_id="ranking", intent="complete", summary="Reports ready", fact_refs=[])
+        assert poll() == 2 and poll() == 0
+        assert [row["job"]["draft"]["phase"] for row in pending()] == ["pre_run", "mid_run", "post_run", "post_run"]
+        assert sink.poll(Feed(), source="feed-replay", publication_schedule=scope) == 5
+        assert sink.drain(tracker) == 5 and len(pending()) == 4
+        assert outbox.drain("ns", publisher) == () and remote.writes == []
+        for i, row in enumerate(pending()):
+            job = row["job"]
+            assert job["draft"]["preview"]["space"] == "712"
+            url = "/api/approvals/" + row["obligation_id"] + "/decision"
+            args = {"decision": "reject" if i == 3 else "approve", "preview_digest": row["decision_digest"],
+                    "publication": {"action_id": job["key"]["action_id"], "revision": job["revision"],
+                                    "preview_digest": row["preview_digest"]}}
+            result = http.post(url, headers=_OWNER, json=args)
+            assert result.status_code == 200, result.text
+            assert http.post(url, headers=_OWNER, json=args).json() == result.json()
+            assert result.json()["acknowledgement"]["response"]["obligation"]["state"] == (
+                "FAILED" if i == 3 else "SATISFIED"
+            )
+        assert pending() == [] and remote.writes == []
+    jobs = outbox.jobs("ns")
+    assert outbox.deliver("ns", jobs[0].key, publisher).status == PublicationStatus.PUBLISHED
+    assert outbox.deliver("ns", jobs[1].key, publisher).status == PublicationStatus.PUBLISHED
+    remote.mismatch = True
+    assert outbox.deliver("ns", jobs[2].key, publisher).status == PublicationStatus.PARTIAL
+    assert jobs[3].status == PublicationStatus.REJECTED
+    assert len(remote.writes) == 3
+
+
+def test_cross_study_graph_packs_shared_artifact_and_inherits_fit_lineage(lab):
+    client = LoopLabClient(lab.service, lab.owner)
+    client.start(_START)
+    client.start({**_START, "create_spec": {"study_id": "similarity", "task_key": "discover"},
+                  "domain": "embeddings", "idempotency_key": "create-similarity"})
+    for name, study in (("fit-a", "ranking"), ("fit-b", "similarity"), ("score-a", "ranking")):
+        client.submit({**_submit(name), "study_id": study})
+    snapshot = lab.authority.rows["ns"]
+    data_ref = "a" * 64
+    score_input = d.ArtifactRef("b" * 64)
+    attempts = {
+        row.attempt_id: replace(row, parent_attempt_id="fit-a", attempt_kind="eval") if row.attempt_id == "score-a"
+        else replace(row, artifact_refs=(score_input,), attempt_kind="experiment") if row.attempt_id == "fit-a"
+        else replace(row, attempt_kind="experiment")
+        for row in snapshot.attempts
+    }
+    stages = tuple(d.StageRun(name, "run", 1, "score" if name.startswith("score") else "training", name,
+                              d.StageState.SUCCEEDED, d.StageSpec(
+        "run", "training", inputs={"data": source},
+    )) for name, source in [("fit-a", "sha256:" + data_ref), ("fit-b", {"sha256": data_ref}),
+                           ("score-a", "sha256:" + score_input.sha256)])
+    lab.authority.rows["ns"] = replace(snapshot, attempts=tuple(attempts.values()), stages=stages)
+    for study in ("ranking", "similarity"):
+        client.finish(study_id=study, intent="complete", summary="Done", fact_refs=[])
+
+    with TestClient(create_app(lab.service, auth=_auth(lab))) as http:
+        tree = http.get("/api/overview", headers=_OWNER).json()["graph"]
+        group, = tree["bands"][0]["groups"]
+        assert group["collapsed"] and group["columns"] == 3 and group["artifact_refs"] == [data_ref]
+        assert group["study_ids"] == ["ranking", "similarity"]
+        assert {item["id"] for item in group["attempts"]} == set(attempts)
+        assert tree["edges"] == [{"from": "fit-a", "to": "score-a"}]
+
+
+def test_durable_publish_approval_and_live_knowledge_explorer(tmp_path):
+    from looplab_v2.bootstrap import build_local_runtime
+
+    owner = d.AccessContext("owner", "ns", "web-session", "owner")
+    auth = http_server.HeaderAuth(owners={"owner-key": owner})
+    with build_local_runtime(tmp_path / "runtime", namespace_id="ns") as runtime:
+        client = LoopLabClient(runtime.service, owner)
+        client.start(_START)
+        job = _publication(runtime.publications, PublicationPhase.PRE_RUN, "design")
+        source = [
+            {"acl_grant": {"acl_policy_id": "default", "principal_pattern": "owner", "permission": "read"}},
+            {"entity": {"type_id": "Concept", "entity_id": "shared", "canonical_title": "Shared retrieval method",
+                        "domain_ids": ["search", "embeddings"]}},
+            {"entity": {"type_id": "Problem", "entity_id": "leak", "canonical_title": "Leakage risk",
+                        "domain_ids": ["search"], "payload": {"state": "SUSPECTED", "resolution_criteria": "Replay"}}},
+            {"entity": {"type_id": "Problem", "entity_id": "leak",
+                        "payload": {"state": "PROVEN", "resolution_criteria": "Replay"}},
+             "evidence_ref": "independent replay"},
+        ]
+        events = tuple(d.AuthorityEvent(str(seq), "ns", "project", "owner", row, seq=seq)
+                       for seq, row in enumerate(source, 1))
+        runtime.knowledge.apply(d.ProjectionBatch("ns", events, d.ProjectionWatermark("ns", len(events))),
+                                d.ProjectionWatermark("ns"))
+        guard = d.Guard("kill", "ns", "search", "ranking", "KILL_LIST_BAN", "seen", strikes=3)
+        runtime.authority.transact(d.LockScope("ns", ("namespace",)), lambda view, now: d.CommitPlan(
+            events=(d.AuthorityEvent("guard-recorded", "ns", "guard.recorded", "owner", {"guard": guard}),),
+            changes=d.AuthorityChanges(guards=(guard,)),
+        ))
+        with TestClient(runtime.create_web_app(auth=auth)) as http:
+            for domain in ("search", "embeddings"):
+                items = http.get("/api/knowledge", headers=_OWNER, params={"kind": "Concept", "domain": domain}).json()["items"]
+                assert [row["entity_id"] for row in items] == ["shared"]
+            problems = http.get("/api/knowledge?kind=Problem&proven=true&domain=search", headers=_OWNER).json()["items"]
+            assert [(row["entity_id"], row["payload"]["state"]) for row in problems] == [("leak", "PROVEN")]
+            assert http.get("/api/knowledge?kind=Problem&domain=embeddings", headers=_OWNER).json()["items"] == []
+            guards = http.get("/api/knowledge?kind=Kill-List&scope=ranking&domain=search", headers=_OWNER).json()["items"]
+            assert [(row["scope_key"], row["strikes"]) for row in guards] == [("ranking", 3)]
+            assert http.get("/api/knowledge?kind=Kill-List&scope=other", headers=_OWNER).json()["items"] == []
+
+            row, = http.get("/api/approvals", headers=_OWNER).json()["publications"]
+            route = "/api/approvals/" + row["obligation_id"] + "/decision"
+            args = {"decision": "approve", "preview_digest": row["decision_digest"], "publication": {
+                "action_id": job.key.action_id, "revision": job.revision, "preview_digest": row["preview_digest"],
+            }}
+            reply = http.post(route, json=args, headers=_OWNER)
+            assert reply.status_code == 200, reply.text
+        with TestClient(runtime.create_web_app(auth=auth)) as http:
+            assert http.post(route, json=args, headers=_OWNER).json() == reply.json()
+            assert http.get("/api/approvals", headers=_OWNER).json()["publications"] == []
+        assert runtime.publications.get("ns", job.key).status == PublicationStatus.APPROVED
+
+
+def test_publication_worker_resumes_readback_without_rewriting_and_rejects_title_drift(lab, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from looplab_v2.adapters.delivery import mlflow_sink
+    from looplab_v2.adapters.delivery.confluence_plugin import ConfluenceSchedule
+
+    remote = _Confluence()
+    outbox = PublicationOutbox(tmp_path / "outbox.sqlite")
+    job = _publication(outbox, PublicationPhase.POST_RUN, "report")
+    outbox.approve(_selection(job), lab.owner)
+    publisher = ConfluencePublisher(outbox, remote, lambda ref, ns: _CONTENT, namespace_id="ns")
+    schedule = ConfluenceSchedule(outbox, schedule_id="test", namespace_id="ns", render=lambda phase, event: ())
+
+    class Feed:
+        def request(self, method, path):
+            return Reply(200, {"items": [], "next_cursor": None})
+
+    factory = SimpleNamespace(create=lambda: (schedule, publisher))
+    monkeypatch.setitem(sys.modules, "publication_test_factory", factory)
+    monkeypatch.setattr(mlflow_sink, "HTTPTransport", lambda *_args, **_kwargs: Feed())
+    args = [str(tmp_path / "events.sqlite"), "--files", str(tmp_path / "tracking"),
+            "--source", "authority", "--event-url", "http://localhost", "--once",
+            "--confluence-factory", "publication_test_factory:create"]
+    remote.fail_reads = True
+    assert mlflow_sink.main(args) == 0
+    assert outbox.get("ns", job.key).status == PublicationStatus.VERIFYING
+    assert len(remote.writes) == 1
+
+    remote.fail_reads = False
+    remote.pages["new-id"] = replace(remote.pages["new-id"], title="Moved by a concurrent editor")
+    assert mlflow_sink.main(args) == 0
+    assert outbox.get("ns", job.key).status == PublicationStatus.PARTIAL
+    assert len(remote.writes) == 1

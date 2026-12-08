@@ -1,6 +1,7 @@
 """Contract coverage for the v2 allocator and compute adapters."""
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from base64 import urlsafe_b64decode
 from dataclasses import replace
 import json
 import os
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import time
 from threading import Barrier
+from types import SimpleNamespace
 
 import psutil
 import pytest
@@ -19,7 +21,7 @@ from looplab_v2.adapters.compute import (
     KubernetesComputeBackend, LocalInventoryProvider, LocalProcessBackend, NvidiaGPUProvider,
     RayComputeBackend, SSHComputeBackend, SimulatedAcceleratorProvider, SlurmComputeBackend,
 )
-from looplab_v2.adapters.compute import accelerators
+from looplab_v2.adapters.compute import accelerators, ray_gang
 from looplab_v2.protocol.dto import (
     ActionKey, AllocationPlan, BoundaryRef, ExecutionFence, ExecutionGrant, ExecutionLookup, ExecutionRef,
     NoPlacement, PoolRef, ReleaseProof, ReservationRef, ResourceSpec, StageSpec, StageState, content_digest,
@@ -204,6 +206,68 @@ def test_aged_gang_prevents_bypass_by_continuous_small_jobs():
         allocator.close()
 
 
+def test_prefetch_targets_use_live_h200_capacity_without_taking_leases(allocator):
+    ddp = ResourceSpec(topology="2+2 DDP", accelerator_model="H200")
+    gang = reserve(allocator, ddp, "running-ddp")
+    allocator.bind_execution(gang.ref, "running-ddp", FENCE, ddp)
+    etas = {gang.ref: 45}
+    slots = (ONE, ONE, ONE, ONE)
+    inventory = allocator.inventory(POOL)
+    assert allocator.plan_prefetch(POOL, slots, running_eta_s=etas, prepare_within_s=30) == ()
+    result = allocator.plan_prefetch(POOL, slots, running_eta_s=etas, prepared=1, preparing=1)
+    assert [plan.slot_index for plan in result] == [0, 1]
+    assert {plan.available_in_s for plan in result} == {45}
+    assert len({identity for plan in result for identity in plan.placement.resource_ids}) == 4
+    assert {len(plan.groups[0][2]) for plan in result} == {1}
+    assert allocator.inventory(POOL) == inventory
+    assert allocator.plan_prefetch(POOL, slots, running_eta_s=etas, prefetch_depth=0) == ()
+    assert allocator.plan_prefetch(POOL, slots, running_eta_s=etas, admission_open=False) == ()
+    allocator.mark_unknown(gang.ref, "running-ddp", FENCE, True)
+    assert allocator.plan_prefetch(POOL, slots, running_eta_s=etas) == ()
+    release(allocator, gang)
+
+    single = reserve(allocator, ONE, "running-single")
+    allocator.bind_execution(single.ref, "running-single", FENCE, ONE)
+    cpu = ResourceSpec(topology="cpu", ram_mib=1024)
+    result = allocator.plan_prefetch(POOL, (ddp, ONE, cpu), running_eta_s={single.ref: 12})
+    assert [(target.placement.request, target.available_in_s) for target in result] == [(cpu, 0), (ddp, 12)]
+    assert [(group, len(ids)) for _, group, ids in result[-1].groups] == [("group-0", 2), ("group-1", 2)]
+    released = reserve(allocator, ONE, "still-free")
+    release(allocator, released)
+    release(allocator, single)
+
+
+def test_prefetch_respects_aged_reservation_for_a_waiting_gang():
+    clock = [0]
+    allocator = GangResourceAllocator(SimulatedAcceleratorProvider(), aging_s=5, clock=lambda: clock[0],
+                                     prefetch_depth=4)
+    try:
+        single = reserve(allocator, ONE, "running")
+        allocator.bind_execution(single.ref, "running", FENCE, ONE)
+        allocator.enqueue(FOUR, POOL, ActionKey("queued"))
+        assert len(allocator.plan_prefetch(POOL, (ONE, ONE, ONE))) == 3
+        clock[0] = 5
+        result = allocator.plan_prefetch(POOL, (ONE, FOUR, ONE), running_eta_s={single.ref: 8})
+        assert [(target.slot_index, target.available_in_s) for target in result] == [(1, 8)]
+        release(allocator, single)
+    finally:
+        allocator.close()
+
+
+def test_prefetch_selects_requested_tpu_slice_and_topology():
+    allocator = GangResourceAllocator(SimulatedAcceleratorProvider("TPU", group_sizes=(2, 2)),
+                                     prefetch_depth=2)
+    try:
+        request = ResourceSpec(topology="tpu", tpu_slice="slice-0", accelerator_count=4, gang=2)
+        other_slice = replace(request, tpu_slice="unknown")
+        planned, = allocator.plan_prefetch(POOL, (other_slice, request, request))
+        assert planned.slot_index == 1 and planned.available_in_s == 0
+        assert [len(group.resource_ids) for group in planned.groups] == [2, 2]
+        assert all(resource.startswith("tpu:") for group in planned.groups for resource in group.resource_ids)
+    finally:
+        allocator.close()
+
+
 def test_reservations_fence_release_and_bind_idempotently(allocator):
     lease = reserve(allocator, FOUR, "fenced")
     assert allocator.reserve(lease.plan, ActionKey("fenced")) == lease
@@ -240,10 +304,13 @@ def test_vendor_neutral_specs_and_environment(vendor, count, model, topology, vi
         assert all(device.spec.accelerator_vendor == vendor and device.spec.accelerator_count == 1
                    for device in provider.devices())
         lease = reserve(allocator, spec, "vendor")
-        base = {"KEEP": "1", visibility: "unleased"}
+        base = {"KEEP": "1", visibility: "unleased", "GPU_DEVICE_ORDINAL": "unleased"}
         child = accelerators.accelerator_environment(allocator.leased_devices(lease.ref), base)
         assert child[visibility] == ",".join(map(str, range(count)))
         assert child["KEEP"] == "1" and base[visibility] == "unleased"
+        assert "GPU_DEVICE_ORDINAL" not in child
+        if vendor == "AMD_ROCM":
+            assert "HIP_VISIBLE_DEVICES" not in child and "CUDA_VISIBLE_DEVICES" not in child
         assert isinstance(allocator.plan(replace(spec, accelerator_memory_mib=10**9),
                                          allocator.inventory(POOL)), NoPlacement)
         release(allocator, lease)
@@ -302,15 +369,19 @@ time.sleep(60)
 """
 
 
-def test_local_cancellation_kills_real_process_tree(tmp_path, allocator):
+@pytest.mark.parametrize("detached", [False, True], ids=["same-session", "detached-session"])
+def test_local_cancellation_kills_real_process_tree(tmp_path, allocator, detached):
     lease = reserve(allocator, FOUR, "tree-lease")
     marker = tmp_path / "children"
-    grant = grant_for("tree", FOUR, argv=(sys.executable, "-c", _TREE, str(marker)), reservation=lease.ref)
+    args = (sys.executable, "-c", _TREE, str(marker), *(("detach",) if detached else ()))
+    grant = grant_for("tree", FOUR, argv=args, reservation=lease.ref)
     backend = LocalProcessBackend(tmp_path / "custody", allocator, term_grace_s=0.15)
     receipt = backend.launch(grant)
     lookup = ExecutionLookup(grant.invocation_key, FENCE, receipt.ref)
     try:
         pids = wait_until(lambda: marker.read_text().split() if marker.exists() else (), lambda ids: len(ids) == 2)
+        if detached:
+            wait_until(lambda: tuple((tmp_path / "custody").glob("*.detached")))
         telemetry = backend.telemetry(lookup)
         assert telemetry is not None and telemetry.process_count >= 3 and telemetry.rss_bytes > 0
         assert backend.launch(grant) == receipt
@@ -470,6 +541,18 @@ def test_failure_before_spawn_keeps_lease_until_reconciled(tmp_path, allocator, 
     assert backend.reconcile(lookup) == terminal
 
 
+def test_ssh_remote_stop_fences_a_delayed_launch(tmp_path):
+    backend = LocalProcessBackend(tmp_path / "remote")
+    grant = grant_for("delayed")
+    lookup = ExecutionLookup(grant.invocation_key, FENCE)
+    stopped = backend._stop_by_invocation(lookup)
+    assert stopped.state == StageState.CANCELLED and stopped.release_proof.never_spawned
+    with pytest.raises(ProtocolError) as error:
+        backend.launch(grant)
+    assert error.value.code == ErrorCode.EXECUTION_UNKNOWN
+    assert backend.reconcile(lookup) == stopped
+
+
 class FakeScheduler:
     def __init__(self, kind):
         self.kind = kind
@@ -561,7 +644,9 @@ def test_scheduler_launch_poll_cancel_and_adopt(tmp_path, kind):
     assert executor.commands == []
     if kind == "slurm":
         assert {"--nodes=2", "--gpus-per-node=2", "--partition=gpu", "--time=2"}.issubset(command.argv)
-        assert shlex.split(command.argv[-1].removeprefix("--wrap=")) == ["exec", *grant.stage.argv]
+        step = shlex.split(command.argv[-1].removeprefix("--wrap="))
+        assert step[:5] == ["exec", "srun", "--nodes=2", "--ntasks=2", "--ntasks-per-node=1"]
+        assert step[-3:] == list(grant.stage.argv)
     elif kind == "kubernetes":
         spec = json.loads(command.stdin)["spec"]
         container = spec["template"]["spec"]["containers"][0]
@@ -630,3 +715,286 @@ def test_ssh_reference_adapter_runs_real_remote_entrypoint_via_executor(tmp_path
     finally:
         if allocator.reconcile(lease.ref).state != "RELEASED":
             backend.cancel(receipt.ref, FENCE)
+
+
+TPU = ResourceSpec(topology="tpu", accelerator_vendor="GOOGLE_TPU", accelerator_count=4,
+                   gang=2, tpu_slice="slice-0")
+DDP = ResourceSpec(topology="2+2 DDP")
+
+
+@pytest.mark.parametrize(("spec", "nodes", "resource"), [
+    (DDP, 2, "--gpus-per-node=2"), (FOUR, 1, "--gpus-per-node=4"),
+    (TPU, 2, "--gres=tpu:2"),
+])
+def test_slurm_gang_manifests_and_terminal_custody(tmp_path, spec, nodes, resource):
+    scheduler = FakeScheduler("slurm")
+    backend = SlurmComputeBackend(tmp_path, cluster="cluster", tpu_gres="tpu",
+                                  tpu_constraints={"slice-0": "tpu_slice_0"}, executor=scheduler)
+    grant = grant_for("slurm-gang", spec)
+    argv = backend.render_launch(grant).argv
+    assert {f"--nodes={nodes}", resource}.issubset(argv)
+    if spec == TPU:
+        assert "--constraint=tpu_slice_0" in argv
+    launch = backend.launch(grant)
+    lookup = ExecutionLookup(grant.invocation_key, FENCE, launch.ref)
+    scheduler.state = "COMPLETING"
+    assert backend.reconcile(lookup).release_proof is None
+    cancelled = backend.cancel(launch.ref, FENCE)
+    assert cancelled.delivered and cancelled.termination_confirmed
+    assert backend.reconcile(lookup).state == StageState.CANCELLED
+
+
+def test_cluster_job_uses_the_vendor_of_a_vendor_neutral_lease(tmp_path):
+    allocator = GangResourceAllocator(SimulatedAcceleratorProvider("AMD_ROCM"))
+    try:
+        lease = reserve(allocator, FOUR, "rocm")
+        grant = grant_for("cluster-vendor", FOUR, reservation=lease.ref)
+        slurm = SlurmComputeBackend(tmp_path, allocator=allocator, gpu_types={"AMD_ROCM": "mi300x"})
+        assert "--gpus-per-node=mi300x:4" in slurm.render_launch(grant).argv
+        kubernetes = KubernetesComputeBackend(tmp_path, image="stage:1", allocator=allocator)
+        job = json.loads(kubernetes.render_launch(grant).stdin)
+        resources = job["spec"]["template"]["spec"]["containers"][0]["resources"]
+        assert resources["limits"] == {"cpu": "1", "amd.com/gpu": "4"}
+        ray = RayComputeBackend(tmp_path, address="http://scheduler.invalid", allocator=allocator,
+                                gang_state_dir=tmp_path / "shared", hardware_resources={"AMD_ROCM": "rocm"})
+        config = json.loads(urlsafe_b64decode(ray.render_launch(grant).argv[-1]))
+        assert config["bundles"] == [{"CPU": 1, "GPU": 4, "rocm": 0.001}]
+        release(allocator, lease)
+    finally:
+        allocator.close()
+
+
+@pytest.mark.parametrize(("spec", "limits"), [
+    (DDP, [{"nvidia.com/gpu": "2"}] * 2),
+    (FOUR, [{"nvidia.com/gpu": "4"}]),
+    (TPU, [{"google.com/tpu": "2"}] * 2),
+])
+def test_kubernetes_volcano_gang_lifecycle(tmp_path, spec, limits):
+    scheduler = SimpleNamespace(name=None, phase="Pending", pods=[], submits=0)
+
+    def execute(command):
+        argv = command.argv
+        if "create" in argv:
+            data = json.loads(command.stdin)
+            if data["kind"] == "Command":
+                assert data["action"] == "AbortJob"
+                assert data["target"]["uid"] == "uid-1"
+                scheduler.phase = "Aborted"
+                return CommandResult(0)
+            scheduler.name = data["metadata"]["name"]
+            scheduler.submits += 1
+            raise subprocess.TimeoutExpired("kubectl", 1)
+        if "pods" in argv:
+            return CommandResult(0, json.dumps({"items": scheduler.pods}))
+        assert "jobs.batch.volcano.sh" in argv
+        return CommandResult(0, json.dumps({"metadata": {"name": scheduler.name, "uid": "uid-1"},
+                                            "status": {"state": {"phase": scheduler.phase}}}))
+
+    def connect():
+        return KubernetesComputeBackend(tmp_path, image="stage:1", volcano_queue="compute",
+                                        tpu_selectors={"slice-0": {"tpu-slice": "slice-0"}},
+                                        executor=execute)
+
+    backend = connect()
+    grant = grant_for("kubernetes-gang", spec, timeout=90)
+    manifest = json.loads(backend.render_launch(grant).stdin)
+    tasks = manifest["spec"]["tasks"]
+    assert manifest["apiVersion"] == "batch.volcano.sh/v1alpha1"
+    assert manifest["spec"]["minAvailable"] == len(limits) == len(tasks)
+    for rank, (task, expected) in enumerate(zip(tasks, limits, strict=True)):
+        pod = task["template"]["spec"]
+        container = pod["containers"][0]
+        assert dict(container["resources"]["limits"]) == {"cpu": "1", **expected}
+        assert container["env"][-1] == {"name": "LOOPLAB_NODE_RANK", "value": str(rank)}
+        assert pod["activeDeadlineSeconds"] == 90
+        assert pod["affinity"]["podAntiAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]
+        if spec == TPU:
+            assert pod["nodeSelector"] == {"tpu-slice": "slice-0"}
+    with pytest.raises(ProtocolError) as error:
+        backend.launch(grant)
+    assert error.value.code == ErrorCode.EXECUTION_UNKNOWN
+    backend = connect()
+    lookup = ExecutionLookup(grant.invocation_key, FENCE)
+    assert backend.reconcile(lookup).state == StageState.STARTING
+    scheduler.phase = "Running"
+    running = backend.reconcile(lookup)
+    assert running.state == StageState.RUNNING and running.ref is not None
+    assert backend.launch(grant).ref == running.ref and scheduler.submits == 1
+    scheduler.pods = [{"metadata": {"ownerReferences": [{"uid": "uid-1"}]}, "status": {"phase": "Running"}}]
+    cancel = backend.cancel(running.ref, FENCE)
+    assert cancel.delivered and not cancel.termination_confirmed
+    scheduler.pods[0]["status"]["phase"] = "Failed"
+    finished = backend.reconcile(lookup)
+    assert finished.state == StageState.CANCELLED and finished.release_proof.tree_terminated
+
+
+@pytest.mark.parametrize(("spec", "resource", "widths"), [
+    (DDP, "GPU", (2, 2)), (FOUR, "GPU", (4,)), (TPU, "TPU", (2, 2)),
+])
+def test_ray_gang_requires_rank_drain_evidence(tmp_path, spec, resource, widths):
+    scheduler = FakeScheduler("ray")
+    gang_dir = tmp_path / "shared"
+    backend = RayComputeBackend(tmp_path, address="http://scheduler.invalid", executor=scheduler,
+                               gang_state_dir=gang_dir, hardware_resources={"slice-0": "tpu_slice_0"})
+    grant = grant_for("ray-gang", spec, argv=("python", "train.py", "literal; value"))
+    command = backend.render_launch(grant)
+    config = json.loads(urlsafe_b64decode(command.argv[-1]))
+    assert config["argv"] == list(grant.stage.argv)
+    assert tuple(bundle[resource] for bundle in config["bundles"]) == widths
+    assert config["strategy"] == ("STRICT_SPREAD" if len(widths) > 1 else "STRICT_PACK")
+    if spec == TPU:
+        assert {bundle["tpu_slice_0"] for bundle in config["bundles"]} == {0.001}
+    launch = backend.launch(grant)
+    lookup = ExecutionLookup(grant.invocation_key, FENCE, launch.ref)
+    scheduler.state = "RUNNING"
+    assert backend.reconcile(lookup).state == StageState.STARTING
+    directory = gang_dir / config["name"]
+    directory.mkdir()
+    (directory / "running.json").write_text("{}")
+    assert backend.reconcile(lookup).state == StageState.RUNNING
+    cancel = backend.cancel(launch.ref, FENCE)
+    assert cancel.delivered and not cancel.termination_confirmed
+    assert (directory / "cancel.json").is_file()
+    scheduler.state = "CANCELLED"
+    assert backend.reconcile(lookup).state == StageState.UNKNOWN
+    (directory / "terminal.json").write_text(json.dumps({
+        "state": StageState.CANCELLED, "name": config["name"], "exit_code": None, "never_spawned": False,
+    }))
+    observation = backend.reconcile(lookup)
+    assert observation.state == StageState.CANCELLED and observation.release_proof.tree_terminated
+
+
+def test_ray_gang_runner_drains_workers_before_publishing_terminal(tmp_path, monkeypatch):
+    scheduler = FakeScheduler("ray")
+    backend = RayComputeBackend(tmp_path, address="http://scheduler.invalid", executor=scheduler,
+                               gang_state_dir=tmp_path / "shared")
+    script = (
+        "import os,pathlib,sys,time; "
+        "rank=os.environ['LOOPLAB_NODE_RANK']; "
+        "pathlib.Path(sys.argv[1],rank).write_text(str(os.getpid())); time.sleep(60)"
+    )
+    grant = grant_for("ray-driver", DDP, argv=(sys.executable, "-c", script, str(tmp_path)))
+    config = json.loads(urlsafe_b64decode(backend.render_launch(grant).argv[-1]))
+    receipt = backend.launch(grant)
+    scheduler.state = "RUNNING"
+    ready = Future()
+    ready.set_result(True)
+    group = SimpleNamespace(ready=lambda: ready, removed=False)
+    placements = []
+
+    def placement_group(bundles, strategy):
+        assert bundles == [{"CPU": 1, "GPU": 2}] * 2 and strategy == "STRICT_SPREAD"
+        return group
+
+    def ray_wait(pending, timeout):
+        done, remaining = wait(pending, timeout=timeout, return_when=FIRST_COMPLETED)
+        return list(done), list(remaining)
+
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        def remote(**settings):
+            assert settings == {"max_retries": 0}
+
+            def decorate(function):
+                def options(*, num_cpus, num_gpus, memory, resources, scheduling_strategy):
+                    assert (num_cpus, num_gpus, memory, resources) == (1, 2, 0, {})
+                    placements.append(scheduling_strategy.placement_group_bundle_index)
+                    return SimpleNamespace(remote=lambda *args: executor.submit(function, *args))
+
+                return SimpleNamespace(options=options)
+
+            return decorate
+
+        fake_ray = SimpleNamespace(init=lambda **_: None, get=Future.result, wait=ray_wait, remote=remote,
+                                   get_runtime_context=lambda: SimpleNamespace(
+                                       get_accelerator_ids=lambda: {"GPU": ["0", "1"]},
+                                   ))
+        fake_util = SimpleNamespace(
+            get_node_ip_address=lambda: "127.0.0.1", placement_group=placement_group,
+            placement_group_table=lambda pg: {"state": "REMOVED" if pg.removed else "CREATED"},
+            remove_placement_group=lambda pg: setattr(pg, "removed", True),
+        )
+        fake_strategy = SimpleNamespace(PlacementGroupSchedulingStrategy=SimpleNamespace)
+        monkeypatch.setitem(sys.modules, "ray", fake_ray)
+        monkeypatch.setitem(sys.modules, "ray.util", fake_util)
+        monkeypatch.setitem(sys.modules, "ray.util.scheduling_strategies", fake_strategy)
+        driver = executor.submit(ray_gang._run, config)
+        try:
+            markers = [tmp_path / str(rank) for rank in range(2)]
+            wait_until(lambda: all(marker.exists() and marker.read_text() for marker in markers))
+            pids = [int(marker.read_text()) for marker in markers]
+            assert placements == [0, 1]
+            assert all(alive(pid) for pid in pids)
+        finally:
+            backend.cancel(receipt.ref, FENCE)
+        assert driver.result(timeout=10) == 0 and group.removed
+        assert not any(alive(pid) for pid in pids)
+        observation = backend.reconcile(ExecutionLookup(grant.invocation_key, FENCE, receipt.ref))
+        assert observation.state == StageState.CANCELLED and observation.release_proof.tree_terminated
+
+
+@pytest.mark.parametrize(("spec", "vendor", "widths", "visibility"), [
+    (DDP, "AMD_ROCM", (2, 2), "ROCR_VISIBLE_DEVICES"),
+    (FOUR, "NVIDIA_GPU", (4,), "CUDA_VISIBLE_DEVICES"),
+    (TPU, "GOOGLE_TPU", (2, 2), "TPU_VISIBLE_CHIPS"),
+])
+def test_ssh_gang_launch_lost_reply_and_cancel_reap(tmp_path, spec, vendor, widths, visibility):
+    provider = SimulatedAcceleratorProvider(vendor, sum(widths), group_sizes=widths)
+
+    class Inventory:
+        def resources(self, pool):
+            return tuple({**row, "node": row["group"]} if row["kind"] == "accelerator" else
+                         {**row, "node": "group-0"} for row in provider.resources(pool))
+
+    allocator = GangResourceAllocator(Inventory())
+    launches = []
+
+    def execute(command):
+        data = json.loads(command.stdin)
+        node = command.argv[3]
+        data["state_dir"] = str(tmp_path / node)
+        result = subprocess.run(shlex.split(command.argv[4]), input=json.dumps(data), capture_output=True,
+                                text=True, timeout=10, check=False)
+        if data["method"] == "launch":
+            launches.append(node)
+            if node == "host-0":
+                raise subprocess.TimeoutExpired("ssh", 1)
+        return CommandResult(result.returncode, result.stdout, result.stderr)
+
+    def connect():
+        hosts = {f"group-{rank}": f"host-{rank}" for rank in range(len(widths))}
+        return SSHComputeBackend("primary", hosts=hosts, coordinator_state_dir=tmp_path / "coordinator",
+                                 remote_python=sys.executable, executor=execute, allocator=allocator)
+
+    lease = reserve(allocator, spec, "ssh-gang")
+    script = (
+        "import os,pathlib,sys,time; "
+        "rank=os.environ['LOOPLAB_NODE_RANK']; "
+        "pathlib.Path(sys.argv[1],rank).write_text(os.environ[sys.argv[2]]); time.sleep(60)"
+    )
+    grant = grant_for("ssh-gang", spec, argv=(sys.executable, "-c", script, str(tmp_path), visibility),
+                      reservation=lease.ref)
+    receipt = None
+    try:
+        backend = connect()
+        assert len(backend.render_gang_launch(grant)) == len(widths)
+        with pytest.raises(ProtocolError) as error:
+            backend.launch(grant)
+        assert error.value.code == ErrorCode.EXECUTION_UNKNOWN
+        backend = connect()
+        lookup = ExecutionLookup(grant.invocation_key, FENCE)
+        running = wait_until(lambda: backend.reconcile(lookup), lambda row: row.state == StageState.RUNNING)
+        receipt = backend.launch(grant)
+        assert receipt.ref == running.ref and sorted(launches) == [f"host-{i}" for i in range(len(widths))]
+        for rank, expected in enumerate(widths):
+            marker = tmp_path / str(rank)
+            wait_until(marker.exists)
+            assert len(marker.read_text().split(",")) == expected
+        cancel = backend.cancel(running.ref, FENCE)
+        assert cancel.delivered and cancel.termination_confirmed
+        terminal = backend.reconcile(lookup)
+        assert terminal.state == StageState.CANCELLED and terminal.release_proof.tree_terminated
+        release(allocator, lease, terminal.release_proof)
+    finally:
+        if receipt is not None:
+            backend.cancel(receipt.ref, FENCE)
+        allocator.close()

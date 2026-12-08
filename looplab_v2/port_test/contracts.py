@@ -56,6 +56,7 @@ class ContractFixtures:
     knowledge_events: Callable[[str], tuple[d.AuthorityEvent, ...]] | None = None
     corrupt_blob: Callable[[d.ArtifactRef, d.AccessContext], None] | None = None
     retry_serialization: bool = False
+    await_wave: Callable[[d.WaveRef], d.WaveReceipt] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -425,7 +426,7 @@ def _wave_recovery(waves: ports.WaveExecutor, ctx: CaseContext) -> None:
     proxy = FaultAdapter(waves, crash_before_ack("dispatch"))
     _refused(lambda: proxy.dispatch(order, key), CrashBeforeAck, "Expected crash after wave dispatch")
     ref = waves.dispatch(order, key)
-    receipt = waves.observe(ref)
+    receipt = ctx.fixtures.await_wave(ref) if ctx.fixtures.await_wave else waves.observe(ref)
     _require(ref.wave_id == order.wave_id and receipt.wave == ref, "Wave retry lost its identity")
     if receipt.state.upper() == "SUCCEEDED":
         successes = {row.ref.invocation_id for row in receipt.observations if row.state.upper() == "SUCCEEDED"}
@@ -433,6 +434,9 @@ def _wave_recovery(waves: ports.WaveExecutor, ctx: CaseContext) -> None:
                  "Wave reported success without distinct quorum evidence")
     else:
         _require(waves.cancel(ref, entries[0].claim).requested, "Unsettled wave did not accept cancellation")
+        if ctx.fixtures.await_wave:
+            ctx.fixtures.await_wave(ref)
+            raise ContractViolation("Fixture wave did not reach quorum")
     invalid = replace(order, wave_id=ctx.namespace + "-invalid", quorum=len(entries) + 1)
     _refused(lambda: waves.dispatch(invalid, ctx.key("bad-quorum")),
              (ProtocolError, ValueError), "Wave accepted a quorum greater than enrollment")
@@ -502,9 +506,7 @@ def _blade_pin(registry: ports.BladeRegistry, ctx: CaseContext) -> None:
     revision = d.ProtocolRevision(ctx.namespace, 1, "measurement", "admission")
     matched = registry.match(d.Trigger("port-test.started", ctx.namespace, ctx.namespace),
                              d.PolicySnapshot(revision, (selection,)))
-    _require(all((row.blade_id, row.version, row.manifest_digest)
-                 == (manifest.blade_id, manifest.version, manifest.manifest_digest) for row in matched),
-             "Trigger matching used a blade outside the frozen policy")
+    _require(matched == (manifest,), "Trigger matching omitted or changed the selected blade")
 
 
 P = TypeVar("P")

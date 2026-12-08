@@ -6,12 +6,13 @@ import json
 import sqlite3
 import time
 from collections import defaultdict
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from math import isfinite
 from pathlib import Path
 from threading import RLock
+from typing import NamedTuple
 
 from looplab_v2.protocol.dto import (
     ActionKey, AllocationPlan, AllocationSnapshot, ExecutionFence, InventorySnapshot, JSONMap,
@@ -44,6 +45,22 @@ class _Requirements:
     vendor: AcceleratorVendor | None
     groups: tuple[int, ...]
     gpu_only: bool
+
+
+@dataclass(frozen=True, slots=True)
+class PrefetchTarget:
+    """Advisory execution slot for one CPU-only card preparation."""
+
+    slot_index: int
+    placement: AllocationPlan
+    available_in_s: float
+    groups: tuple[PrefetchGroup, ...]
+
+
+class PrefetchGroup(NamedTuple):
+    node: str
+    group: str
+    resource_ids: tuple[str, ...]
 
 
 def _requirements(request: ResourceSpec) -> _Requirements:
@@ -99,6 +116,18 @@ def _plan_from_json(data: bytes) -> AllocationPlan:
     record = json.loads(data)
     return AllocationPlan(PoolRef(**record["pool"]), record["inventory_rev"],
                           tuple(record["resource_ids"]), ResourceSpec(**record["request"]))
+
+
+def _prefetch_headroom(depth: int, prepared: int, preparing: int, admission_open: bool) -> int:
+    if any(type(value) is not int or value < 0 for value in (depth, prepared, preparing)):
+        raise ValueError("Prefetch depth and queue counts must be nonnegative integers")
+    return max(0, depth - prepared - preparing) if admission_open else 0
+
+
+def _prefetch_seconds(seconds: float) -> float:
+    if type(seconds) not in (int, float) or not isfinite(seconds) or seconds < 0:
+        raise ValueError("Prefetch timing must be finite and nonnegative")
+    return float(seconds)
 
 
 def _device_sets(
@@ -247,13 +276,22 @@ class GangResourceAllocator:
 
     @staticmethod
     def _inventory(db: sqlite3.Connection, pool: PoolRef, rows: tuple[JSONMap, ...]) -> InventorySnapshot:
+        plans = tuple(_plan_from_json(record["plan"])
+                      for record in db.execute("SELECT plan FROM reservations WHERE state != 'RELEASED'"))
+        return GangResourceAllocator._project_inventory(pool, rows, plans)
+
+    @staticmethod
+    def _project_inventory(
+        pool: PoolRef, rows: tuple[JSONMap, ...], plans: Sequence[AllocationPlan],
+        *, inventory_rev: str | None = None,
+    ) -> InventorySnapshot:
         resources = {row["id"]: row for row in rows}
-        occupied = {row[0] for row in db.execute("SELECT resource_id FROM occupancy")}
+        occupied = {item for plan in plans for item in plan.resource_ids
+                    if not item.startswith("ram:")}
         busy_nodes = {str(resources[item]["node"]) for item in occupied if item in resources}
         exclusive_nodes: set[str] = set()
         ram_used: dict[str, int] = defaultdict(int)
-        for record in db.execute("SELECT plan FROM reservations WHERE state != 'RELEASED'"):
-            plan = _plan_from_json(record["plan"])
+        for plan in plans:
             active_rows = [resources[item] for item in plan.resource_ids if item in resources]
             if plan.request.exclusive:
                 exclusive_nodes.update(str(row["node"]) for row in active_rows)
@@ -266,7 +304,7 @@ class GangResourceAllocator:
             "busy": row["id"] in occupied or str(row["node"]) in exclusive_nodes,
             "node_busy": str(row["node"]) in busy_nodes,
         } for row in rows)
-        return InventorySnapshot(pool, content_digest(rows), projected)
+        return InventorySnapshot(pool, inventory_rev or content_digest(rows), projected)
 
     def inventory(self, pool: PoolRef) -> InventorySnapshot:
         rows = self._rows(pool)
@@ -396,9 +434,59 @@ class GangResourceAllocator:
         self, *, prepared: int, preparing: int, admission_open: bool = True,
     ) -> int:
         """Calculate CPU-only preparation headroom without reserving execution slots."""
-        if min(prepared, preparing) < 0:
-            raise ValueError("Queue counts cannot be negative")
-        return max(0, self.prefetch_depth - prepared - preparing) if admission_open else 0
+        return _prefetch_headroom(self.prefetch_depth, prepared, preparing, admission_open)
+
+    def plan_prefetch(
+        self, pool: PoolRef, target_slots: Sequence[ResourceSpec], *,
+        prepared: int = 0, preparing: int = 0, admission_open: bool = True,
+        running_eta_s: Mapping[ReservationRef, float] | None = None,
+        prepare_within_s: float | None = None, prefetch_depth: int | None = None,
+    ) -> tuple[PrefetchTarget, ...]:
+        """Earmark up to the remaining backlog capacity in caller priority order.
+
+        Each input slot represents one card. Known running leases may free slots
+        within the lead time. Other leases and earlier earmarks stay occupied
+        throughout the forecast. This method neither queues nor reserves any work.
+        """
+        depth = self.prefetch_depth if prefetch_depth is None else prefetch_depth
+        headroom = _prefetch_headroom(depth, prepared, preparing, admission_open)
+        if not headroom or not target_slots:
+            return ()
+        horizon = _prefetch_seconds(prepare_within_s) if prepare_within_s is not None else float("inf")
+        etas = {ref.reservation_id: _prefetch_seconds(eta) for ref, eta in (running_eta_s or {}).items()}
+        rows = self._rows(pool)
+        with self._transaction() as db:
+            active = tuple(
+                (_plan_from_json(row["plan"]), etas.get(row["id"]) if row["state"] == "ACTIVE" else None)
+                for row in db.execute("SELECT id, state, plan FROM reservations WHERE state != 'RELEASED'")
+            )
+            current = self._project_inventory(pool, rows, [plan for plan, _ in active])
+            aged = self._aged(self._queue(db, pool), current)
+        windows = sorted({0.0, *(eta for _, eta in active if eta is not None and eta <= horizon)})
+        provisioned = {row["id"]: row for row in rows}
+        targets = []
+        for index, request in enumerate(target_slots):
+            protected, ram = self._protection(aged[1], current) if aged and aged[1].request != request else (None, None)
+            for when in windows:
+                held = [plan for plan, eta in active if eta is None or eta > when]
+                held.extend(target.placement for target in targets)
+                inventory = self._project_inventory(pool, rows, held, inventory_rev=current.inventory_rev)
+                plan = _placement(request, inventory, protected=protected, protected_ram=ram)
+                if isinstance(plan, AllocationPlan):
+                    groups = defaultdict(list)
+                    for identity in plan.resource_ids:
+                        row = provisioned[identity]
+                        if row["kind"] == "accelerator":
+                            groups[str(row["node"]), str(row.get("group", ""))].append(identity)
+                    targets.append(PrefetchTarget(index, plan, when, tuple(
+                        PrefetchGroup(node, group, tuple(ids)) for (node, group), ids in sorted(groups.items())
+                    )))
+                    break
+                if not plan.retryable:
+                    raise ValueError(plan.reason)
+            if len(targets) == headroom:
+                break
+        return tuple(sorted(targets, key=lambda target: (target.available_in_s, target.slot_index)))
 
     @staticmethod
     def _reservation(db: sqlite3.Connection, ref: ReservationRef) -> sqlite3.Row:
@@ -469,6 +557,10 @@ class GangResourceAllocator:
                            ("UNKNOWN_HELD" if unknown else "ACTIVE", row["id"]))
 
     def leased_devices(self, ref: ReservationRef) -> tuple[JSONMap, ...]:
+        return tuple(row for row in self.leased_resources(ref) if row["kind"] == "accelerator")
+
+    def leased_resources(self, ref: ReservationRef) -> tuple[JSONMap, ...]:
+        """Return the held physical inventory rows, including host CPU and RAM anchors."""
         with self._transaction() as db:
             record = self._reservation(db, ref)
             if record["state"] == "RELEASED":
@@ -478,7 +570,7 @@ class GangResourceAllocator:
         selected = [row for row in rows if row["id"] in plan.resource_ids]
         if len(selected) != len(plan.resource_ids) or content_digest(rows) != plan.inventory_rev:
             raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Physical inventory changed after reservation")
-        return tuple(row for row in selected if row["kind"] == "accelerator")
+        return tuple(selected)
 
     def release(self, ref: ReservationRef, proof: ReleaseProof) -> ReleaseReceipt:
         self.validate_fence(proof.invocation_key, proof.fence)

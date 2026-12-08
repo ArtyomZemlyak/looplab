@@ -13,6 +13,7 @@ import socket
 import socketserver
 import ssl
 import subprocess
+import sys
 import tempfile
 from threading import Event, Thread
 from types import SimpleNamespace
@@ -21,6 +22,10 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
+from looplab_v2.adapters.isolation import (
+    L0CooperativeBoundary, L1SealedBoundary, L1SupervisedBoundary, L2BlindVaultBoundary, L2ContainerBoundary,
+    L2HostBoundary,
+)
 from looplab_v2.adapters.isolation.blind_vault import (
     BlindVaultClient, BlindVaultService, LockboxLedger, LockboxManifest, SCORE_CAPABILITY,
     TicketState, VAULT_AUDIENCE, VaultSocketTransport, VaultTLSServer, VaultUnixServer,
@@ -87,6 +92,14 @@ def test_authenticated_owner_amends_through_active_driver_and_worker_claim(lab, 
     assert revised.protocol_rev == 3
     assert revised.admission_digest == active.admission_digest
     assert revised.measurement_digest != active.measurement_digest
+    preset = lab.service.submit(c.SubmitAmend(
+        "study", c.AmendPayload("Switch execution preset", preset="heavy-gpu-ddp"), protocol_rev=3,
+        driver_term=1,
+    ), owner.access)
+    assert preset.http_status == 200 and preset.response["protocol"].protocol_rev == 4
+    upgraded = lab.service.status(c.StatusCommand("study", "full"), owner.access)
+    assert upgraded.studies[0].preset_id == "heavy-gpu-ddp"
+    assert upgraded.studies[0].driver_term == lease.driver_term
 
 
 def test_worker_cannot_assert_owner_in_body_headers_or_token(lab, auth):
@@ -111,6 +124,9 @@ def test_worker_cannot_assert_owner_in_body_headers_or_token(lab, auth):
     with pytest.raises(ProtocolError) as unchecked_capability:
         auth.issue_worker("operator", "ns", ("create_study",))
     assert unchecked_capability.value.http_status == 403
+    with pytest.raises(ProtocolError) as unchecked_amend:
+        auth.issue_worker("operator", "ns", ("amend",))
+    assert unchecked_amend.value.http_status == 403
     assert auth.verify_token(token).access.principal_id != auth.verify_token(
         auth.issue_owner("operator", "ns")).access.principal_id
 
@@ -240,6 +256,115 @@ def test_sealed_and_blind_profiles_keep_device_claim_independent():
     assert unavailable.value.http_status == 412
 
 
+def _boundary(provider, contour, *, resources=None, required=()):
+    plan = d.BoundaryPlan(d.IsolationRequest(contour, required, resources or d.ResourceSpec()),
+                          "invocation", d.ExecutionFence("store", 1))
+    return plan, provider.prepare(plan, d.ActionKey("isolated-stage"))
+
+
+def test_cooperative_boundary_runs_local_cpu_and_attests_no_security_claims():
+    contour = d.IsolationContour.L0
+    provider = ProfileIsolationProvider({contour: L0CooperativeBoundary()})
+    plan, receipt = _boundary(provider, contour)
+    result = provider.run(receipt.ref, receipt.nonce, ("/bin/sh", "-c", "read word; printf '%s' \"$word\""),
+                          input=b"cooperative\n")
+    assert result.returncode == 0 and result.stdout == b"cooperative"
+    attestation = provider.attest(receipt.ref, receipt.nonce)
+    assert not any(getattr(attestation, capability.name) for capability in fields(CapabilityVector))
+    assert provider.destroy(receipt.ref, plan.fence).destroyed
+    with pytest.raises(ProtocolError) as unavailable:
+        provider.require_launch(d.IsolationRequest(contour, ("scorer_integrity",)))
+    assert unavailable.value.http_status == 412
+
+
+def test_supervised_boundary_scrubs_credentials_uses_private_workspace_and_enforces_deadline(tmp_path, monkeypatch):
+    contour = d.IsolationContour.L1
+    backend = L1SupervisedBoundary(root=tmp_path)
+    provider = ProfileIsolationProvider({contour: backend})
+    if os.geteuid() == 0:
+        with pytest.raises(ProtocolError) as unavailable:
+            _boundary(provider, contour)
+        assert unavailable.value.http_status == 412
+        return
+    monkeypatch.setenv("LOOPLAB_OWNER_TOKEN", "operator-session-test-secret")
+    monkeypatch.setenv("BASH_ENV", str(tmp_path / "operator-profile.sh"))
+    (tmp_path / "operator-profile.sh").write_text("exit 82\n")
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / "HEAD").write_text("operator state")
+    plan, receipt = _boundary(provider, contour)
+    workspace = backend.workspace(receipt.ref)
+    assert workspace.stat().st_mode & 0o777 == 0o700
+    result = provider.run(receipt.ref, receipt.nonce, ("/bin/bash", "-s"), input=b"""
+set -eu
+test "$HOME" = "$PWD"
+test "$TMPDIR" = "$PWD"
+test -z "${LOOPLAB_OWNER_TOKEN:-}"
+test -z "${BASH_ENV:-}"
+mkdir -p .git
+echo candidate > .git/HEAD
+echo ran
+""")
+    assert result.returncode == 0 and result.stdout == b"ran\n"
+    assert (workspace / ".git" / "HEAD").read_text() == "candidate\n"
+    assert (tmp_path / ".git" / "HEAD").read_text() == "operator state"
+    with pytest.raises(subprocess.TimeoutExpired):
+        provider.run(receipt.ref, receipt.nonce, ("/bin/sh", "-c", "sleep 30 & wait"), timeout_s=0.1)
+    attestation = provider.attest(receipt.ref, receipt.nonce)
+    assert attestation.process_containment and not attestation.credential_isolation
+    assert provider.destroy(receipt.ref, plan.fence).destroyed
+    assert not workspace.exists()
+
+
+def test_host_boundary_requires_real_principals_mounts_and_cgroup(tmp_path, lab):
+    contour = d.IsolationContour.L2_HOST
+    roots = [tmp_path / name for name in ("authority", "scorer", "labels", "credentials")]
+    for path in roots:
+        path.mkdir()
+    # Existing paths alone cannot prove ownership separation or an enforceable service.
+    backend = L2HostBoundary(worker_uid=65534, worker_gid=65534, authority_uid=65001, judge_uid=65002,
+                             authority_root=roots[0], scorer_root=roots[1], labels_root=roots[2],
+                             credentials_root=roots[3], systemd_run="/bin/false", systemctl="/bin/false")
+    provider = ProfileIsolationProvider({contour: backend})
+    lab.service.isolation = provider
+    receipt = lab.service.start(c.StartCommand(create_spec=c.CreateStudySpec("host", "task"), domain="regression",
+                                              mode="isolated", protocol=c.ProtocolSpec(isolation_minimum=contour)),
+                                lab.owner)
+    assert receipt.http_status == 412 and receipt.error.code == E.ISOLATION_UNENFORCEABLE
+    with pytest.raises(ProtocolError) as refused:
+        _boundary(provider, contour)
+    assert refused.value.http_status == 412
+    argv = backend._argv("test.service", ("/bin/true",), 5)
+    assert f"--property=ReadOnlyPaths={roots[0]} {roots[1]}" in argv
+    assert f"--property=InaccessiblePaths=/run {roots[2]} {roots[3]}" in argv
+    assert {"--property=User=65534", "--property=PrivateNetwork=yes", "--property=DevicePolicy=closed",
+            "--property=NoNewPrivileges=yes", "--property=TasksMax=128"} <= set(argv)
+
+
+def test_container_boundary_pins_image_and_refuses_unavailable_daemon(tmp_path, lab):
+    contour = d.IsolationContour.L2_CONTAINER
+    address = tmp_path / "missing.sock"
+    with pytest.raises(ValueError, match="immutable"):
+        L2ContainerBoundary(image="worker:latest", daemon_socket=address)
+    image = "worker@sha256:" + "a" * 64
+    backend = L2ContainerBoundary(image=image, daemon_socket=address, docker="/bin/false")
+    provider = ProfileIsolationProvider({contour: backend})
+    lab.service.isolation = provider
+    receipt = lab.service.start(c.StartCommand(create_spec=c.CreateStudySpec("oci", "task"), domain="regression",
+                                              mode="isolated", protocol=c.ProtocolSpec(isolation_minimum=contour)),
+                                lab.owner)
+    assert receipt.http_status == 412 and receipt.error.code == E.ISOLATION_UNENFORCEABLE
+    with pytest.raises(ProtocolError) as refused:
+        _boundary(provider, contour)
+    assert refused.value.http_status == 412
+    argv = backend._create_argv("runner", ("/bin/sh", "-c", "true"))
+    assert argv[-4:] == ("--", image, "-c", "true")
+    assert {"--read-only", "--network=none", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+            "--pull=never", "--user=65534:65534", "--cgroupns=private"} <= set(argv)
+    assert all(not option.startswith(("--volume", "--mount", "--device", "--privileged", "--pid=host"))
+               for option in argv)
+
+
 @pytest.fixture
 def openssl():
     binary = shutil.which("openssl", path=os.defpath)
@@ -274,6 +399,51 @@ def test_sealing_uses_public_recipient_and_private_key_stays_with_operator(tmp_p
         unsealer.unseal(ciphertext, context=b"wrong-release")
     with pytest.raises(SealingError):
         unsealer.unseal(ciphertext[:-1] + bytes([ciphertext[-1] ^ 1]), context=context)
+
+
+def test_sealed_boundary_stages_only_pinned_ciphertext_and_refuses_tampering(tmp_path, openssl):
+    operator, worker = tmp_path / "operator", tmp_path / "worker"
+    operator.mkdir()
+    worker.mkdir()
+    private = operator / "private.pem"
+    public = worker / "recipient.pem"
+    sealed = worker / "labels.sealed"
+    openssl("genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", str(private))
+    openssl("pkey", "-in", str(private), "-pubout", "-out", str(public))
+    plaintext = b"operator's protected labels"
+    context = b"dataset:release"
+    sealer = PublicKeySealer(public)
+    ciphertext = sealer.seal(plaintext, context=context)
+    sealed.write_bytes(ciphertext)
+    pin = sha256(ciphertext).hexdigest()
+    contour = d.IsolationContour.L1_SEALED
+    backend = L1SealedBoundary(sealer, sealed, envelope_sha256=pin, root=worker)
+    provider = ProfileIsolationProvider({contour: backend})
+    if os.geteuid() == 0:
+        with pytest.raises(ProtocolError) as unavailable:
+            _boundary(provider, contour)
+        assert unavailable.value.http_status == 412
+        return
+    invalid = L1SealedBoundary(PublicKeySealer(private), sealed, envelope_sha256=pin, root=worker)
+    with pytest.raises(ProtocolError) as private_recipient:
+        _boundary(ProfileIsolationProvider({contour: invalid}), contour)
+    assert private_recipient.value.http_status == 412
+    plan, receipt = _boundary(provider, contour)
+    assert provider.attest(receipt.ref, receipt.nonce).label_confidentiality
+    workspace = backend.workspace(receipt.ref)
+    assert {path.name for path in workspace.iterdir()} == {backend.labels_name}
+    result = provider.run(receipt.ref, receipt.nonce, ("/bin/cat", backend.labels_name))
+    assert result.returncode == 0 and result.stdout == ciphertext and plaintext not in result.stdout
+    assert OperatorKeyUnsealer(private).unseal(result.stdout, context=context) == plaintext
+    with pytest.raises(SealingError):
+        OperatorKeyUnsealer(public).unseal(result.stdout, context=context)
+    staged = workspace / backend.labels_name
+    staged.unlink()
+    staged.write_bytes(b"tampered")
+    with pytest.raises(ProtocolError) as tampered:
+        provider.run(receipt.ref, receipt.nonce, ("/bin/true",))
+    assert tampered.value.http_status == 412
+    assert provider.destroy(receipt.ref, plan.fence).destroyed
 
 
 @pytest.fixture
@@ -347,24 +517,61 @@ def test_judge_rejects_code_and_noncanonical_parquet_without_burning(auth, vault
         assert ledger.ticket_state("ticket") == TicketState.MINTED
 
 
-def test_pre_read_burn_survives_crash_reopen_and_release_alias(auth, vault_setup):
+def test_pre_read_burn_survives_process_exit_over_socket_and_release_alias(auth, vault_setup, monkeypatch):
     ledger, manifest, token, key = vault_setup
 
-    class SimulatedCrash(BaseException):
-        """Bypass ordinary exception settlement, as an abrupt process exit would."""
+    child_script = """
+import os
+import socket
+import sys
+from types import SimpleNamespace
+from looplab_v2.adapters.isolation.blind_vault import BlindVaultService, LockboxLedger, TicketState, _VaultHandler
+from looplab_v2.adapters.isolation.owner_auth import PrincipalAuthenticator
 
-    def crash(pinned):
-        assert pinned == manifest
-        assert LockboxLedger(ledger.path).ticket_state("ticket") == TicketState.PRE_READ_BURNED
-        raise SimulatedCrash()
+ledger = LockboxLedger(sys.argv[1])
+def crash_before_read(manifest):
+    assert manifest.release_id == "release"
+    assert LockboxLedger(ledger.path).ticket_state("ticket") == TicketState.PRE_READ_BURNED
+    os._exit(73)
+
+auth = PrincipalAuthenticator(worker_key=b"worker-key" * 4)
+vault = BlindVaultService(auth, ledger, crash_before_read, signing_key=b"receipt-key" * 4)
+with socket.socket(fileno=int(sys.argv[2])) as connection:
+    connection.settimeout(5)
+    _VaultHandler(connection, "local", SimpleNamespace(vault=vault))
+"""
 
     data = encode_predictions([0.0, 0.0, 0.0])
-    with pytest.raises(SimulatedCrash):
-        BlindVaultClient(BlindVaultService(auth, ledger, crash, signing_key=key)).score(token, "ticket", data)
+    server, client = socket.socketpair()
+    with server, client:
+        process = subprocess.Popen((sys.executable, "-c", child_script, str(ledger.path), str(server.fileno())),
+                                   pass_fds=(server.fileno(),))
+        server.close()
+
+        @contextmanager
+        def connect(_transport):
+            client.settimeout(5)
+            yield client
+
+        monkeypatch.setattr(VaultSocketTransport, "_connect", connect)
+        try:
+            with pytest.raises(ProtocolError) as lost:
+                BlindVaultClient(VaultSocketTransport("connected.sock")).score(token, "ticket", data)
+            assert lost.value.code == E.EXECUTION_UNKNOWN
+            assert process.wait(timeout=5) == 73
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+
     reopened = LockboxLedger(ledger.path)
     reopened.retract("ticket")
     assert reopened.ticket_state("ticket") == TicketState.PRE_READ_BURNED
-    restarted = BlindVaultService(auth, reopened, crash, signing_key=key)
+
+    def forbid_read(_):
+        pytest.fail("A burned ticket caused protected labels to be read again")
+
+    restarted = BlindVaultService(auth, reopened, forbid_read, signing_key=key)
     with pytest.raises(ProtocolError) as consumed:
         BlindVaultClient(restarted).score(token, "ticket", data)
     assert consumed.value.code == E.LOCKBOX_EXHAUSTED
@@ -405,7 +612,13 @@ def test_vault_over_private_unix_socket(auth, vault_setup, monkeypatch):
     # AF_UNIX address length includes the entire path, so use a short private directory.
     with tempfile.TemporaryDirectory(dir="/tmp") as directory:
         path = Path(directory) / "vault.sock"
-        client = BlindVaultClient(VaultSocketTransport(path))
+        transport = VaultSocketTransport(path)
+        client = BlindVaultClient(transport)
+        contour = d.IsolationContour.L2_BLIND_VAULT
+        provider = ProfileIsolationProvider({contour: L2BlindVaultBoundary(transport)})
+        with pytest.raises(ProtocolError) as same_uid:
+            _boundary(provider, contour)
+        assert same_uid.value.http_status == 412
         data = encode_predictions([0.0, 1.0, 2.0])
         try:
             server = VaultUnixServer(path, vault)
@@ -495,12 +708,17 @@ def test_vault_mutual_tls_requires_client_certificate(auth, vault_setup, openssl
         server = VaultTLSServer(address, vault, server_tls)
         receive = server._handle_request_noblock
     with server:
-        remote = BlindVaultClient(VaultSocketTransport(server.server_address, context=client_tls,
-                                                      server_hostname="localhost"))
+        transport = VaultSocketTransport(server.server_address, context=client_tls, server_hostname="localhost")
+        contour = d.IsolationContour.L2_BLIND_VAULT
+        provider = ProfileIsolationProvider({contour: L2BlindVaultBoundary(transport)})
 
         @contextmanager
-        def handle_request():
-            runner = Thread(target=receive)
+        def handle_request(count=1):
+            def receive_requests():
+                for _ in range(count):
+                    receive()
+
+            runner = Thread(target=receive_requests, daemon=True)
             runner.start()
             try:
                 yield
@@ -510,9 +728,26 @@ def test_vault_mutual_tls_requires_client_certificate(auth, vault_setup, openssl
 
         with handle_request():
             with pytest.raises(ProtocolError) as no_client_cert:
-                remote.score(token, "ticket", data)
-            assert no_client_cert.value.code == E.EXECUTION_UNKNOWN
+                _boundary(provider, contour)
+            assert no_client_cert.value.http_status == 412
             assert ledger.ticket_state("ticket") == TicketState.MINTED
         client_tls.load_cert_chain(tmp_path / "client.pem", tmp_path / "client.key")
         with handle_request():
-            assert remote.score(token, "ticket", data).score == 0.0
+            plan, boundary = _boundary(provider, contour)
+        with handle_request():
+            attestation = provider.attest(boundary.ref, boundary.nonce)
+        assert attestation.label_confidentiality and attestation.scorer_integrity and attestation.journal_integrity
+        assert attestation.credential_isolation and attestation.durability
+        assert not attestation.process_containment and not attestation.device_exclusivity
+        with handle_request():
+            with pytest.raises(ProtocolError) as commands_forbidden:
+                provider.run(boundary.ref, boundary.nonce, ("/bin/true",))
+            assert commands_forbidden.value.http_status == 412
+        with handle_request(count=2):
+            score = provider.score_predictions(boundary.ref, boundary.nonce, token, "ticket", data)
+        assert score.score == 0.0 and verify_score_receipt(key, score)
+        with handle_request():
+            with pytest.raises(ProtocolError) as replay:
+                transport.score(token, "ticket", score.nonce, data)
+            assert replay.value.http_status == 403
+        assert provider.destroy(boundary.ref, plan.fence).destroyed

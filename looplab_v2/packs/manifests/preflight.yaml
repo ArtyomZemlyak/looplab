@@ -1,0 +1,234 @@
+# Built-in deterministic blade definitions. The loader binds the installed code digest.
+---
+api_version: looplab.blade/v1
+id: foresight-ranker
+version: 1.0.0
+pack: pack:preflight
+kind: cognition
+implementation:
+  adapter: python-pure
+  entry: looplab_v2.packs.builtin_blades:foresight_ranker
+'on':
+  events:
+  - card.prepared
+blocks: []
+enforcement: async
+origin:
+  type: user_request
+  ref: docs/92-looplab-2-master-architecture-2026-12-08.md#91-donor-to-v2-module-pack-map-with-mandatory-v1-defect-fixes
+selftest:
+  positive:
+  - input:
+      namespace_id: lab
+      study_id: study
+      task_key: rerank
+      ruler: rerank
+      direction: max
+      candidates: []
+    expected: fail
+  negative:
+  - input:
+      namespace_id: lab
+      study_id: study
+      task_key: rerank
+      ruler: rerank
+      direction: max
+      candidates:
+      - candidate_id: arm-1
+        statement: Constrain reranking features.
+      - candidate_id: arm-2
+        statement: Calibrate the reference workload.
+    expected: pass
+timeout_s: 2
+budget_usd: 0.0
+fallback:
+  action: skip_recorded
+  reason: Current input unavailable
+---
+api_version: looplab.blade/v1
+id: activation-probe
+version: 1.0.0
+pack: pack:preflight
+kind: validator
+implementation:
+  adapter: python-pure
+  entry: looplab_v2.packs.builtin_blades:activation_probe
+'on':
+  events:
+  - stage.activation_observed
+blocks: []
+enforcement: advisory
+origin:
+  type: user_request
+  ref: docs/92-looplab-2-master-architecture-2026-12-08.md#91-donor-to-v2-module-pack-map-with-mandatory-v1-defect-fixes
+selftest:
+  positive:
+  - input:
+      attempt_id: try-1
+      activation:
+        marker: branch-hit
+        toggle: new_path
+        python_sources:
+          score.py: "if new_path:\n    print('branch-hit')"
+        changed_paths:
+        - score.py
+        control:
+          attempt_id: try-2
+          ruler: rerank
+          seed: 1
+          source_digest: source
+          config:
+            new_path: false
+          logs: ''
+          metric: 0.5
+          evidence_ref: probe-2
+          validity: VALID_PROTECTED
+        enabled:
+          attempt_id: try-1
+          ruler: rerank
+          seed: 1
+          source_digest: source
+          config:
+            new_path: true
+          logs: ''
+          metric: 0.5
+          evidence_ref: probe-1
+          validity: VALID_PROTECTED
+    expected: fail
+  negative:
+  - input:
+      attempt_id: try-1
+      activation:
+        marker: branch-hit
+        toggle: new_path
+        python_sources:
+          score.py: "if new_path:\n    print('branch-hit')"
+        changed_paths:
+        - score.py
+        control:
+          attempt_id: try-2
+          ruler: rerank
+          seed: 1
+          source_digest: source
+          config:
+            new_path: false
+          logs: ''
+          metric: 0.5
+          evidence_ref: probe-2
+          validity: VALID_PROTECTED
+        enabled:
+          attempt_id: try-1
+          ruler: rerank
+          seed: 1
+          source_digest: source
+          config:
+            new_path: true
+          logs: branch-hit
+          metric: 0.8
+          evidence_ref: probe-1
+          validity: VALID_PROTECTED
+    expected: pass
+timeout_s: 2
+budget_usd: 0.0
+fallback:
+  action: skip_recorded
+  reason: Current input unavailable
+---
+api_version: looplab.blade/v1
+id: asha-early-stop
+version: 1.0.0
+pack: pack:preflight
+kind: validator
+implementation:
+  adapter: python-pure
+  entry: looplab_v2.packs.builtin_blades:asha_early_stop
+'on':
+  events:
+  - stage.rung_observed
+blocks: []
+enforcement: advisory
+origin:
+  type: user_request
+  ref: docs/92-looplab-2-master-architecture-2026-12-08.md#91-donor-to-v2-module-pack-map-with-mandatory-v1-defect-fixes
+selftest:
+  positive:
+  - input:
+      asha:
+        direction: max
+        rungs:
+        - 5
+        - 15
+      peers:
+      - attempt_id: try-2
+        ruler: rerank
+        resource: 5
+        resource_unit: steps
+        value: 0.6
+        evidence_ref: rung-2
+        validity: VALID_OBSERVED
+      - attempt_id: try-3
+        ruler: rerank
+        resource: 5
+        resource_unit: steps
+        value: 0.7
+        evidence_ref: rung-3
+        validity: VALID_OBSERVED
+      - attempt_id: try-4
+        ruler: rerank
+        resource: 5
+        resource_unit: steps
+        value: 0.75
+        evidence_ref: rung-4
+        validity: VALID_OBSERVED
+      sample:
+        attempt_id: try-1
+        ruler: rerank
+        resource: 5
+        resource_unit: steps
+        value: 0.1
+        evidence_ref: rung-1
+        validity: VALID_OBSERVED
+    expected: fail
+  negative:
+  - input:
+      asha:
+        direction: max
+        rungs:
+        - 5
+        - 15
+      peers:
+      - attempt_id: try-2
+        ruler: rerank
+        resource: 5
+        resource_unit: steps
+        value: 0.6
+        evidence_ref: rung-2
+        validity: VALID_OBSERVED
+      - attempt_id: try-3
+        ruler: rerank
+        resource: 5
+        resource_unit: steps
+        value: 0.7
+        evidence_ref: rung-3
+        validity: VALID_OBSERVED
+      - attempt_id: try-4
+        ruler: rerank
+        resource: 5
+        resource_unit: steps
+        value: 0.75
+        evidence_ref: rung-4
+        validity: VALID_OBSERVED
+      sample:
+        attempt_id: try-1
+        ruler: rerank
+        resource: 5
+        resource_unit: steps
+        value: 0.8
+        evidence_ref: rung-1
+        validity: VALID_OBSERVED
+    expected: pass
+timeout_s: 2
+budget_usd: 0.0
+fallback:
+  action: skip_recorded
+  reason: Current input unavailable

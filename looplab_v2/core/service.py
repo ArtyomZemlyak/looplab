@@ -190,6 +190,8 @@ class KernelService:
             revisions = ()
             if create:
                 self._require(access, "create_study")
+                if not all(map(self._rules.state_machine.valid_knowledge_text, (study_id, request.domain))):
+                    raise ProtocolError(E.INVALID_REQUEST, "Creating a study requires a valid study and domain ID")
                 if prior is not None:
                     raise ProtocolError(E.PROTOCOL_REV_CONFLICT, "Study ID is already in use")
                 preset = request.preset or "classic-ml-fast"
@@ -215,8 +217,13 @@ class KernelService:
             if old is not None and old.driver_term != driver.driver_term:
                 drivers = (replace(old, revoked_at_utc=time.now), driver)
             event_type = "study.started" if create else "driver_handoff" if len(drivers) > 1 else "driver_acquired"
-            event = self._event(key, access, time, study, event_type, {"driver_term": study.driver_term})
-            return {"study": study, "driver": driver}, (event,), d.AuthorityChanges((study,), revisions, drivers), ()
+            payload = {"driver_term": study.driver_term}
+            outbox = ()
+            if create:
+                payload["study"] = study
+                outbox = (self._outbox(key, study, "project_knowledge", study.study_id),)
+            event = self._event(key, access, time, study, event_type, payload)
+            return {"study": study, "driver": driver}, (event,), d.AuthorityChanges((study,), revisions, drivers), outbox
 
         return self._write("start", request, access, study_id, apply).receipt
 
@@ -250,6 +257,10 @@ class KernelService:
                 return self._card(request.payload, snapshot, study, revision, access, time, key)
             if isinstance(request, cmd.SubmitArtifact):
                 return self._artifact(request.payload, study, access, time, key)
+            if isinstance(request, cmd.SubmitProblem):
+                return self._problem(request.payload, snapshot, study, access, time, key)
+            if isinstance(request, cmd.SubmitLesson):
+                return self._lesson(request.payload, study, access, time, key)
             return self._experiment(request, snapshot, study, revision, access, time, key)
 
         return self._write("submit", request, access, request.study_id, apply).receipt
@@ -330,6 +341,56 @@ class KernelService:
                             {"artifact": payload.artifact, "fact_ref": payload.artifact.sha256})
         return {"artifact": payload.artifact}, (event,), d.AuthorityChanges(), (
             self._outbox(key, study, "project_knowledge", payload.artifact.sha256),
+        )
+
+    def _problem(self, payload, snapshot, study, access, time, key):
+        valid_text = self._rules.state_machine.valid_knowledge_text
+        if not valid_text(payload.problem_id) or not all(map(valid_text, payload.question_ids)):
+            raise ProtocolError(E.INVALID_REQUEST, "Problem and question IDs must be valid knowledge identifiers")
+        problem = next((row for row in snapshot.problems
+                        if (row.namespace_id, row.problem_id) == (study.namespace_id, payload.problem_id)), None)
+        ref = payload.evidence_ref
+        if ref is not None and not valid_text(ref):
+            raise ProtocolError(E.INVALID_REQUEST, "Problem evidence must be a nonempty reference")
+        occurrences = ()
+        event_payload = {"evidence_ref": ref, "criteria_met": payload.criteria_met}
+        if problem is None:
+            if payload.state != d.ProblemState.SUSPECTED or not valid_text(payload.resolution_criteria):
+                raise ProtocolError(E.INVALID_REQUEST, "Record a suspected problem with predeclared resolution criteria")
+            problem = d.Problem(
+                study.namespace_id, payload.problem_id, payload.resolution_criteria, payload.severity or "medium",
+                evidence_refs=(ref,) if ref else (), question_ids=tuple(dict.fromkeys(payload.question_ids)),
+            )
+            occurrence_id = "occurrence:" + d.content_digest((study.namespace_id, study.study_id, problem.problem_id))
+            occurrence = d.ProblemOccurrence(occurrence_id, study.namespace_id, problem.problem_id,
+                                             study.study_id, study.domain_id, evidence_ref=ref)
+            occurrences = (occurrence,)
+            event_payload["problem_occurrence"] = occurrence
+            event_type = "problem.recorded"
+        else:
+            if payload.resolution_criteria not in (None, problem.resolution_criteria):
+                raise ProtocolError(E.INVALID_REQUEST, "A problem's predeclared resolution criteria cannot be replaced")
+            event_payload["previous_state"] = problem.state
+            problem = self._rules.state_machine.transition_problem(
+                problem, payload.state, evidence_ref=ref, criteria_met=payload.criteria_met,
+            )
+            problem = replace(problem, severity=payload.severity or problem.severity,
+                              question_ids=tuple(dict.fromkeys((*problem.question_ids, *payload.question_ids))))
+            event_type = "problem.transitioned"
+        event_payload["problem"] = {**d.to_wire(problem), "domain_id": study.domain_id}
+        event = self._event(key, access, time, study, event_type, event_payload)
+        return {"problem": problem}, (event,), d.AuthorityChanges(problems=(problem,), occurrences=occurrences), (
+            self._outbox(key, study, "project_knowledge", problem.problem_id),
+        )
+
+    def _lesson(self, payload, study, access, time, key):
+        lesson = self._rules.state_machine.record_lesson(d.Lesson(
+            study.namespace_id, payload.lesson_id, payload.direction_assessment, payload.implementation_status,
+            payload.applicability_scope, payload.evidence_refs, study.domain_id,
+        ))
+        event = self._event(key, access, time, study, "lesson.recorded", {"lesson": lesson})
+        return {"lesson": lesson}, (event,), d.AuthorityChanges(), (
+            self._outbox(key, study, "project_knowledge", lesson.lesson_id),
         )
 
     @staticmethod
@@ -650,7 +711,7 @@ class KernelService:
             self._study(snapshot, request.study_id)
         if request.detail == "full":
             return snapshot
-        return self._rules.meter.build_meter(snapshot, request.study_id)
+        return self._rules.meter.build_meter(snapshot, request.study_id, scope_key=request.scope_key)
 
     def wait(self, request: cmd.WaitCommand, access: d.AccessContext):
         self._require(access, "read")

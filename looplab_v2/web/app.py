@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Callable, Mapping
-from graphlib import TopologicalSorter
+from graphlib import CycleError, TopologicalSorter
 from string import hexdigits
 from typing import Protocol
 
@@ -12,7 +12,9 @@ from fastapi import FastAPI, Request
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import HTMLResponse, Response
 
-from looplab_v2.adapters.delivery.outbox_publisher import ApprovalSelection, PublicationOutbox, PublicationStatus
+from looplab_v2.adapters.delivery.outbox_publisher import (
+    ApprovalSelection, PublicationJob, PublicationOutbox, PublicationStatus,
+)
 from looplab_v2.clients import http_server
 from looplab_v2.core.meter import build_meter
 from looplab_v2.core.ports import BladeRegistry
@@ -21,6 +23,8 @@ from looplab_v2.core.state_machine import TERMINAL_ATTEMPTS, TERMINAL_OBLIGATION
 from looplab_v2.protocol import dto as d
 from looplab_v2.protocol.commands import StatusCommand
 from looplab_v2.protocol.errors import ErrorCode, ProtocolError
+from looplab_v2.web.approval_controls import decide, human_acceptance
+from looplab_v2.web.attempt_evidence import read_evidence
 from looplab_v2.web.static_ui import HTML
 
 _SHELVES = ("Blocking Gates", "Advisory", "Parallel Background & Cron")
@@ -98,8 +102,8 @@ def _input_artifacts(stages: tuple[d.StageRun, ...]) -> dict[str, set[str]]:
                 digest = value.sha256
             elif isinstance(value, Mapping):
                 digest = value.get("sha256")
-            elif isinstance(value, str) and value.startswith("artifact:"):
-                digest = value.removeprefix("artifact:")
+            elif isinstance(value, str):
+                digest = value.removeprefix("artifact:").removeprefix("sha256:")
             else:
                 continue
             if isinstance(digest, str) and len(digest) == 64 and all(char in hexdigits for char in digest):
@@ -113,7 +117,7 @@ def graph_projection(snapshot: d.AuthoritySnapshot, meter: Mapping, *, collapse:
     experiments = {row.experiment_id: row for row in snapshot.experiments}
     studies = {row.study_id: row for row in snapshot.studies}
     controls: dict[str, str] = {}
-    for attempt in rows.values():
+    for attempt in sorted(rows.values(), key=lambda row: (row.attempt_no, row.attempt_id)):
         controls.setdefault(attempt.experiment_id, attempt.attempt_id)
     parents = {
         row.attempt_id: {
@@ -127,13 +131,19 @@ def graph_projection(snapshot: d.AuthoritySnapshot, meter: Mapping, *, collapse:
     depths, ancestry, grouped = {}, {}, {}
     # Frozen parents and controls are admitted before their children. Consume the graph
     # iteratively so a long chain does not depend on Python's recursion limit.
-    sorter.prepare()
+    try:
+        sorter.prepare()
+    except CycleError as error:
+        raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "The attempt dependency graph contains a cycle") from error
     while ready := sorter.get_ready():
         for attempt_id in ready:
             dependencies = parents[attempt_id]
             depths[attempt_id] = 1 + max((depths[parent] for parent in dependencies), default=-1)
             row = rows[attempt_id]
-            roots = inputs.get(attempt_id, set()) | {ref for parent in dependencies for ref in ancestry[parent]}
+            produced = {ref.sha256 for parent in dependencies for ref in rows[parent].artifact_refs}
+            roots = (inputs.get(attempt_id, set()) - produced) | {
+                ref for parent in dependencies for ref in ancestry[parent]
+            }
             if row.attempt_kind == "adopted":
                 roots.update(ref.sha256 for ref in row.artifact_refs)
             ancestors = tuple(sorted(roots))
@@ -159,6 +169,8 @@ def graph_projection(snapshot: d.AuthoritySnapshot, meter: Mapping, *, collapse:
         label = ("Artifacts " + ", ".join(ref[:10] for ref in group[1][:3])) if group[0] == "artifact" else group[-1]
         bands[band].append({
             "id": key, "label": label, "columns": 3,
+            "artifact_refs": group[1] if group[0] == "artifact" else [],
+            "study_ids": sorted({row.study_id for row in members}),
             "collapsed": collapse and finished and len(members) >= 3
             and not any(member.attempt_id in champion for member in members),
             "attempts": [{"id": row.attempt_id, "study_id": row.study_id, "badges": _badges(row),
@@ -178,6 +190,9 @@ def create_app(
     approve_obligation: Callable[[d.Obligation, d.AccessContext, Mapping], object] | None = None,
 ) -> FastAPI:
     app = http_server.create_app(service, auth=auth)
+    # Keep any acceptance verifier supplied by the operator at the composition root.
+    service._accept.setdefault(d.AcceptanceMode.HUMAN_APPROVAL, human_acceptance)
+
     if director is None and callable(getattr(service.blades, "active", None)):
         director = RegistryDirector(service, service.blades)
 
@@ -198,10 +213,11 @@ def create_app(
         app.add_api_route(path, _index, methods=["GET"], include_in_schema=False)
 
     @app.get("/api/overview", include_in_schema=False)
-    def overview(request: Request, study_id: str | None = None, collapse: bool = True) -> Response:
+    def overview(request: Request, study_id: str | None = None, collapse: bool = True,
+                 scope: str = "default") -> Response:
         actor = access(request)
         full = snapshot(actor, study_id)
-        meter = build_meter(full, study_id)
+        meter = build_meter(full, study_id, scope_key=scope)
         return http_server.json_response({"meter": meter, "studies": full.studies,
                                          "graph": graph_projection(full, meter, collapse=collapse),
                                          "cursor": full.cursor})
@@ -214,11 +230,12 @@ def create_app(
         if row is None:
             raise _refuse("Attempt is unavailable")
         experiment = next((item for item in full.experiments if item.experiment_id == row.experiment_id), None)
+        stages = [stage for stage in full.stages if stage.attempt_id == attempt_id]
         response = {
             "attempt": row, "experiment": experiment, "badges": _badges(row),
-            "stages": [stage for stage in full.stages if stage.attempt_id == attempt_id],
+            "stages": stages,
             "parent": row.parent_attempt_id,
-            "diff": None, "logs": [], "cohorts": [],
+            **read_evidence(service, full, row, experiment, stages, actor),
         }
         if attempt_detail is not None:
             detail = attempt_detail(row, actor)
@@ -232,6 +249,7 @@ def create_app(
         payload = director.view(actor, study_id) if director is not None else _empty_pipeline()
         return http_server.json_response({**payload, "can_configure": director is not None and actor.role == "owner"})
 
+    @app.post("/api/pipeline/{blade_id:path}/enforcement", include_in_schema=False)
     @app.put("/api/pipeline/{blade_id:path}", include_in_schema=False)
     async def set_pipeline(request: Request, blade_id: str, study_id: str | None = None) -> Response:
         actor = access(request)
@@ -245,6 +263,18 @@ def create_app(
         await run_in_threadpool(snapshot, actor, study_id)
         return http_server.json_response(await run_in_threadpool(director.set, actor, study_id, blade_id, mode))
 
+    def publication_obligation(job: PublicationJob, full: d.AuthoritySnapshot) -> d.Obligation:
+        namespace = job.draft.target.namespace_id
+        subject = "publication:" + d.content_digest((namespace, job.key))
+        saved = next((row for row in full.obligations if row.obligation_id == subject), None)
+        study = next((row for row in full.studies if row.study_id == job.draft.study_id), None)
+        context = {"draft": job.draft, "action_id": job.key.action_id}
+        envelope = d.TaskEnvelope(subject, job.draft.digest,
+                                  saved.envelope.protocol_rev if saved else (study.protocol_rev if study else 1),
+                                  "looplab.human_approval/v1", d.to_wire(context))
+        return d.Obligation(subject, namespace, job.draft.study_id, "publication_approval",
+                            envelope, acceptance=d.AcceptanceMode.HUMAN_APPROVAL)
+
     @app.get("/api/approvals", include_in_schema=False)
     def approvals(request: Request, study_id: str | None = None) -> Response:
         actor = access(request)
@@ -252,14 +282,50 @@ def create_app(
         full = snapshot(actor, study_id)
         obligations = [{"obligation": ob, "preview_digest": d.content_digest(ob.envelope)}
                        for ob in full.obligations if ob.acceptance == d.AcceptanceMode.HUMAN_APPROVAL
-                       and ob.state not in TERMINAL_OBLIGATIONS]
-        drafts = [] if publications is None else [
-            {"job": job, "preview_digest": job.draft.digest}
-            for job in publications.jobs(actor.namespace_id, status=PublicationStatus.AWAITING_APPROVAL)
-            if study_id is None or job.draft.study_id == study_id
-        ]
+                       and ob.state not in TERMINAL_OBLIGATIONS and ob.kind != "publication_approval"]
+        drafts, delivery = [], []
+        if publications is not None:
+            for job in publications.jobs(actor.namespace_id):
+                if study_id is not None and job.draft.study_id != study_id:
+                    continue
+                if job.status != PublicationStatus.AWAITING_APPROVAL:
+                    delivery.append(job)
+                    continue
+                ob = publication_obligation(job, full)
+                drafts.append({"job": job, "preview_digest": job.draft.digest, "obligation_id": ob.obligation_id,
+                               "decision_digest": d.content_digest(ob.envelope)})
         return http_server.json_response({"obligations": obligations, "publications": drafts,
-                                         "can_acknowledge": approve_obligation is not None})
+                                         "delivery": delivery[-10:][::-1], "can_acknowledge": True})
+
+    def read_selection(actor: d.AccessContext, full: d.AuthoritySnapshot, item: object, decision: str
+                       ) -> tuple[d.Obligation, ApprovalSelection]:
+        if (publications is None or not isinstance(item, dict)
+            or set(item) != {"action_id", "revision", "preview_digest"}
+            or not isinstance(item["action_id"], str) or type(item["revision"]) is not int
+            or not isinstance(item["preview_digest"], str)):
+            raise _refuse("The decision must bind the displayed publication and revision")
+        job = publications.get(actor.namespace_id, d.ActionKey(item["action_id"]))
+        settled = {PublicationStatus.APPROVED, PublicationStatus.WRITING, PublicationStatus.VERIFYING,
+                   PublicationStatus.PUBLISHED, PublicationStatus.PARTIAL, PublicationStatus.CONFLICT}
+        if decision == "reject":
+            settled = {PublicationStatus.REJECTED}
+        # Drafts are immutable and always enter the approval inbox at revision one.
+        if (item["revision"] != 1 or job.draft.digest != item["preview_digest"]
+            or job.status not in settled | {PublicationStatus.AWAITING_APPROVAL}):
+            raise ProtocolError(ErrorCode.PROTOCOL_REV_CONFLICT, "Review the current publication before deciding")
+        return publication_obligation(job, full), ApprovalSelection(job.key, item["revision"], item["preview_digest"])
+
+    def acknowledge(actor: d.AccessContext, obligation_id: str, decision: str, digest: str,
+                    publication: d.Obligation | None = None) -> d.CommandReceipt:
+        receipt = decide(service, actor, obligation_id, decision, digest, publication=publication)
+        if detail := receipt.error:
+            raise ProtocolError(detail.code, detail.message, retryable=detail.retryable, guard_id=detail.guard_id,
+                                evidence_ref=detail.evidence_ref, owner_override=detail.owner_override)
+        if publication is not None:
+            expected = d.ObligationState.SATISFIED if decision == "approve" else d.ObligationState.FAILED
+            if d.to_wire(receipt.response)["obligation"]["state"] != expected:
+                raise ProtocolError(ErrorCode.PROTOCOL_REV_CONFLICT, "The kernel did not accept the publication decision")
+        return receipt
 
     @app.post("/api/approvals/publications", include_in_schema=False)
     async def approve(request: Request) -> Response:
@@ -269,43 +335,86 @@ def create_app(
         selections = body.get("selections")
         if publications is None or not isinstance(selections, list) or not selections:
             raise _refuse("Select publication previews for approval")
-        parsed = []
-        for row in selections:
-            if (not isinstance(row, dict) or set(row) != {"action_id", "revision", "preview_digest"}
-                or not isinstance(row["action_id"], str) or type(row["revision"]) is not int
-                or not isinstance(row["preview_digest"], str)):
-                raise _refuse("Each approval must bind the displayed preview and revision")
-            parsed.append(ApprovalSelection(d.ActionKey(row["action_id"]), row["revision"], row["preview_digest"]))
-        return http_server.json_response(await run_in_threadpool(publications.approve_many, parsed, actor))
+
+        def record_batch():
+            full = snapshot(actor)
+            rows = [read_selection(actor, full, item, "approve") for item in selections]
+            if len({selection.key for _, selection in rows}) != len(rows):
+                raise _refuse("Select distinct publication previews")
+            for ob, _ in rows:
+                acknowledge(actor, ob.obligation_id, "approve", d.content_digest(ob.envelope), ob)
+            return publications.approve_many([selection for _, selection in rows], actor)
+
+        return http_server.json_response(await run_in_threadpool(record_batch))
+
+    def record_decision(actor: d.AccessContext, obligation_id: str, arguments: Mapping
+                        ) -> tuple[d.CommandReceipt, PublicationJob | None]:
+        decision, digest = arguments.get("decision"), arguments.get("preview_digest")
+        if not isinstance(decision, str) or decision not in {"approve", "reject"} or not isinstance(digest, str):
+            raise _refuse("Choose approve or reject and bind the displayed preview")
+        if set(arguments) - {"decision", "preview_digest", "publication"}:
+            raise _refuse("Unexpected approval decision fields")
+        if "publication" not in arguments:
+            if obligation_id.startswith("publication:"):
+                raise _refuse("The decision must include the publication preview")
+            return acknowledge(actor, obligation_id, decision, digest), None
+
+        ob, selection = read_selection(actor, snapshot(actor), arguments["publication"], decision)
+        if obligation_id != ob.obligation_id:
+            raise ProtocolError(ErrorCode.PROTOCOL_REV_CONFLICT, "Review the current publication before deciding")
+        receipt = acknowledge(actor, obligation_id, decision, digest, ob)
+        decide_publication = publications.approve if decision == "approve" else publications.reject
+        return receipt, decide_publication(selection, actor)
+
+    def decision_response(result: tuple[d.CommandReceipt, PublicationJob | None]) -> Response:
+        receipt, job = result
+        data = {"acknowledgement": receipt, "publication": job} if job is not None else receipt
+        return http_server.json_response(data, receipt.http_status)
+
+    @app.post("/api/approvals/{obligation_id:path}/decision", include_in_schema=False)
+    async def approval_decision(request: Request, obligation_id: str) -> Response:
+        actor = access(request)
+        _require_owner(actor)
+        arguments = await http_server.read_arguments(request)
+        return decision_response(await run_in_threadpool(record_decision, actor, obligation_id, arguments))
 
     @app.post("/api/approvals/obligations/{obligation_id:path}", include_in_schema=False)
     async def approve_kernel(request: Request, obligation_id: str) -> Response:
         actor = access(request)
         _require_owner(actor)
         arguments = await http_server.read_arguments(request)
+        if approve_obligation is None:
+            return decision_response(await run_in_threadpool(
+                record_decision, actor, obligation_id, {**arguments, "decision": "approve"},
+            ))
         full = await run_in_threadpool(snapshot, actor)
         ob = next((row for row in full.obligations if row.obligation_id == obligation_id
                    and row.acceptance == d.AcceptanceMode.HUMAN_APPROVAL and row.state not in TERMINAL_OBLIGATIONS), None)
-        if ob is None or approve_obligation is None:
+        if ob is None:
             raise _refuse("This obligation is unavailable for dashboard approval")
         if arguments.get("preview_digest") != d.content_digest(ob.envelope):
             raise ProtocolError(ErrorCode.PROTOCOL_REV_CONFLICT, "Review the current obligation before approving")
         return http_server.json_response(await run_in_threadpool(approve_obligation, ob, actor, arguments))
 
     @app.get("/api/knowledge", include_in_schema=False)
-    def knowledge(request: Request, kind: str = "Problem", domain: str | None = None, after: int = 0) -> Response:
+    def knowledge(request: Request, kind: str = "Problem", domain: str | None = None, after: int = 0,
+                  scope: str | None = None, proven: bool = False) -> Response:
         actor = access(request)
         full = snapshot(actor)
-        domain = domain or None
+        domain, scope = domain or None, scope or None
         if kind not in {"Problem", "Concept", "Kill-List"}:
             raise _refuse("Choose Problem, Concept, or Kill-List")
         if after < 0:
             raise _refuse("Use a nonnegative cursor")
         if kind == "Kill-List":
             rows = [row for row in full.guards if row.guard_kind in {"KILL_LIST_BAN", "EXACT_REPEAT_BLOCK"}
-                    and (domain is None or row.domain_id == domain)]
+                    and (domain is None or row.domain_id == domain)
+                    and (scope is None or row.scope_key == scope)]
         elif service.knowledge is not None:
-            page = service.knowledge.query(d.GraphQuery(
+            query = service.knowledge.query
+            if kind == "Problem" and proven:
+                query = getattr(service.knowledge, "proven_problems", query)
+            page = query(d.GraphQuery(
                 actor.namespace_id, type_ids=(kind,), domain_ids=(domain,) if domain else (),
                 limit=100, cursor=d.Cursor(after) if after else None,
             ), actor)
@@ -313,6 +422,8 @@ def create_app(
             return http_server.json_response({"items": rows, "next_cursor": page.next_cursor})
         elif kind == "Problem":
             rows = _problems(full, domain)
+            if proven:
+                rows = [row for row in rows if row.state in {d.ProblemState.PROVEN, d.ProblemState.PARTIALLY_MITIGATED}]
         else:
             rows = []
         return http_server.json_response({"items": rows[after:after + 100],

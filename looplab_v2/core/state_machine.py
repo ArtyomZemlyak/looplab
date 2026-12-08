@@ -4,8 +4,8 @@ from dataclasses import replace
 from graphlib import CycleError, TopologicalSorter
 
 from looplab_v2.protocol.dto import (
-    Attempt, AttemptState, AuthoritySnapshot, Card, CardState, ExecutionOutcome,
-    Obligation, ObligationState, PriorityClass, Problem, ProblemState, ProtocolRevision,
+    Attempt, AttemptState, AuthoritySnapshot, Card, CardState, DirectionAssessment, ExecutionOutcome,
+    ImplementationStatus, Lesson, Obligation, ObligationState, PriorityClass, Problem, ProblemState, ProtocolRevision,
     StageRun, StageSpec, StageState, Study, StudyState,
 )
 from looplab_v2.protocol.errors import ErrorCode, ProtocolError
@@ -129,18 +129,40 @@ def transition_obligation(obligation: Obligation, target: ObligationState) -> Ob
     return replace(obligation, state=target, claim=obligation.claim if keep_claim else None)
 
 
+def valid_knowledge_text(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip()) and "\0" not in value
+
+
 def transition_problem(
     problem: Problem, target: ProblemState, *, evidence_ref: str | None = None, criteria_met: bool = False,
 ) -> Problem:
     _allow(PROBLEM_TRANSITIONS, problem.state, target)
-    if target != P.DISMISSED and not evidence_ref:
+    if (target != P.DISMISSED or evidence_ref is not None) and not valid_knowledge_text(evidence_ref):
         raise ProtocolError(ErrorCode.INVALID_REQUEST, "This problem transition requires evidence")
-    if target == P.RESOLVED and (not criteria_met or not problem.resolution_criteria):
+    if target == P.RESOLVED and (criteria_met is not True or not valid_knowledge_text(problem.resolution_criteria)):
         raise ProtocolError(ErrorCode.INVALID_REQUEST, "Resolution requires the predeclared criteria to pass")
     refs = problem.evidence_refs
     if evidence_ref and evidence_ref not in refs:
         refs = (*refs, evidence_ref)
     return replace(problem, state=target, evidence_refs=refs)
+
+
+def record_lesson(lesson: Lesson) -> Lesson:
+    if not valid_knowledge_text(lesson.lesson_id):
+        raise ProtocolError(ErrorCode.INVALID_REQUEST, "A lesson requires a nonempty ID")
+    if not isinstance(lesson.direction_assessment, DirectionAssessment) or not isinstance(
+        lesson.implementation_status, ImplementationStatus,
+    ):
+        raise ProtocolError(ErrorCode.INVALID_REQUEST, "A lesson requires both assessment axes")
+    valid_implementation = lesson.implementation_status == ImplementationStatus.VALID_IMPL
+    direction_tested = lesson.direction_assessment != DirectionAssessment.UNTESTED_DUE_TO_IMPL
+    if valid_implementation != direction_tested:
+        raise ProtocolError(ErrorCode.INVALID_REQUEST, "The lesson's direction and implementation assessments conflict")
+    if not lesson.applicability_scope or not lesson.evidence_refs or not all(
+        valid_knowledge_text(ref) for ref in lesson.evidence_refs
+    ):
+        raise ProtocolError(ErrorCode.INVALID_REQUEST, "A lesson requires an applicability scope and evidence")
+    return replace(lesson, evidence_refs=tuple(dict.fromkeys(lesson.evidence_refs)))
 
 
 def stale_cards(

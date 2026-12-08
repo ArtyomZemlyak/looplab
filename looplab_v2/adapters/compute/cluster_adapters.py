@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from base64 import urlsafe_b64encode
 import json
 import re
 import shlex
 import subprocess
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
 from math import ceil, isfinite
 from pathlib import Path
 from typing import Protocol
@@ -20,7 +22,7 @@ from looplab_v2.protocol.dto import (
 )
 from looplab_v2.protocol.errors import ErrorCode, ProtocolError
 
-from .accelerators import AcceleratorVendor
+from .accelerators import AcceleratorVendor, normalize_vendor
 from .allocator import GangResourceAllocator, _requirements
 from .local_process import _Custody, _TERMINAL, _check_grant, _read, _unknown, _write
 
@@ -60,6 +62,7 @@ class SubprocessExecutor:
 class _JobStatus:
     state: StageState
     exit_code: int | None = None
+    never_spawned: bool = False
 
 
 _UNKNOWN = _JobStatus(StageState.UNKNOWN)
@@ -109,6 +112,20 @@ class _SchedulerBackend(ABC):
     @abstractmethod
     def _render_cancel(self, native: str) -> SchedulerCommand:
         """Construct a cancellation request for a verified native job."""
+
+    def _request_cancel(self, native: str) -> None:
+        self._execute(self._render_cancel(native))
+
+    def _leased_vendor(
+        self, grant: ExecutionGrant, requested: AcceleratorVendor | None, count: int,
+    ) -> AcceleratorVendor | None:
+        if self._allocator is None or not count:
+            return requested
+        devices = self._allocator.leased_devices(grant.reservation)
+        vendors = {normalize_vendor(str(row["vendor"])) for row in devices}
+        if len(devices) != count or len(vendors) != 1 or requested is not None and requested not in vendors:
+            raise _unsupported("The scheduler request does not match the reserved accelerators")
+        return next(iter(vendors))
 
     def _fence(self, invocation: str, fence: ExecutionFence) -> None:
         if self._store_incarnation is not None and fence.store_incarnation_id != self._store_incarnation():
@@ -222,7 +239,7 @@ class _SchedulerBackend(ABC):
         if state.state == StageState.SUCCEEDED and state.exit_code != 0:
             self._mark(record, lookup, True)
             return ExecutionObservation(key, fence, StageState.UNKNOWN, ref)
-        record = {**record, "terminal": (state.state, state.exit_code, False)}
+        record = {**record, "terminal": (state.state, state.exit_code, state.never_spawned)}
         _write(path, record)
         return self._observe(path, lookup, record, announce_unknown=announce_unknown)
 
@@ -242,7 +259,7 @@ class _SchedulerBackend(ABC):
             if record is None or initial.state == StageState.UNKNOWN or initial.ref != target:
                 return CancelReceipt(True)
             try:
-                self._execute(self._render_cancel(target.native_id))
+                self._request_cancel(target.native_id)
             except ProtocolError as exc:
                 if exc.code != ErrorCode.EXECUTION_UNKNOWN:
                     raise
@@ -261,12 +278,23 @@ class SlurmComputeBackend(_SchedulerBackend):
         self, state_dir: str | Path, *, partition: str | None = None, cluster: str | None = None,
         gpu_types: Mapping[str, str] | None = None, executor: CommandExecutor | None = None,
         allocator: GangResourceAllocator | None = None, store_incarnation: Callable[[], str] | None = None,
+        tpu_gres: str | None = None, tpu_constraints: Mapping[str, str] | None = None,
     ) -> None:
         self.partition = partition
         self.cluster = cluster
         self.gpu_types = dict(gpu_types or {})
+        self.tpu_gres = tpu_gres
+        self.tpu_constraints = dict(tpu_constraints or {})
+        if tpu_gres:
+            if not re.fullmatch(r"[a-zA-Z0-9_]+", tpu_gres):
+                raise ValueError("Invalid Slurm TPU GRES name")
+            self.vendors += (AcceleratorVendor.GOOGLE_TPU,)
         super().__init__(state_dir, (cluster,), executor=executor, allocator=allocator,
                          store_incarnation=store_incarnation)
+
+    def capabilities(self) -> ComputeCapabilities:
+        base = super().capabilities()
+        return replace(base, features=(*base.features, "gang"))
 
     def _command(self, program: str, *argv: str) -> SchedulerCommand:
         cluster = (f"--clusters={self.cluster}",) if self.cluster else ()
@@ -276,8 +304,9 @@ class SlurmComputeBackend(_SchedulerBackend):
         _check_grant(grant)
         stage, request = grant.stage, grant.stage.resources
         needs = _requirements(request)
-        if needs.vendor not in (None, *self.vendors) or request.tpu_slice:
-            raise _unsupported("The Slurm adapter requires a configured CPU or GPU partition")
+        vendor = self._leased_vendor(grant, needs.vendor, needs.count)
+        if vendor not in (None, *self.vendors):
+            raise _unsupported("Configure a Slurm GRES before requesting TPUs")
         argv = ["--parsable", "--no-requeue", f"--job-name={self._job_name(content_digest(grant))}",
                 f"--chdir={stage.cwd}", f"--cpus-per-task={max(1, request.cpu_cores)}"]
         if partition := request.slurm_partition or self.partition:
@@ -288,22 +317,39 @@ class SlurmComputeBackend(_SchedulerBackend):
             argv.append("--exclusive")
         if stage.timeout_s is not None:
             argv.append(f"--time={ceil(stage.timeout_s / 60)}")
+        nodes = len(needs.groups) or 1
+        step = ()
         if needs.count:
-            gpu_type = self.gpu_types.get(str(needs.vendor), "")
+            gpu_type = self.gpu_types.get(str(vendor), "")
+            if vendor == AcceleratorVendor.GOOGLE_TPU and request.tpu_slice:
+                constraint = self.tpu_constraints.get(request.tpu_slice)
+                if not constraint:
+                    raise _unsupported("Configure a Slurm feature for the requested TPU slice")
+                argv.append(f"--constraint={constraint}")
             if request.accelerator_memory_mib and not (request.accelerator_model or gpu_type):
                 raise _unsupported("Configure a Slurm GRES type matching the requested device memory")
-            if needs.vendor == AcceleratorVendor.AMD_ROCM and not (gpu_type or request.accelerator_model):
+            if vendor == AcceleratorVendor.AMD_ROCM and not (gpu_type or request.accelerator_model):
                 raise _unsupported("Configure a Slurm GRES type for ROCm")
             gpu_type = request.accelerator_model or gpu_type
             if gpu_type and not re.fullmatch(r"[a-zA-Z0-9_.-]+", gpu_type):
                 raise _unsupported("Slurm requires a valid GRES type")
             if len(set(needs.groups)) > 1:
                 raise _unsupported("Slurm reference gangs require equal GPU counts per node")
-            nodes = len(needs.groups) or 1
-            gpus = needs.count // nodes
-            gres = f"{gpu_type}:{gpus}" if gpu_type else str(gpus)
-            argv.extend((f"--nodes={nodes}", f"--gpus-per-node={gres}"))
-        return self._command("sbatch", *argv, "--wrap=exec " + shlex.join(stage.argv))
+            per_node = needs.count // nodes
+            gres = f"{gpu_type}:{per_node}" if gpu_type else str(per_node)
+            resource = f"--gres={self.tpu_gres}:{gres}" if vendor == AcceleratorVendor.GOOGLE_TPU else (
+                f"--gpus-per-node={gres}"
+            )
+            argv.extend((f"--nodes={nodes}", resource))
+            if nodes > 1:
+                argv.append(f"--ntasks={nodes}")
+                step = ("srun", f"--nodes={nodes}", f"--ntasks={nodes}", "--ntasks-per-node=1",
+                        "--kill-on-bad-exit=1", resource, "env", f"LOOPLAB_NODE_COUNT={nodes}",
+                        "sh", "-c", 'LOOPLAB_HEAD_HOST=$(scontrol show hostnames "$SLURM_JOB_NODELIST" | head -n 1); '
+                        'export LOOPLAB_HEAD_HOST LOOPLAB_NODE_RANK="$SLURM_PROCID"; exec "$@"', "looplab")
+            else:
+                step = ("env", "LOOPLAB_NODE_COUNT=1", "LOOPLAB_NODE_RANK=0")
+        return self._command("sbatch", *argv, "--wrap=exec " + shlex.join((*step, *stage.argv)))
 
     def _parse_launch(self, stdout: str, name: str) -> str:
         job, _, cluster = stdout.strip().partition(";")
@@ -387,6 +433,7 @@ class KubernetesComputeBackend(_SchedulerBackend):
         node_selector: Mapping[str, str] | None = None, tpu_resource: str = "google.com/tpu",
         executor: CommandExecutor | None = None, allocator: GangResourceAllocator | None = None,
         store_incarnation: Callable[[], str] | None = None,
+        volcano_queue: str | None = None, tpu_selectors: Mapping[str, Mapping[str, str]] | None = None,
     ) -> None:
         if not image or not namespace or not tpu_resource:
             raise ValueError("Kubernetes requires a namespace, image, and TPU resource name")
@@ -395,8 +442,16 @@ class KubernetesComputeBackend(_SchedulerBackend):
         self.context = context
         self.node_selector = dict(node_selector or {})
         self.tpu_resource = tpu_resource
-        super().__init__(state_dir, (namespace, context), executor=executor, allocator=allocator,
+        self.volcano_queue = volcano_queue
+        self.tpu_selectors = {key: dict(value) for key, value in (tpu_selectors or {}).items()}
+        self._job_resource = "jobs.batch.volcano.sh" if volcano_queue else "job"
+        endpoint = (namespace, context, "volcano") if volcano_queue else (namespace, context)
+        super().__init__(state_dir, endpoint, executor=executor, allocator=allocator,
                          store_incarnation=store_incarnation)
+
+    def capabilities(self) -> ComputeCapabilities:
+        base = super().capabilities()
+        return replace(base, features=(*base.features, "gang")) if self.volcano_queue else base
 
     def _command(self, *argv: str, stdin: str | None = None) -> SchedulerCommand:
         context = (f"--context={self.context}",) if self.context else ()
@@ -406,29 +461,63 @@ class KubernetesComputeBackend(_SchedulerBackend):
         _check_grant(grant)
         stage, request = grant.stage, grant.stage.resources
         needs = _requirements(request)
-        if len(needs.groups) > 1 or request.exclusive or request.slurm_partition:
-            raise _unsupported("A Kubernetes reference Job runs a single pod without node exclusivity")
-        if (request.accelerator_model or request.tpu_slice or request.accelerator_memory_mib) and not self.node_selector:
+        if request.exclusive or request.slurm_partition:
+            raise _unsupported("Kubernetes placement cannot enforce node exclusivity or Slurm partitions")
+        nodes = len(needs.groups) or 1
+        if nodes > 1 and not self.volcano_queue:
+            raise _unsupported("Configure a Volcano queue for atomic Kubernetes gangs")
+        selector = dict(self.node_selector)
+        if request.tpu_slice:
+            selected = self.tpu_selectors.get(request.tpu_slice)
+            if not selected or any(key in selector and selector[key] != value for key, value in selected.items()):
+                raise _unsupported("Configure a Kubernetes selector for the requested TPU slice")
+            selector.update(selected)
+        if (request.accelerator_model or request.accelerator_memory_mib) and not selector:
             raise _unsupported("Configure a Kubernetes node selector for the requested accelerator hardware")
         resources = {"cpu": str(request.cpu_cores)}
         if request.ram_mib:
             resources["memory"] = f"{request.ram_mib}Mi"
         if needs.count:
-            vendor = needs.vendor or AcceleratorVendor.NVIDIA_GPU
+            vendor = self._leased_vendor(grant, needs.vendor, needs.count) or AcceleratorVendor.NVIDIA_GPU
             resource_keys = {AcceleratorVendor.NVIDIA_GPU: "nvidia.com/gpu",
                              AcceleratorVendor.AMD_ROCM: "amd.com/gpu",
                              AcceleratorVendor.GOOGLE_TPU: self.tpu_resource}
-            resources[resource_keys[vendor]] = str(needs.count)
+            resource_key = resource_keys[vendor]
+            resources[resource_key] = str(needs.count)
         name = self._job_name(content_digest(grant))
         container = {"name": "stage", "image": self.image, "command": list(stage.argv),
                      "resources": {"requests": resources, "limits": resources}}
         if stage.cwd != ".":
             container["workingDir"] = stage.cwd
-        spec = {"backoffLimit": 0, "template": {"spec": {"restartPolicy": "Never",
-                "nodeSelector": self.node_selector, "containers": [container]}}}
+        pod_spec = {"restartPolicy": "Never", "nodeSelector": selector, "containers": [container]}
+        template = {"spec": pod_spec}
+        spec = {"backoffLimit": 0, "template": template}
         if stage.timeout_s is not None:
             spec["activeDeadlineSeconds"] = ceil(stage.timeout_s)
         manifest = {"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": name}, "spec": spec}
+        if self.volcano_queue:
+            pod_label = {"looplab-job": name}
+            container["env"] = [{"name": "LOOPLAB_NODE_COUNT", "value": str(nodes)},
+                                {"name": "LOOPLAB_HEAD_HOST", "value": f"{name}-rank-0-0.{name}"}]
+            pod_spec["affinity"] = {"podAntiAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": [
+                {"topologyKey": "kubernetes.io/hostname", "labelSelector": {"matchLabels": pod_label}}
+            ]}}
+            pod_spec["schedulerName"] = "volcano"
+            if stage.timeout_s is not None:
+                pod_spec["activeDeadlineSeconds"] = ceil(stage.timeout_s)
+            tasks = []
+            for index, count in enumerate(needs.groups or (needs.count,)):
+                rank_resources = {**resources, resource_key: str(count)} if count else resources
+                rank_container = {**container, "resources": {"requests": rank_resources, "limits": rank_resources},
+                                  "env": [*container["env"], {"name": "LOOPLAB_NODE_RANK", "value": str(index)}]}
+                tasks.append({"name": f"rank-{index}", "replicas": 1,
+                              "template": {"metadata": {"labels": pod_label},
+                                           "spec": {**pod_spec, "containers": [rank_container]}}})
+            manifest["apiVersion"] = "batch.volcano.sh/v1alpha1"
+            manifest["spec"] = {"minAvailable": nodes, "schedulerName": "volcano", "queue": self.volcano_queue,
+                                "maxRetry": 1, "plugins": {"svc": ["--publish-not-ready-addresses=true"]},
+                                "tasks": tasks,
+                                "policies": [{"event": "PodFailed", "action": "TerminateJob"}]}
         return self._command("create", "-f", "-", "-o", "json", stdin=canonical_json(manifest).decode())
 
     @staticmethod
@@ -451,16 +540,18 @@ class KubernetesComputeBackend(_SchedulerBackend):
         return f"{name}/{uid}"
 
     def _find(self, name: str) -> str | None:
-        output = self._execute(self._command("get", "job", name, "--ignore-not-found", "-o", "json"))
+        output = self._execute(self._command("get", self._job_resource, name, "--ignore-not-found", "-o", "json"))
         return self._parse_launch(output, name) if output.strip() else None
 
     def _poll(self, native: str, name: str) -> _JobStatus:
-        job = self._document(self._execute(self._command("get", "job", name, "-o", "json")))
+        job = self._document(self._execute(self._command("get", self._job_resource, name, "-o", "json")))
         if self._parse_launch(json.dumps(job), name) != native:
             return _UNKNOWN
         status = job.get("status", {})
         if not isinstance(status, dict):
             return _UNKNOWN
+        if self.volcano_queue:
+            return self._poll_volcano(status, name, native.split("/", 1)[1])
         condition_rows = status.get("conditions", [])
         if not isinstance(condition_rows, list) or not all(isinstance(item, dict) for item in condition_rows):
             return _UNKNOWN
@@ -496,26 +587,77 @@ class KubernetesComputeBackend(_SchedulerBackend):
             return _JobStatus(StageState.CANCELLED)
         return _STARTING
 
+    def _poll_volcano(self, status: dict, name: str, uid: str) -> _JobStatus:
+        state = status.get("state", {})
+        phase = state.get("phase") if isinstance(state, dict) else None
+        if phase in (None, "Pending"):
+            return _STARTING
+        if phase in ("Running", "Aborting", "Terminating", "Completing", "Restarting"):
+            return _RUNNING
+        terminal = {"Completed": _JobStatus(StageState.SUCCEEDED, 0),
+                    "Aborted": _JobStatus(StageState.CANCELLED),
+                    "Terminated": _JobStatus(StageState.FAILED), "Failed": _JobStatus(StageState.FAILED)}
+        if not isinstance(phase, str) or phase not in terminal:
+            return _UNKNOWN
+        pods = self._document(self._execute(self._command("get", "pods", f"--selector=looplab-job={name}",
+                                                          "-o", "json"))).get("items")
+        if not isinstance(pods, list):
+            return _UNKNOWN
+        for pod in pods:
+            if not isinstance(pod, dict) or not isinstance(pod.get("status"), dict) or (
+                not isinstance(pod.get("metadata"), dict)
+            ):
+                return _UNKNOWN
+            owners = pod["metadata"].get("ownerReferences", [])
+            if not isinstance(owners, list) or not all(isinstance(owner, dict) for owner in owners):
+                return _UNKNOWN
+            if any(owner.get("uid") == uid for owner in owners) and pod["status"].get("phase") not in (
+                "Succeeded", "Failed"
+            ):
+                return _RUNNING
+        return terminal[phase]
+
     def _render_cancel(self, native: str) -> SchedulerCommand:
         name, uid = native.split("/", 1)
+        if self.volcano_queue:
+            manifest = {
+                "apiVersion": "bus.volcano.sh/v1alpha1", "kind": "Command",
+                "metadata": {"generateName": f"{name}-abort-"},
+                "action": "AbortJob", "target": {"apiVersion": "batch.volcano.sh/v1alpha1",
+                                                "kind": "Job", "name": name, "uid": uid},
+            }
+            return self._command("create", "-f", "-", stdin=canonical_json(manifest).decode())
         patch = [{"op": "test", "path": "/metadata/uid", "value": uid},
                  {"op": "add", "path": "/spec/suspend", "value": True}]
         return self._command("patch", "job", name, "--type=json", "--patch=" + canonical_json(patch).decode())
 
 
 class RayComputeBackend(_SchedulerBackend):
+    """Run gangs with Ray placement groups and a shared, trusted runner state directory."""
+
     name = "ray"
     vendors = (AcceleratorVendor.CPU, AcceleratorVendor.NVIDIA_GPU)
 
     def __init__(
         self, state_dir: str | Path, *, address: str, executor: CommandExecutor | None = None,
         allocator: GangResourceAllocator | None = None, store_incarnation: Callable[[], str] | None = None,
+        gang_state_dir: str | Path | None = None, hardware_resources: Mapping[str, str] | None = None,
     ) -> None:
         if not address:
             raise ValueError("Ray requires an explicit Jobs server address")
         self.address = address
-        super().__init__(state_dir, (address,), executor=executor, allocator=allocator,
+        self.gang_state_dir = Path(gang_state_dir).resolve() if gang_state_dir is not None else None
+        self.hardware_resources = dict(hardware_resources or {})
+        if self.gang_state_dir is not None:
+            self.gang_state_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+            self.vendors = tuple(AcceleratorVendor)
+        endpoint = (address, str(self.gang_state_dir)) if self.gang_state_dir is not None else (address,)
+        super().__init__(state_dir, endpoint, executor=executor, allocator=allocator,
                          store_incarnation=store_incarnation)
+
+    def capabilities(self) -> ComputeCapabilities:
+        base = super().capabilities()
+        return replace(base, features=(*base.features, "gang")) if self.gang_state_dir is not None else base
 
     def _command(self, verb: str, *argv: str) -> SchedulerCommand:
         return SchedulerCommand(("ray", "job", verb, f"--address={self.address}", *argv))
@@ -524,7 +666,10 @@ class RayComputeBackend(_SchedulerBackend):
         _check_grant(grant)
         stage, request = grant.stage, grant.stage.resources
         needs = _requirements(request)
-        if (len(needs.groups) > 1 or request.exclusive or needs.vendor not in (None, *self.vendors)
+        if self.gang_state_dir is not None:
+            return self._render_gang(grant)
+        vendor = self._leased_vendor(grant, needs.vendor, needs.count)
+        if (len(needs.groups) > 1 or request.exclusive or vendor not in (None, *self.vendors)
                 or request.accelerator_model or request.accelerator_memory_mib or request.slurm_partition):
             raise _unsupported("The Ray reference backend requires a single CPU or generic GPU placement")
         argv = ["--no-wait", f"--submission-id={self._job_name(content_digest(grant))}",
@@ -536,6 +681,43 @@ class RayComputeBackend(_SchedulerBackend):
         prefix = () if stage.timeout_s is None else ("timeout", "--kill-after=5s", f"{stage.timeout_s}s")
         return self._command("submit", *argv, "--", *prefix, *stage.argv)
 
+    def _render_gang(self, grant: ExecutionGrant) -> SchedulerCommand:
+        stage, request = grant.stage, grant.stage.resources
+        needs = _requirements(request)
+        if request.exclusive or request.slurm_partition:
+            raise _unsupported("Ray bundles do not guarantee node exclusivity or Slurm partitions")
+        vendor = self._leased_vendor(grant, needs.vendor, needs.count) or AcceleratorVendor.NVIDIA_GPU
+        # Ray's GPU resource is shared by NVIDIA and ROCm. A site resource identifies ROCm
+        # nodes, hardware memory classes, and a particular provisioned TPU slice.
+        labels = []
+        if vendor == AcceleratorVendor.AMD_ROCM:
+            labels.append(vendor)
+        if request.accelerator_model or request.accelerator_memory_mib:
+            labels.append(request.accelerator_model or str(vendor))
+        if request.tpu_slice:
+            labels.append(request.tpu_slice)
+        if any(not self.hardware_resources.get(label) for label in labels):
+            raise _unsupported("Configure Ray custom resources for the requested hardware or TPU slice")
+        common = {self.hardware_resources[label]: 0.001 for label in labels}
+        if {"CPU", "GPU", "TPU", "memory"}.intersection(common):
+            raise _unsupported("Ray hardware selectors must use custom resources")
+        if request.cpu_cores:
+            common["CPU"] = request.cpu_cores
+        if request.ram_mib:
+            common["memory"] = request.ram_mib * 2**20
+        device_key = "TPU" if vendor == AcceleratorVendor.GOOGLE_TPU else "GPU"
+        bundles = [{**common, **({device_key: count} if count else {})} for count in needs.groups or (needs.count,)]
+        if any(not bundle for bundle in bundles):
+            raise _unsupported("Ray needs at least one schedulable resource per bundle")
+        name = self._job_name(content_digest(grant))
+        payload = urlsafe_b64encode(canonical_json({
+            "argv": stage.argv, "timeout_s": stage.timeout_s, "vendor": vendor, "bundles": bundles,
+            "strategy": "STRICT_SPREAD" if len(bundles) > 1 else "STRICT_PACK",
+            "directory": str(self.gang_state_dir / name), "name": name,
+        })).decode()
+        return self._command("submit", "--no-wait", f"--submission-id={name}", f"--working-dir={stage.cwd}",
+                             "--", "python", "-m", "looplab_v2.adapters.compute.ray_gang", payload)
+
     def _parse_launch(self, stdout: str, name: str) -> str:
         # The submitted ID is specified by the caller and accepted by a successful CLI call.
         return name
@@ -546,6 +728,22 @@ class RayComputeBackend(_SchedulerBackend):
     def _poll(self, native: str, name: str) -> _JobStatus:
         if native != name:
             return _UNKNOWN
+        if self.gang_state_dir is not None:
+            try:
+                record = _read(self.gang_state_dir / name / "terminal.json")
+            except (OSError, ValueError):
+                return _UNKNOWN
+            if record is not None:
+                try:
+                    state = StageState(record["state"])
+                    code, absent = record["exit_code"], record["never_spawned"]
+                    if record["name"] == name and state in _TERMINAL and type(absent) is bool and (
+                        code is None or type(code) is int
+                    ) and (state != StageState.SUCCEEDED or code == 0 and not absent):
+                        return _JobStatus(state, code, absent)
+                except (KeyError, ValueError, TypeError):
+                    return _UNKNOWN
+                return _UNKNOWN
         stdout = self._execute(self._command("status", native))
         tagged = re.escape(f"Job '{native}'")
         states = {
@@ -554,18 +752,34 @@ class RayComputeBackend(_SchedulerBackend):
         }
         terminal = re.search(rf"{tagged} (succeeded|failed|was stopped)\s*$", stdout, re.MULTILINE)
         if terminal:
-            return states[terminal[1]]
+            return _UNKNOWN if self.gang_state_dir is not None else states[terminal[1]]
         active = re.search(rf"Status for job '{re.escape(native)}': (?:JobStatus\.)?(PENDING|RUNNING)\s*$",
                            stdout, re.MULTILINE)
         if active:
-            return _STARTING if active[1] == "PENDING" else _RUNNING
+            if active[1] == "PENDING" or self.gang_state_dir is not None and not (
+                self.gang_state_dir / name / "running.json"
+            ).exists():
+                return _STARTING
+            return _RUNNING
         return _UNKNOWN
 
     def _render_cancel(self, native: str) -> SchedulerCommand:
         return self._command("stop", "--no-wait", native)
 
+    def _request_cancel(self, native: str) -> None:
+        if self.gang_state_dir is None:
+            super()._request_cancel(native)
+            return
+        # Killing the Ray driver can lose evidence for subprocesses on other nodes.
+        directory = self.gang_state_dir / native
+        try:
+            directory.mkdir(mode=0o700, exist_ok=True)
+            _write(directory / "cancel.json", {"name": native})
+        except OSError as exc:
+            raise _unknown("Ray gang cancellation could not reach runner custody") from exc
 
-class SSHComputeBackend:
+
+class _SSHNode:
     """Run the local POSIX backend through a preconfigured SSH host and Python environment."""
 
     def __init__(
@@ -593,12 +807,12 @@ class SSHComputeBackend:
         if self._allocator is not None:
             self._allocator.validate_fence(invocation, fence)
 
-    def _render(self, method: str, payload: object) -> SchedulerCommand:
+    def _render(self, method: str, payload: object, **options: object) -> SchedulerCommand:
         entrypoint = "from looplab_v2.adapters.compute.local_process import _ssh_worker; _ssh_worker()"
         remote = shlex.join((self.remote_python, "-c", entrypoint))
         return SchedulerCommand(("ssh", "-o", "BatchMode=yes", self.host, remote),
                                 canonical_json({"method": method, "state_dir": self.state_dir,
-                                                "payload": payload}).decode())
+                                                "payload": payload, **options}).decode())
 
     def render_launch(self, grant: ExecutionGrant) -> SchedulerCommand:
         _check_grant(grant)
@@ -625,6 +839,9 @@ class SSHComputeBackend:
             self._allocator.bind_execution(grant.reservation, grant.invocation_key, grant.fence,
                                            grant.stage.resources, runner_id=self._runner_id)
         self._fence(grant.invocation_key, grant.fence)
+        return self._launch_reply(command, grant.invocation_key, grant.fence)
+
+    def _launch_reply(self, command: SchedulerCommand, invocation: str, expected: ExecutionFence) -> LaunchReceipt:
         try:
             row = self._call(command)
             ref = ExecutionRef(**row["ref"])
@@ -632,7 +849,8 @@ class SSHComputeBackend:
             state = StageState(row["state"])
         except (KeyError, TypeError, ValueError) as exc:
             raise _unknown("SSH worker did not return valid launch custody") from exc
-        if ref.invocation_key != grant.invocation_key or fence != grant.fence or not ref.native_id or not ref.boot_id:
+        if (ref.invocation_key != invocation or fence != expected or not ref.native_id
+                or not ref.boot_id or state not in (StageState.STARTING, StageState.RUNNING)):
             raise _unknown("SSH worker returned a mismatched launch identity")
         return LaunchReceipt(ref, fence, state)
 
@@ -644,9 +862,9 @@ class SSHComputeBackend:
                                          observation.state == StageState.UNKNOWN)
         return observation
 
-    def _observe(self, lookup: ExecutionLookup) -> ExecutionObservation:
+    def _observe(self, lookup: ExecutionLookup, *, method: str = "reconcile") -> ExecutionObservation:
         try:
-            row = self._call(self._render("reconcile", lookup))
+            row = self._call(self._render(method, lookup))
             ref = ExecutionRef(**row["ref"]) if row.get("ref") else None
             fence = ExecutionFence(**row["fence"])
             state = StageState(row["state"])
@@ -660,8 +878,12 @@ class SSHComputeBackend:
                 raise _unknown("SSH worker returned a mismatched execution identity")
             if state in _TERMINAL and (proof is None or proof.invocation_key != lookup.invocation_key
                                       or proof.fence != fence or not proof.evidence_ref
+                                      or type(proof.tree_terminated) is not bool
+                                      or type(proof.never_spawned) is not bool
                                       or proof.never_spawned == proof.tree_terminated):
                 raise _unknown("SSH worker did not prove physical termination")
+            if state not in _TERMINAL and proof is not None:
+                raise _unknown("SSH worker reported termination while an execution may be live")
             if state == StageState.RUNNING and (ref is None or not ref.native_id or not ref.boot_id):
                 raise _unknown("SSH worker did not identify a running process")
             if state == StageState.SUCCEEDED and (type(row.get("exit_code")) is not int or row["exit_code"] != 0
@@ -691,3 +913,197 @@ class SSHComputeBackend:
         except (TypeError, ValueError):
             return CancelReceipt(True)
         return CancelReceipt(True)
+
+
+class SSHComputeBackend(_SSHNode):
+    """Run on one SSH host or fan a leased gang out to configured inventory hosts.
+
+    Gang mode keeps a separate coordinator journal. Each remote host runs the
+    same LoopLab installation and retains its own process-tree custody.
+    """
+
+    def __init__(
+        self, host: str, *, state_dir: str = ".looplab/compute", remote_python: str = "python3",
+        executor: CommandExecutor | None = None, allocator: GangResourceAllocator | None = None,
+        store_incarnation: Callable[[], str] | None = None,
+        hosts: Mapping[str, str] | None = None, coordinator_state_dir: str | Path | None = None,
+    ) -> None:
+        super().__init__(host, state_dir=state_dir, remote_python=remote_python, executor=executor,
+                         allocator=allocator, store_incarnation=store_incarnation)
+        if hosts is not None and coordinator_state_dir is None:
+            raise ValueError("SSH gangs require a durable coordinator state directory")
+        destinations = {"local": host, **(hosts or {})}
+        self._nodes = {node: _SSHNode(destination, state_dir=state_dir, remote_python=remote_python,
+                                     executor=self._executor) for node, destination in destinations.items()}
+        self._gang_custody = None
+        if coordinator_state_dir is not None:
+            self._endpoint = "ssh-gang:" + content_digest((state_dir, destinations))
+            self._gang_custody = _Custody(Path(coordinator_state_dir) / self._endpoint.replace(":", "-"))
+            self._runner_id = self._endpoint + ":" + content_digest(str(self._gang_custody.path))
+
+    def capabilities(self) -> ComputeCapabilities:
+        base = super().capabilities()
+        if self._gang_custody is None:
+            return base
+        vendors = tuple(AcceleratorVendor) if self._allocator is not None else base.accelerator_vendors
+        return replace(base, accelerator_vendors=vendors, features=(*base.features, "gang"))
+
+    def _ranks(self, grant: ExecutionGrant) -> list[dict]:
+        _check_grant(grant)
+        stage, request = grant.stage, grant.stage.resources
+        needs = _requirements(request)
+        if self._allocator is None and (needs.count or request.exclusive or request.slurm_partition):
+            raise _unsupported("SSH accelerator gangs need a configured allocator")
+        resources = self._allocator.leased_resources(grant.reservation) if self._allocator is not None else ()
+        devices = {}
+        for row in resources:
+            if row["kind"] == "accelerator":
+                devices.setdefault(row["node"], []).append({**row, "node": "local"})
+        anchor = next((row["node"] for row in resources if row["kind"] in {"cpu", "ram"}), "local")
+        if not devices:
+            devices[anchor] = []
+        if sorted(map(len, devices.values())) != sorted(needs.groups or (needs.count,)) or (
+            any(node not in self._nodes for node in devices)
+        ):
+            raise _unsupported("The SSH inventory cannot map each gang group to a configured host")
+        nodes = sorted(devices)
+        destinations = [self._nodes[node].host.rsplit("@", 1)[-1] for node in nodes]
+        if len(set(destinations)) != len(nodes):
+            raise _unsupported("SSH gang groups require distinct hosts")
+        ranks = []
+        for rank, node in enumerate(nodes):
+            assigned = devices[node]
+            local = replace(stage, resources=replace(request, accelerator_count=len(assigned),
+                                                     topology=None, gang=False))
+            key = "ssh-rank:" + content_digest((grant.invocation_key, node))
+            member = replace(grant, invocation_key=key, stage=local, request_digest=content_digest(local))
+            environment = {"LOOPLAB_NODE_COUNT": str(len(nodes)), "LOOPLAB_NODE_RANK": str(rank),
+                           "LOOPLAB_HEAD_HOST": destinations[0]}
+            command = self._nodes[node]._render("launch", member, assigned_devices=assigned,
+                                                rank_environment=environment)
+            ranks.append({"node": node, "key": key, "argv": command.argv, "stdin": command.stdin})
+        return ranks
+
+    def render_gang_launch(self, grant: ExecutionGrant) -> tuple[SchedulerCommand, ...]:
+        """Render one authenticated command per physical execution host."""
+        if self._gang_custody is None:
+            return (super().render_launch(grant),)
+        return tuple(SchedulerCommand(rank["argv"], rank["stdin"]) for rank in self._ranks(grant))
+
+    def render_launch(self, grant: ExecutionGrant) -> SchedulerCommand:
+        commands = self.render_gang_launch(grant)
+        if len(commands) != 1:
+            raise _unsupported("Use render_gang_launch to inspect all SSH launch commands")
+        return commands[0]
+
+    def _gang_ref(self, invocation: str, record: dict) -> ExecutionRef:
+        return ExecutionRef(invocation, record["digest"], self._endpoint)
+
+    @staticmethod
+    def _parallel(function, ranks: list[dict]) -> list:
+        with ThreadPoolExecutor(max_workers=min(16, len(ranks))) as executor:
+            return list(executor.map(function, ranks))
+
+    def launch(self, grant: ExecutionGrant) -> LaunchReceipt:
+        if self._gang_custody is None:
+            return super().launch(grant)
+        _check_grant(grant)
+        self._fence(grant.invocation_key, grant.fence)
+        with self._gang_custody.locked(grant.invocation_key) as path:
+            record = _read(path)
+            digest = content_digest(grant)
+            if record and record["digest"] != digest:
+                raise _unknown("SSH gang launch does not hold this execution identity")
+            if record is None:
+                record = {"digest": digest, "fence": grant.fence, "ranks": self._ranks(grant)}
+                if self._allocator is not None:
+                    self._allocator.bind_execution(grant.reservation, grant.invocation_key, grant.fence,
+                                                   grant.stage.resources, runner_id=self._runner_id)
+                _write(path, record)
+            self._fence(grant.invocation_key, grant.fence)
+            if not all(rank.get("ref") for rank in record["ranks"]):
+                if record.get("stopping"):
+                    raise _unknown("SSH gang stopped before every rank acquired custody")
+                def launch_rank(rank):
+                    if rank.get("ref") is not None:
+                        return rank["ref"]
+                    command = SchedulerCommand(tuple(rank["argv"]), rank["stdin"])
+                    try:
+                        return self._nodes[rank["node"]]._launch_reply(command, rank["key"], grant.fence).ref
+                    except ProtocolError as exc:
+                        if exc.code != ErrorCode.EXECUTION_UNKNOWN:
+                            raise
+                        return None
+
+                refs = self._parallel(launch_rank, record["ranks"])
+                for rank, ref in zip(record["ranks"], refs, strict=True):
+                    rank["ref"] = ref
+                _write(path, record)
+                if any(ref is None for ref in refs):
+                    raise _unknown("SSH gang launch replies are incomplete")
+            return LaunchReceipt(self._gang_ref(grant.invocation_key, record), grant.fence)
+
+    def _gang_observation(self, lookup: ExecutionLookup, *, cancel: bool = False) -> ExecutionObservation:
+        key, fence = lookup.invocation_key, lookup.fence
+        self._fence(key, fence)
+        assert self._gang_custody is not None
+        with self._gang_custody.locked(key) as path:
+            record = _read(path)
+            if record is None:
+                return ExecutionObservation(key, fence, StageState.UNKNOWN)
+            ref = self._gang_ref(key, record)
+            if ExecutionFence(**record["fence"]) != fence or lookup.native_ref not in (None, ref):
+                raise _unknown("SSH gang lookup does not hold this execution identity and fence")
+            if "terminal" not in record:
+                # Persist the decision before sending any remote stops so reconciliation
+                # continues to drain the gang after a lost reply or coordinator restart.
+                if cancel and not record.get("stopping"):
+                    record["stopping"] = True
+                    _write(path, record)
+
+                def observe_rank(rank):
+                    native = ExecutionRef(**rank["ref"]) if rank.get("ref") else None
+                    method = "stop" if record.get("stopping") else "reconcile"
+                    return self._nodes[rank["node"]]._observe(ExecutionLookup(rank["key"], fence, native),
+                                                              method=method)
+
+                observations = self._parallel(observe_rank, record["ranks"])
+                for rank, observation in zip(record["ranks"], observations, strict=True):
+                    if observation.ref is not None:
+                        rank["ref"] = observation.ref
+                if all(row.release_proof for row in observations):
+                    states = {row.state for row in observations}
+                    state = next((candidate for candidate in (StageState.FAILED, StageState.CRASHED,
+                                                              StageState.CANCELLED) if candidate in states),
+                                 StageState.SUCCEEDED)
+                    code = 0 if state == StageState.SUCCEEDED else next(
+                        (row.exit_code for row in observations if row.exit_code), None)
+                    record["terminal"] = (state, code, [row.release_proof for row in observations])
+                elif any(row.state in (StageState.FAILED, StageState.CRASHED) for row in observations):
+                    record["stopping"] = True
+                _write(path, record)
+                if "terminal" not in record:
+                    states = {row.state for row in observations}
+                    state = (StageState.UNKNOWN if StageState.UNKNOWN in states else
+                             StageState.STARTING if StageState.STARTING in states else StageState.RUNNING)
+                    if self._allocator is not None:
+                        self._allocator.mark_unknown(None, key, fence, state == StageState.UNKNOWN)
+                    return ExecutionObservation(key, fence, state, ref)
+            state, code, members = json.loads(canonical_json(record["terminal"]))
+            absent = all(member["never_spawned"] for member in members)
+            proof = ReleaseProof(key, fence, "ssh-gang:" + content_digest((ref, fence, members)),
+                                 tree_terminated=not absent, never_spawned=absent)
+            return ExecutionObservation(key, fence, StageState(state), ref, code, release_proof=proof)
+
+    def reconcile(self, lookup: ExecutionLookup) -> ExecutionObservation:
+        if self._gang_custody is None:
+            return super().reconcile(lookup)
+        return self._gang_observation(lookup)
+
+    def cancel(self, target: ExecutionRef, fence: ExecutionFence) -> CancelReceipt:
+        if self._gang_custody is None:
+            return super().cancel(target, fence)
+        observation = self._gang_observation(ExecutionLookup(target.invocation_key, fence, target), cancel=True)
+        proof = observation.release_proof
+        return CancelReceipt(True, delivered=observation.state == StageState.CANCELLED,
+                             termination_confirmed=proof is not None, evidence_ref=proof.evidence_ref if proof else None)

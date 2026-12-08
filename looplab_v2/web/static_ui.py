@@ -58,6 +58,9 @@ input[type=checkbox] { width:17px; min-height:17px; }
 .krow p { margin:6px 0; }
 .preview { border-top:1px solid var(--line); padding:12px 0; overflow-wrap:anywhere; }
 pre { white-space:pre-wrap; overflow-wrap:anywhere; font-size:13px; }
+table { border-collapse:collapse; width:100%; font-size:14px; }
+th, td { padding:7px; border-bottom:1px solid var(--line); text-align:left; overflow-wrap:anywhere; }
+.table-wrap { overflow:auto; }
 dialog { width:min(660px,100%); max-width:100%; max-height:100dvh; height:100dvh; margin:0 0 0 auto; border:0; border-left:1px solid var(--line); padding:22px; }
 dialog::backdrop { background:#0b193188; }
 dialog form { display:flex; justify-content:space-between; align-items:center; margin-bottom:22px; }
@@ -99,6 +102,7 @@ const byId = id => document.getElementById(id);
 const sections = {'/overview':'Overview / Graph / Attempt','/pipeline':'Pipeline','/approvals':'Approvals & Knowledge'};
 let path = location.pathname in sections ? location.pathname : '/overview';
 let auth, selected = '', knowledgeKind = 'Problem', domain = '', knowledgeAfter = 0, renderId = 0;
+let lastPainting = '', detailId = 0, knowledgeScope = '', provenOnly = false;
 const openGroups = new Map();
 const screen = byId('screen');
 const node = (tag, text, cls) => {
@@ -129,10 +133,11 @@ function studyQuery() {
   return params;
 }
 function updateStudies(studies) {
-  if (selected) return;
   const control = byId('study');
+  if (selected) return;
   control.replaceChildren(new Option('All studies', ''),
-    ...studies.map(row => new Option(row.study_id, row.study_id)));
+    ...studies.map(row => new Option(row.study_id + ' · ' + row.domain_id, row.study_id)));
+  control.value = selected;
 }
 function paintBadges(badges) {
   const group = node('div');
@@ -142,21 +147,53 @@ function paintBadges(badges) {
   return group;
 }
 async function detail(id) {
-  const drawer = byId('attempt-drawer'), body = byId('attempt-evidence');
+  const drawer = byId('attempt-drawer'), body = byId('attempt-evidence'), requestId = ++detailId;
   body.replaceChildren(node('p', 'Loading attempt…'));
   if (!drawer.open) drawer.showModal();
   try {
     const data = await api('/api/attempts/' + encodeURIComponent(id));
+    if (requestId !== detailId) return;
     body.replaceChildren(node('h3', id), paintBadges(data.badges));
     for (const [title, value] of Object.entries({
         'Metrics':data.attempt.metrics, 'Stages':data.stages, 'Artifacts':data.attempt.artifact_refs,
         'Diff':data.diff, 'Logs':data.logs, 'Parquet cohorts':data.cohorts})) {
       const section = node('details'); section.append(node('summary', title));
       const present = value != null && (typeof value !== 'object' || Object.keys(value).length > 0);
-      section.append(node('pre', present ? JSON.stringify(value, null, 2) : 'No evidence available.'));
+      if (present && title === 'Logs') {
+        for (const log of value) {
+          const label = [log.stage_id, log.name || log.stream, log.truncated ? 'tail' : null].filter(Boolean).join(' · ');
+          section.append(node('h3', label || 'Output'), node('pre', log.text ?? JSON.stringify(log)));
+        }
+      } else if (present && title === 'Parquet cohorts') {
+        section.append(cohortTable(value));
+      } else if (present && title === 'Diff' && value.patch != null) {
+        const {patch, ...summary} = value;
+        section.append(node('pre', JSON.stringify(summary, null, 2)), node('pre', patch));
+      } else {
+        section.append(node('pre', present ? JSON.stringify(value, null, 2) : 'No evidence available.'));
+      }
       body.append(section);
     }
-  } catch (error) { body.replaceChildren(node('p', error.message)); }
+  } catch (error) { if (requestId === detailId) body.replaceChildren(node('p', error.message)); }
+}
+function cohortTable(rows) {
+  const keys = {cohort:'Cohort', metric:'Metric', rows:'Rows', eligible_rows:'Eligible', weight:'Weight',
+    mean:'Weighted mean', baseline_mean:'Baseline mean'};
+  const wrapper = node('div', undefined, 'table-wrap'), table = node('table'), head = table.createTHead().insertRow();
+  for (const label of Object.values(keys)) {
+    const cell = node('th', label); cell.scope = 'col'; head.append(cell);
+  }
+  const body = table.createTBody();
+  for (const cohort of rows) {
+    const row = body.insertRow();
+    for (const key of Object.keys(keys)) {
+      const value = cohort[key];
+      row.insertCell().textContent = typeof value === 'number' ? value.toLocaleString(undefined,
+        {maximumSignificantDigits:6}) : value ?? '—';
+    }
+  }
+  wrapper.append(table);
+  return wrapper;
 }
 function graph(data) {
   const section = panel('Experiment graph');
@@ -181,7 +218,7 @@ function graph(data) {
         members.style.setProperty('--columns', Math.min(group.attempts.length, group.columns));
         for (const attempt of group.attempts) {
           const card = node('article', undefined, 'attempt');
-          card.append(button(attempt.id, () => detail(attempt.id)), node('small', attempt.arm, 'muted'),
+          card.append(button(attempt.id, () => detail(attempt.id)), node('small', attempt.arm + ' · ' + attempt.study_id, 'muted'),
             paintBadges(attempt.badges));
           const ids = predecessors.get(attempt.id) || [];
           if (ids.length) {
@@ -206,9 +243,13 @@ function graph(data) {
 function overview(data) {
   updateStudies(data.studies);
   const meter = data.meter, tiles = node('div', undefined, 'tiles');
-  const metrics = {'Study state':meter.state, 'Attempts':meter.science?.attempts,
-    'Best metric':meter.science?.best?.metric, 'Device hours':meter.resources?.gpu_h_spent,
-    'Spend (USD)':meter.resources?.usd_spent};
+  const budget = (spent, cap) => spent == null ? '—' : cap == null ? spent : spent + ' / ' + cap;
+  const metrics = {'Study':meter.study, 'State':meter.state, 'Attempts':meter.science?.attempts,
+    'Best metric':meter.science?.best?.metric, 'Delta vs control':meter.science?.best?.delta_vs_ctrl,
+    'Active slots':meter.resources?.active_slots, 'Device hours':budget(meter.resources?.gpu_h_spent, meter.resources?.gpu_h_cap),
+    'Spend (USD)':budget(meter.resources?.usd_spent, meter.resources?.usd_cap),
+    'Alpha remaining':meter.science?.alpha_remaining, 'Active Kill-List':meter.guards?.kill_list_active,
+    'Resumable attempts':meter.resumable_count};
   for (const [label, value] of Object.entries(metrics)) {
     const card = node('div', undefined, 'tile panel');
     card.append(node('small', label), node('strong', value ?? '—')); tiles.append(card);
@@ -228,11 +269,11 @@ function pipeline(data) {
       const triggers = [...(on.events || []), ...['cron', 'every_s', 'every_nodes']
         .filter(key => on[key] != null).map(key => key.replaceAll('_', ' ') + ' ' + on[key])];
       if (on.manual) triggers.push('manual');
-      text.append(node('h3', blade.id + '@' + blade.version),
+      text.append(node('h3', blade['id@version'] || blade.id + '@' + blade.version),
         node('p', (blade.blocks?.join(', ') || 'No blocked transitions') + (blade.origin?.ref ? ' · ' + blade.origin.ref : ''), 'muted'));
       if (triggers.length) text.append(node('p', 'Runs on ' + triggers.join(', '), 'muted'));
       const util = blade.telemetry_30d || {};
-      text.append(node('p', ['caught', 'false_alarms', 'p95_ms', 'usd']
+      text.append(node('p', 'Last 30 days · ' + ['caught', 'false_alarms', 'p95_ms', 'usd']
         .map(key => key.replaceAll('_', ' ') + ' ' + (util[key] ?? '—')).join(' · '), 'muted'));
       const mode = node('select');
       mode.setAttribute('aria-label', 'Enforcement for ' + blade.id);
@@ -244,7 +285,8 @@ function pipeline(data) {
       mode.onchange = async () => {
         mode.disabled = true;
         try {
-          await api('/api/pipeline/' + encodeURIComponent(blade.id) + '?' + studyQuery(), 'PUT', {enforcement:mode.value});
+          await api('/api/pipeline/' + encodeURIComponent(blade.id) + '/enforcement?' + studyQuery(),
+            'POST', {enforcement:mode.value});
           await refresh();
         } catch (error) { mode.value = blade.enforcement; message(error.message, true); mode.disabled = false; }
       };
@@ -272,21 +314,34 @@ function approvalDrawer(rows, kernel) {
     }
   }
   if (!kernel || kernel.enabled) {
-    const confirm = button('Approve ' + (rows.length === 1 ? 'selection' : rows.length + ' pages'), async () => {
-      confirm.disabled = true;
-      try {
-        if (kernel) {
-          await api('/api/approvals/obligations/' + encodeURIComponent(rows[0].obligation.obligation_id), 'POST',
-            {preview_digest:rows[0].preview_digest});
-        } else {
-          await api('/api/approvals/publications', 'POST', {selections:rows.map(row => ({
-            action_id:row.job.key.action_id, revision:row.job.revision, preview_digest:row.preview_digest,
-          }))});
+    const controls = node('div', undefined, 'controls');
+    for (const decision of ['approve', 'reject']) {
+      const verb = decision === 'approve' ? 'Approve' : 'Reject';
+      const confirm = button(verb + (rows.length === 1 ? ' selection' : ' ' + rows.length + ' pages'), async () => {
+        for (const button of controls.children) button.disabled = true;
+        try {
+          for (const row of rows) {
+            const id = kernel ? row.obligation.obligation_id : row.obligation_id;
+            const data = {decision, preview_digest:kernel ? row.preview_digest : row.decision_digest};
+            if (!kernel) data.publication = {
+              action_id:row.job.key.action_id, revision:row.job.revision, preview_digest:row.preview_digest,
+            };
+            const response = await api('/api/approvals/' + encodeURIComponent(id) + '/decision', 'POST', data);
+            const settled = (response.acknowledgement || response).response?.obligation;
+            if (settled?.state !== (decision === 'approve' ? 'SATISFIED' : 'FAILED')) {
+              throw Error(settled?.receipt?.reason || 'The decision is awaiting accepted evidence.');
+            }
+          }
+          drawer.close(); await refresh(); message(decision === 'approve' ? 'Approval recorded.' : 'Rejection recorded.');
+        } catch (error) {
+          body.append(node('p', error.message, 'error'));
+          for (const button of controls.children) button.disabled = false;
         }
-        drawer.close(); await refresh(); message('Approval recorded.');
-      } catch (error) { body.append(node('p', error.message, 'error')); confirm.disabled = false; }
-    });
-    confirm.className = 'primary'; body.append(confirm);
+      });
+      if (decision === 'approve') confirm.className = 'primary';
+      controls.append(confirm);
+    }
+    body.append(controls);
   }
   drawer.showModal();
 }
@@ -297,7 +352,7 @@ function approvals(data) {
     if (!data.obligations.length && !data.publications.length) inbox.append(node('p', 'No pending approvals.', 'empty'));
     const selectedRows = [];
     if (data.publications.length) {
-      const review = button('Review selected pages', () => approvalDrawer(selectedRows));
+      const review = button('Review selected pages', () => approvalDrawer([...selectedRows]));
       review.disabled = true;
       for (const row of data.publications) {
         const label = node('label', undefined, 'preview check'), check = node('input');
@@ -318,6 +373,17 @@ function approvals(data) {
       item.append(button('Review ' + row.obligation.kind, () => approvalDrawer([row], {enabled: data.can_acknowledge})));
       inbox.append(item);
     }
+    if (data.delivery?.length) {
+      const delivery = node('details');
+      delivery.append(node('summary', 'Recent publication delivery'));
+      for (const job of data.delivery) {
+        const target = job.draft.preview;
+        const id = job.receipt?.target?.remote_id || target.page_id;
+        previewLine(delivery, target.space + ' / ' + target.title + (id ? ' · ' + id : ''),
+          job.status + (job.reason ? ' · ' + job.reason : ''));
+      }
+      inbox.append(delivery);
+    }
   }
   return inbox;
 }
@@ -330,7 +396,19 @@ function knowledge(data) {
   select.onchange = () => { knowledgeKind = select.value; knowledgeAfter = 0; refresh(); };
   input.placeholder = 'Filter by domain'; input.value = domain; input.setAttribute('aria-label', 'Filter by domain');
   input.onchange = () => { domain = input.value.trim(); knowledgeAfter = 0; refresh(); };
-  toolbar.append(select, input); group.append(toolbar);
+  toolbar.append(select, input);
+  if (knowledgeKind === 'Kill-List') {
+    const scope = node('input');
+    scope.placeholder = 'Filter by scope'; scope.value = knowledgeScope; scope.setAttribute('aria-label', 'Filter by scope');
+    scope.onchange = () => { knowledgeScope = scope.value.trim(); knowledgeAfter = 0; refresh(); };
+    toolbar.append(scope);
+  } else if (knowledgeKind === 'Problem') {
+    const checkbox = node('input'), label = node('label', undefined, 'check');
+    checkbox.type = 'checkbox'; checkbox.checked = provenOnly;
+    checkbox.onchange = () => { provenOnly = checkbox.checked; knowledgeAfter = 0; refresh(); };
+    label.append(checkbox, node('span', 'Proven problems')); toolbar.append(label);
+  }
+  group.append(toolbar);
   for (const row of data.items) {
     const item = node('details', undefined, 'krow');
     item.append(node('summary', row.canonical_title || row.title || row.name || row.problem_id || row.guard_id || row.entity_id || knowledgeKind),
@@ -346,20 +424,24 @@ async function refresh() {
   if (!auth) return;
   const id = ++renderId, query = studyQuery();
   try {
-    let paint;
+    let paint, signature;
     if (path === '/overview') {
       query.set('collapse', String(byId('collapse').checked));
       const data = await api('/api/overview?' + query); paint = () => overview(data);
+      signature = JSON.stringify([data.meter, data.graph, data.studies]);
     } else if (path === '/pipeline') {
       const data = await api('/api/pipeline?' + query); paint = () => pipeline(data);
+      signature = JSON.stringify(data);
     } else {
       const data = await Promise.all([
         auth['X-LoopLab-Owner'] ? api('/api/approvals?' + query) : Promise.resolve(null),
-        api('/api/knowledge?' + new URLSearchParams({kind:knowledgeKind, domain, after:knowledgeAfter})),
+        api('/api/knowledge?' + new URLSearchParams({kind:knowledgeKind, domain,
+          scope:knowledgeKind === 'Kill-List' ? knowledgeScope : '', proven:provenOnly, after:knowledgeAfter})),
       ]);
       paint = () => screen.replaceChildren(approvals(data[0]), knowledge(data[1]));
+      signature = JSON.stringify(data);
     }
-    if (id === renderId) { paint(); message(''); }
+    if (id === renderId && signature !== lastPainting) { lastPainting = signature; paint(); message(''); }
   } catch (error) { if (id === renderId) message(error.message, true); }
 }
 function navigate(next) {
@@ -370,7 +452,7 @@ function navigate(next) {
     if (link.getAttribute('href') === path) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
   }
-  screen.replaceChildren(); refresh();
+  lastPainting = ''; screen.replaceChildren(); refresh();
 }
 for (const link of document.querySelectorAll('nav a')) link.addEventListener('click', event => {
   if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
@@ -383,6 +465,7 @@ byId('connect').onsubmit = async event => {
   const token = byId('token').value;
   if (!token) { message('Enter an access token.', true); return; }
   auth = {['X-LoopLab-' + byId('role').value]:token};
+  selected = ''; lastPainting = ''; openGroups.clear();
   try {
     const data = await api('/api/overview');
     byId('token').value = ''; byId('filters').hidden = false; updateStudies(data.studies); refresh();
@@ -390,10 +473,11 @@ byId('connect').onsubmit = async event => {
 };
 byId('study').onchange = event => { selected = event.target.value; refresh(); };
 byId('collapse').onchange = () => { openGroups.clear(); refresh(); };
-byId('refresh').onclick = refresh;
+byId('refresh').onclick = () => { lastPainting = ''; refresh(); };
 navigate(path);
 setInterval(() => {
-  if (!document.hidden && path === '/overview' && !document.querySelector('dialog[open]')) refresh();
+  if (!document.hidden && !document.querySelector('dialog[open]') &&
+      (path === '/overview' || !screen.contains(document.activeElement))) refresh();
 }, 3000);
 </script>
 </body>

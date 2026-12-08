@@ -372,7 +372,14 @@ SQLITE_DDL = tuple(statement.strip() for statement in _SCHEMA.format(
 POSTGRES_DDL = tuple(statement.replace(
     "INTEGER PRIMARY KEY AUTOINCREMENT", "BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY"
 ).replace(" REAL", " DOUBLE PRECISION") for statement in SQLITE_DDL)
-AUTHORITY_TABLES = frozenset({"schema_meta"} | set(re.findall(r"CREATE TABLE (\w+)", _SCHEMA)))
+_V1_TABLES = frozenset({"schema_meta"} | set(re.findall(r"CREATE TABLE (\w+)", _SCHEMA)))
+KIND_REGISTRIES = {
+    "attempts": ("attempt_kind", "attempt_kinds"),
+    "stage_runs": ("role", "stage_roles"),
+    "authoritative_guards": ("guard_kind", "guard_kinds"),
+    "obligations": ("kind", "obligation_kinds"),
+}
+AUTHORITY_TABLES = _V1_TABLES | {registry for _, registry in KIND_REGISTRIES.values()}
 
 
 @dataclass(frozen=True, slots=True)
@@ -388,10 +395,30 @@ class Migration:
 def migrations_for(dialect: str) -> tuple[Migration, ...]:
     ddl = {"sqlite": SQLITE_DDL, "postgres": POSTGRES_DDL}[dialect]
     # The catalog probes also force every referenced table to resolve.
-    verify = tuple(f"SELECT COUNT(*) = 0 FROM {table}" for table in sorted(AUTHORITY_TABLES - {"schema_meta"}))
+    verify = tuple(f"SELECT COUNT(*) = 0 FROM {table}" for table in sorted(_V1_TABLES - {"schema_meta"}))
     if dialect == "sqlite":
         verify += ("SELECT NOT EXISTS (SELECT 1 FROM pragma_foreign_key_check)",)
-    return (Migration(1, expand=ddl, verify=verify),)
+    registries = tuple(KIND_REGISTRIES.items())
+    kind_constraints = tuple(
+        # A virtual FK keeps SQLite's existing tables and their dependent
+        # workloads intact. PostgreSQL can constrain the original column.
+        f"ALTER TABLE {table} ADD COLUMN registered_kind TEXT GENERATED ALWAYS AS ({column}) "
+        f"VIRTUAL REFERENCES {registry}(kind_id)" if dialect == "sqlite" else
+        f"ALTER TABLE {table} ADD FOREIGN KEY ({column}) REFERENCES {registry}(kind_id)"
+        for table, (column, registry) in registries
+    )
+    return (
+        Migration(1, expand=ddl, verify=verify),
+        Migration(
+            2,
+            expand=tuple(f"CREATE TABLE {registry} (kind_id TEXT PRIMARY KEY NOT NULL)"
+                         for _, (_, registry) in registries),
+            backfill=tuple(f"INSERT INTO {registry} (kind_id) SELECT DISTINCT {column} FROM {table}"
+                           for table, (column, registry) in registries),
+            switch=kind_constraints,
+            retire=("ALTER TABLE journal_events ALTER COLUMN seq DROP IDENTITY",) if dialect == "postgres" else (),
+        ),
+    )
 
 
 def get_meta(sql: SQL, key: str) -> str | None:

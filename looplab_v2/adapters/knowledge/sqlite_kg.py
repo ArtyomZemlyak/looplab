@@ -3,8 +3,10 @@
 An authority event can carry an entity envelope under `entity`. Its fields are
 `entity_id`, `type_id`, `canonical_title`, `summary_text`, `acl_policy_id`, `payload`,
 `domain_ids`, `study_ids`, `validity` and `memora_cues`. The ID and type are required.
-Projection events can also carry `domain`, `alias`, `edge`, `acl_grant` or
-`acl_revoke`, and the frozen DTOs under `problem` or `problem_occurrence`.
+Named study, problem, question and lesson events accept their fields directly
+or a serialized fact under the corresponding subject key. Projection events
+can also carry `domain`, `alias`, `edge`, `acl_grant`, `acl_revoke` or
+`problem_occurrence`.
 Problem transitions take `evidence_ref` and `criteria_met` from the event or entity
 payload. `concept_ids` attach observations to global concepts. Process an ordered
 namespace stream, including events that have no knowledge projection.
@@ -15,7 +17,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -139,6 +141,7 @@ CREATE TABLE IF NOT EXISTS problem_occurrences (
 );
 
 CREATE INDEX IF NOT EXISTS idx_problem_occurrence ON problem_occurrences(namespace_id, problem_id, domain_id);
+CREATE INDEX IF NOT EXISTS idx_occurrence_experiment ON problem_occurrences(namespace_id, experiment_id);
 
 -- 2-Axis Lessons (direction vs implementation — REFUTED_DESIGN_INSTANCE never poisons good directions!)
 CREATE TABLE IF NOT EXISTS lessons (
@@ -247,6 +250,17 @@ _EDGE_TYPES = {
     "depends_on_execution": ("Attempt", "Attempt"),
     "wikilink": ("Concept", "Concept"),
 }
+_NAMED_FACTS = {
+    "study.started": "study",
+    "problem.recorded": "problem",
+    "problem.transitioned": "problem",
+    "question.recorded": "question",
+    "lesson.recorded": "lesson",
+}
+_PROJECTION_FIELDS = (
+    "canonical_title", "summary_text", "acl_policy_id", "domain_ids",
+    "study_ids", "validity", "memora_cues", "concept_ids",
+)
 _VALIDITY = {"ACTIVE", "SUPERSEDED", "RETRACTED", "INVALIDATED"}
 _IMPLEMENTATIONS = {"VALID_IMPL", "REFUTED_DESIGN_INSTANCE", "INERT_PATH", "LEAKY_IMPL"}
 _DIRECTIONS = {"SUPPORTED", "REFUTED", "INCONCLUSIVE", "UNTESTED_DUE_TO_IMPL"}
@@ -347,7 +361,7 @@ class SQLiteKnowledgeStore:
                            (kind, f"looplab.knowledge/{kind}", policy))
                 pairs = [pair]
                 if kind == "instantiates_concept":
-                    pairs = [(source, "Concept") for source in ("Experiment", "Lesson", "Evidence", "Attempt")]
+                    pairs = [(source, "Concept") for source in ("Experiment", "Lesson", "Evidence", "Attempt", "Problem")]
                 if kind == "wikilink":
                     pairs = [(source, target) for source in sorted(_KB_TYPES) for target in sorted(_KB_TYPES)]
                 db.executemany("INSERT OR IGNORE INTO edge_type_pairs VALUES (?, ?, ?)",
@@ -380,6 +394,23 @@ class SQLiteKnowledgeStore:
 
     def capabilities(self) -> dict[str, bool]:
         return dict.fromkeys(("projection", "graph", "fts5", "pre_retrieval_acl", "cross_domain", "proven_problems"), True)
+
+    def grant_access(
+        self, namespace_id: str, principal_pattern: str,
+        permissions: Iterable[str] = ("read", "write", "sync"), *, acl_policy_id: str = "default",
+    ) -> None:
+        """Provision local ACL grants idempotently without advancing projection watermarks."""
+        namespace = _text(namespace_id, "namespace_id")
+        principal = _text(principal_pattern, "principal_pattern")
+        policy = _text(acl_policy_id, "acl_policy_id")
+        perms = tuple(permissions)
+        if not perms or any(perm not in _PERMISSIONS for perm in perms):
+            raise _invalid("ACL permission must be read, write, or sync")
+        with self._transaction(write=True) as db:
+            db.executemany(
+                "INSERT OR IGNORE INTO acl_grants VALUES (?, ?, ?, ?)",
+                ((policy, namespace, principal, perm) for perm in perms),
+            )
 
     def register_entity_type(self, type_id: str, schema_ref: str, schema_version: int = 1) -> None:
         _text(type_id, "type_id")
@@ -501,22 +532,23 @@ class SQLiteKnowledgeStore:
         for action in ("acl_grant", "acl_revoke"):
             if action in values:
                 self._policy_grant(db, namespace, _mapping(values[action], action), revoke=action == "acl_revoke")
-        if "domain" in values:
-            self._domain(db, namespace, _mapping(values["domain"], "domain"))
+        domain = values.get("domain")
+        if domain is not None and not (event.event_type == "study.started" and isinstance(domain, str)):
+            self._domain(db, namespace, _mapping(domain, "domain"))
 
         entity = _mapping(values["entity"], "entity") if "entity" in values else None
         if entity is None:
-            # Kernel events may carry complete typed facts. Scalar IDs in other events convey no facts.
+            named = _NAMED_FACTS.get(event.event_type)
             for field in ("study", "problem", "question", "experiment", "attempt", "card", "lesson", "concept"):
                 record = d.to_wire(values.get(field))
                 if not isinstance(record, dict):
-                    continue
-                entity_id = record.get(f"{field}_id", record.get("entity_id"))
-                title = record.get("canonical_title", record.get("title", record.get("arm_name", entity_id)))
-                entity = dict(entity_id=entity_id, type_id=field.title(), canonical_title=title, payload=record)
-                if "acl_policy_id" in values:
-                    entity["acl_policy_id"] = values["acl_policy_id"]
-                self._project_entity(db, event, entity)
+                    if field != named:
+                        continue
+                    record = {key: value for key, value in values.items() if key not in {
+                        field, "domain", "problem_occurrence", "alias", "edge", "acl_grant", "acl_revoke",
+                        *_PROJECTION_FIELDS,
+                    }}
+                self._project_entity(db, event, self._fact_entity(event, field, record))
         else:
             self._project_entity(db, event, entity)
 
@@ -530,6 +562,24 @@ class SQLiteKnowledgeStore:
         if "edge" in values:
             self._edge(db, namespace, _mapping(values["edge"], "edge"))
 
+    @staticmethod
+    def _fact_entity(event: d.AuthorityEvent, field: str, record: dict[str, Any]) -> dict[str, Any]:
+        if field == "study" and event.event_type == "study.started":
+            if event.study_id is not None:
+                record.setdefault("study_id", event.study_id)
+            if event.protocol_rev is not None:
+                record.setdefault("protocol_rev", event.protocol_rev)
+            domain = event.payload.get("domain")
+            domain_id = event.payload.get("domain_id", domain.get("domain_id") if isinstance(domain, Mapping) else domain)
+            if domain_id is not None:
+                record.setdefault("domain_id", domain_id)
+        entity_id = record.get(f"{field}_id", record.get("entity_id"))
+        routing = {key: record[key] for key in _PROJECTION_FIELDS if key in record}
+        routing.update({key: event.payload[key] for key in _PROJECTION_FIELDS if key in event.payload})
+        if "title" in record or "arm_name" in record:
+            routing.setdefault("canonical_title", record.get("title", record.get("arm_name")))
+        return dict(entity_id=entity_id, type_id=field.title(), payload=record, **routing)
+
     def _project_entity(self, db: sqlite3.Connection, event: d.AuthorityEvent, data: dict[str, Any]) -> None:
         namespace = event.namespace_id
         payload = _mapping(data.get("payload", {}), "payload")
@@ -538,7 +588,7 @@ class SQLiteKnowledgeStore:
         entity_id = _text(data.get("entity_id"), "entity_id")
         kind = _text(data.get("type_id"), "type_id")
         if kind == "Problem":
-            payload = self._problem(db, namespace, entity_id, payload, event.payload)
+            payload = self._problem(db, namespace, entity_id, payload, event)
         if kind == "Lesson":
             payload = self._lesson_payload(db, namespace, entity_id, payload)
         self._write_entity(db, namespace, event.seq, data, payload)
@@ -560,12 +610,28 @@ class SQLiteKnowledgeStore:
         study_fallback = (event.study_id,) if event.study_id else ()
         if isinstance(payload.get("study_id"), str):
             study_fallback = (payload["study_id"],)
-        for study in _strings(data.get("study_ids", study_fallback), "study_ids"):
+        studies = _strings(data.get("study_ids", study_fallback), "study_ids")
+        for study in studies:
             db.execute("INSERT OR IGNORE INTO study_memberships VALUES (?, ?, ?, 'member')",
                        (namespace, study, entity_id))
         domains = data.get("domain_ids", payload.get("domain_ids", ()))
         if not domains and "domain_id" in payload:
             domains = (payload["domain_id"],)
+        scope = payload.get("applicability_scope", {})
+        if not domains and kind == "Lesson" and isinstance(scope, Mapping):
+            if (domain := scope.get("domain_id", scope.get("domain"))) is not None:
+                domains = (domain,)
+        if not domains and kind in {"Card", "Experiment", "Attempt", "Lesson"} and studies and not (
+            "domain_ids" in data or "domain_ids" in payload
+        ):
+            domains = tuple(row[0] for row in db.execute("""
+                SELECT DISTINCT m.domain_id FROM domain_memberships AS m
+                JOIN entities AS study ON (study.namespace_id, study.entity_id) = (m.namespace_id, m.entity_id)
+                JOIN entities AS child ON (child.namespace_id, child.entity_id) = (m.namespace_id, ?)
+                WHERE m.namespace_id = ? AND study.type_id = 'Study'
+                  AND study.acl_policy_id = child.acl_policy_id AND m.entity_id IN (SELECT value FROM json_each(?))
+                ORDER BY m.domain_id
+            """, (entity_id, namespace, _json(studies))))
         if "domain_ids" in data or "domain_ids" in payload:
             db.execute("DELETE FROM domain_memberships WHERE namespace_id = ? AND entity_id = ?",
                        (namespace, entity_id))
@@ -621,7 +687,7 @@ class SQLiteKnowledgeStore:
 
     def _problem(
         self, db: sqlite3.Connection, namespace: str, entity_id: str, payload: dict[str, Any],
-        event_values: d.JSONMap,
+        event: d.AuthorityEvent,
     ) -> dict[str, Any]:
         row = self._entity(db, namespace, entity_id)
         old = json.loads(row["payload_json"]) if row else {}
@@ -633,22 +699,25 @@ class SQLiteKnowledgeStore:
             raise _conflict("A problem's predeclared resolution criteria cannot be replaced")
         state = d.ProblemState(payload.get("state", old.get("state", d.ProblemState.SUSPECTED)))
         current = d.ProblemState(old.get("state", d.ProblemState.SUSPECTED))
-        refs = _strings(old.get("evidence_refs", ()) if row else payload.get("evidence_refs", ()), "evidence_refs")
+        refs = _strings(old.get("evidence_refs", ()), "evidence_refs")
+        declared_refs = _strings(payload.get("evidence_refs", ()), "evidence_refs")
         questions = _strings(payload.get("question_ids", old.get("question_ids", ())), "question_ids")
         problem = d.Problem(namespace, entity_id, criteria, severity, current, refs, questions)
         if state != current:
-            evidence = event_values.get("evidence_ref", payload.get("evidence_ref"))
-            # Frozen Problem DTOs carry the accepted evidence in their cumulative references.
-            if evidence is None and isinstance(event_values.get("problem"), d.Problem):
-                evidence = next((ref for ref in reversed(event_values["problem"].evidence_refs) if ref not in refs), None)
+            evidence = event.payload.get("evidence_ref", payload.get("evidence_ref"))
+            if evidence is None and (event.event_type.startswith("problem.") or "problem" in event.payload):
+                evidence = next((ref for ref in reversed(declared_refs) if ref not in refs), None)
             if evidence is not None:
                 evidence = _text(evidence, "evidence_ref")
             if row is None:
                 raise _invalid("A problem must be recorded as SUSPECTED before advancing")
             problem = transition_problem(
                 problem, state, evidence_ref=evidence,
-                criteria_met=event_values.get("criteria_met", payload.get("criteria_met")) is True,
+                criteria_met=event.payload.get("criteria_met", payload.get("criteria_met")) is True,
             )
+        if row is None or event.event_type in {"problem.recorded", "problem.transitioned"}:
+            problem = d.Problem(namespace, entity_id, criteria, severity, state,
+                                tuple(dict.fromkeys((*problem.evidence_refs, *declared_refs))), questions)
         details = {**old, **payload, **_mapping(problem, "problem")}
         details.pop("evidence_ref", None)
         details.pop("criteria_met", None)
@@ -657,15 +726,20 @@ class SQLiteKnowledgeStore:
     def _occurrence(self, db: sqlite3.Connection, namespace: str, data: Mapping[str, Any]) -> None:
         if data.get("namespace_id", namespace) != namespace:
             raise _invalid("Problem occurrence belongs to a different namespace")
-        ids = tuple(_text(data.get(field), field) for field in ("occurrence_id", "problem_id", "study_id", "domain_id"))
-        occurrence, problem, study, domain = ids
+        occurrence = _text(data.get("occurrence_id"), "occurrence_id")
         old = db.execute("SELECT * FROM problem_occurrences WHERE namespace_id = ? AND occurrence_id = ?",
                          (namespace, occurrence)).fetchone()
+        problem, study, domain = (
+            _text(data.get(field, old[field] if old else None), field)
+            for field in ("problem_id", "study_id", "domain_id")
+        )
         state = d.ProblemState(data.get("state", old["state"] if old else d.ProblemState.SUSPECTED))
         if state not in {d.ProblemState.SUSPECTED, d.ProblemState.PROVEN, d.ProblemState.PARTIALLY_MITIGATED,
                          d.ProblemState.RESOLVED, d.ProblemState.RETRACTED}:
             raise _invalid("Unknown problem occurrence state")
-        evidence = data.get("evidence_ref", old["evidence_ref"] if old else None)
+        evidence = data.get("evidence_ref")
+        if "evidence_ref" not in data and old and state == old["state"]:
+            evidence = old["evidence_ref"]
         if state != d.ProblemState.SUSPECTED:
             evidence = _text(evidence, "evidence_ref")
         links = tuple(data.get(field, old[field] if old else None)
@@ -693,7 +767,7 @@ class SQLiteKnowledgeStore:
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(namespace_id, occurrence_id) DO UPDATE SET
                 evidence_ref = excluded.evidence_ref, state = excluded.state
-        """, (namespace, *ids, *links, evidence, state))
+        """, (namespace, occurrence, problem, study, domain, *links, evidence, state))
 
     @staticmethod
     def _lesson_payload(
@@ -849,6 +923,69 @@ class SQLiteKnowledgeStore:
         """Return open proven or partially mitigated patterns with their scoped occurrences."""
         return self._graph(query, access, proven_only=True)
 
+    def query_cross_domain_concept(
+        self, concept_slug: str, principal: d.AccessContext, *, domain_ids: tuple[str, ...] = (),
+        limit: int | None = None, cursor: d.Cursor | None = None,
+    ) -> d.GraphPage:
+        """Return linked arms, lessons, and open proven problems in the principal's namespace.
+
+        A concept matches its entity ID or its declared payload slug. A problem
+        can be linked directly or through an occurrence of a linked experiment.
+        With no limit, the result covers all readable domains in one query.
+        """
+        _access(principal.namespace_id, principal)
+        slug = _text(concept_slug, "concept_slug")
+        domains = _strings(domain_ids, "domain_ids")
+        if limit is None and cursor is not None:
+            raise _invalid("A concept query cursor requires a limit")
+        count, offset = (-1, 0) if limit is None else _page(limit, cursor)
+        params = dict(namespace=principal.namespace_id, principal=principal.principal_id, slug=slug,
+                      domains=_json(domains), count=count, offset=offset, limit=-1 if limit is None else limit)
+        with self._transaction() as db:
+            rows = db.execute(f"""
+                WITH visible AS MATERIALIZED ({_VISIBLE}),
+                concepts AS (
+                    SELECT entity_id FROM visible WHERE type_id = 'Concept'
+                      AND (entity_id = :slug OR json_extract(payload_json, '$.slug') = :slug)
+                ),
+                linked AS MATERIALIZED (
+                    {_VISIBLE_EDGES}
+                      AND e.edge_type_id = 'instantiates_concept' AND e.target_id IN (SELECT entity_id FROM concepts)
+                ),
+                related(entity_id) AS (
+                    SELECT source_id FROM linked
+                    UNION
+                    SELECT p.problem_id FROM linked AS link
+                    JOIN problem_occurrences AS p
+                      ON (p.namespace_id, p.experiment_id) = (link.namespace_id, link.source_id)
+                    JOIN visible AS v ON v.entity_id = p.problem_id
+                    WHERE p.state IN ('PROVEN', 'PARTIALLY_MITIGATED')
+                      AND link.source_id IN (SELECT entity_id FROM visible WHERE type_id = 'Experiment')
+                      AND (:domains = '[]' OR p.domain_id IN (SELECT value FROM json_each(:domains)))
+                      AND {_OCCURRENCE_VISIBLE}
+                ),
+                selected AS MATERIALIZED (
+                    SELECT v.* FROM related JOIN visible AS v USING (entity_id)
+                    WHERE (
+                        v.type_id IN ('Experiment', 'Lesson') OR EXISTS (
+                            SELECT 1 FROM problems AS p WHERE (p.namespace_id, p.problem_id) = (v.namespace_id, v.entity_id)
+                              AND p.state IN ('PROVEN', 'PARTIALLY_MITIGATED')
+                        )
+                    ) AND {_DOMAIN_FILTER}
+                    ORDER BY v.entity_id LIMIT :count OFFSET :offset
+                )
+                SELECT v.*, {_GRAPH_COLUMNS},
+                    CASE WHEN row_number() OVER (ORDER BY v.entity_id) = 1 THEN (
+                        SELECT {_EDGE_JSON} FROM (
+                            SELECT * FROM linked
+                            WHERE source_id IN (SELECT entity_id FROM selected ORDER BY entity_id LIMIT :limit)
+                            ORDER BY edge_id
+                        )
+                    ) END AS graph_edges
+                FROM selected AS v ORDER BY v.entity_id
+            """, params).fetchall()
+        return self._graph_page(rows, limit, offset)
+
     def _graph(self, query: d.GraphQuery, access: d.AccessContext, *, proven_only: bool) -> d.GraphPage:
         _access(query.namespace_id, access)
         count, offset = _page(query.limit, query.cursor)
@@ -877,11 +1014,7 @@ class SQLiteKnowledgeStore:
                 )
                 SELECT v.*, {_GRAPH_COLUMNS},
                     CASE WHEN row_number() OVER (ORDER BY v.entity_id) = 1 THEN (
-                        SELECT json_group_array(json_object(
-                            'namespace_id', namespace_id, 'edge_id', edge_id, 'edge_type_id', edge_type_id,
-                            'source_id', source_id, 'source_rev', source_rev, 'target_id', target_id,
-                            'target_rev', target_rev, 'validity', validity, 'assertion', json(assertion_json)
-                        ))
+                        SELECT {_EDGE_JSON}
                         FROM (
                             SELECT * FROM visible_edges
                             WHERE (:anchor IS NULL OR source_id = :anchor OR target_id = :anchor)
@@ -895,9 +1028,12 @@ class SQLiteKnowledgeStore:
                     ) END AS graph_edges
                 FROM selected AS v ORDER BY v.entity_id
             """, params).fetchall()
-        entities = tuple(self._graph_item(row) for row in rows[:query.limit])
+        return self._graph_page(rows, query.limit, offset)
+
+    def _graph_page(self, rows: list[sqlite3.Row], limit: int | None, offset: int) -> d.GraphPage:
+        entities = tuple(self._graph_item(row) for row in rows[:limit])
         graph_edges = tuple(json.loads(rows[0]["graph_edges"])) if rows else ()
-        cursor = d.Cursor(offset + query.limit) if len(rows) == count else None
+        cursor = d.Cursor(offset + limit) if limit is not None and len(rows) > limit else None
         return d.GraphPage(items=entities, next_cursor=cursor, entities=entities, edges=graph_edges)
 
     @staticmethod
@@ -912,7 +1048,9 @@ class SQLiteKnowledgeStore:
         if row["type_id"] == "Concept":
             item["aliases"] = json.loads(row["graph_aliases"])
         if row["type_id"] == "Problem":
-            item["occurrences"] = json.loads(row["graph_occurrences"])
+            occurrences = json.loads(row["graph_occurrences"])
+            item["occurrences"] = occurrences
+            item["domain_ids"] = tuple(sorted(set(domain_ids).union(p["domain_id"] for p in occurrences)))
         if row["type_id"] in {"Experiment", "Lesson"}:
             scope = payload.get("applicability_scope", {})
             context = dict(scope) if isinstance(scope, Mapping) else {}
@@ -1107,13 +1245,13 @@ class SQLiteKnowledgeStore:
 
 
 _VISIBLE_EDGES = """
-    SELECT e.* FROM edges AS e JOIN visible AS src ON src.entity_id = e.source_id
-      JOIN visible AS dst ON dst.entity_id = e.target_id
-      JOIN entity_revisions AS src_rev
+    SELECT e.* FROM edges AS e JOIN entity_revisions AS src_rev
         ON (src_rev.namespace_id, src_rev.entity_id, src_rev.rev) = (e.namespace_id, e.source_id, e.source_rev)
       JOIN entity_revisions AS dst_rev
         ON (dst_rev.namespace_id, dst_rev.entity_id, dst_rev.rev) = (e.namespace_id, e.target_id, e.target_rev)
     WHERE e.namespace_id = :namespace AND e.validity = 'ACTIVE'
+      AND e.source_id IN (SELECT entity_id FROM visible)
+      AND e.target_id IN (SELECT entity_id FROM visible)
       AND src_rev.validity IN ('ACTIVE', 'SUPERSEDED') AND dst_rev.validity IN ('ACTIVE', 'SUPERSEDED')
       AND NOT EXISTS (
         SELECT 1 FROM edge_evidence AS binding WHERE binding.namespace_id = e.namespace_id
@@ -1131,9 +1269,16 @@ _OCCURRENCE_VISIBLE = """
     NOT EXISTS (
         SELECT 1 FROM entities AS subject
         WHERE subject.namespace_id = v.namespace_id
-          AND subject.entity_id IN (p.attempt_id, p.experiment_id, p.evidence_ref)
+          AND subject.entity_id IN (p.study_id, p.attempt_id, p.experiment_id, p.evidence_ref)
           AND subject.entity_id NOT IN (SELECT entity_id FROM visible)
     )
+"""
+_EDGE_JSON = """
+    json_group_array(json_object(
+        'namespace_id', namespace_id, 'edge_id', edge_id, 'edge_type_id', edge_type_id,
+        'source_id', source_id, 'source_rev', source_rev, 'target_id', target_id,
+        'target_rev', target_rev, 'validity', validity, 'assertion', json(assertion_json)
+    ))
 """
 _DOMAIN_FILTER = f"""
     (:domains = '[]' OR EXISTS (
@@ -1171,7 +1316,7 @@ _GRAPH_COLUMNS = f"""
     ))) FROM json_each(v.payload_json) AS field
     WHERE field.type = 'array' AND field.key IN ('question_ids', 'problem_ids', 'concept_ids', 'evidence_refs'))
     AS graph_refs,
-    (SELECT json_group_array(json_object(
+    CASE WHEN v.type_id = 'Problem' THEN (SELECT json_group_array(json_object(
         'occurrence_id', occurrence_id, 'namespace_id', namespace_id, 'problem_id', problem_id, 'study_id', study_id,
         'domain_id', domain_id, 'attempt_id', attempt_id, 'experiment_id', experiment_id,
         'dataset_release', dataset_release, 'evidence_ref', evidence_ref, 'state', state
@@ -1179,7 +1324,7 @@ _GRAPH_COLUMNS = f"""
         SELECT p.* FROM problem_occurrences AS p WHERE (p.namespace_id, p.problem_id) = (v.namespace_id, v.entity_id)
           AND (:domains = '[]' OR p.domain_id IN (SELECT value FROM json_each(:domains)))
           AND {_OCCURRENCE_VISIBLE} ORDER BY p.occurrence_id
-    )) AS graph_occurrences
+    )) END AS graph_occurrences
 """
 _EDITORIAL_FACTS = {
     "Problem": ("state", "severity", "resolution_criteria", "evidence_refs"),

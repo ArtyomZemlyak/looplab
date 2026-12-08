@@ -67,6 +67,50 @@ ll = "looplab_v2.clients.cli:main"
 [project.entry-points."jupyter_serverproxy_servers"]
 looplab = "looplab.serve.jupyter:setup_looplab"
 
+[project.entry-points."looplab_v2.authority_store"]
+sqlite = "looplab_v2.adapters.authority.sqlite_store:SQLiteAuthorityStore"
+postgres = "looplab_v2.adapters.authority.postgres_store:PostgresAuthorityStore"
+
+[project.entry-points."looplab_v2.knowledge_store"]
+sqlite = "looplab_v2.adapters.knowledge.sqlite_kg:SQLiteKnowledgeStore"
+
+[project.entry-points."looplab_v2.knowledge_sync"]
+markdown = "looplab_v2.adapters.knowledge.sync_connectors:MarkdownWikiKnowledgeSync"
+confluence = "looplab_v2.adapters.knowledge.sync_connectors:ConfluenceKnowledgeSync"
+
+[project.entry-points."looplab_v2.artifact_store"]
+local-cas = "looplab_v2.adapters.artifacts.local_cas:LocalCASArtifactStore"
+parquet = "looplab_v2.adapters.artifacts.parquet_store:ParquetStore"
+
+[project.entry-points."looplab_v2.compute_backend"]
+local = "looplab_v2.adapters.compute.local_process:LocalProcessBackend"
+slurm = "looplab_v2.adapters.compute.cluster_adapters:SlurmComputeBackend"
+k8s = "looplab_v2.adapters.compute.cluster_adapters:KubernetesComputeBackend"
+ray = "looplab_v2.adapters.compute.cluster_adapters:RayComputeBackend"
+ssh = "looplab_v2.adapters.compute.cluster_adapters:SSHComputeBackend"
+
+[project.entry-points."looplab_v2.resource_allocator"]
+gang = "looplab_v2.adapters.compute.allocator:GangResourceAllocator"
+
+[project.entry-points."looplab_v2.isolation_provider"]
+profiles = "looplab_v2.adapters.isolation.profiles:ProfileIsolationProvider"
+
+[project.entry-points."looplab_v2.wave_executor"]
+pool = "looplab_v2.adapters.agents.worker_pool:WorkerPool"
+
+[project.entry-points."looplab_v2.event_sink"]
+mlflow = "looplab_v2.adapters.delivery.mlflow_sink:MLflowSink"
+
+[project.entry-points."looplab_v2.publisher"]
+outbox = "looplab_v2.adapters.delivery.outbox_publisher:FencedPublisher"
+confluence = "looplab_v2.adapters.delivery.confluence_plugin:ConfluencePublisher"
+
+[project.entry-points."looplab_v2.blade_registry"]
+sqlite = "looplab_v2.blades.registry:SQLiteBladeRegistry"
+
+[project.entry-points."looplab_v2.blades"]
+builtin-packs = "looplab_v2.packs.builtin_blades:load_builtin_manifests"
+
 [build-system]
 requires = ["setuptools>=75", "wheel>=0.43"]
 build-backend = "setuptools.build_meta"
@@ -82,6 +126,9 @@ looplab = [
     "serve/ui_dist/*",
     "serve/ui_dist/assets/*",
     "serve/ui_dist/.vite/*",
+]
+looplab_v2 = [
+    "packs/manifests/*.yaml",
 ]
 
 # The ONE lint rule this tree runs, and it is a CENSUS rather than a style: `BLE001` (a blind

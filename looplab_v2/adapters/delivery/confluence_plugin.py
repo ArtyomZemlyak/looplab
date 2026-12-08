@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from hashlib import sha256
 import json
@@ -12,10 +12,10 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from typing import Protocol
 
 from looplab_v2.adapters.delivery.outbox_publisher import (
-    PublicationOutbox, PublicationPreview, PublicationStatus,
+    PublicationDraft, PublicationJob, PublicationOutbox, PublicationPhase, PublicationPreview, PublicationStatus,
 )
 from looplab_v2.protocol.dto import (
-    ActionKey, ApprovedPublication, ArtifactRef, PublicationReceipt, PublicationTarget, ReadbackReceipt,
+    ActionKey, ApprovedPublication, ArtifactRef, AuthorityEvent, PublicationReceipt, PublicationTarget, ReadbackReceipt,
     canonical_json,
 )
 from looplab_v2.protocol.errors import ErrorCode, ProtocolError
@@ -82,9 +82,15 @@ class ConfluenceREST:
     @staticmethod
     def _page(data: dict) -> Page:
         try:
-            return Page(str(data["id"]), str(data["spaceId"]), data["title"], str(data["version"]["number"]),
-                        data.get("body", {}).get("storage", {}).get("value"))
-        except (KeyError, TypeError, AttributeError):
+            page_id, space, title = data["id"], data["spaceId"], data["title"]
+            version = data["version"]["number"]
+            storage = data.get("body", {}).get("storage", {}).get("value")
+            if (not all(isinstance(value, (str, int)) and value for value in (page_id, space))
+                or not isinstance(title, str) or not title or type(version) is not int or version < 1
+                or storage is not None and not isinstance(storage, str)):
+                raise ValueError("Invalid page data")
+            return Page(str(page_id), str(space), title, str(version), storage)
+        except (KeyError, TypeError, AttributeError, ValueError):
             raise OSError("The Confluence page response was incomplete") from None
 
     def get(self, page_id: str) -> Page | None:
@@ -113,6 +119,38 @@ class ConfluenceREST:
             })
             data = self._request("PUT", f"/pages/{quote(preview.page_id, safe='')}", body)
         return self._page(data)
+
+
+class ConfluenceSchedule:
+    """Create approval-only page drafts from an ordered, scoped authority event feed."""
+
+    def __init__(
+        self, outbox: PublicationOutbox, *, schedule_id: str, namespace_id: str,
+        render: Callable[[PublicationPhase, AuthorityEvent], Sequence[PublicationDraft]], every_nodes: int | None = None,
+        connector_id: str = "confluence",
+    ):
+        if not schedule_id or not namespace_id or not connector_id:
+            raise ValueError("A publication schedule needs an ID, namespace, and connector")
+        if every_nodes is not None and (type(every_nodes) is not int or every_nodes < 1):
+            raise ValueError("Publication cadence requires a positive node count")
+        self.outbox = outbox
+        self.schedule_id = schedule_id
+        self.namespace_id = namespace_id
+        self.render = render
+        self.every_nodes = every_nodes
+        self.connector_id = connector_id
+
+    def record(self, event: AuthorityEvent) -> tuple[PublicationJob, ...]:
+        if event.namespace_id != self.namespace_id:
+            raise ProtocolError(ErrorCode.FORBIDDEN_CAPABILITY, "Publication event is outside this connector scope")
+
+        def render(phase, source):
+            drafts = tuple(self.render(phase, source))
+            if any(row.target.connector_id != self.connector_id for row in drafts):
+                raise ProtocolError(ErrorCode.FORBIDDEN_CAPABILITY, "Publication draft is outside this connector scope")
+            return drafts
+
+        return self.outbox.schedule_event(self.schedule_id, event, every_nodes=self.every_nodes, render=render)
 
 
 class ConfluencePublisher:
@@ -168,18 +206,34 @@ class ConfluencePublisher:
             raise ProtocolError(ErrorCode.INVALID_REQUEST, "The approved content is unavailable or invalid") from None
         if sha256(raw).hexdigest() != plan.content_ref.sha256:
             raise ProtocolError(ErrorCode.INVALID_REQUEST, "Publication content failed SHA-256 verification")
+        try:
+            expected_version = str(int(plan.base_version or 0) + 1)
+        except ValueError:
+            raise ProtocolError(ErrorCode.INVALID_REQUEST, "Confluence versions must be positive integers") from None
         page = self.remote.write(preview, storage, plan.base_version, key)
         identity_ok = (page.space, page.title) == (preview.space, preview.title) and (
             preview.page_id is None or page.page_id == preview.page_id
         )
+        identity_ok = identity_ok and page.version == expected_version
         target = PublicationTarget(self.connector_id, page.page_id, self.namespace_id)
         receipt = PublicationReceipt(target, page.version, plan.content_ref.sha256 if identity_ok else "")
         self.outbox.record_write(job, receipt)
         return receipt
 
     def readback(self, target: PublicationTarget) -> ReadbackReceipt:
+        return self._readback(target, None)
+
+    def readback_approved(self, target: PublicationTarget, preview: PublicationPreview) -> ReadbackReceipt:
+        return self._readback(target, preview)
+
+    def _readback(self, target: PublicationTarget, preview: PublicationPreview | None) -> ReadbackReceipt:
         self._scope(target)
         page = self.remote.get(target.remote_id)
         if page is None:
             return ReadbackReceipt(target, "", "", False)
-        return ReadbackReceipt(target, page.version, page.digest, page.page_id == target.remote_id and page.storage is not None)
+        matches = page.page_id == target.remote_id and page.storage is not None
+        if preview is not None:
+            matches = matches and (page.space, page.title) == (preview.space, preview.title) and (
+                preview.page_id is None or page.page_id == preview.page_id
+            )
+        return ReadbackReceipt(target, page.version, page.digest, matches)

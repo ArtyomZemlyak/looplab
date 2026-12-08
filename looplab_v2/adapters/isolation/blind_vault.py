@@ -24,7 +24,7 @@ import struct
 from time import monotonic
 from typing import Protocol
 
-from looplab_v2.adapters.isolation.owner_auth import PrincipalAuthenticator, PrincipalKind
+from looplab_v2.adapters.isolation.owner_auth import PrincipalAuthenticator, PrincipalKind, _peer_uid
 from looplab_v2.protocol.dto import canonical_json, content_digest
 from looplab_v2.protocol.errors import ErrorCode, ProtocolError
 
@@ -156,6 +156,19 @@ class LockboxLedger:
             db.close()
             raise
         return db
+
+    def ready(self) -> bool:
+        """Check storage availability without reading a ticket or label."""
+        try:
+            with closing(self._connect()) as db, db:
+                # Test writer access without altering the ledger.
+                db.execute("BEGIN IMMEDIATE")
+                return (db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+                        and db.execute("PRAGMA synchronous").fetchone()[0] == 2
+                        and db.execute("SELECT COUNT(*) FROM sqlite_schema WHERE name IN "
+                                       "('lockbox_ticket', 'score_nonce') AND type = 'table'").fetchone()[0] == 2)
+        except sqlite3.Error:
+            return False
 
     @contextmanager
     def _write(self) -> Iterator[sqlite3.Connection]:
@@ -438,16 +451,27 @@ class _VaultHandler(socketserver.BaseRequestHandler):
                 raise OSError("Vault connections require a finite receive deadline")
             deadline = monotonic() + timeout
             header_size, payload_size = _REQUEST_FRAME.unpack(_recv(self.request, _REQUEST_FRAME.size, deadline))
-            if not 0 < header_size <= _MAX_WIRE_HEADER or not 0 < payload_size <= MAX_PREDICTION_BYTES:
+            if not 0 < header_size <= _MAX_WIRE_HEADER or payload_size > MAX_PREDICTION_BYTES:
                 raise _invalid_predictions()
             header = json.loads(_recv(self.request, header_size, deadline))
-            if type(header) is not dict or set(header) != {"version", "token", "ticket", "nonce"} or (
+            if type(header) is not dict or (
+                "version" not in header or
                 type(header["version"]) is not int or header["version"] != _WIRE_VERSION
             ):
                 raise ProtocolError(ErrorCode.INVALID_REQUEST, "Invalid vault request header")
-            predictions = _recv(self.request, payload_size, deadline)
-            result = self.server.vault.score(header["token"], header["ticket"], header["nonce"], predictions)
-            response = {"receipt": result}
+            vault = self.server.vault
+            if set(header) == {"version", "probe"} and payload_size == 0:
+                nonce = header["probe"]
+                if not isinstance(nonce, str) or not _NONCE.fullmatch(nonce):
+                    raise ProtocolError(ErrorCode.INVALID_REQUEST, "Invalid vault probe challenge")
+                if not vault.ledger.ready():
+                    raise ProtocolError(ErrorCode.ISOLATION_UNENFORCEABLE, "The durable vault ledger is unavailable")
+                response = {"version": _WIRE_VERSION, "probe": nonce}
+            elif set(header) == {"version", "token", "ticket", "nonce"} and payload_size:
+                predictions = _recv(self.request, payload_size, deadline)
+                response = {"receipt": vault.score(header["token"], header["ticket"], header["nonce"], predictions)}
+            else:
+                raise ProtocolError(ErrorCode.INVALID_REQUEST, "Invalid vault request header")
         except ProtocolError as error:
             response = {"code": error.code, "message": error.detail.message}
         except (ValueError, RecursionError):
@@ -465,21 +489,28 @@ class _VaultHandler(socketserver.BaseRequestHandler):
 class VaultUnixServer(socketserver.UnixStreamServer):
     """Local vault listener. The socket directory must be protected from replacement."""
 
-    def __init__(self, path: str | Path, vault: BlindVaultService, *, timeout_s: float = 10) -> None:
+    def __init__(
+        self, path: str | Path, vault: BlindVaultService, *, timeout_s: float = 10, worker_gid: int | None = None,
+    ) -> None:
         if not isfinite(timeout_s) or timeout_s <= 0:
             raise ValueError("The vault requires a finite positive socket timeout")
         self.vault = vault
         self._timeout_s = timeout_s
         self._path = Path(path).absolute()
-        if self._path.parent.stat().st_mode & 0o022:
+        parent = self._path.parent.stat()
+        if parent.st_mode & 0o022 or parent.st_uid not in (0, os.geteuid()):
             raise ValueError("The vault socket requires a protected directory")
+        if worker_gid is not None and (type(worker_gid) is not int or worker_gid <= 0):
+            raise ValueError("The vault socket group must be unprivileged")
         self._socket_identity: tuple[int, int] | None = None
         super().__init__(str(self._path), _VaultHandler, bind_and_activate=False)
         try:
             self.server_bind()
             info = self._path.lstat()
             self._socket_identity = info.st_dev, info.st_ino
-            self._path.chmod(0o600)
+            if worker_gid is not None:
+                os.chown(self._path, -1, worker_gid)
+            self._path.chmod(0o600 if worker_gid is None else 0o660)
             self.server_activate()
         except OSError:
             self.server_close()
@@ -538,7 +569,7 @@ class VaultSocketTransport:
 
     def __init__(
         self, address: str | Path | tuple[str, int], *, context: ssl.SSLContext | None = None,
-        server_hostname: str | None = None, timeout_s: float = 10,
+        server_hostname: str | None = None, timeout_s: float = 10, expected_uid: int | None = None,
     ) -> None:
         if not isfinite(timeout_s) or timeout_s <= 0:
             raise ValueError("The vault requires a finite positive socket timeout")
@@ -546,12 +577,33 @@ class VaultSocketTransport:
             if (context is None or context.protocol != ssl.PROTOCOL_TLS_CLIENT or
                     context.verify_mode != ssl.CERT_REQUIRED or not context.check_hostname):
                 raise ValueError("Remote vaults require verified TLS with hostname checking")
+            if expected_uid is not None:
+                raise ValueError("A peer UID requires a Unix endpoint")
         elif context is not None or server_hostname is not None:
             raise ValueError("TLS configuration requires a TCP endpoint")
-        self._address = address
+        if expected_uid is not None and (type(expected_uid) is not int or expected_uid < 0):
+            raise ValueError("A valid vault UID is required")
+        self._address = address if isinstance(address, tuple) else Path(address).absolute()
         self._context = context
         self._hostname = server_hostname
         self._timeout_s = timeout_s
+        self._expected_uid = os.geteuid() if expected_uid is None else expected_uid
+
+    def separates_worker(self, worker_uid: int) -> bool:
+        """The local profile requires a distinct worker UID and trusted judge directory."""
+        if isinstance(self._address, tuple):
+            return True
+        if worker_uid <= 0 or worker_uid == self._expected_uid:
+            return False
+        try:
+            parent = self._address.parent.stat()
+            return (
+                parent.st_uid in (0, self._expected_uid) and not parent.st_mode & 0o022
+                and all(part.stat().st_uid != worker_uid and not part.stat().st_mode & 0o002
+                        for part in self._address.parent.parents)
+            )
+        except OSError:
+            return False
 
     @contextmanager
     def _connect(self) -> Iterator[socket.socket]:
@@ -567,23 +619,42 @@ class VaultSocketTransport:
             with socket.socket(socket.AF_UNIX) as connection:
                 connection.settimeout(self._timeout_s)
                 connection.connect(os.fspath(address))
+                if _peer_uid(connection) != self._expected_uid:
+                    raise _unknown()
                 yield connection
+
+    def _exchange(self, header: bytes, payload: bytes) -> dict:
+        with self._connect() as connection:
+            connection.sendall(_REQUEST_FRAME.pack(len(header), len(payload)) + header)
+            if payload:
+                connection.sendall(payload)
+            deadline = monotonic() + self._timeout_s
+            size, = _REPLY_FRAME.unpack(_recv(connection, _REPLY_FRAME.size, deadline))
+            if not 0 < size <= _MAX_WIRE_HEADER:
+                raise _unknown()
+            response = json.loads(_recv(connection, size, deadline))
+        if type(response) is not dict:
+            raise _unknown()
+        if set(response) == {"code", "message"} and isinstance(response["message"], str):
+            raise ProtocolError(ErrorCode(response["code"]), response["message"])
+        return response
+
+    def probe(self, nonce: str) -> str:
+        """Challenge the configured peer without submitting a scoring ticket."""
+        request = {"version": _WIRE_VERSION, "probe": nonce}
+        try:
+            if not _NONCE.fullmatch(nonce) or self._exchange(canonical_json(request), b"") != request:
+                raise _unknown()
+        except (OSError, ValueError, RecursionError, TypeError):
+            raise _unknown() from None
+        return "vault-probe:" + content_digest((str(self._address), nonce))
 
     def score(self, token: str, ticket_id: str, nonce: str, predictions: bytes) -> ScoreReceipt:
         header = canonical_json({"version": _WIRE_VERSION, "token": token, "ticket": ticket_id, "nonce": nonce})
         if len(header) > _MAX_WIRE_HEADER or not 0 < len(predictions) <= MAX_PREDICTION_BYTES:
             raise _invalid_predictions()
         try:
-            with self._connect() as connection:
-                connection.sendall(_REQUEST_FRAME.pack(len(header), len(predictions)) + header)
-                connection.sendall(predictions)
-                deadline = monotonic() + self._timeout_s
-                size, = _REPLY_FRAME.unpack(_recv(connection, _REPLY_FRAME.size, deadline))
-                if not 0 < size <= _MAX_WIRE_HEADER:
-                    raise _unknown()
-                response = json.loads(_recv(connection, size, deadline))
-            if set(response) == {"code", "message"} and isinstance(response["message"], str):
-                raise ProtocolError(ErrorCode(response["code"]), response["message"])
+            response = self._exchange(header, predictions)
             if set(response) != {"receipt"}:
                 raise _unknown()
             receipt = ScoreReceipt(**response["receipt"])

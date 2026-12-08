@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from hashlib import sha256
+from importlib.metadata import EntryPoint, EntryPoints
 import json
 from pathlib import Path
 import sys
@@ -19,6 +20,7 @@ from looplab_v2.port_test.fault_drivers import (
     CrashBeforeAck, FaultAdapter, LostReply, RateLimited, SerializationConflict,
     crash_before_ack, lost_reply, rate_limit, readback_mismatch, serialization_conflict, tamper_artifact,
 )
+from looplab_v2.port_test import runner
 from looplab_v2.port_test.runner import main, run_port_tests
 from looplab_v2.protocol import dto as d
 from looplab_v2.protocol.errors import ErrorCode as E, ProtocolError
@@ -272,6 +274,65 @@ def test_cli_runner_factory_and_status(monkeypatch, capsys):
     with pytest.raises(SystemExit) as caught:
         main(["authority", "test_port_factory:absent"])
     assert caught.value.code == 2
+
+
+@pytest.mark.parametrize(("port", "adapter"), (
+    ("authority", "sqlite"), ("authority", "postgres"), ("knowledge", "sqlite"),
+    ("knowledge_sync", "markdown"), ("artifacts", "local-cas"), ("compute", "local"),
+    ("allocator", "gang"), ("isolation", "profiles"), ("agents", "exec"),
+    ("waves", "pool"), ("delivery", "mlflow"), ("delivery", "outbox"), ("blades", "sqlite"),
+))
+def test_cli_runs_builtins_with_disposable_fixtures(port, adapter, monkeypatch, capsys):
+    from looplab_v2.clients.cli import main as ll
+
+    def no_plugins(**_filters):
+        pytest.fail("Built-in name looked up an external plugin")
+
+    monkeypatch.setattr(runner.metadata, "entry_points", no_plugins)
+    if adapter == "postgres":
+        monkeypatch.delenv("LOOPLAB_PORT_TEST_POSTGRES_DSN", raising=False)
+    assert ll(["port-test", port, adapter]) == 0
+    output = capsys.readouterr().out
+    assert "PASS" in output and "0 fail, 0 skip" in output
+    if adapter == "postgres":
+        assert "offline DBAPI model" in output
+
+
+def test_cli_loads_only_requested_port_entry_point_and_refuses_ambiguity(monkeypatch, capsys):
+    module = ModuleType("test_installed_port_factory")
+    module.adapter = MemorySync
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    selected = EntryPoint("wiki", f"{module.__name__}:adapter", "looplab_v2.knowledge_sync")
+    ignored = EntryPoint("other", "unavailable_package:factory", selected.group)
+    entries = [selected, ignored]
+    monkeypatch.setattr(runner.metadata, "entry_points", lambda **filters: EntryPoints(entries).select(**filters))
+
+    assert main(["knowledge_sync", "wiki"]) == 0
+    assert "KnowledgeSync: PASS" in capsys.readouterr().out
+    assert main(["knowledge", "wiki"]) == 0
+    assert "KnowledgeSync: PASS" in capsys.readouterr().out
+    entries.append(EntryPoint("wiki", "another_unavailable_package:factory", selected.group))
+    with pytest.raises(SystemExit) as caught:
+        main(["knowledge_sync", "wiki"])
+    assert caught.value.code == 2
+    assert "Expected one entry point" in capsys.readouterr().err
+
+
+def test_builtin_workspace_is_removed_on_factory_failure(monkeypatch):
+    from looplab_v2.port_test.builtin_fixtures import BuiltinFactory
+
+    created = []
+
+    def fail(work):
+        work.root.joinpath("partial").write_bytes(b"fixture")
+        created.append(work.root)
+        raise ValueError("fixture preparation failed")
+
+    monkeypatch.setitem(runner.BUILTIN_ADAPTER_FACTORIES, ("authority", "broken"),
+                        BuiltinFactory("AuthorityStore", fail))
+    with pytest.raises(ValueError, match="fixture preparation failed"):
+        runner.run_adapter_tests("authority", "broken")
+    assert len(created) == 1 and not created[0].exists()
 
 
 def test_fault_scheduling_distinguishes_precommit_from_lost_reply_and_crash():

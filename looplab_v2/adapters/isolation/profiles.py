@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, fields
 from hashlib import sha256
 import hmac
+from math import isfinite
 import os
 from pathlib import Path
 import secrets
@@ -14,7 +16,7 @@ import struct
 import subprocess
 from threading import RLock
 from types import MappingProxyType
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from looplab_v2.core.policy import validate_isolation_capabilities
 from looplab_v2.protocol.dto import (
@@ -22,6 +24,9 @@ from looplab_v2.protocol.dto import (
     IsolationCapabilities, IsolationContour, IsolationRequest, TeardownReceipt, content_digest,
 )
 from looplab_v2.protocol.errors import ErrorCode, ProtocolError
+
+if TYPE_CHECKING:
+    from .blind_vault import ScoreReceipt
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,9 +85,10 @@ class BoundaryBackend(Protocol):
 class _Boundary:
     plan: BoundaryPlan
     receipt: BoundaryReceipt
-    backend: BoundaryBackend | None
+    backend: BoundaryBackend
     prepared: bool = False
     teardown: TeardownReceipt | None = None
+    busy: bool = False
 
 
 class ProfileIsolationProvider:
@@ -94,7 +100,9 @@ class ProfileIsolationProvider:
     """
 
     def __init__(self, backends: Mapping[IsolationContour, BoundaryBackend] | None = None) -> None:
-        self._backends = dict(backends or {})
+        from .backends import L0CooperativeBoundary
+
+        self._backends = {IsolationContour.L0: L0CooperativeBoundary(), **(backends or {})}
         self._boundaries: dict[BoundaryRef, _Boundary] = {}
         self._lock = RLock()
 
@@ -120,8 +128,6 @@ class ProfileIsolationProvider:
 
     def probe(self, request: IsolationRequest) -> IsolationCapabilities:
         required = self._required(request)
-        if request.contour == IsolationContour.L0:
-            return IsolationCapabilities((IsolationContour.L0,), ())
         backend = self._backends.get(request.contour)
         evidence = None
         if backend is not None:
@@ -156,26 +162,26 @@ class ProfileIsolationProvider:
                     return boundary.receipt
             self.require_launch(plan.request)
             if boundary is None:
-                backend = None if plan.request.contour == IsolationContour.L0 else self._backends[plan.request.contour]
+                backend = self._backends[plan.request.contour]
                 boundary = _Boundary(plan, BoundaryReceipt(ref, secrets.token_urlsafe(24)), backend)
                 self._boundaries[ref] = boundary
-            if boundary.backend is not None:
-                try:
-                    boundary.backend.prepare(plan, ref)
-                except OSError:
-                    raise ProtocolError(ErrorCode.ISOLATION_UNENFORCEABLE, "Physical boundary preparation failed") from None
+            try:
+                boundary.backend.prepare(plan, ref)
+            except OSError:
+                raise ProtocolError(ErrorCode.ISOLATION_UNENFORCEABLE, "Physical boundary preparation failed") from None
             boundary.prepared = True
             return boundary.receipt
 
     def attest(self, boundary: BoundaryRef, nonce: str) -> IsolationAttestation:
         with self._lock:
             record = self._boundaries.get(boundary)
-            if record is None or not record.prepared or record.teardown is not None or record.receipt.nonce != nonce:
+            if (record is None or not record.prepared or record.teardown is not None
+                    or not isinstance(nonce, str) or not nonce.isascii()
+                    or not hmac.compare_digest(record.receipt.nonce, nonce)):
                 raise ProtocolError(ErrorCode.ISOLATION_UNENFORCEABLE, "Boundary challenge is unavailable")
             request = record.plan.request
             try:
-                evidence = (record.backend.attest(record.plan, boundary, nonce) if record.backend is not None
-                            else BoundaryEvidence(CapabilityVector(), "cooperative-l0"))
+                evidence = record.backend.attest(record.plan, boundary, nonce)
             except OSError:
                 evidence = None
             claims = self._claims(request.contour, evidence)
@@ -185,16 +191,65 @@ class ProfileIsolationProvider:
             return IsolationAttestation(request.contour, nonce=nonce, evidence_ref=reference,
                                         **dict.fromkeys(claims, True))
 
+    def run(
+        self, boundary: BoundaryRef, nonce: str, argv: tuple[str, ...], *,
+        input: bytes | None = None, timeout_s: float = 300,
+    ) -> subprocess.CompletedProcess[bytes]:
+        """Run an argv through the prepared boundary's launcher.
+
+        Trusted runner integration must use this entry point for command backends.
+        There is no fall back to an unrestricted subprocess.
+        """
+        if (type(argv) is not tuple or not argv or not argv[0]
+                or not all(isinstance(arg, str) and "\x00" not in arg for arg in argv)
+                or type(timeout_s) not in (int, float) or not isfinite(timeout_s) or timeout_s <= 0
+                or (input is not None and type(input) is not bytes)):
+            raise ProtocolError(ErrorCode.INVALID_REQUEST, "An executable and finite positive deadline are required")
+        with self._operation(boundary, nonce) as record:
+            execute = getattr(record.backend, "run", None)
+            if execute is None:
+                raise ProtocolError(ErrorCode.ISOLATION_UNENFORCEABLE, "This boundary does not accept commands")
+            try:
+                return execute(record.plan, boundary, argv, input=input, timeout_s=timeout_s)
+            except OSError:
+                raise ProtocolError(ErrorCode.ISOLATION_UNENFORCEABLE, "Physical boundary execution failed") from None
+
+    def score_predictions(
+        self, boundary: BoundaryRef, nonce: str, token: str, ticket_id: str, predictions: bytes,
+    ) -> ScoreReceipt:
+        """Send only prediction bytes to the prepared vault."""
+        if type(predictions) is not bytes:
+            raise ProtocolError(ErrorCode.INVALID_REQUEST, "Expected data-only Parquet bytes")
+        with self._operation(boundary, nonce) as record:
+            score = getattr(record.backend, "score_predictions", None)
+            if score is None:
+                raise ProtocolError(ErrorCode.ISOLATION_UNENFORCEABLE, "This boundary does not accept vault scoring")
+            return score(record.plan, boundary, token, ticket_id, predictions)
+
+    @contextmanager
+    def _operation(self, boundary: BoundaryRef, nonce: str) -> Iterator[_Boundary]:
+        with self._lock:
+            record = self._boundaries.get(boundary)
+            if record is not None and record.busy:
+                raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "The boundary already has an active execution")
+            self.attest(boundary, nonce)
+            assert record is not None
+            record.busy = True
+        try:
+            yield record
+        finally:
+            with self._lock:
+                record.busy = False
+
     def destroy(self, boundary: BoundaryRef, fence: ExecutionFence) -> TeardownReceipt:
         with self._lock:
             record = self._boundaries.get(boundary)
-            if record is None or record.plan.fence != fence:
+            if record is None or record.plan.fence != fence or record.busy:
                 raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Boundary custody could not be verified for this fence")
             if record.teardown is not None:
                 return record.teardown
             try:
-                evidence = (record.backend.destroy(record.plan, boundary) if record.backend is not None
-                            else "cooperative-l0")
+                evidence = record.backend.destroy(record.plan, boundary)
             except OSError:
                 evidence = None
             if not evidence:
@@ -209,6 +264,7 @@ class ProfileIsolationProvider:
 _SEAL_MAGIC = b"LL-SEAL\x01"
 _MAX_SEALED_BYTES = 64 * 1024 * 1024
 _TAG_BYTES = sha256().digest_size
+_MAX_ENVELOPE_BYTES = _MAX_SEALED_BYTES + len(_SEAL_MAGIC) + 2 + 1024 + 16 + _TAG_BYTES
 
 
 class SealingError(ValueError):
@@ -283,6 +339,32 @@ class PublicKeySealer:
         envelope = _SEAL_MAGIC + struct.pack("!H", len(wrapped)) + wrapped + encrypted
         return envelope + _seal_tag(secret, envelope, context)
 
+    def check_recipient(self) -> None:
+        """Check that the configured file contains exactly a public recipient key."""
+        try:
+            with self._key.open("rb") as stream:
+                data = stream.read(16385).strip()
+        except OSError:
+            raise SealingError("Envelope recipient is unavailable") from None
+        if len(data) > 16384 or data.count(b"-----BEGIN ") != 1 or data.count(b"-----END ") != 1 or not any(
+            data.startswith(b"-----BEGIN " + kind + b"-----") and data.endswith(b"-----END " + kind + b"-----")
+            for kind in (b"PUBLIC KEY", b"RSA PUBLIC KEY")
+        ):
+            raise SealingError("Expected a public recipient key")
+        self.seal(b"")
+
+
+def _envelope_parts(data: bytes) -> tuple[bytes, bytes, bytes, bytes]:
+    start = len(_SEAL_MAGIC) + 2
+    if not data.startswith(_SEAL_MAGIC) or not start + 256 + 16 + _TAG_BYTES <= len(data) <= _MAX_ENVELOPE_BYTES:
+        raise SealingError("Invalid envelope")
+    size = struct.unpack_from("!H", data, len(_SEAL_MAGIC))[0]
+    envelope, tag = data[:-_TAG_BYTES], data[-_TAG_BYTES:]
+    encrypted = envelope[start + size:]
+    if not 256 <= size <= 1024 or not 16 <= len(encrypted) <= _MAX_SEALED_BYTES + 16:
+        raise SealingError("Invalid envelope")
+    return envelope, tag, envelope[start:start + size], encrypted
+
 
 class OperatorKeyUnsealer:
     """Open envelopes wherever the operator keeps the corresponding private key."""
@@ -292,19 +374,10 @@ class OperatorKeyUnsealer:
         self._crypto = _OpenSSL(openssl)
 
     def unseal(self, data: bytes, *, context: bytes = b"") -> bytes:
-        start = len(_SEAL_MAGIC) + 2
-        if not data.startswith(_SEAL_MAGIC) or len(data) < start + 256 + 16 + _TAG_BYTES or (
-            len(data) > _MAX_SEALED_BYTES + start + 1024 + 16 + _TAG_BYTES or len(context) > 4096
-        ):
+        if len(context) > 4096:
             raise SealingError("Invalid envelope")
-        size = struct.unpack_from("!H", data, len(_SEAL_MAGIC))[0]
-        if not 256 <= size <= 1024 or len(data) < start + size + 16 + _TAG_BYTES:
-            raise SealingError("Invalid envelope")
-        envelope, tag = data[:-_TAG_BYTES], data[-_TAG_BYTES:]
-        secret = self._crypto.wrap(self._key, envelope[start:start + size], decrypt=True)
+        envelope, tag, wrapped, encrypted = _envelope_parts(data)
+        secret = self._crypto.wrap(self._key, wrapped, decrypt=True)
         if len(secret) != 32 or not hmac.compare_digest(_seal_tag(secret, envelope, context), tag):
             raise SealingError("Envelope authentication failed")
-        encrypted = envelope[start + size:]
-        if len(encrypted) > _MAX_SEALED_BYTES + 16:
-            raise SealingError("Envelope input exceeds its size limit")
         return self._crypto.crypt(encrypted, secret, decrypt=True)

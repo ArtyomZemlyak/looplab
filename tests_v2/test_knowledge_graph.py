@@ -1,16 +1,20 @@
 """Contract coverage for the SQLite knowledge graph and both KB connectors."""
 
 import sqlite3
+from collections import Counter
 from dataclasses import replace
+from time import perf_counter
 
 import pytest
 
+from looplab_v2 import build_local_runtime
 from looplab_v2.adapters.knowledge import (
     ConfluenceKnowledgeSync,
     ConfluencePage,
     MarkdownWikiKnowledgeSync,
     SQLiteKnowledgeStore,
 )
+from looplab_v2.protocol import commands as cmd
 from looplab_v2.protocol import dto as d
 from looplab_v2.protocol.errors import ErrorCode, ProtocolError
 
@@ -27,10 +31,15 @@ def store(tmp_path):
 
 def ingest(store, *records, namespace="research"):
     expected = store.watermark(namespace)
-    events = tuple(d.AuthorityEvent(f"event-{seq}", namespace, "project", "authority", payload, seq=seq)
-                   for seq, payload in enumerate(records, expected.last_authority_seq + 1))
+    events = []
+    for seq, record in enumerate(records, expected.last_authority_seq + 1):
+        if isinstance(record, tuple):
+            event_type, payload, study_id = record
+        else:
+            event_type, payload, study_id = "project", record, None
+        events.append(d.AuthorityEvent(f"event-{seq}", namespace, event_type, "authority", payload, study_id, seq=seq))
     watermark = d.ProjectionWatermark(namespace, expected.last_authority_seq + len(records))
-    return store.apply(d.ProjectionBatch(namespace, events, watermark), expected)
+    return store.apply(d.ProjectionBatch(namespace, tuple(events), watermark), expected)
 
 
 def grant(principal="*", *, policy="default", permission="read"):
@@ -87,6 +96,206 @@ def test_cross_domain_concept_join_returns_experiments_lessons_and_scopes(store)
     first = store.query(replace(query, limit=1), ALICE)
     assert page_ids(first) == ["ranking"]
     assert page_ids(store.query(replace(query, cursor=first.next_cursor), ALICE)) == ["retrieval", "search-lesson"]
+
+
+def test_named_authority_events_project_study_problem_occurrences_and_lesson(store):
+    study = d.Study("ranking-v1", "research", "recsys", "ranking")
+    incident = d.Problem("research", "overlap", "Protected replay finds no overlap", question_ids=("review",))
+    occurrence = d.ProblemOccurrence("hit", "research", "overlap", study.study_id, study.domain_id)
+    ingest(
+        store, grant(),
+        ("study.started", {"study": study}, study.study_id),
+        ("study.started", {"domain": {"domain_id": "search", "name": "Search"}, "driver_term": 1}, "search-v1"),
+        ("study.started", {"driver_term": 1}, "historical-study"),
+        ("problem.recorded", {"problem": incident, "problem_occurrence": occurrence}, study.study_id),
+        ("question.recorded", {"question_id": "review", "title": "Does the split overlap?"}, study.study_id),
+        ("problem.transitioned", {
+            # The journal round-trips nested DTOs as JSON objects.
+            "problem": d.to_wire(replace(incident, state=d.ProblemState.PROVEN, evidence_refs=("audit",))),
+            "problem_occurrence": {"occurrence_id": "hit", "state": "PROVEN", "evidence_ref": "audit"},
+        }, study.study_id),
+        ("lesson.recorded", {
+            "lesson_id": "overlap-lesson", "summary_text": "Аудит split leakage",
+            "direction_assessment": "UNTESTED_DUE_TO_IMPL", "implementation_status": "REFUTED_DESIGN_INSTANCE",
+            "evidence_refs": ["audit"], "applicability_scope": {"domain_id": "recsys", "scope_key": "ranking"},
+        }, study.study_id),
+    )
+    studies = store.query(d.GraphQuery("research", type_ids=("Study",)), ALICE)
+    assert {row["entity_id"]: row["domain_ids"] for row in studies.items} == {
+        "historical-study": (), "ranking-v1": ("recsys",), "search-v1": ("search",),
+    }
+    with sqlite3.connect(store.path) as db:
+        assert db.execute("SELECT domain_id, name FROM domains ORDER BY domain_id").fetchall() == [
+            ("recsys", "recsys"), ("search", "Search"),
+        ]
+    assert page_ids(store.proven_problems(d.GraphQuery("research"), ALICE)) == ["overlap"]
+    graph = store.query(d.GraphQuery("research", "overlap"), ALICE)
+    pattern, question = graph.items
+    assert pattern["payload"]["evidence_refs"] == ("audit",)
+    assert pattern["occurrences"][0]["state"] == "PROVEN"
+    assert pattern["occurrences"][0]["domain_id"] == "recsys"
+    assert question["type_id"] == "Question"
+    assert {(e["edge_type_id"], e["source_id"], e["target_id"]) for e in graph.edges} == {
+        ("raises", "overlap", "review"), ("investigates", "review", "overlap"),
+    }
+    lesson, = store.search(d.RetrievalQuery("research", "аудит leakage"), ALICE).items
+    row, = store.query(d.GraphQuery("research", lesson["entity_id"]), ALICE).items
+    assert row["domain_ids"] == ("recsys",)
+    assert row["payload"]["direction_assessment"] == "UNTESTED_DUE_TO_IMPL"
+    assert row["payload"]["implementation_status"] == "REFUTED_DESIGN_INSTANCE"
+
+    start = store.watermark("research")
+    with pytest.raises(ProtocolError, match="recorded as SUSPECTED"):
+        ingest(store, ("problem.recorded", {
+            "problem_id": "unsubstantiated", "state": "PROVEN", "resolution_criteria": "Run the check",
+        }, study.study_id))
+    with pytest.raises(ProtocolError, match="requires evidence"):
+        ingest(store, ("problem.transitioned", {"problem_id": "overlap", "state": "PARTIALLY_MITIGATED"},
+                       study.study_id))
+    with pytest.raises(ProtocolError, match="evidence_ref"):
+        ingest(store, ("problem.transitioned", {
+            "problem_id": "overlap", "state": "PARTIALLY_MITIGATED", "evidence_ref": "pattern-repair",
+            "problem_occurrence": {"occurrence_id": "hit", "state": "PARTIALLY_MITIGATED"},
+        }, study.study_id))
+    assert store.watermark("research") == start
+    persisted = store.query(d.GraphQuery("research", "overlap"), ALICE).items[0]
+    assert persisted["payload"]["state"] == persisted["occurrences"][0]["state"] == "PROVEN"
+
+
+def test_local_runtime_projects_accepted_study_problem_and_lesson(tmp_path):
+    runtime = build_local_runtime(tmp_path / "runtime", namespace_id="research", volatile_demo=True)
+    try:
+        runtime.service.start(cmd.StartCommand(create_spec=cmd.CreateStudySpec("run", "task"), domain="search"), OWNER)
+        runtime.service.submit(cmd.SubmitProblem("run", cmd.ProblemPayload(
+            "regression", resolution_criteria="Protected replay passes", question_ids=("review",),
+        )), OWNER)
+        runtime.service.submit(cmd.SubmitProblem("run", cmd.ProblemPayload(
+            "regression", state=d.ProblemState.PROVEN, evidence_ref="split-audit",
+        )), OWNER)
+        runtime.service.submit(cmd.SubmitLesson("run", cmd.LessonPayload(
+            "failed-implementation", d.DirectionAssessment.UNTESTED_DUE_TO_IMPL,
+            d.ImplementationStatus.REFUTED_DESIGN_INSTANCE, {"scope_key": "ranking"}, ("split-audit",),
+        )), OWNER)
+        assert runtime.authority.snapshot(d.AuthorityQuery("research", "run"), OWNER).guards == ()
+
+        assert runtime.sync_knowledge(OWNER).applied >= 4
+        assert runtime.sync_knowledge(OWNER).applied == 0
+        ingest(runtime.knowledge, grant())
+        rows = {row["entity_id"]: row for row in runtime.knowledge.query(d.GraphQuery("research"), ALICE).items}
+        assert rows["run"]["domain_ids"] == ("search",)
+        assert rows["regression"]["payload"]["state"] == "PROVEN"
+        assert rows["regression"]["occurrences"][0]["study_id"] == "run"
+        assert rows["failed-implementation"]["payload"]["implementation_status"] == "REFUTED_DESIGN_INSTANCE"
+    finally:
+        runtime.close()
+
+
+def test_cross_domain_concept_at_scale_with_pre_retrieval_acl(store, record_property):
+    domains = ("recsys", "embeddings", "search", "tabular")
+    concept = "concept-01"
+    slug = "hard-negative-mining"
+    experiment_ids = set()
+    lesson_ids = set()
+    problem_ids = set()
+    records = [grant(), entity("Concept", concept, payload={"slug": slug})]
+    for domain in domains:
+        study_id = f"{domain}-study"
+        records.append(("study.started", {"domain_id": domain}, study_id))
+        for seq in range(256):
+            experiment_id = f"{domain}-{seq:03}"
+            experiment_ids.add(experiment_id)
+            records.append(("experiment_registered", {
+                "experiment": {"experiment_id": experiment_id, "scope_key": "batch"},
+                "concept_ids": [concept],
+            }, study_id))
+        lesson_id = f"{domain}-lesson"
+        lesson_ids.add(lesson_id)
+        records.append(("lesson.recorded", {
+            "lesson_id": lesson_id, "concept_ids": [concept],
+            "summary_text": "Калибровка контроль calibration",
+            "applicability_scope": {"domain_id": domain},
+        }, study_id))
+        problem_id = f"{domain}-regression"
+        problem_ids.add(problem_id)
+        records.append(("problem.recorded", {
+            "problem_id": problem_id, "resolution_criteria": "Confirm repair with a protected replay",
+            **({"concept_ids": [concept]} if domain == "tabular" else {}),
+        }, study_id))
+        records.append(("problem.transitioned", {
+            "problem_id": problem_id, "state": "PROVEN", "evidence_ref": f"{domain}-audit",
+        }, study_id))
+        records.append({"problem_occurrence": d.ProblemOccurrence(
+            f"{domain}-hit", "research", problem_id, study_id, domain,
+            experiment_id=f"{domain}-000", evidence_ref=f"{domain}-audit", state=d.ProblemState.PROVEN,
+        )})
+    ingest(store, *records, entity("Experiment", "public-arm-on-hidden-concept"),
+           ("problem.recorded", {
+               "problem_id": "hidden-path-regression", "resolution_criteria": "Run the check",
+           }, "search-study"),
+           ("problem.transitioned", {
+               "problem_id": "hidden-path-regression", "state": "PROVEN", "evidence_ref": "audit",
+           }, "search-study"),
+           ("problem.recorded", {
+               "problem_id": "suspected-regression", "resolution_criteria": "Run the check",
+               "concept_ids": [concept],
+           }, "search-study"))
+    fts = d.RetrievalQuery("research", "калибровка calibration", limit=4)
+    before = store.search(fts, ALICE)
+    assert set(page_ids(before)) == lesson_ids
+    assert before.next_cursor is None and all("[Калибровка]" in row["snippet"] for row in before.items)
+
+    ingest(store, grant("bob", policy="restricted"),
+           entity("Experiment", "hidden-arm", concept_ids=[concept], acl_policy_id="restricted"),
+           entity("Lesson", "hidden-lesson", body="Калибровка calibration secretlabel",
+                  concept_ids=[concept], acl_policy_id="restricted"),
+           {"problem_occurrence": d.ProblemOccurrence(
+               "hidden-hit", "research", "hidden-path-regression", "search-study", "search",
+               experiment_id="hidden-arm", evidence_ref="audit", state=d.ProblemState.PROVEN,
+           )},
+           entity("Concept", "hidden-concept", payload={"slug": "secret-topic"}, acl_policy_id="restricted"),
+           entity("Experiment", "public-arm-on-hidden-concept", concept_ids=["hidden-concept"]))
+    ingest(store, grant(), entity("Concept", concept, payload={"slug": slug}),
+           entity("Lesson", "foreign-lesson", body="Калибровка calibration secretlabel", concept_ids=[concept]),
+           namespace="another")
+    statements = []
+    store._db.set_trace_callback(statements.append)
+    try:
+        start = perf_counter()
+        page = store.query_cross_domain_concept(slug, ALICE)
+        elapsed_ms = (perf_counter() - start) * 1000
+    finally:
+        store._db.set_trace_callback(None)
+    record_property("cross_domain_query_ms", round(elapsed_ms, 2))
+    assert elapsed_ms < 150
+    assert sum(stmt.lstrip().startswith(("SELECT", "WITH")) for stmt in statements) == 1
+    assert len(page.items) == len(experiment_ids | lesson_ids | problem_ids) == 1032
+    assert set(page_ids(page)) == experiment_ids | lesson_ids | problem_ids
+    assert Counter(row["domain_ids"][0] for row in page.items if row["type_id"] == "Experiment") == {
+        domain: 256 for domain in domains
+    }
+    assert {row["domain_ids"] for row in page.items if row["type_id"] == "Problem"} == {
+        (domain,) for domain in domains
+    }
+    assert page.next_cursor is None
+    filtered = store.query_cross_domain_concept(concept, ALICE, domain_ids=("tabular",), limit=257)
+    assert filtered.next_cursor is not None
+    remaining = store.query_cross_domain_concept(concept, ALICE, domain_ids=("tabular",), limit=257,
+                                                 cursor=filtered.next_cursor)
+    assert len(remaining.items) == 1 and remaining.next_cursor is None
+
+    assert store.query_cross_domain_concept("secret-topic", ALICE) == d.GraphPage()
+    assert len(store.query_cross_domain_concept("secret-topic", BOB).items) == 1
+    assert {"hidden-arm", "hidden-lesson", "hidden-path-regression"} <= set(
+        page_ids(store.query_cross_domain_concept(slug, BOB))
+    )
+    hidden_path, = store.proven_problems(d.GraphQuery("research", "hidden-path-regression"), ALICE).items
+    assert hidden_path["occurrences"] == hidden_path["domain_ids"] == ()
+    assert store.search(fts, ALICE) == before  # Same rows, page count, snippets, and scores.
+    assert store.search(replace(fts, text="secretlabel"), ALICE) == d.RetrievalPage()
+    assert page_ids(store.search(replace(fts, text="secretlabel"), BOB)) == ["hidden-lesson"]
+    with pytest.raises(ProtocolError) as error:
+        store.search(replace(fts, namespace_id="another"), ALICE)
+    assert error.value.code == ErrorCode.FORBIDDEN_CAPABILITY
 
 
 def test_problem_lifecycle_occurrences_and_bidirectional_questions(store):
@@ -294,6 +503,80 @@ class ConfluenceStub:
     def edit(self, space, page_id, content):
         page = self.pages[space, page_id]
         self.pages[space, page_id] = replace(page, content=content, version=str(int(page.version) + 1))
+
+
+@pytest.mark.parametrize("connector", ("obsidian", "confluence_kb"))
+def test_kb_create_update_and_conflict_replay_in_both_directions(connector, store, tmp_path):
+    allow_sync(store)
+    ingest(store, entity("Concept", "split-anchor"))
+    title = "Калибровка"
+    initial = (
+        "---\nnamespace_id: research\nentity_id: calibration\ntype_id: Concept\n"
+        f"title: {title}\naliases: [calibration]\ndomain_ids: [search]\n---\n"
+        "Remote creation with [[split-anchor|the split]]."
+    )
+    if connector == "obsidian":
+        root = tmp_path / "vault"
+        root.mkdir()
+        target = _wiki_target("calibration.md")
+        path = root / target.remote_id
+
+        def open_sync():
+            return MarkdownWikiKnowledgeSync(root, store, ALICE)
+
+        def edit_remote(content):
+            path.write_text(content, encoding="utf-8")
+
+        edit_remote(initial)
+    else:
+        client = ConfluenceStub()
+        space = "RESEARCH"
+        target = d.PublicationTarget(connector, "31", "research")
+
+        def open_sync():
+            return ConfluenceKnowledgeSync(client, store, ALICE, space=space)
+
+        def edit_remote(content):
+            client.edit(space, target.remote_id, content)
+
+        client.pages[space, target.remote_id] = ConfluencePage(target.remote_id, title, "1", initial)
+
+    graph_query = d.GraphQuery("research", "calibration")
+    with open_sync() as sync:
+        pulled, = sync.pull(None, 10, ALICE).items
+        assert sync.import_revision(pulled) is None
+        graph = store.query(graph_query, ALICE)
+        assert graph.items[0]["aliases"][0]["alias_text"] == "calibration"
+        assert graph.edges[0]["target_id"] == "split-anchor"
+
+        ingest(store, entity("Concept", "calibration", title=title, body="Local update [[split-anchor]]."))
+        batch = d.EditorialBatch((sync.export_intent("calibration", target),))
+        key = d.ActionKey("publish-update")
+        preview, = sync.preview(batch)
+        assert preview.status == "update"
+        if connector == "confluence_kb":
+            sync.approve(batch, key, OWNER)
+        published, = sync.push(batch, key).revisions
+        assert published.version != pulled.version
+        assert published == sync.readback(target)
+        assert published.content.endswith("Local update [[split-anchor]].")
+
+        edit_remote(published.content.replace("Local update", "Remote update"))
+        assert sync.import_revision(sync.readback(target)) is None
+        assert store.query(graph_query, ALICE).items[0]["summary_text"].startswith("Remote update")
+
+        synced = sync.readback(target)
+        ingest(store, entity("Concept", "calibration", title=title, body="Concurrent local edit"))
+        edit_remote(synced.content.replace("Remote update", "Concurrent remote edit"))
+        divergent = sync.readback(target)
+        conflict = sync.import_revision(divergent)
+        assert conflict.reason == "both_changed"
+        assert conflict.base_digest == synced.digest and conflict.remote_digest == divergent.digest
+        assert sync.import_revision(divergent) == conflict
+        assert store.query(graph_query, ALICE).items[0]["summary_text"] == "Concurrent local edit"
+    with open_sync() as sync:
+        assert sync.conflicts() == (conflict,)
+        assert sync.import_revision(divergent) == conflict
 
 
 def test_confluence_kb_bidirectional_sync_optimistic_approval_and_conflict(store):

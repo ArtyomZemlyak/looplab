@@ -27,7 +27,11 @@ from looplab_v2.adapters.agents.exec_backend import BackendRegistry, BackendSpec
 from looplab_v2.adapters.agents.worker_pool import WorkerPool
 from looplab_v2.adapters.artifacts.local_cas import LocalCASArtifactStore
 from looplab_v2.adapters.authority.sqlite_store import SQLiteAuthorityStore
-from looplab_v2.adapters.compute.accelerators import LocalInventoryProvider
+from looplab_v2.adapters.compute.accelerators import (
+    AcceleratorVendor,
+    LocalInventoryProvider,
+    SimulatedAcceleratorProvider,
+)
 from looplab_v2.adapters.compute.allocator import GangResourceAllocator
 from looplab_v2.adapters.compute.local_process import LocalProcessBackend
 from looplab_v2.adapters.delivery import (
@@ -619,3 +623,214 @@ def test_cli_serve_wires_full_local_runtime(tmp_path: Path, monkeypatch: pytest.
     assert captured["pipeline"]["can_configure"] is True
     assert captured["approvals"]["publications"] == []
     assert captured["knowledge"] == 200
+
+
+def test_e2e_heavy_gpu_ddp_supervisor_packs_and_waves(tmp_path: Path) -> None:
+    """Spaceship E2E: heavy-gpu-ddp preset, 2+2 gang + prefetch, RuntimeSupervisor, L1 isolation, UI approval, 6+6 waves."""
+    from datetime import datetime, timedelta, timezone
+
+    state_dir = tmp_path / "ddp-state"
+    ns = "ddp"
+    owner = d.AccessContext("alice", ns, "sess-owner", "owner")
+    worker = d.AccessContext("bob", ns, "sess-worker", "worker", capabilities=("read", "claim", "ack"))
+    owner_hdr = {OWNER_HEADER: "tok-owner"}
+    worker_hdr = {WORKER_HEADER: "tok-worker"}
+
+    agent_registry = BackendRegistry({
+        "codex": BackendSpec(
+            command=(sys.executable, "-c", "import json; print(json.dumps(dict(provider='codex', ok=True)))"),
+            family="openai", models=("codex-mini",), prompt_stdin=False,
+        ),
+        "kimi": BackendSpec(
+            command=(sys.executable, "-c", "import json; print(json.dumps(dict(provider='kimi', ok=True)))"),
+            family="moonshot", models=("kimi-k2",), prompt_stdin=False,
+        ),
+    })
+    gpu_provider = SimulatedAcceleratorProvider(AcceleratorVendor.NVIDIA_GPU, count=4, model="H200")
+
+    with build_local_runtime(
+        state_dir,
+        namespace_id=ns,
+        owner_principal="alice",
+        preset="heavy-gpu-ddp",
+        inventory_provider=gpu_provider,
+        agent_registry=agent_registry,
+        provider_limits={"codex": 3, "kimi": 3},
+    ) as runtime:
+        assert runtime.allocator.prefetch_depth >= 2
+        client = LoopLabClient(runtime.service, owner)
+        auth = http_server.HeaderAuth(owners={"tok-owner": owner}, workers={"tok-worker": worker})
+        app = runtime.create_web_app(auth=auth)
+
+        with TestClient(app) as http:
+            # 1. Start heavy-gpu-ddp study and verify blocking pack blades activate on the study policy.
+            client.start({
+                "create_spec": {"study_id": "study-ddp", "task_key": "dense-retriever"},
+                "domain": "embeddings",
+                "preset": "heavy-gpu-ddp",
+                "protocol": {
+                    "eval_contracts": [{
+                        "eval_contract_id": "recall50",
+                        "closure_sha256": sha256(b"recall-eval-v1").hexdigest(),
+                        "release_id": "rel-ddp",
+                        "endpoint": "recall@50",
+                    }],
+                    "publication_barrier": True,
+                    "publishers": ["confluence"],
+                },
+                "idempotency_key": "start-ddp",
+            })
+            snap = runtime.authority.snapshot(d.AuthorityQuery(ns, "study-ddp"), owner)
+            active_heavy = runtime.apply_preset("heavy-gpu-ddp", policy=d.PolicySnapshot(snap.revisions[0]))
+            blocking_ids = {m.blade_id for m in active_heavy if m.enforcement == "blocking"}
+            assert {"graded-novelty", "temporal-leakage", "reward-hack-scan", "alpha-spending-gate"} <= blocking_ids
+
+            # 2. 2+2 gang allocation + speculative prefetch planning on 4 simulated NVIDIA GPUs.
+            pool = d.PoolRef("ddp-pool")
+            two_gpu = d.ResourceSpec(accelerator_vendor="nvidia_gpu", accelerator_count=2, gang=True, exclusive=False)
+            inv1 = runtime.allocator.inventory(pool)
+            plan1 = runtime.allocator.plan(two_gpu, inv1)
+            assert isinstance(plan1, d.AllocationPlan)
+            assert sum(r.startswith("nvidia:") for r in plan1.resource_ids) == 2
+            res1 = runtime.allocator.reserve(plan1, d.ActionKey("gang-1"))
+
+            inv2 = runtime.allocator.inventory(pool)
+            plan2 = runtime.allocator.plan(two_gpu, inv2)
+            assert isinstance(plan2, d.AllocationPlan)
+            assert sum(r.startswith("nvidia:") for r in plan2.resource_ids) == 2
+            assert set(plan1.resource_ids).isdisjoint(plan2.resource_ids)
+            res2 = runtime.allocator.reserve(plan2, d.ActionKey("gang-2"))
+
+            # Bind both 2-GPU gangs as ACTIVE running jobs, then forecast speculative prefetch targets!
+            inc = runtime.authority.health().store_incarnation_id
+            for idx, res in enumerate((res1, res2), 1):
+                fence = d.ExecutionFence(inc, 1)
+                runtime.allocator.bind_execution(res.ref, f"ddp-gang-{idx}", fence)
+
+            prefetch_targets = runtime.allocator.plan_prefetch(
+                pool, (two_gpu, two_gpu),
+                running_eta_s={res1.ref: 10.0, res2.ref: 20.0},
+            )
+            assert len(prefetch_targets) == 2
+
+            # Cleanly release reservations.
+            for idx, res in enumerate((res1, res2), 1):
+                fence = d.ExecutionFence(inc, 1)
+                assert runtime.allocator.release(
+                    res.ref, d.ReleaseProof(f"ddp-gang-{idx}", fence, "ddp:done", never_spawned=True),
+                ).released
+
+            # 3. Kernel Problem (SUSPECTED -> PROVEN) + 2-axis Lesson -> RuntimeSupervisor.tick() -> KG + MLflow + UI!
+            client.submit({
+                "study_id": "study-ddp", "protocol_rev": 1, "driver_term": 1,
+                "idempotency_key": "prob-suspect", "kind": "problem",
+                "payload": {
+                    "problem_id": "temporal-split-leak",
+                    "state": "SUSPECTED",
+                    "resolution_criteria": "Protected replay confirms zero timestamp overlap",
+                    "severity": "critical",
+                },
+            })
+            client.submit({
+                "study_id": "study-ddp", "protocol_rev": 1, "driver_term": 1,
+                "idempotency_key": "prob-prove", "kind": "problem",
+                "payload": {
+                    "problem_id": "temporal-split-leak",
+                    "state": "PROVEN",
+                    "evidence_ref": "artifact:leak-scan-01",
+                },
+            })
+            client.submit({
+                "study_id": "study-ddp", "protocol_rev": 1, "driver_term": 1,
+                "idempotency_key": "lesson-2axis", "kind": "lesson",
+                "payload": {
+                    "lesson_id": "hard-neg-impl-bug",
+                    "direction_assessment": "UNTESTED_DUE_TO_IMPL",
+                    "implementation_status": "REFUTED_DESIGN_INSTANCE",
+                    "applicability_scope": {"domain": "embeddings", "batch_size": "large"},
+                    "evidence_refs": ["artifact:leak-scan-01"],
+                },
+            })
+            tick = runtime.tick()
+            assert tick.projected_events >= 4
+            assert tick.sink_events_queued >= 4
+            assert tick.errors == ()
+
+            tracker = FileTracker(tmp_path / "mlflow_ddp.jsonl")
+            assert runtime.event_sink.drain(tracker)
+
+            # Owner immediately sees projected Problem & Lesson via KnowledgeStore + Web UI; ungranted worker sees [].
+            ui_probs = http.get("/api/knowledge", params={"kind": "Problem"}, headers=owner_hdr)
+            assert ui_probs.status_code == 200
+            prob_match = next(row for row in ui_probs.json()["items"] if row["entity_id"] == "temporal-split-leak")
+            assert prob_match["payload"]["state"] == "PROVEN"
+            worker_probs = http.get("/api/knowledge", params={"kind": "Problem"}, headers=worker_hdr)
+            assert worker_probs.status_code == 200 and worker_probs.json()["items"] == []
+
+            lessons_page = runtime.knowledge.query(d.GraphQuery(ns, type_ids=("Lesson",)), owner)
+            assert any(
+                row["entity_id"] == "hard-neg-impl-bug"
+                and row["payload"]["implementation_status"] == "REFUTED_DESIGN_INSTANCE"
+                for row in lessons_page.items
+            )
+
+            # 4. Built-in L1SupervisedBoundary works out of the box; unconfigured L2_CONTAINER fails closed.
+            l1_req = d.IsolationRequest(contour=d.IsolationContour.L1)
+            l1_caps = runtime.isolation.probe(l1_req)
+            assert d.IsolationContour.L1 in l1_caps.contours
+            l1_fence = d.ExecutionFence(inc, 1)
+            l1_receipt = runtime.isolation.prepare(d.BoundaryPlan(l1_req, "l1-check", l1_fence), d.ActionKey("l1-key"))
+            l1_att = runtime.isolation.attest(l1_receipt.ref, l1_receipt.nonce)
+            assert l1_att.contour == d.IsolationContour.L1 and l1_att.process_containment
+            assert runtime.isolation.destroy(l1_receipt.ref, l1_fence).destroyed
+
+            l2_req = d.IsolationRequest(contour=d.IsolationContour.L2_CONTAINER)
+            assert d.IsolationContour.L2_CONTAINER not in runtime.isolation.probe(l2_req).contours
+
+            # 5. Live Web UI HUMAN_APPROVAL obligation decision settles study to COMPLETED.
+            fin = client.finish({
+                "study_id": "study-ddp", "protocol_rev": 1, "driver_term": 1,
+                "intent": "complete", "summary": "DDP baseline complete",
+                "fact_refs": [], "idempotency_key": "fin-ddp",
+            })
+            assert fin["response"]["study"]["state"] == "DRAINING"
+            approvals = http.get("/api/approvals", params={"study_id": "study-ddp"}, headers=owner_hdr).json()
+            assert len(approvals["obligations"]) == 1
+            ob_entry = approvals["obligations"][0]
+            ob_id = ob_entry["obligation"]["obligation_id"]
+            decided = http.post(
+                f"/api/approvals/obligations/{ob_id}",
+                json={"decision": "approve", "preview_digest": ob_entry["preview_digest"]},
+                headers=owner_hdr,
+            )
+            assert decided.status_code == 200
+            final_snap = runtime.authority.snapshot(d.AuthorityQuery(ns, "study-ddp"), owner)
+            assert final_snap.studies[0].state == d.StudyState.COMPLETED
+
+            # 6. 6+6 heterogeneous WorkerPool wave (6 codex + 6 kimi, quorum=8, min_families=2).
+            claim = d.ClaimToken(
+                "wave-6x6", 1, owner.principal_id,
+                datetime.now(timezone.utc) + timedelta(minutes=5),
+                owner.session_id, inc,
+            )
+            invocations = tuple(
+                d.AgentInvocation(
+                    d.TaskEnvelope("wave-6x6", d.content_digest(i), 1, "research/v1", {"slot": i}),
+                    "codex" if i < 6 else "kimi",
+                    "codex-mini" if i < 6 else "kimi-k2",
+                    claim,
+                    15.0,
+                )
+                for i in range(12)
+            )
+            wave_ref = runtime.waves.dispatch(d.WaveOrder("wave-6x6", invocations, quorum=8), d.ActionKey("wave-key-1"))
+            import time
+            wave_receipt = runtime.waves.observe(wave_ref)
+            for _ in range(200):
+                if wave_receipt.state != "RUNNING":
+                    break
+                time.sleep(0.05)
+                wave_receipt = runtime.waves.observe(wave_ref)
+            assert wave_receipt.state == "SUCCEEDED"
+            assert wave_receipt.manifest_ref
+            assert sum(1 for obs in wave_receipt.observations if obs.state == "SUCCEEDED") >= 8

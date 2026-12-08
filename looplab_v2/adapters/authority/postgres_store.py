@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 import importlib
 from time import sleep
 from typing import Protocol, TypeVar
@@ -12,7 +12,7 @@ from typing import Protocol, TypeVar
 from looplab_v2.protocol import dto as d
 
 from .migrations import Rows, SQL
-from .sqlite_store import _SQLAuthorityStore
+from .sqlite_store import _SQLAuthorityStore, _mark_restored, _require_incarnation
 
 _T = TypeVar("_T")
 _RETRYABLE = frozenset({"40001", "40P01"})
@@ -93,7 +93,24 @@ class PostgresAuthorityStore(_SQLAuthorityStore):
             return super()._now(sql)
         row = sql.execute("SELECT clock_timestamp()").fetchone()
         assert row is not None
-        return row[0]
+        return row[0].astimezone(timezone.utc)
+
+    def capabilities(self) -> dict[str, bool]:
+        return {**super().capabilities(), "restore_fencing": True}
+
+    def fence_restored_snapshot(self, expected_incarnation: str) -> d.StoreHealth:
+        """Rotate an offline PostgreSQL restore before serving clients.
+
+        Restore the snapshot with the database operator's native tools and keep
+        that database isolated from clients until this operation commits.
+        """
+        def operation(sql: SQL) -> d.StoreHealth:
+            health = self._current_health(sql)
+            _require_incarnation(health.store_incarnation_id, expected_incarnation)
+            _mark_restored(sql, health, self._now(sql))
+            return self._current_health(sql)
+
+        return self._run(operation, write=True)
 
     @contextmanager
     def _transaction(self, *, write: bool, migration: bool = False, dry_run: bool = False) -> Iterator[SQL]:
@@ -112,6 +129,8 @@ class PostgresAuthorityStore(_SQLAuthorityStore):
                         # overlapping SERIALIZABLE snapshots to retry, so journal sequence
                         # order cannot get ahead of commit visibility.
                         sql.execute("UPDATE schema_meta SET value = value WHERE key = ?", ("store_incarnation_id",))
+                if write:
+                    sql.execute("SET LOCAL synchronous_commit = 'on'")
                 yield sql
                 if dry_run:
                     connection.rollback()

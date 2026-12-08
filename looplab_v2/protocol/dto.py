@@ -204,6 +204,20 @@ class ScientificAssessment(StrEnum):
     RETRACTED = "RETRACTED"
 
 
+class DirectionAssessment(StrEnum):
+    SUPPORTED = "SUPPORTED"
+    REFUTED = "REFUTED"
+    INCONCLUSIVE = "INCONCLUSIVE"
+    UNTESTED_DUE_TO_IMPL = "UNTESTED_DUE_TO_IMPL"
+
+
+class ImplementationStatus(StrEnum):
+    VALID_IMPL = "VALID_IMPL"
+    REFUTED_DESIGN_INSTANCE = "REFUTED_DESIGN_INSTANCE"
+    INERT_PATH = "INERT_PATH"
+    LEAKY_IMPL = "LEAKY_IMPL"
+
+
 class InferentialTier(StrEnum):
     EXPLORATORY = "EXPLORATORY"
     CONFIRMATORY_WAVE = "CONFIRMATORY_WAVE"
@@ -626,6 +640,17 @@ class ProblemOccurrence(FrozenDTO):
 
 
 @dataclass(frozen=True, slots=True)
+class Lesson(FrozenDTO):
+    namespace_id: str
+    lesson_id: str
+    direction_assessment: DirectionAssessment
+    implementation_status: ImplementationStatus
+    applicability_scope: JSONMap
+    evidence_refs: tuple[str, ...]
+    domain_id: str
+
+
+@dataclass(frozen=True, slots=True)
 class Guard(FrozenDTO):
     guard_id: str
     namespace_id: str
@@ -673,6 +698,7 @@ class AuthoritySnapshot(AuthorityChanges):
     reconciliation_required: bool = False
     fact_refs: tuple[str, ...] = ()
     resource_meter: JSONMap = field(default_factory=dict)
+    # Public ledger projection. Omit unknown or embargoed values.
     science_meter: JSONMap = field(default_factory=dict)
     settled_targets: tuple[str, ...] = ()
 

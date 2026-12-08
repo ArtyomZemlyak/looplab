@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
@@ -12,7 +12,7 @@ import sqlite3
 
 from looplab_v2.core.ports import Publisher
 from looplab_v2.protocol.dto import (
-    AccessContext, ActionKey, ApprovedPublication, ArtifactRef, FrozenDTO, PublicationReceipt,
+    AccessContext, ActionKey, ApprovedPublication, ArtifactRef, AuthorityEvent, FrozenDTO, PublicationReceipt,
     PublicationTarget, canonical_json, content_digest,
 )
 from looplab_v2.protocol.errors import ErrorCode, ProtocolError
@@ -21,6 +21,7 @@ from looplab_v2.protocol.errors import ErrorCode, ProtocolError
 class PublicationStatus(StrEnum):
     AWAITING_APPROVAL = "AWAITING_APPROVAL"
     APPROVED = "APPROVED"
+    REJECTED = "REJECTED"
     WRITING = "WRITING"
     VERIFYING = "VERIFYING"
     PUBLISHED = "PUBLISHED"
@@ -92,13 +93,21 @@ class PublicationOutbox:
     def __init__(self, path: str | Path):
         self.path = str(path)
         with self._transaction() as db:
-            db.execute("""
+            db.executescript("""
                 CREATE TABLE IF NOT EXISTS publications (
                     namespace TEXT NOT NULL, action TEXT NOT NULL, draft TEXT NOT NULL,
                     status TEXT NOT NULL, revision INTEGER NOT NULL, approval TEXT,
                     receipt TEXT, reason TEXT NOT NULL DEFAULT '',
                     PRIMARY KEY (namespace, action)
-                )
+                );
+                CREATE TABLE IF NOT EXISTS publication_triggers (
+                    namespace TEXT NOT NULL, schedule TEXT NOT NULL, study TEXT NOT NULL,
+                    trigger TEXT NOT NULL, node INTEGER NOT NULL,
+                    PRIMARY KEY (namespace, schedule, study, trigger)
+                );
+                CREATE INDEX IF NOT EXISTS publication_triggers_by_study
+                    ON publication_triggers (namespace, schedule, study, node);
+
             """)
 
     @contextmanager
@@ -148,13 +157,66 @@ class PublicationOutbox:
 
     def enqueue(self, draft: PublicationDraft, key: ActionKey) -> PublicationJob:
         with self._transaction() as db:
-            namespace = draft.target.namespace_id
-            db.execute("INSERT OR IGNORE INTO publications (namespace, action, draft, status, revision) VALUES (?, ?, ?, ?, 1)",
-                       (namespace, key.action_id, canonical_json(draft).decode(), PublicationStatus.AWAITING_APPROVAL))
-            current = self._get(db, namespace, key)
-            if current.draft != draft:
-                raise ProtocolError(ErrorCode.IDEMPOTENCY_PAYLOAD_MISMATCH, "Publication key already binds a different draft")
-            return current
+            return self._enqueue(db, draft, key)
+
+    def _enqueue(self, db: sqlite3.Connection, draft: PublicationDraft, key: ActionKey) -> PublicationJob:
+        namespace = draft.target.namespace_id
+        db.execute("INSERT OR IGNORE INTO publications (namespace, action, draft, status, revision) VALUES (?, ?, ?, ?, 1)",
+                   (namespace, key.action_id, canonical_json(draft).decode(), PublicationStatus.AWAITING_APPROVAL))
+        current = self._get(db, namespace, key)
+        if current.draft != draft:
+            raise ProtocolError(ErrorCode.IDEMPOTENCY_PAYLOAD_MISMATCH, "Publication key already binds a different draft")
+        return current
+
+    def schedule_event(
+        self, schedule: str, event: AuthorityEvent, *, every_nodes: int | None,
+        render: Callable[[PublicationPhase, AuthorityEvent], Sequence[PublicationDraft]],
+    ) -> tuple[PublicationJob, ...]:
+        """Record a trigger and its frozen page previews in the same transaction."""
+        if every_nodes is not None and (type(every_nodes) is not int or every_nodes < 1):
+            raise ValueError("Publication cadence requires a positive node count")
+        if not schedule or not event.event_id or not event.study_id or event.visibility_class != "normal":
+            return ()
+        if event.event_type == "study.started":
+            trigger, phase = "started", PublicationPhase.PRE_RUN
+        elif event.event_type == "study.completed" or (
+            event.event_type == "run_finished" and event.payload.get("outcome") == "COMPLETED"
+        ):
+            trigger, phase = "completed", PublicationPhase.POST_RUN
+        elif event.event_type in {"attempt.settled", "attempt_adopted"} and every_nodes:
+            attempt = event.payload.get("attempt")
+            attempt_id = attempt.get("attempt_id") if isinstance(attempt, Mapping) else getattr(attempt, "attempt_id", None)
+            if not isinstance(attempt_id, str) or not attempt_id:
+                raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "A publication cadence event lacks an attempt ID")
+            trigger, phase = "node:" + attempt_id, PublicationPhase.MID_RUN
+        else:
+            return ()
+
+        scope = (event.namespace_id, schedule, event.study_id)
+        with self._transaction() as db:
+            inserted = db.execute("INSERT OR IGNORE INTO publication_triggers VALUES (?, ?, ?, ?, ?)",
+                                  (*scope, trigger, phase == PublicationPhase.MID_RUN))
+            if not inserted.rowcount:
+                return ()
+            if phase == PublicationPhase.MID_RUN:
+                count = db.execute("""
+                    SELECT count(*) FROM publication_triggers
+                    WHERE namespace = ? AND schedule = ? AND study = ? AND node = 1
+                """, scope).fetchone()[0]
+                if count % every_nodes:
+                    return ()
+            jobs, seen = [], set()
+            for draft in render(phase, event):
+                if (draft.target.namespace_id != event.namespace_id or draft.study_id != event.study_id
+                    or draft.phase != phase):
+                    raise ProtocolError(ErrorCode.INVALID_REQUEST, "Publication draft differs from its trigger scope")
+                destination = (draft.target.connector_id, draft.preview.space, draft.preview.title)
+                if destination in seen:
+                    raise ProtocolError(ErrorCode.INVALID_REQUEST, "A publication trigger contains duplicate destinations")
+                seen.add(destination)
+                key = ActionKey(content_digest(("publication", scope, trigger, destination)))
+                jobs.append(self._enqueue(db, draft, key))
+            return tuple(jobs)
 
     def approve(self, selection: ApprovalSelection, actor: AccessContext) -> PublicationJob:
         return self.approve_many((selection,), actor)[0]
@@ -178,6 +240,19 @@ class PublicationOutbox:
                 results.append(self._update(db, current, PublicationStatus.APPROVED, approval=stamp))
             return tuple(results)
 
+    def reject(self, selection: ApprovalSelection, actor: AccessContext) -> PublicationJob:
+        if actor.role != "owner" or not actor.principal_id or not actor.session_id:
+            raise ProtocolError(ErrorCode.FORBIDDEN_CAPABILITY, "An authenticated owner must decide publication")
+        with self._transaction() as db:
+            current = self._get(db, actor.namespace_id, selection.key)
+            if (current.status == PublicationStatus.REJECTED and current.revision == selection.revision + 1
+                and current.draft.digest == selection.preview_digest):
+                return current
+            if (current.status != PublicationStatus.AWAITING_APPROVAL or current.revision != selection.revision
+                or current.draft.digest != selection.preview_digest):
+                raise _conflict("Publication preview changed; review the current draft")
+            return self._update(db, current, PublicationStatus.REJECTED, reason="Owner rejected publication")
+
     def _update(
         self, db: sqlite3.Connection, job: PublicationJob, status: PublicationStatus, *,
         approval: str | None = None, receipt: PublicationReceipt | None = None, reason: str = "",
@@ -196,7 +271,9 @@ class PublicationOutbox:
         receipt = job.receipt
         assert receipt is not None
         try:
-            readback = publisher.readback(receipt.target)
+            scoped_readback = getattr(publisher, "readback_approved", None)
+            readback = (scoped_readback(receipt.target, job.draft.preview) if callable(scoped_readback)
+                        else publisher.readback(receipt.target))
         except (OSError, ProtocolError, ValueError, LookupError) as error:
             if isinstance(error, OSError) or isinstance(error, ProtocolError) and error.detail.retryable:
                 return job  # A separate worker pass can retry readback without writing again.
@@ -230,7 +307,7 @@ class PublicationOutbox:
         """Write once, then independently read back. A write in flight is never duplicated."""
         with self._transaction() as db:
             job = self._get(db, namespace, key)
-            if job.status == PublicationStatus.AWAITING_APPROVAL:
+            if job.status in {PublicationStatus.AWAITING_APPROVAL, PublicationStatus.REJECTED}:
                 job.plan()  # Raises the typed approval refusal.
             if job.status == PublicationStatus.APPROVED:
                 job = self._update(db, job, PublicationStatus.WRITING)
@@ -290,7 +367,11 @@ class FencedPublisher:
         settled = self.outbox.deliver(namespace, key, self.inner)
         if settled.status == PublicationStatus.CONFLICT:
             raise _conflict(settled.reason or "Publication conflicted with remote revision")
-        if settled.receipt is None:
+        if settled.status == PublicationStatus.PARTIAL:
+            raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, settled.reason or "Publication readback could not be verified")
+        if settled.status == PublicationStatus.VERIFYING:
+            raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Publication readback is pending", retryable=True)
+        if settled.status != PublicationStatus.PUBLISHED or settled.receipt is None:
             raise ProtocolError(ErrorCode.FORBIDDEN_CAPABILITY, settled.reason or "Publication did not settle")
         return settled.receipt
 

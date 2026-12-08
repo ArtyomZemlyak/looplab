@@ -220,9 +220,9 @@ def accelerator_environment(
     env.update(CUDA_VISIBLE_DEVICES=nvidia, NVIDIA_VISIBLE_DEVICES=nvidia or "void",
                ROCR_VISIBLE_DEVICES=rocm, HIP_VISIBLE_DEVICES="",
                TPU_VISIBLE_CHIPS=",".join(by_vendor[AcceleratorVendor.GOOGLE_TPU]))
+    env.pop("GPU_DEVICE_ORDINAL", None)
     if rocm:
         # ROCr establishes the device set before HIP enumerates it.
         env.pop("HIP_VISIBLE_DEVICES")
         env.pop("CUDA_VISIBLE_DEVICES")
-        env.pop("GPU_DEVICE_ORDINAL", None)
     return env

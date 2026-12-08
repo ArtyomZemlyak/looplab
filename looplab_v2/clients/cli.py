@@ -8,16 +8,37 @@ from importlib import import_module
 import os
 from pathlib import Path
 import sys
-from typing import TextIO
+from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING, TextIO
 from urllib.parse import quote, urlencode
 from uuid import uuid4
 
 from looplab_v2.clients import guide
 from looplab_v2.clients.sdk import LoopLabClient, Reply, json_object
 from looplab_v2.protocol.commands import COMMANDS, verb_spec
-from looplab_v2.protocol.dto import AccessContext, canonical_json
+from looplab_v2.protocol.dto import (
+    AccessContext, ActionKey, AgentGuidanceDial, BlobPut, BoundaryPlan, ExecutionFence,
+    IsolationContour, IsolationRequest, StageSpec, StageState, canonical_json, content_digest,
+)
 from looplab_v2.protocol.errors import ErrorCode, ProtocolError
 from looplab_v2.protocol.schema_gen import command_schema
+
+if TYPE_CHECKING:
+    from looplab_v2.core.ports import ArtifactStore
+    from looplab_v2.runtime.bash_reconcile import BashObservation
+    from looplab_v2.runtime.stage_dag import StageDAG
+
+
+def _state_dir() -> Path:
+    return Path(os.getenv("LOOPLAB_STATE_DIR", ".looplab"))
+
+
+def _stage_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--cmd", help="Run this Bash command as the train stage")
+    parser.add_argument("--stage", action="append", metavar="ID=COMMAND",
+                        help="Chain a Bash stage (prep, train, eval, post, or a custom ID)")
+    parser.add_argument("--stages-file", "--stages", dest="stages", type=Path,
+                        help="Read a looplab.stages/v1 YAML manifest")
 
 
 def client_from_environment() -> LoopLabClient:
@@ -65,25 +86,55 @@ def _parser() -> argparse.ArgumentParser:
         if name == "wait":
             command.add_argument("subject", nargs="*", help="Targets to wait for")
         if name == "submit":
-            command.add_argument("--stages", type=Path, help="Stage manifest for the experiment or evaluation payload")
+            _stage_flags(command)
+            command.add_argument("--eval-contract-id", help="Select a contract when the study has several")
     onboarding = verbs.add_parser("guide", help="Read the FreeHand guide or generate onboarding files")
     onboarding.add_argument("--generate", type=Path, metavar="DIRECTORY")
     onboarding.add_argument("--hook", choices=["PreToolUse", "Stop"])
+    onboarding.add_argument("--format", choices=["text", "skill", "agents-md", "hooks"])
+    onboarding.add_argument("--out", type=Path, metavar="FILE")
+    onboarding.add_argument("--guidance", choices=[dial.value for dial in AgentGuidanceDial])
     pipeline = verbs.add_parser("pipeline", help="View or configure the Director shelves")
     pipeline.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
     pipeline.add_argument("--study-id")
     pipeline.add_argument("operation", choices=["show", "set"], default="show", nargs="?")
     pipeline.add_argument("blade_id", nargs="?")
     pipeline.add_argument("enforcement", choices=["off", "async", "advisory", "blocking"], nargs="?")
-    for verb in ("wrap", "adopt", "stage", "port-test"):
-        verbs.add_parser(verb, help={
-            "wrap": "Run a locally wrapped bash command", "adopt": "Observe an unmanaged directory or process",
-            "stage": "Register managed stage starts, checkpoints, and outputs", "port-test": "Verify an adapter contract",
-        }[verb])
+    run = verbs.add_parser("run", help="Execute a local Stage DAG for an existing study")
+    _stage_flags(run)
+    run.add_argument("--study-id", required=True)
+    run.add_argument("--isolated", action="store_true", help="Require a physically enforced boundary")
+    run.add_argument("--profile", choices=[profile.value for profile in IsolationContour])
+    run.add_argument("--workspace", type=Path, default=Path.cwd())
+    run.add_argument("--run-dir", type=Path)
+    run.add_argument("--cache-dir", type=Path)
+    run.add_argument("--resume-of", metavar="ATTEMPT_ID")
+    run.add_argument("--resume-from", metavar="STAGE")
+    run.add_argument("--resume-from-checkpoint", type=Path, metavar="FILE")
+    wrap = verbs.add_parser("wrap", help="Run and observe a local shell command")
+    wrap.add_argument("--study-id")
+    wrap.add_argument("--eval-contract-id")
+    wrap.add_argument("--run-dir", type=Path)
+    wrap.add_argument("--cwd", type=Path)
+    wrap.add_argument("argv", nargs=argparse.REMAINDER)
+    adopt = verbs.add_parser("adopt", help="Observe an unmanaged directory or live PID")
+    adopt.add_argument("target")
+    adopt.add_argument("--study-id")
+    adopt.add_argument("--eval-contract-id")
+    adopt.add_argument("--store", type=Path)
+    migrate = verbs.add_parser("migrate-v1", help="Project a legacy run without modifying its archive")
+    migrate.add_argument("v1_dir", type=Path)
+    migrate.add_argument("--shadow-compare", action="store_true", help="Compare paired Gate 0 evidence")
+    migrate.add_argument("--shadow-evidence", type=Path, metavar="JSON",
+                         help="Paired evidence file (default: gate0-observations.json in the archive)")
+    verbs.add_parser("stage", help="Register stage starts, checkpoints, and outputs")
+    verbs.add_parser("port-test", help="Verify an adapter contract")
+    for command in (run, wrap, adopt, migrate):
+        command.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
     for verb in ("serve", "ui"):
         serve = verbs.add_parser(verb, help=f"Start the local {'web UI' if verb == 'ui' else 'control plane'}")
         serve.add_argument("--factory", default=os.getenv("LOOPLAB_SERVICE_FACTORY"), metavar="MODULE:CALLABLE")
-        serve.add_argument("--state-dir", type=Path, default=Path(os.getenv("LOOPLAB_STATE_DIR", ".looplab")))
+        serve.add_argument("--state-dir", type=Path, default=_state_dir())
         serve.add_argument("--socket", default=os.getenv("LOOPLAB_SOCKET"))
         serve.add_argument("--host", default="127.0.0.1")
         serve.add_argument("--port", type=int, default=8765)
@@ -104,16 +155,40 @@ def _read_request(raw: str | None, stdin: TextIO) -> dict:
     return json_object(raw)
 
 
-def _stage_specs(path: Path) -> list:
+def _stage_dag(options: argparse.Namespace, *, cache_dir: Path) -> StageDAG:
     from looplab_v2.runtime.stage_dag import StageDAG
 
-    dag = StageDAG.from_yaml(path)
-    return list(dag.stages)
+    if options.stages:
+        if options.cmd is not None or options.stage:
+            raise ValueError("Choose a stage manifest or inline Bash commands")
+        return StageDAG.from_yaml(options.stages, cache_dir=cache_dir)
+
+    commands = {}
+    for declaration in options.stage or ():
+        name, separator, command = declaration.partition("=")
+        if not separator or not name or not command.strip() or name in commands:
+            raise ValueError("--stage requires a unique ID and a nonempty command (ID=COMMAND)")
+        commands[name] = command
+    if options.cmd is not None:
+        if not options.cmd.strip() or "train" in commands:
+            raise ValueError("--cmd supplies the train stage and requires a nonempty command")
+        # A shorthand train follows prep and precedes any subsequent inline stages.
+        commands = {"train": options.cmd, **commands}
+        if "prep" in commands:
+            commands = {"prep": commands["prep"], **commands}
+    roles = {"prep": "prepare", "train": "fit", "eval": "postprocess", "post": "postprocess"}
+    stages = []
+    for name, command in commands.items():
+        if "\0" in command:
+            raise ValueError("Bash commands cannot contain NUL bytes")
+        stages.append(StageSpec(name, roles.get(name, "fit"), ("bash", "-c", command),
+                                needs=(stages[-1].stage_id,) if stages else (), cache="declared"))
+    return StageDAG(stages, cache_dir=cache_dir)
 
 
-def _command_arguments(verb: str, options: argparse.Namespace, source: TextIO) -> dict:
+def _command_arguments(verb: str, options: argparse.Namespace, source: TextIO, client: LoopLabClient) -> dict:
     flags = vars(options).copy()
-    for internal in ("verb", "as_json", "request", "subject", "stages"):
+    for internal in ("verb", "as_json", "request", "subject", "stages", "cmd", "stage", "eval_contract_id"):
         flags.pop(internal, None)
     arguments = {**_read_request(options.request, source), **flags}
     subject = getattr(options, "subject", None)
@@ -122,32 +197,68 @@ def _command_arguments(verb: str, options: argparse.Namespace, source: TextIO) -
         if field in arguments and arguments[field] != subject:
             raise ProtocolError(ErrorCode.INVALID_REQUEST, f"Conflicting values for {field}")
         arguments[field] = subject
-    manifest = getattr(options, "stages", None)
-    if manifest:
+    if verb == "submit" and (options.stages or options.stage or options.cmd is not None):
+        stages = _stage_dag(options, cache_dir=_state_dir() / "stage-cache").stages
         if not arguments.get("payload"):
-            arguments = _staged_arguments(arguments)
+            arguments = _staged_arguments(arguments, options, stages, client)
         if arguments.get("kind") not in {"experiment", "eval"} or not isinstance(arguments.get("payload"), Mapping):
-            raise ProtocolError(ErrorCode.INVALID_REQUEST, "--stages needs an experiment or eval payload")
-        arguments["payload"] = {**arguments["payload"], "stages": _stage_specs(manifest)}
+            raise ProtocolError(ErrorCode.INVALID_REQUEST, "Stage options need an experiment or eval payload")
+        payload = arguments["payload"]
+        if options.eval_contract_id and payload.get("eval_contract_id") != options.eval_contract_id:
+            raise ValueError("--eval-contract-id conflicts with the explicit payload")
+        arguments["payload"] = {**payload, "stages": stages}
+    elif verb == "submit" and options.eval_contract_id:
+        raise ValueError("--eval-contract-id requires a stage option")
     return arguments
 
 
-def _staged_arguments(arguments: dict) -> dict:
-    study = arguments.get("study_id") or os.getenv("LOOPLAB_STUDY_ID")
-    fields = {
-        "eval_contract_id": os.getenv("LOOPLAB_EVAL_CONTRACT_ID"),
-        "source_digest": os.getenv("LOOPLAB_SOURCE_DIGEST"),
-        "applied_config_digest": os.getenv("LOOPLAB_APPLIED_CONFIG_DIGEST"),
-    }
-    if not study or not all(fields.values()) or arguments.get("kind", "experiment") != "experiment":
-        raise ProtocolError(
-            ErrorCode.INVALID_REQUEST,
-            "Supply a study and experiment payload, or configure the study, evaluation, source, and config environment",
-        )
+def _study_context(client: LoopLabClient, study_id: str) -> tuple[dict, dict, dict]:
+    status = client.status(study_id=study_id, detail="full")
+    study = next((row for row in status.get("studies", ()) if row["study_id"] == study_id), None)
+    revision = next((row for row in status.get("revisions", ()) if study and (
+        row["study_id"], row["protocol_rev"]) == (study_id, study["protocol_rev"])), None)
+    if study is None or revision is None:
+        raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "The active study protocol is unavailable")
+    return status, study, revision
+
+
+def _contract_id(revision: Mapping, selected: str | None) -> str:
+    selected = selected or os.getenv("LOOPLAB_EVAL_CONTRACT_ID")
+    contracts = [row["eval_contract_id"] for row in revision["eval_contracts"]]
+    if selected in contracts:
+        return selected
+    if selected is None and len(contracts) == 1:
+        return contracts[0]
+    raise ValueError("Select an active evaluation contract with --eval-contract-id")
+
+
+def _fences(study: Mapping) -> dict:
+    return {name: study[name] for name in ("protocol_rev", "driver_term")}
+
+
+def _source_digest(workspace: Path) -> str:
+    from looplab_v2.runtime.workspace import snapshot_tree
+
+    with TemporaryDirectory(prefix="looplab-source-") as directory:
+        return snapshot_tree(workspace, Path(directory) / "source",
+                             excluded=frozenset({workspace / ".venv", _state_dir().resolve()}))
+
+
+def _staged_arguments(arguments: dict, options: argparse.Namespace, stages: tuple[StageSpec, ...],
+                      client: LoopLabClient) -> dict:
+    study_id = arguments.get("study_id") or os.getenv("LOOPLAB_STUDY_ID")
+    if not study_id or arguments.get("kind", "experiment") != "experiment":
+        raise ValueError("Provide a study ID or an explicit experiment or eval payload")
+    _, study, revision = _study_context(client, study_id)
+    contract = _contract_id(revision, options.eval_contract_id)
     attempt = arguments.get("idempotency_key") or uuid4().hex
     experiment = os.getenv("LOOPLAB_EXPERIMENT_ID") or attempt
-    return {**arguments, "study_id": study, "kind": "experiment", "payload": {
-        **fields, "experiment_id": experiment, "attempt_id": attempt,
+    return {**_fences(study), **arguments, "study_id": study_id, "kind": "experiment",
+            "idempotency_key": attempt, "payload": {
+        "eval_contract_id": contract,
+        "source_digest": os.getenv("LOOPLAB_SOURCE_DIGEST") or _source_digest(Path.cwd().resolve()),
+        "applied_config_digest": os.getenv("LOOPLAB_APPLIED_CONFIG_DIGEST") or content_digest(stages),
+        "experiment_id": experiment, "attempt_id": attempt,
         "arm_name": os.getenv("LOOPLAB_ARM_NAME") or experiment,
     }}
 
@@ -172,6 +283,285 @@ def _print_reply(verb: str, reply: Reply, *, as_json: bool, out: TextIO) -> int:
     else:
         print(canonical_json(result.get("response", result)).decode(), file=out)
     return int(reply.status >= 400)
+
+
+def _outside_git(path: Path) -> Path:
+    resolved = path.resolve()
+    if any(part.lower() == ".git" for part in resolved.parts):
+        raise ValueError("LoopLab output paths must be outside Git metadata")
+    return resolved
+
+
+def _observe_bash(options: argparse.Namespace, client: LoopLabClient | None, out: TextIO) -> int:
+    from looplab_v2.adapters.artifacts.local_cas import LocalCASArtifactStore
+    from looplab_v2.runtime.bash_reconcile import adopt_run, wrap_command
+
+    wraps = options.verb == "wrap"
+    if wraps:
+        argv = options.argv[1:] if options.argv[:1] == ["--"] else options.argv
+        if not argv:
+            raise ValueError("Supply the command after --")
+        run_dir = _outside_git(options.run_dir or _state_dir() / "runs" / uuid4().hex)
+
+    active, study, contract = None, None, None
+    access = AccessContext("local-runtime", "local", role="owner")
+    if options.study_id:
+        active = client or client_from_environment()
+        snapshot, study, revision = _study_context(active, options.study_id)
+        if study["state"] != "OPEN":
+            raise ValueError("The study is closed to new observations")
+        contract = _contract_id(revision, options.eval_contract_id)
+        access = AccessContext("local-runtime", snapshot["namespace_id"], role="owner")
+        # The local control plane and the CLI share this CAS. Authority verifies
+        # all references under its own authenticated namespace on submission.
+        storage_path = _outside_git(_state_dir() / "artifacts")
+    elif options.eval_contract_id:
+        raise ValueError("--eval-contract-id requires --study-id")
+    else:
+        storage_path = None if wraps else _outside_git(options.store or _state_dir() / "adopted-artifacts")
+    if active and not wraps and options.store:
+        raise ValueError("Study observations use the control plane's artifact store (LOOPLAB_STATE_DIR)")
+    store = LocalCASArtifactStore(storage_path) if storage_path else None
+
+    if wraps:
+        env = dict.fromkeys(("LOOPLAB_OWNER_TOKEN", "LOOPLAB_WORKER_TOKEN", "LOOPLAB_SOCKET"), "")
+        observation = wrap_command(argv, run_dir, cwd=options.cwd, env=env, store=store, access=access)
+        exit_code = observation.exit_code
+        result = 1 if exit_code is None else 128 - exit_code if exit_code < 0 else exit_code
+    else:
+        observation = adopt_run(options.target, store=store, access=access)
+        result = int(observation.run_dir is None or not observation.run_dir.is_dir())
+
+    body = observation.wire()
+    observed = observation.exit_code is not None if wraps else not result
+    if active is not None and observed:
+        try:
+            receipt = _submit_observation(active, study, contract, store, access, observation)
+        except ProtocolError as error:
+            receipt = Reply.refusal(error)
+        except (OSError, ValueError) as error:
+            receipt = Reply.refusal(ProtocolError(ErrorCode.INVALID_REQUEST, str(error)))
+        body["submission"] = receipt.body
+        if receipt.status >= 400:
+            result = result or 1
+    print(canonical_json(body).decode(), file=out)
+    return result
+
+
+def _submit_observation(client: LoopLabClient, study: Mapping, contract: str, store: ArtifactStore,
+                        access: AccessContext, observation: BashObservation) -> Reply:
+    # Keep process evidence self-reported. The observation manifest preserves
+    # the runtime's actual provenance even on authorities with adoption-only receipts.
+    manifest = {
+        "provenance_level": observation.provenance_level,
+        "measurement_validity": observation.measurement_validity,
+        "exit_code": observation.exit_code,
+        "observe_only": observation.observe_only,
+        "metrics": observation.metrics,
+        "artifacts": observation.artifacts,
+    }
+    recorded = store.put(BlobPut(media_type="application/json"), [canonical_json(manifest)], access)
+    if not recorded.verified:
+        raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "The observation manifest could not be verified")
+    source = content_digest((str(observation.run_dir), observation.pid, observation.process_start_time,
+                             observation.argv, manifest))
+    identity = content_digest((study["study_id"], study["protocol_rev"], contract, source))
+    return client.invoke("submit", {
+        "study_id": study["study_id"], "kind": "adopt", "idempotency_key": "observe-" + identity,
+        **_fences(study),
+        "payload": {
+            "experiment_id": "observed-exp-" + identity, "attempt_id": "observed-" + identity,
+            "arm_name": observation.run_dir.name or "shell observation", "eval_contract_id": contract,
+            "source_digest": source, "applied_config_digest": content_digest(observation.argv),
+            "artifacts": (*observation.artifacts.values(), recorded.ref),
+            "self_reported_metrics": observation.metrics,
+        },
+    })
+
+
+def _isolation_runtime():
+    """Load an operator-installed provider and its boundary-aware stage launcher.
+
+    The launcher takes a BoundaryReceipt followed by the StageExecutor arguments.
+    It stages inputs and collects outputs using the prepared boundary, returning
+    an exit code and timeout flag. An optional resolver accepts the active
+    authority-owned EvalContract wire record.
+    """
+    from looplab_v2.adapters.isolation.profiles import ProfileIsolationProvider
+
+    reference = os.getenv("LOOPLAB_ISOLATION_FACTORY")
+    if reference:
+        module, separator, factory = reference.partition(":")
+        if not separator or not module or not factory:
+            raise ValueError("Use module:callable for LOOPLAB_ISOLATION_FACTORY")
+        runtime = getattr(import_module(module), factory)()
+        return runtime.isolation, getattr(runtime, "launch_stage", None), getattr(runtime, "resolve_evaluator", None)
+    return ProfileIsolationProvider(), None, None
+
+
+def _isolated_refusal(message: str) -> ProtocolError:
+    return ProtocolError(ErrorCode.ISOLATION_UNENFORCEABLE, message)
+
+
+def _run_stages(options: argparse.Namespace, client: LoopLabClient) -> Reply:
+    from looplab_v2.adapters.isolation.profiles import PROFILE_REQUIREMENTS
+    from looplab_v2.runtime.bash_reconcile import run_command
+    from looplab_v2.runtime.workspace import snapshot_tree
+
+    requested = IsolationContour(options.profile) if options.profile else None
+    if options.isolated and requested == IsolationContour.L0:
+        raise _isolated_refusal("L0 cannot physically isolate a command")
+    needs_boundary = options.isolated or requested not in {None, IsolationContour.L0}
+    try:
+        provider, launch_bound, resolve_evaluator = _isolation_runtime()
+    except (OSError, ValueError, ImportError, AttributeError) as error:
+        if needs_boundary:
+            raise _isolated_refusal("The configured physical isolation runtime could not load") from error
+        raise
+    if needs_boundary and not callable(launch_bound):
+        raise _isolated_refusal("No physical isolation launcher is configured")
+
+    snapshot, study, revision = _study_context(client, options.study_id)
+    if study["state"] != "OPEN":
+        raise ValueError("The study is closed to new execution")
+    minimum = IsolationContour(revision["isolation_minimum"])
+    contour = requested or (IsolationContour.L2_HOST if options.isolated and minimum == IsolationContour.L0 else minimum)
+    required = tuple(sorted(set(revision["required_capabilities"]) | PROFILE_REQUIREMENTS[contour]))
+    if minimum != IsolationContour.L0 and contour != minimum:
+        raise _isolated_refusal("The selected profile does not match the study protocol")
+    isolated = contour != IsolationContour.L0
+    if (study["mode"] == "isolated" or required or isolated) and (not isolated or not callable(launch_bound)):
+        raise _isolated_refusal("The study requires a bound physical isolation launcher")
+
+    attempt = uuid4().hex
+    workspace = options.workspace.resolve(strict=True)
+    run_dir = _outside_git(options.run_dir or _state_dir() / "runs" / attempt)
+    scope = content_digest((snapshot["namespace_id"], options.study_id))
+    cache_dir = _outside_git(options.cache_dir or _state_dir() / "stage-cache" / scope)
+    dag = _stage_dag(options, cache_dir=cache_dir)
+    requests = {}
+    for spec in dag.stages:
+        if spec.role == "score" and not spec.evaluator_ref:
+            raise _isolated_refusal("Score stages must name an authority-owned evaluator")
+        if not isolated and (spec.resources.accelerator_count or spec.resources.exclusive):
+            raise _isolated_refusal("Local cooperative execution cannot enforce device reservations")
+        request = IsolationRequest(contour, required, spec.resources)
+        supported = provider.probe(request)
+        if contour not in supported.contours or not set(required) <= set(supported.capabilities):
+            raise _isolated_refusal("The requested isolation profile or capabilities are unavailable")
+        requests[spec.stage_id] = request
+
+    refusal = None
+
+    def execute(argv, cwd, env, stdout, stderr, *, timeout_s=None):
+        nonlocal refusal
+        if refusal is not None:
+            raise refusal
+        name = env["LOOPLAB_STAGE_ID"]
+        request = requests[name]
+        fence = ExecutionFence(attempt, 1)
+        invocation = content_digest((scope, attempt, name))
+        boundary = None
+        try:
+            boundary = provider.prepare(BoundaryPlan(request, invocation, fence, {
+                "stage_id": name, "argv": argv, "cwd": str(cwd), "stage_dir": env["LOOPLAB_STAGE_DIR"],
+            }), ActionKey(invocation))
+            attestation = provider.attest(boundary.ref, boundary.nonce)
+            if (not boundary.nonce or attestation.nonce != boundary.nonce
+                or not attestation.evidence_ref or attestation.contour != contour
+                or any(getattr(attestation, capability, False) is not True for capability in required)):
+                raise _isolated_refusal("The prepared boundary could not be attested")
+            return (launch_bound(boundary, argv, cwd, env, stdout, stderr, timeout_s=timeout_s)
+                    if isolated else run_command(argv, cwd, env, stdout, stderr, timeout_s=timeout_s))
+        except ProtocolError as error:
+            refusal = error
+            raise
+        finally:
+            if boundary is not None:
+                try:
+                    if not provider.destroy(boundary.ref, fence).destroyed:
+                        raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Boundary teardown could not be verified")
+                except ProtocolError as error:
+                    refusal = refusal or error
+                    raise
+
+    # Only the owner-installed resolver can supply a protected evaluator.
+    def evaluator(ref: str):
+        contract = next((row for row in revision["eval_contracts"] if ref == "contract:" + row["eval_contract_id"]), None)
+        if not isolated or contract is None or resolve_evaluator is None:
+            raise _isolated_refusal("A protected stage requires an isolated, authority-bound evaluator")
+        return resolve_evaluator(contract)
+
+    excluded = {workspace / ".venv", _state_dir().resolve()}
+    if isolated:
+        excluded.update(workspace / name for name in ("eval", "Lockbox", "lockbox"))
+    excluded = frozenset(path for path in excluded if path != workspace and path.is_relative_to(workspace))
+    with TemporaryDirectory(prefix="looplab-run-source-") as directory:
+        source = workspace
+        if any(path.exists() or path.is_symlink() for path in excluded):
+            source = Path(directory) / "source"
+            snapshot_tree(workspace, source, excluded=excluded | {cache_dir, run_dir})
+        runs = dag.run(
+            source, run_dir, resume_of=options.resume_of, resume_from=options.resume_from,
+            resume_from_checkpoint=options.resume_from_checkpoint, executor=execute, evaluator=evaluator,
+            env={"PATH": os.getenv("PATH", os.defpath)}, measurement_digest=revision["measurement_digest"],
+            runtime_digest=content_digest((scope, contour, required, os.getenv("LOOPLAB_ISOLATION_FACTORY"))),
+        )
+    if refusal is not None:
+        raise refusal
+    return Reply(200, {
+        "study_id": options.study_id, "attempt_id": run_dir.name, "profile": contour,
+        "run_dir": str(run_dir), "stages": {name: result.wire() for name, result in runs.items()},
+    })
+
+
+def _shadow_compare(path: Path) -> dict:
+    from looplab_v2.compat_v1.shadow_compare import (
+        ArmObservation, ComputeRecord, Gate0Case, PairedObservation, compare_gate0,
+    )
+    from looplab_v2.runtime.bash_reconcile import read_json
+
+    def array(row, field, *, optional=False):
+        value = row.get(field, []) if optional else row[field]
+        if not isinstance(value, list):
+            raise ValueError(f"{field} must be an array")
+        return value
+
+    def arm(row):
+        return ArmObservation(row["wall_seconds"], tuple(array(row, "claimed_improvements")),
+                              tuple(ComputeRecord(**record) for record in array(row, "compute")))
+
+    try:
+        evidence = read_json(path)
+        pairs = []
+        for row in array(evidence, "observations"):
+            case = row["case"]
+            pairs.append(PairedObservation(
+                Gate0Case(case["case_id"], frozenset(array(case, "verified_claims")), case.get("fault"),
+                          frozenset(array(case, "required_work", optional=True))),
+                arm(row["raw_bash"]), arm(row["looplab_v2"]),
+            ))
+        report = compare_gate0(pairs)
+    except FileNotFoundError:
+        raise ValueError("Gate 0 requires paired evidence in gate0-observations.json or --shadow-evidence") from None
+    except (AttributeError, KeyError, TypeError, RecursionError, OverflowError) as error:
+        raise ValueError("Malformed Gate 0 paired evidence") from error
+    return {"report": report, "passed": report.passed, "healthy_overhead_ok": report.healthy_overhead_ok}
+
+
+def _migrate(options: argparse.Namespace, out: TextIO) -> int:
+    from looplab_v2.compat_v1.upcaster import upcast_run
+
+    if options.shadow_evidence and not options.shadow_compare:
+        raise ValueError("--shadow-evidence requires --shadow-compare")
+    project = upcast_run(options.v1_dir)
+    body = {"legacy_run": project, "recorded_outcome": project.recorded_outcome,
+            "historical_annotation": project.historical_annotation}
+    if options.shadow_compare:
+        path = options.shadow_evidence or options.v1_dir / "gate0-observations.json"
+        body["shadow_compare"] = _shadow_compare(path)
+    print(canonical_json(body).decode(), file=out)
+    return int(options.shadow_compare and not body["shadow_compare"]["passed"])
 
 
 def _serve(options: argparse.Namespace) -> int:
@@ -214,6 +604,8 @@ def _serve(options: argparse.Namespace) -> int:
                 )
             else:
                 app = create_app(service, auth=auth)
+        if runtime is not None:
+            runtime.supervisor.start()
         serve(app, host=options.host, port=options.port, unix_socket=options.socket,
               certificate=options.cert, private_key=options.key)
         return 0
@@ -239,9 +631,8 @@ def main(
     stdin: TextIO | None = None, stdout: TextIO | None = None,
 ) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
-    # Local runtime payload arguments, including shell vectors after --, stay intact.
     local = args[1:] if args[:1] == ["--json"] else args
-    if local and local[0] in {"wrap", "adopt", "stage"}:
+    if local[:1] == ["stage"]:
         from looplab_v2.runtime.bash_reconcile import runtime_cli
 
         return runtime_cli(local)
@@ -254,13 +645,27 @@ def main(
     verb = options.verb
     try:
         if verb == "guide":
+            dial = options.guidance or os.getenv("LOOPLAB_GUIDANCE") or AgentGuidanceDial.FREEHAND
+            dial = AgentGuidanceDial(dial)
+            if (options.hook or options.generate) and (options.format or options.out):
+                raise ValueError("Choose guide output, --generate, or --hook")
+            if options.hook and options.generate:
+                raise ValueError("Choose either --generate or --hook")
             if options.hook:
-                guide.run_hook(options.hook, source, target)
+                guide.run_hook(options.hook, source, target, guidance=dial)
             elif options.generate:
-                print("\n".join(map(str, guide.generate(options.generate))), file=target)
+                print("\n".join(map(str, guide.generate(_outside_git(options.generate), guidance=dial))), file=target)
             else:
-                print(guide.GUIDE, end="", file=target)
+                content = guide.render(options.format or "text", dial)
+                if options.out:
+                    guide.write(_outside_git(options.out), content)
+                else:
+                    target.write(content)
             return 0
+        if verb in {"wrap", "adopt"}:
+            return _observe_bash(options, client, target)
+        if verb == "migrate-v1":
+            return _migrate(options, target)
         if verb in {"serve", "ui"}:
             return _serve(options)
         active = client or client_from_environment()
@@ -271,10 +676,17 @@ def main(
             return 0
         if verb == "pipeline":
             reply = _pipeline(options, active)
+        elif verb == "run":
+            reply = _run_stages(options, active)
+            if reply.status < 400:
+                _print_reply(verb, reply, as_json=options.as_json, out=target)
+                return int(any(row["state"] == StageState.FAILED for row in reply.body["stages"].values()))
         else:
-            reply = active.invoke(verb, _command_arguments(verb, options, source))
+            reply = active.invoke(verb, _command_arguments(verb, options, source, active))
     except ProtocolError as error:
         reply = Reply.refusal(error)
+        if verb == "run" and error.code == ErrorCode.ISOLATION_UNENFORCEABLE:
+            reply.body["http_status"] = reply.status
     except (OSError, ValueError, ImportError, AttributeError) as error:
         reply = Reply.refusal(ProtocolError(ErrorCode.INVALID_REQUEST, str(error)))
     return _print_reply(verb, reply, as_json=options.as_json, out=target)
