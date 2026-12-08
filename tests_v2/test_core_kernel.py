@@ -1,0 +1,457 @@
+"""Golden command traces and deterministic failure paths for the M0 kernel."""
+
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from datetime import timedelta
+import json
+from threading import Event
+
+import pytest
+
+from looplab_v2.core import leases, meter, policy, state_machine as sm
+from looplab_v2.protocol import commands as c, dto as d
+from looplab_v2.protocol.errors import ErrorCode as E, ProtocolError
+from looplab_v2.protocol.schema_gen import command_schema, json_schema, mcp_tools, openapi_schema
+
+CONTRACT = d.EvalContract("eval", "scorer-closure", "release", "score")
+PROTOCOL = c.ProtocolSpec(eval_contracts=(CONTRACT,))
+
+
+def _start(lab, *, study="study", protocol=PROTOCOL, mode="interactive"):
+    receipt = lab.service.start(c.StartCommand(create_spec=c.CreateStudySpec(study, "task"),
+                                              domain="recsys", protocol=protocol, mode=mode), lab.owner)
+    assert receipt.error is None, receipt.error
+    return receipt.response["study"]
+
+
+def _snapshot(lab, study="study"):
+    return lab.service.status(c.StatusCommand(study, "full"), lab.owner)
+
+
+def _experiment(lab, attempt_id, *, study="study", experiment_id=None, control=None, config="config",
+                intervention="", stages=None, card=None, cost=0, key=None):
+    if stages is None:
+        stages = (d.StageSpec("score", "score", evaluator_ref="contract:eval"),)
+    payload = c.ExperimentPayload(experiment_id or f"exp-{attempt_id}", attempt_id, "arm", "eval",
+                                  "source", config, stages, card_id=card, control_exp_id=control,
+                                  intervention=intervention, estimated_usd=cost)
+    return lab.service.submit(c.SubmitExperiment(study, payload, idempotency_key=key), lab.owner)
+
+
+def _place(lab, stage):
+    key = d.ActionKey(stage.invocation_key)
+    pool = d.PoolRef("local")
+    allocation = lab.allocator.plan(stage.spec.resources, lab.allocator.inventory(pool))
+    reservation = lab.allocator.reserve(allocation, key)
+    fence = leases.issue_execution_fence(lab.authority.health())
+    revision = _snapshot(lab).revisions[0]
+    request = d.IsolationRequest(revision.isolation_minimum, revision.required_capabilities, stage.spec.resources)
+    boundary = lab.isolation.prepare(d.BoundaryPlan(request, stage.invocation_key, fence), key)
+    attestation = lab.isolation.attest(boundary.ref, boundary.nonce)
+    receipt = lab.service.grant_stage(d.StagePlacement(stage.invocation_key, reservation, boundary, attestation,
+                                                       lab.authority.incarnation, "grant"), lab.runner)
+    assert receipt.error is None, receipt.error
+    grant = receipt.response["grant"]
+    assert lab.compute.launches.get(stage.invocation_key) is None
+    assert any(item.kind == "launch_stage" and item.payload["grant"] == grant for item in lab.authority.outbox.values())
+    launch = lab.compute.launch(grant)
+    started = lab.service.observe_stage(d.StageUpdate(d.ExecutionObservation(
+        stage.invocation_key, grant.fence, launch.state, launch.ref,
+    ), "starting"), lab.runner)
+    assert started.error is None, started.error
+    return grant, launch
+
+
+def _observe(lab, grant, launch, state, *, proof=None, evidence=d.StageEvidence()):
+    receipt = lab.service.observe_stage(d.StageUpdate(d.ExecutionObservation(
+        grant.invocation_key, grant.fence, state, launch.ref,
+        exit_code=0 if state == d.StageState.SUCCEEDED else None,
+        output_manifest_ref="scored-output" if state == d.StageState.SUCCEEDED else None,
+        release_proof=proof,
+    ), f"observe-{state}-{proof is not None}", evidence), lab.runner)
+    return receipt
+
+
+def _settle(lab, stage, value):
+    grant, launch = _place(lab, stage)
+    observed = _observe(lab, grant, launch, d.StageState.RUNNING)
+    assert observed.error is None, observed.error
+    proof = d.ReleaseProof(grant.invocation_key, grant.fence, "fake-process-tree-exit", tree_terminated=True)
+    artifact = lab.artifacts.put(d.BlobPut(), [b"predictions"], lab.runner).ref
+    evidence = d.StageEvidence(d.MeasurementValidity.VALID_PROTECTED, {"score": value}, (artifact,), f"fact:{stage.attempt_id}")
+    settled = _observe(lab, grant, launch, d.StageState.SUCCEEDED, proof=proof, evidence=evidence)
+    assert settled.error is None, settled.error
+    return settled.response["attempt"]
+
+
+def _obligation(lab, *, name="required", kind="verify", priority=d.PriorityClass.MUST):
+    envelope = d.TaskEnvelope(name, "frozen", 1, "output-schema")
+    obligation = d.Obligation(name, "ns", "study", kind, envelope, priority)
+    lab.authority.add_obligation(obligation)
+    return obligation
+
+
+def _claim(lab, *, actor=None, kind="verify", key=None):
+    result = lab.service.next(c.NextCommand("study", (kind,), claim=True, idempotency_key=key), actor or lab.worker)
+    assert result.error is None, result.error
+    return result.response["claim"]
+
+
+def test_spi_annotations_resolve():
+    from typing import get_type_hints
+    from looplab_v2.core import ports
+
+    for interface in (ports.AuthorityView, ports.AuthorityStore, ports.KnowledgeStore, ports.KnowledgeSync,
+                      ports.ArtifactStore, ports.ResourceAllocator, ports.ComputeBackend, ports.IsolationProvider,
+                      ports.AgentBackend, ports.WaveExecutor, ports.EventSink, ports.Publisher,
+                      ports.BladeRegistry, ports.Blade):
+        for name, method in vars(interface).items():
+            if not name.startswith("_"):
+                assert "return" in get_type_hints(method)
+
+
+def test_same_command_shapes_for_every_transport():
+    schemas = json_schema()["oneOf"]
+    tools = mcp_tools()
+    paths = openapi_schema()["paths"]
+    assert len(schemas) == len(tools) == len(paths) == 6
+    for union, tool in zip(schemas, tools, strict=True):
+        verb = tool["name"]
+        request = union["properties"]["arguments"]
+        generated = paths[f"/v1/{verb}"]["post"]["requestBody"]["content"]["application/json"]["schema"]
+        assert generated == request
+        assert tool["inputSchema"] == {"type": "object", **request}
+    assert [row["properties"]["kind"]["const"] for row in command_schema("submit")["oneOf"]] == [
+        "card", "artifact", "experiment", "eval", "amend", "adopt",
+    ]
+    assert isinstance(c.parse_command("next", {"targets": ["attempt"]}), c.WaitCommand)
+    assert isinstance(c.parse_command("wait", {"targets": ["attempt"]}), c.WaitCommand)
+    assert isinstance(c.parse_command("next", {"claim": True}), c.NextCommand)
+
+
+@pytest.mark.parametrize(("verb", "arguments"), [
+    ("start", {}),
+    ("start", {"study_id": "s", "create_spec": {"study_id": "s", "task_key": "t"}, "domain": "d"}),
+    ("start", {"create_spec": {"study_id": "s", "task_key": "t"}}),
+    ("submit", {"study_id": "s", "kind": "card", "payload": {"reason": "other variant"}}),
+    ("next", {"targets": ["a"], "claim": True}),
+    ("next", {"claim": 1}),
+    ("next", {"timeout_s": float("inf")}),
+    ("wait", {"targets": []}),
+    ("status", {"actor": {"role": "owner"}}),
+])
+def test_bad_command_shapes_refuse(verb, arguments):
+    with pytest.raises(ProtocolError) as error:
+        c.parse_command(verb, arguments)
+    assert error.value.code == E.INVALID_REQUEST
+
+
+def test_immutable_wire_payloads_detach_from_inputs():
+    payload = {"results": [{"id": "test"}]}
+    record = d.AcceptanceReceipt(True, "proof", payload=payload)
+    payload["results"][0]["id"] = "mutated"
+    with pytest.raises(TypeError):
+        record.payload["results"][0]["id"] = "failed write"
+    assert d.to_wire(record)["payload"] == {"results": [{"id": "test"}]}
+
+
+@pytest.mark.parametrize("expr", [
+    "open('test')", "__import__('os')", "domain.lower()", "domain[0]", "domain.__class__",
+    "lambda: 1", "[x for x in []]", "import os", "unknown", "1 + 1", "a =", "1 < accelerator_count < 4",
+    "1 is 1", "[domain]", "1e9999", "False and (lambda: 1)", "domain == None",
+])
+def test_blocking_if_rejects_unapproved_syntax(expr):
+    with pytest.raises(ProtocolError) as error:
+        policy.compile_blocking_if(expr)
+    assert error.value.code == E.INVALID_REQUEST
+
+
+def test_blocking_if_uses_only_allowed_scalars_and_closed_context():
+    expr = 'estimated_device_hours >= 2.0 and isolation_tier not in ["L0", "L1"] or is_lockbox'
+    test = policy.compile_blocking_if(expr)
+    data = {"estimated_device_hours": 3.2, "isolation_tier": "L2-Host", "is_lockbox": False}
+    assert test(data) is True
+    assert test({**data, "isolation_tier": "L0"}) is False
+    assert policy.is_blocking('blocking_if("accelerator_count >= 2")', {"accelerator_count": 4})
+    assert not policy.is_blocking("async", {})
+    for malformed in ({"estimated_device_hours": 0.1}, {**data, "isolation_tier": object()}):
+        with pytest.raises(ProtocolError):
+            test(malformed)
+
+
+def test_start_receipt_replay_and_commit_failure_are_atomic(lab):
+    args = {"create_spec": {"study_id": "study", "task_key": "task"}, "domain": "recsys", "idempotency_key": "start"}
+    lab.authority.fail_commit = True
+    with pytest.raises(RuntimeError, match="Injected"):
+        lab.service.dispatch("start", args, lab.owner)
+    assert not lab.authority.journal and not lab.authority.receipts and not lab.authority.rows
+    lab.authority.fail_commit = False
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(lambda _: lab.service.dispatch("start", args, lab.owner), range(2)))
+    assert results[0] == results[1]
+    assert results[0].response["study"].protocol_rev == 1
+    assert len(lab.authority.journal) == len(lab.authority.receipts) == 1
+    with pytest.raises(ProtocolError) as mismatch:
+        lab.service.dispatch("start", {**args, "domain": "images"}, lab.owner)
+    assert mismatch.value.code == E.IDEMPOTENCY_PAYLOAD_MISMATCH
+
+
+def test_owner_amends_while_driver_and_worker_are_active(lab):
+    _start(lab)
+    continued = lab.service.start(c.StartCommand(study_id="study", takeover=True), lab.driver)
+    term = continued.response["driver"].driver_term
+    prepared = lab.service.submit(c.SubmitCard("study", c.CardPayload("c1", "h1", prepared=True),
+                                               protocol_rev=1, driver_term=term), lab.driver)
+    assert prepared.response["card"].state == d.CardState.PREPARED
+    ob = _obligation(lab)
+    claim = _claim(lab)
+    attempt = _experiment(lab, "before")
+    assert attempt.response["attempt"].protocol_rev == 1
+    amended = lab.service.submit(c.SubmitAmend("study", c.AmendPayload("increase budget", replace(PROTOCOL, usd_cap=1)),
+                                               driver_term=1), lab.owner)
+    assert amended.error is None
+    snapshot = _snapshot(lab)
+    assert snapshot.studies[0].protocol_rev == 2 and snapshot.studies[0].driver_term == term
+    assert snapshot.cards[0].state == d.CardState.STALE
+    assert snapshot.attempts[0].protocol_rev == 1
+    assert snapshot.revisions[0].measurement_digest == snapshot.revisions[1].measurement_digest
+    assert snapshot.revisions[0].admission_digest != snapshot.revisions[1].admission_digest
+    ack = lab.service.ack(c.AckCommand(ob.obligation_id, claim.claim_rev, "ok", ob.envelope, {"verified": True}), lab.worker)
+    assert ack.response["obligation"].state == d.ObligationState.SATISFIED
+    refused = lab.service.submit(c.SubmitAmend("study", c.AmendPayload("spoofed edit")), lab.owner)
+    assert refused.error is None
+    with pytest.raises(ProtocolError) as failure:
+        lab.service.submit(c.SubmitAmend("study", c.AmendPayload("spoofed edit")), lab.driver)
+    assert failure.value.code == E.FORBIDDEN_CAPABILITY
+    stale = lab.service.submit(c.SubmitCard("study", c.CardPayload("c2", "h2"), protocol_rev=1,
+                                           driver_term=term), lab.driver)
+    assert stale.error.code == E.PROTOCOL_REV_CONFLICT
+
+
+def test_driver_handoff_fences_previous_session(lab):
+    _start(lab)
+    old = lab.service.start(c.StartCommand(study_id="study", takeover=True), lab.driver).response["driver"]
+    other = replace(lab.driver, session_id="replacement")
+    new = lab.service.start(c.StartCommand(study_id="study", takeover=True), other).response["driver"]
+    assert new.driver_term == old.driver_term + 1
+    receipt = lab.service.submit(c.SubmitCard("study", c.CardPayload("c1", "h1"),
+                                             driver_term=old.driver_term), lab.driver)
+    assert receipt.error.code == E.STALE_DRIVER_TERM
+
+
+def test_claim_reclaims_from_authority_clock_and_ack_binds_envelope(lab):
+    _start(lab)
+    ob = _obligation(lab)
+    before = len(lab.authority.journal)
+    peek = lab.service.next(c.NextCommand("study"), lab.worker)
+    assert peek["obligation"] == ob and len(lab.authority.journal) == before
+    token1 = _claim(lab, key="claim-replayed")
+    assert _claim(lab, key="claim-replayed") == token1
+    assert lab.service.next(c.NextCommand("study", claim=True), lab.worker)["obligation"] is None
+    lab.authority.now += timedelta(seconds=leases.CLAIM_TTL_S)
+    second_worker = replace(lab.worker, session_id="second")
+    token2 = _claim(lab, actor=second_worker)
+    assert token2.claim_rev == token1.claim_rev + 1
+    stale = lab.service.ack(c.AckCommand(ob.obligation_id, token1.claim_rev, "ok", ob.envelope), lab.worker)
+    assert stale.error.code == E.STALE_CLAIM_REV
+    forged = lab.service.ack(c.AckCommand(ob.obligation_id, token2.claim_rev, "ok",
+                                         replace(ob.envelope, input_digest="forged")), second_worker)
+    assert forged.error.code == E.PROTOCOL_REV_CONFLICT
+    approved = lab.service.ack(c.AckCommand(ob.obligation_id, token2.claim_rev, "ok", ob.envelope,
+                                           {"verified": True}), second_worker)
+    assert approved.response["obligation"].state == d.ObligationState.SATISFIED
+
+
+def test_finish_drains_must_obligations_and_wait_wakes_after_commit(lab, monkeypatch):
+    _start(lab, protocol=replace(PROTOCOL, publishers=("summary",)))
+    ob = _obligation(lab)
+    token = _claim(lab)
+    first = lab.service.finish(c.FinishCommand("study", "complete", "Results", ()), lab.owner)
+    assert first.response["study"].state == d.StudyState.DRAINING
+    assert first.response["blockers"] == (ob.obligation_id,)
+    waiting = Event()
+    original_wait = lab.service._wait_change
+
+    def signalled_wait(cursor, remaining, access):
+        waiting.set()
+        original_wait(cursor, remaining, access)
+
+    monkeypatch.setattr(lab.service, "_wait_change", signalled_wait)
+    with ThreadPoolExecutor(1) as pool:
+        after = pool.submit(lab.service.wait, c.WaitCommand(("study",), timeout_s=5), lab.owner)
+        assert waiting.wait(5)
+        lab.service.ack(c.AckCommand(ob.obligation_id, token.claim_rev, "ok", ob.envelope, {"verified": True}), lab.worker)
+        result = after.result(5)
+    assert result["settled"] == ["study"]
+    assert result["meter"]["state"] == "COMPLETED"
+    assert _snapshot(lab).obligations[-1].kind == "publish"
+    assert [row.event_type for row in lab.authority.journal if row.event_type.startswith("run_")] == [
+        "run_finish", "run_finished",
+    ]
+
+
+def test_publication_barrier_needs_owner_and_completion_can_abort(lab):
+    _start(lab, protocol=replace(PROTOCOL, publishers=("summary",), publication_barrier=True))
+    first = lab.service.finish(c.FinishCommand("study", "complete", "Results", ()), lab.owner)
+    assert first.response["study"].state == d.StudyState.DRAINING
+    assert lab.service.next(c.NextCommand("study", ("publish",), claim=True), lab.worker)["obligation"] is None
+    aborted = lab.service.finish(c.FinishCommand("study", "abort", "Cancelled", ()), lab.owner)
+    assert aborted.response["study"].state == d.StudyState.ABORTED
+    assert lab.authority.journal[-1].payload["outcome"] == "ABORTED"
+
+
+def test_abort_retains_unknown_execution_until_release_proof(lab):
+    _start(lab)
+    stage, = _experiment(lab, "a").response["stages"]
+    grant, launch = _place(lab, stage)
+    unknown = _observe(lab, grant, launch, d.StageState.UNKNOWN)
+    assert unknown.response["attempt"].execution_outcome == d.ExecutionOutcome.UNKNOWN
+    abort = lab.service.finish(c.FinishCommand("study", "abort", "operator stopped", ()), lab.owner)
+    assert abort.response["study"].state == d.StudyState.ABORTING
+    assert any(item.kind == "cancel_stage" for item in lab.authority.outbox.values())
+    premature = _observe(lab, grant, launch, d.StageState.CRASHED)
+    assert premature.error.code == E.EXECUTION_UNKNOWN
+    assert not any(item.kind == "release_stage" for item in lab.authority.outbox.values())
+    proof = d.ReleaseProof(stage.invocation_key, grant.fence, "process-tree-exit", tree_terminated=True)
+    result = _observe(lab, grant, launch, d.StageState.CRASHED, proof=proof)
+    assert result.response["attempt"].execution_outcome == d.ExecutionOutcome.CRASHED
+    assert _snapshot(lab).studies[0].state == d.StudyState.ABORTED
+    assert any(item.kind == "release_stage" for item in lab.authority.outbox.values())
+
+
+def test_restore_fences_prior_grant_and_claim(lab):
+    _start(lab)
+    ob = _obligation(lab)
+    token = _claim(lab)
+    stage, = _experiment(lab, "a").response["stages"]
+    grant, launch = _place(lab, stage)
+    lab.authority.incarnation = "store-restored"
+    lab.authority.reconciliation_required = True
+    restored = leases.mark_restored(_snapshot(lab).stages, lab.authority.incarnation)
+    assert restored[0].state == d.StageState.UNKNOWN and restored[0].reservation_ref == grant.reservation
+    assert _observe(lab, grant, launch, d.StageState.RUNNING).error.code == E.EXECUTION_UNKNOWN
+    assert _experiment(lab, "retry").error.code == E.EXECUTION_UNKNOWN
+    stale = lab.service.ack(c.AckCommand(ob.obligation_id, token.claim_rev, "ok", ob.envelope), lab.worker)
+    assert stale.error.code == E.STALE_CLAIM_REV
+    with pytest.raises(ProtocolError) as error:
+        leases.issue_execution_fence(lab.authority.health())
+    assert error.value.code == E.EXECUTION_UNKNOWN
+
+
+def test_isolation_is_independent_and_fails_closed(lab):
+    spec = replace(PROTOCOL, isolation_minimum=d.IsolationContour.L2_HOST,
+                   required_capabilities=("scorer_integrity", "credential_isolation"))
+    refused = lab.service.start(c.StartCommand(create_spec=c.CreateStudySpec("study", "task"),
+                                              domain="recsys", protocol=spec, mode="isolated"), lab.owner)
+    assert refused.error.code == E.ISOLATION_UNENFORCEABLE
+    lab.isolation.supported = d.IsolationCapabilities((d.IsolationContour.L2_HOST,), spec.required_capabilities)
+    _start(lab, protocol=spec, mode="isolated")
+    stage, = _experiment(lab, "a").response["stages"]
+    grant, _ = _place(lab, stage)
+    snapshot = _snapshot(lab)
+    assert snapshot.attempts[0].provenance_level == d.ExecutionProvenance.ISOLATED_ATTESTED
+    assert snapshot.attempts[0].isolation_attestation.scorer_integrity
+    assert snapshot.revisions[0].scientific_policy == d.ScientificPolicy.EXPLORATORY
+    assert snapshot.studies[0].guidance_dial == d.AgentGuidanceDial.FREEHAND
+    assert grant.fence.store_incarnation_id == lab.authority.incarnation
+
+
+def test_blade_gate_and_cost_are_transactional(lab):
+    _start(lab, protocol=replace(PROTOCOL, usd_cap=2.0))
+    manifest = d.FrozenManifest("preflight", "1", "validator", "manifest", "code",
+                                'blocking_if("estimated_usd >= 1.0")', ("accelerator_lease_grant",))
+    lab.blades.install(d.VerifiedBundle(manifest, d.ArtifactRef("bundle")), d.OwnerGrant(lab.owner))
+    refused = _experiment(lab, "a", cost=1.25, key="held")
+    assert refused.error.code == E.ADMISSION_REFUSED and refused.error.guard_id.startswith("gate:")
+    assert not _snapshot(lab).attempts
+    assert _experiment(lab, "a", cost=1.25, key="held") == refused
+    token = _claim(lab, kind="blade_verdict")
+    ob = _snapshot(lab).obligations[0]
+    passed = lab.service.ack(c.AckCommand(ob.obligation_id, token.claim_rev, "ok", ob.envelope,
+                                         {"verified": True}), lab.worker)
+    assert passed.error is None
+    assert _experiment(lab, "a", cost=1.25, key="new-admission").error is None
+    refused = _experiment(lab, "b", cost=1)
+    assert refused.error.guard_id == "usd_cap"
+
+
+def test_attempt_dag_adoption_and_eval_only_path(lab):
+    _start(lab)
+    artifact = lab.artifacts.put(d.BlobPut(), [b"raw"], lab.owner).ref
+    registered = lab.service.submit(c.SubmitArtifact("study", c.ArtifactPayload(artifact)), lab.owner)
+    assert registered.error is None
+    adopted = lab.service.submit(c.SubmitAdopt("study", c.AdoptPayload(
+        "raw-arm", "raw", "a", "eval", "src", "cfg", (artifact,), {"score": 999},
+    )), lab.owner)
+    assert adopted.response["attempt"].provenance_level == d.ExecutionProvenance.UNMANAGED_ADOPTED
+    assert adopted.response["attempt"].measurement_validity == d.MeasurementValidity.UNVERIFIED_SELF_REPORTED
+    assert "best" not in lab.service.status(c.StatusCommand("study"), lab.owner)["science"]
+    scoring = d.StageSpec("eval", "score", evaluator_ref="contract:eval")
+    fit = d.StageSpec("train", "fit", argv=("train",))
+    refused = lab.service.submit(c.SubmitEval("study", c.EvalPayload("run", "raw", "eval", (fit, scoring))), lab.owner)
+    assert refused.error.code == E.INVALID_REQUEST
+    evaluation = lab.service.submit(c.SubmitEval("study", c.EvalPayload("run", "raw", "eval", (scoring,))), lab.owner)
+    assert evaluation.response["attempt"].source_digest == "src"
+    assert evaluation.response["attempt"].attempt_no == 2
+    assert [row.stage_id for row in evaluation.response["stages"]] == ["eval"]
+    assert _experiment(lab, "cycle", stages=(replace(fit, needs=("eval",)), replace(scoring, needs=("train",)))).error
+    with pytest.raises(ProtocolError):
+        sm.transition_stage(evaluation.response["stages"][0], d.StageState.REUSED)
+    cached, = evaluation.response["stages"]
+    cached = replace(cached, reused_from_attempt="raw", output_manifest_ref="proof")
+    assert sm.transition_stage(cached, d.StageState.REUSED, producer_verified=True).state == d.StageState.REUSED
+
+
+def test_paired_results_record_three_evidence_bound_scope_strikes(lab):
+    _start(lab)
+    control, = _experiment(lab, "control").response["stages"]
+    _settle(lab, control, 0.75)
+    for i in range(3):
+        stage, = _experiment(lab, f"treatment-{i}", control="exp-control", intervention="drop feature",
+                              config=f"config:{i}").response["stages"]
+        _settle(lab, stage, 0.5)
+        token = _claim(lab, kind="paired_comparison")
+        ob = next(row for row in _snapshot(lab).obligations if row.obligation_id == token.obligation_id)
+        receipt = lab.service.ack(c.AckCommand(ob.obligation_id, token.claim_rev, "ok", ob.envelope), lab.worker)
+        assert receipt.error is None
+        guard, = _snapshot(lab).guards
+        assert guard.strikes == i + 1 and guard.active == (i == 2)
+    result = _experiment(lab, "barred", intervention="drop feature", config="new")
+    assert result.error.guard_id == guard.guard_id
+    assert policy.KillList.matching((guard,), "ns", "recsys", "other", guard.fingerprint) is None
+    assert policy.KillList.matching((guard,), "ns", "search", "default", guard.fingerprint) is None
+    assert policy.KillList.strike((guard,), "ns", "recsys", "default", guard.fingerprint, guard.evidence_refs[-1]) == guard
+    status = lab.service.status(c.StatusCommand("study"), lab.owner)
+    assert status["science"]["best"]["id"] == "control"
+    assert status["guards"]["kill_list_active"] == 1
+
+
+def test_problem_resolution_requires_evidence_and_scoped_occurrence_remains_independent():
+    p = d.Problem("ns", "P1", "All predeclared regression cases pass")
+    occurrence = d.ProblemOccurrence("case", "ns", "P1", "study", "recsys")
+    with pytest.raises(ProtocolError):
+        sm.transition_problem(p, d.ProblemState.PROVEN)
+    p = sm.transition_problem(p, d.ProblemState.PROVEN, evidence_ref="reproduction")
+    p = sm.transition_problem(p, d.ProblemState.PARTIALLY_MITIGATED, evidence_ref="partial result")
+    with pytest.raises(ProtocolError):
+        sm.transition_problem(p, d.ProblemState.RESOLVED, evidence_ref="report")
+    p = sm.transition_problem(p, d.ProblemState.RESOLVED, evidence_ref="report", criteria_met=True)
+    assert occurrence.state == d.ProblemState.SUSPECTED
+    assert sm.transition_problem(p, d.ProblemState.REOPENED, evidence_ref="regression").state == d.ProblemState.REOPENED
+
+
+def test_meter_remains_deterministic_and_bounded_under_unicode_overflow():
+    study = d.Study("🧪" * 1000, "ns", "测" * 1000, "task")
+    attempts = tuple(d.Attempt(f"a-{i}", f"e-{i}", study.study_id, 1, 1, "source", "cfg")
+                     for i in range(1300))
+    ob = tuple(d.Obligation(f"o-{i}-" + "🧪" * 500, "ns", study.study_id, "検証", d.TaskEnvelope(
+        f"o-{i}", "frozen", 1, "schema",
+    )) for i in range(1100))
+    snapshot = d.AuthoritySnapshot(studies=(study,), attempts=attempts, obligations=ob, namespace_id="ns",
+                                   resource_meter={"pool": "\0" * 9000})
+    raw = meter.meter_bytes(snapshot)
+    assert len(raw) <= 2048
+    value = json.loads(raw)
+    assert value["science"]["attempts"] == 1300
+    assert value["overflow"]["fields"] > 0 and value["overflow"]["items"] > 1000
+    assert raw == meter.meter_bytes(replace(snapshot, obligations=tuple(reversed(ob))))

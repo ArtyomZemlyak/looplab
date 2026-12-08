@@ -1,0 +1,37 @@
+"""LoopLab 2.0 scientific authority and adapter contracts."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from looplab_v2.core.ports import (
+        AgentBackend, ArtifactStore, AuthorityStore, BladeRegistry, ComputeBackend,
+        EventSink, IsolationProvider, KnowledgeStore, KnowledgeSync, Publisher,
+        ResourceAllocator, WaveExecutor,
+    )
+    from looplab_v2.core.service import KernelService
+    from looplab_v2.protocol.dto import AcceptanceMode, AcceptanceReceipt, AccessContext, Cursor, JSONMap, Obligation
+
+
+def create_kernel(
+    authority: AuthorityStore, *, knowledge: KnowledgeStore | None = None,
+    knowledge_sync: KnowledgeSync | None = None, artifacts: ArtifactStore | None = None,
+    compute: ComputeBackend | None = None, allocator: ResourceAllocator | None = None,
+    isolation: IsolationProvider | None = None, agent: AgentBackend | None = None,
+    waves: WaveExecutor | None = None, event_sink: EventSink | None = None,
+    publisher: Publisher | None = None, blades: BladeRegistry | None = None,
+    accept: Mapping[AcceptanceMode, Callable[[Obligation, JSONMap], AcceptanceReceipt]] | None = None,
+    wait_for_change: Callable[[Cursor, float, AccessContext], None] | None = None,
+) -> KernelService:
+    """Compose the kernel with the frozen rules and the application's port adapters."""
+    from looplab_v2.core import leases, meter, policy, state_machine
+    from looplab_v2.core.service import KernelRules, KernelService
+
+    return KernelService(
+        authority, rules=KernelRules(leases, meter, policy, state_machine), knowledge=knowledge,
+        knowledge_sync=knowledge_sync, artifacts=artifacts, compute=compute, allocator=allocator,
+        isolation=isolation, agent=agent, waves=waves, event_sink=event_sink, publisher=publisher,
+        blades=blades, accept=accept, wait_for_change=wait_for_change,
+    )

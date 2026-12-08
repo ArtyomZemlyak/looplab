@@ -59,6 +59,7 @@ otel = [
 [project.scripts]
 looplab = "looplab.cli:app"
 LoopLab = "looplab.cli:app"   # backwards-compatible alias
+ll = "looplab_v2.clients.cli:main"
 
 # jupyter-server-proxy discovers LoopLab here: with `pip install looplab[jupyterhub]` in a JH
 # single-user server, the UI gets a Launcher tile that auto-launches it on a free port and proxies
@@ -71,7 +72,7 @@ requires = ["setuptools>=75", "wheel>=0.43"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
-include = ["looplab*"]
+include = ["looplab*", "looplab_v2*"]
 
 [tool.setuptools.package-data]
 looplab = [
