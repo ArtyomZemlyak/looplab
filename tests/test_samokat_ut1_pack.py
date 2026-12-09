@@ -13,6 +13,7 @@ from time import monotonic
 
 import pytest
 
+from looplab.adapters.compute import GangResourceAllocator, LocalInventoryProvider, NvidiaGPUProvider, accelerators
 from looplab.adapters.delivery.confluence_plugin import ConfluencePublisher, Page
 from looplab.adapters.delivery.outbox_publisher import (
     ApprovalSelection, FencedPublisher, PublicationOutbox, PublicationStatus,
@@ -26,6 +27,32 @@ from looplab.protocol import commands as c, dto as d
 from looplab.protocol.errors import ErrorCode, ProtocolError
 
 from .test_clients_and_delivery import TestClient, _Confluence
+
+
+@pytest.mark.parametrize(("reported_name", "requested_name"), [
+    ("NVIDIA H200", "H200"),
+    ("nViDiA H200 141GB HBM3e", "H200"),
+    ("NVIDIA Tesla  h200", "H200"),
+    ("H200", "NVIDIA Tesla H200 141GB HBM3e"),
+])
+def test_native_h200_pair_placement(monkeypatch, tmp_path, reported_name, requested_name):
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.delenv("NVIDIA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setattr(accelerators, "_query", lambda argv, **_: (
+        f"0,GPU-a,{reported_name},143360\n1,GPU-b,{reported_name},143360\n"
+        if argv[1].startswith("--query-gpu") else ""
+    ))
+    provider = LocalInventoryProvider(accelerators.CPUProvider(8, 65536), (NvidiaGPUProvider(),))
+    allocator = GangResourceAllocator(provider, database=tmp_path / "leases.sqlite")
+    try:
+        request = replace(ml.h200(2), accelerator_model=requested_name)
+        inventory = allocator.inventory(d.PoolRef("test-pool"))
+        plan = allocator.plan(request, inventory)
+        assert isinstance(plan, d.AllocationPlan)
+        assert {item for item in plan.resource_ids if item.startswith("nvidia:")} == {"nvidia:GPU-a", "nvidia:GPU-b"}
+        assert isinstance(allocator.plan(replace(request, accelerator_model="H200X"), inventory), d.NoPlacement)
+    finally:
+        allocator.close()
 
 
 def test_cpu_guards_and_wave_policies():

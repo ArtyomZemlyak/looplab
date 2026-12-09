@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import time
 from collections import defaultdict
@@ -176,6 +177,12 @@ def _device_sets(
             yield matched
 
 
+def _nvidia_model_name(name: str) -> str:
+    name = " ".join(name.casefold().split())
+    name = name.removeprefix("nvidia ").removeprefix("tesla ")
+    return re.sub(r" \d+\s*(?:gb|gib)(?: hbm\d+e?)?$", "", name)
+
+
 def _placement(
     request: ResourceSpec, inventory: InventorySnapshot, *, allowed: set[str] | None = None,
     protected: set[str] | None = None, protected_ram: tuple[str, int] | None = None,
@@ -211,7 +218,11 @@ def _placement(
             if request.accelerator_model:
                 wanted = request.accelerator_model.casefold()
                 model = str(row.get("model", "")).casefold()
-                if wanted != model and wanted not in model.split():
+                canonical_match = (
+                    vendor == AcceleratorVendor.NVIDIA_GPU
+                    and _nvidia_model_name(wanted) == _nvidia_model_name(model)
+                )
+                if not canonical_match and wanted != model and wanted not in model.split():
                     continue
             if request.tpu_slice and request.tpu_slice != row.get("tpu_slice"):
                 continue

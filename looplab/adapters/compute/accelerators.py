@@ -92,6 +92,9 @@ class NvidiaGPUProvider:
     def devices(self) -> tuple[AcceleratorDevice, ...]:
         mask = os.environ.get("CUDA_VISIBLE_DEVICES")
         container_mask = os.environ.get("NVIDIA_VISIBLE_DEVICES")
+        # A stale container launcher setting can survive after devices are mounted.
+        if mask is None and container_mask == "void":
+            container_mask = None
         if mask == "" or container_mask in {"", "none", "void"}:
             return ()
         output = _query(("nvidia-smi", "--query-gpu=index,uuid,name,memory.total",

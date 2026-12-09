@@ -347,6 +347,19 @@ def test_vendor_neutral_specs_and_environment(
         allocator.close()
 
 
+def test_native_nvidia_void_uses_discovery_without_cuda_mask(monkeypatch):
+    monkeypatch.setenv("NVIDIA_VISIBLE_DEVICES", "void")
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setattr(accelerators, "_query", lambda argv, **_: (
+        "0,GPU-busy,NVIDIA H200,143360\n1,GPU-free,NVIDIA H200,143360\n"
+        if argv[1].startswith("--query-gpu") else "GPU-busy\n"
+    ))
+    provider = NvidiaGPUProvider()
+    assert [device.binding_id for device in provider.devices()] == ["GPU-free"]
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    assert provider.devices() == ()
+
+
 def test_native_inventory_parsing_and_cpu_ram_partition(monkeypatch: pytest.MonkeyPatch) -> None:
     stdout = {
         "nvidia-smi": "0, GPU-123, NVIDIA H200, 143360\n",
