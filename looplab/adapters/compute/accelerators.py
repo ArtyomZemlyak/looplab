@@ -93,7 +93,7 @@ class NvidiaGPUProvider:
         mask = os.environ.get("CUDA_VISIBLE_DEVICES")
         container_mask = os.environ.get("NVIDIA_VISIBLE_DEVICES")
         # A stale container launcher setting can survive after devices are mounted.
-        if mask is None and container_mask == "void":
+        if container_mask == "void" and mask != "":
             container_mask = None
         if mask == "" or container_mask in {"", "none", "void"}:
             return ()
@@ -108,17 +108,51 @@ class NvidiaGPUProvider:
         busy = {line.strip() for line in occupied.splitlines() if line.strip()}
         if any(not uid.startswith(("GPU-", "MIG-")) for uid in busy):
             return ()
-        masks = [set(item.split(",")) for item in (mask, container_mask) if item not in (None, "all")]
-        devices = []
+        all_rows: list[tuple[str, str, str, int]] = []
         for row in csv.reader(output.splitlines(), skipinitialspace=True):
             if len(row) != 4:
                 continue
             index, uid, model, memory = (field.strip() for field in row)
-            if (not uid.startswith("GPU-") or uid in busy or not memory.isdigit()
-                    or any(index not in allowed and uid not in allowed for allowed in masks)):
+            if not uid.startswith("GPU-") or not memory.isdigit():
                 continue
-            devices.append(AcceleratorDevice(f"nvidia:{uid}", AcceleratorVendor.NVIDIA_GPU,
-                                             model, uid, int(memory)))
+            all_rows.append((index, uid, model, int(memory)))
+
+        def _parse_ordered_mask(raw: str | None) -> list[str] | None:
+            if raw is None or raw == "all":
+                return None
+            tokens: list[str] = []
+            for item in raw.split(","):
+                tok = item.strip()
+                if not tok or tok.startswith("-"):
+                    break  # CUDA stops parsing at the first negative/invalid token (e.g. '0,-1,3' -> ['0'])
+                tokens.append(tok)
+            return tokens
+
+        c_mask = _parse_ordered_mask(container_mask)
+        cuda_mask = _parse_ordered_mask(mask)
+
+        # Apply container mask first (preserving order), then CUDA_VISIBLE_DEVICES (preserving order & stop-at-invalid).
+        selected = all_rows
+        for active_mask in (c_mask, cuda_mask):
+            if active_mask is None:
+                continue
+            by_key = {idx: r for r in selected for idx in (r[0], r[1])}
+            next_sel: list[tuple[str, str, str, int]] = []
+            seen_uids: set[str] = set()
+            for tok in active_mask:
+                r = by_key.get(tok)
+                if r is None:
+                    break  # CUDA stops at the first unknown token
+                if r[1] not in seen_uids:
+                    next_sel.append(r)
+                    seen_uids.add(r[1])
+            selected = next_sel
+
+        devices = [
+            AcceleratorDevice(f"nvidia:{uid}", AcceleratorVendor.NVIDIA_GPU, model, uid, memory)
+            for _index, uid, model, memory in selected
+            if uid not in busy
+        ]
         return tuple(devices)
 
 
