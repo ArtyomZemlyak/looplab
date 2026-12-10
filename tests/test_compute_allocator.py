@@ -1137,3 +1137,41 @@ def test_ssh_gang_launch_lost_reply_and_cancel_reap(
         if receipt is not None:
             backend.cancel(receipt.ref, FENCE)
         allocator.close()
+
+
+@pytest.mark.parametrize(
+    ("cvd", "nvd", "busy_stdout", "expected_uids"),
+    [
+        ("3", "void", "", ["GPU-3333"]),
+        (None, "void", "", ["GPU-0000", "GPU-1111", "GPU-2222", "GPU-3333"]),
+        ("0,-1,3", "all", "", ["GPU-0000"]),
+        ("3,1", "void", "", ["GPU-3333", "GPU-1111"]),
+        ("", "all", "", []),
+        ("0,1,2,3", "void", "GPU-1111\nGPU-2222\n", ["GPU-0000", "GPU-3333"]),
+        ("2,99,0", "all", "", ["GPU-2222"]),
+    ],
+)
+def test_nvidia_gpu_provider_cvd_void_order_and_stop_at_negative(
+    monkeypatch, cvd, nvd, busy_stdout, expected_uids
+):
+    from looplab.adapters.compute import accelerators as acc
+
+    fake_smi = (
+        "0, GPU-0000, NVIDIA H200, 143771\n"
+        "1, GPU-1111, NVIDIA H200, 143771\n"
+        "2, GPU-2222, NVIDIA H200, 143771\n"
+        "3, GPU-3333, NVIDIA H200, 143771\n"
+    )
+
+    def fake_query(argv, *, missing=""):
+        return busy_stdout if "compute-apps" in " ".join(argv) else fake_smi
+
+    monkeypatch.setattr(acc, "_query", fake_query)
+    if cvd is None:
+        monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    else:
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", cvd)
+    monkeypatch.setenv("NVIDIA_VISIBLE_DEVICES", nvd)
+
+    devs = acc.NvidiaGPUProvider().devices()
+    assert [d.binding_id for d in devs] == expected_uids
