@@ -314,6 +314,9 @@ class LoopLabClient:
             return Reply.refusal(error)
         return reply
 
+    def renew_driver(self, study_id: str) -> dict[str, Any]:
+        return self.call("start", study_id=study_id, takeover=False)
+
     def call(self, verb: str, **arguments: Any) -> dict[str, Any]:
         reply = self.invoke(verb, arguments)
         if error := reply.error():

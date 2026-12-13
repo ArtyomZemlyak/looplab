@@ -112,9 +112,9 @@ class OutputTree:
             raise ArtifactIntegrityError("Invalid output-tree manifest") from exc
 
 
-def _capture(path: Path, store: ArtifactStore, access: AccessContext) -> OutputTree:
+def _capture(path: Path, store: ArtifactStore, access: AccessContext, max_bytes: int | None = None) -> OutputTree:
     def file_entry(source: Path, name: str) -> TreeEntry:
-        ref = ingest_file(source, store, access)
+        ref = ingest_file(source, store, access, max_bytes=max_bytes)
         return TreeEntry(name, ref.sha256, bool(source.lstat().st_mode & stat.S_IXUSR))
 
     if stat.S_ISDIR(path.lstat().st_mode):
@@ -152,8 +152,9 @@ def _project(tree: OutputTree, path: Path, store: ArtifactStore, access: AccessC
 
 def _capture_outputs(
     outputs: Mapping[str, object], cwd: Path, store: ArtifactStore, access: AccessContext,
+    *, max_bytes: int | None = None,
 ) -> dict[str, OutputTree]:
-    return {_identifier(name): _capture(_select_path(cwd, path), store, access)
+    return {_identifier(name): _capture(_select_path(cwd, path), store, access, max_bytes)
             for name, path in sorted(outputs.items())}
 
 
@@ -248,6 +249,8 @@ class StageDAG:
         self.access = access
         for stage in stages:
             relative_path(stage.cwd)
+            if not stage.valid_environment():
+                raise _invalid("Invalid or reserved stage environment")
             if stage.cache not in {"hermetic", "declared", "disabled"} or (
                 stage.timeout_s is not None and (not isfinite(stage.timeout_s) or stage.timeout_s <= 0)
             ):
@@ -291,7 +294,8 @@ class StageDAG:
                 if "stage_id" in options:
                     raise _invalid("Stage must provide one stage ID")
                 options["stage_id"] = options.pop("id")
-            if not isinstance(command, dict) or command.keys() - {"argv", "cwd"} or command.keys() & options.keys():
+            if (not isinstance(command, dict) or command.keys() - {"argv", "cwd", "env"}
+                or command.keys() & options.keys()):
                 raise _invalid("Stage run must contain an argument vector and optional cwd")
             resources = options.get("resources")
             if isinstance(resources, dict) and "accelerators" in resources:
@@ -477,7 +481,7 @@ class StageDAG:
             _project(tree, target, self.store, self.access)
             input_paths[label] = str(target)
         return {
-            **attempt.env,
+            **attempt.env, **stage.env,
             "LOOPLAB_RUN_DIR": str(attempt.root),
             "LOOPLAB_STAGE_DIR": str(stage_dir),
             "LOOPLAB_STAGE_ID": stage.stage_id,

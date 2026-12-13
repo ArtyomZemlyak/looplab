@@ -1,7 +1,6 @@
 """Durable publication queue with immutable human previews and fenced delivery."""
 
 from __future__ import annotations
-
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -11,6 +10,8 @@ import json
 from pathlib import Path
 import sqlite3
 
+
+from looplab.adapters.sqlite import connect as connect_journal
 from looplab.core.ports import Publisher
 from looplab.protocol.dto import (
     AccessContext, ActionKey, ApprovedPublication, ArtifactRef, AuthorityEvent, FrozenDTO, PublicationReceipt,
@@ -125,7 +126,7 @@ class PublicationOutbox:
 
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
-        db = sqlite3.connect(self.path, isolation_level=None)
+        db = connect_journal(self.path, isolation_level=None)
         try:
             db.row_factory = sqlite3.Row
             db.execute("BEGIN IMMEDIATE")

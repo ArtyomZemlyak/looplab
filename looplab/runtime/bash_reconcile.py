@@ -90,6 +90,9 @@ class BashObservation:
     stdout_path: Path | None = None
     stderr_path: Path | None = None
     diagnostics: tuple[str, ...] = ()
+    boot_id: str | None = None
+    accelerator_count: int = 0
+    external_artifacts: tuple[dict, ...] = ()
 
     @property
     def measurement_validity(self) -> MeasurementValidity:
@@ -102,6 +105,8 @@ class BashObservation:
             "run_dir": str(self.run_dir) if self.run_dir else None,
             "argv": self.argv, "exit_code": self.exit_code, "pid": self.pid,
             "process_start_time": self.process_start_time, "process_ids": self.process_ids,
+            "boot_id": self.boot_id, "observed_accelerator_count": self.accelerator_count,
+            "external_artifacts": self.external_artifacts,
             "observe_only": self.observe_only, "metrics": self.metrics, "artifacts": self.artifacts,
             "stdout_path": str(self.stdout_path) if self.stdout_path else None,
             "stderr_path": str(self.stderr_path) if self.stderr_path else None,
@@ -120,16 +125,17 @@ def _finite_metric(value: object) -> bool:
 
 def _collect(
     root: Path, store: ArtifactStore, access: AccessContext, diagnostics: list[str],
-    *, extra: Sequence[str] = (),
+    *, extra: Sequence[str] = (), metrics_file: str | None, max_artifact_bytes: int, external: list[dict],
 ) -> tuple[Mapping[str, int | float], Mapping[str, ArtifactRef]]:
     metrics: dict[str, int | float] = {}
     refs: dict[str, ArtifactRef] = {}
     try:
-        metrics_path = contained_path(root, "metrics.json")
+        name = metrics_file or ("metrics.json" if (root / "metrics.json").exists() else "PROGRESS.json")
+        metrics_path = contained_path(root, name)
         raw_ref = ingest_file(metrics_path, store, access, max_bytes=_JSON_LIMIT)
         with store.open(raw_ref, None, access) as source:
             data = source.read(_JSON_LIMIT + 1)
-        row = _parse_json(data, "metrics.json")
+        row = _parse_json(data, name)
         if not isinstance(row, dict):
             raise ValueError("metrics.json must contain a JSON object")
         for key, value in row.items():
@@ -137,7 +143,7 @@ def _collect(
                 metrics[key] = value
             else:
                 diagnostics.append(f"Ignored invalid metric {key!r}")
-        refs["metrics.json"] = raw_ref
+        refs[name] = raw_ref
     except FileNotFoundError:
         pass
     except (OSError, ValueError, RecursionError, ProtocolError) as exc:
@@ -146,11 +152,18 @@ def _collect(
     def capture(path: Path) -> None:
         member = path.relative_to(root).as_posix()
         try:
-            refs[member] = ingest_file(path, store, access)
+            info = path.lstat()
+            if info.st_size > max_artifact_bytes:
+                external.append({"path": member, "size_bytes": info.st_size, "mtime_ns": info.st_mtime_ns,
+                                 "skipped_reason": "exceeds_cas_limit"})
+                return
+            refs[member] = ingest_file(path, store, access, max_bytes=max_artifact_bytes)
         except (OSError, ValueError, ProtocolError) as exc:
             diagnostics.append(f"Could not capture {member}: {exc}")
 
-    for name in dict.fromkeys(("stdout.log", "stderr.log", "artifacts", "checkpoints", *extra)):
+    weights = sorted(item.name for item in root.glob("*.pt"))
+    for name in dict.fromkeys(("stdout.log", "stderr.log", "prod_train.log", "artifacts", "checkpoints",
+                               *weights, *extra)):
         try:
             if not isinstance(name, str) or name in {"", "."}:
                 raise ValueError("Evidence entries must name files or subdirectories")
@@ -223,12 +236,22 @@ def _run_supervised_command(
         return int(outcome.get("exit_code", 1)), bool(outcome.get("timed_out", False))
 
 
+def _collection_options(metrics_file: str | None, max_artifact_bytes: int) -> None:
+    if metrics_file is not None and (not metrics_file or Path(metrics_file).name != metrics_file
+                                     or metrics_file in {".", ".."}):
+        raise ValueError("Metrics file must be a plain filename")
+    if type(max_artifact_bytes) is not int or max_artifact_bytes < 0:
+        raise ValueError("Artifact limit must be nonnegative")
+
+
 def wrap_command(
     argv: Sequence[str], run_dir: str | os.PathLike[str], *, cwd: str | os.PathLike[str] | None = None,
     env: Mapping[str, str] | None = None, store: ArtifactStore | None = None,
     access: AccessContext = _LOCAL_ACCESS, timeout_s: float | None = None,
+    metrics_file: str | None = None, max_artifact_bytes: int = 32 * 1024**2,
 ) -> BashObservation:
     """Run an ordinary command with scoped output paths and record observed evidence."""
+    _collection_options(metrics_file, max_artifact_bytes)
     if not argv or isinstance(argv, str):
         raise ValueError("wrap requires a command argument vector")
     root = Path(run_dir).absolute()
@@ -246,7 +269,7 @@ def wrap_command(
         command_env.pop(key, None)
     command_env.update(LOOPLAB_RUN_DIR=str(root), LOOPLAB_STAGE_DIR=str(stage_dir),
                        LOOPLAB_OUT_DIR=str(root / "artifacts"),
-                       LOOPLAB_METRICS_PATH=str(root / "metrics.json"))
+                       LOOPLAB_METRICS_PATH=str(root / (metrics_file or "metrics.json")))
     diagnostics: list[str] = []
     try:
         exit_code, timed_out = _run_supervised_command(
@@ -257,9 +280,12 @@ def wrap_command(
     except OSError as exc:
         exit_code = None
         diagnostics.append(f"Could not launch or observe the command: {exc}")
-    metrics, artifacts = _collect(root, store, access, diagnostics, extra=("stage/artifacts", "stage/checkpoints"))
+    external = []
+    metrics, artifacts = _collect(root, store, access, diagnostics, extra=("stage/artifacts", "stage/checkpoints"),
+                                  metrics_file=metrics_file, max_artifact_bytes=max_artifact_bytes, external=external)
     result = BashObservation(ExecutionProvenance.WRAPPED_OBSERVED, root, tuple(argv), exit_code,
                              observe_only=False, metrics=metrics, artifacts=artifacts,
+                             external_artifacts=tuple(external),
                              stdout_path=stdout, stderr_path=stderr, diagnostics=tuple(diagnostics))
     atomic_file(root / "observation.json", (canonical_json(result.wire()),))
     return result
@@ -301,9 +327,17 @@ def adopt_run(
     target: str | os.PathLike[str] | int, *, store: ArtifactStore | None = None,
     access: AccessContext = _LOCAL_ACCESS,
     completed_process_dirs: Mapping[int, str | os.PathLike[str]] | None = None,
+    run_dir: Path | None = None, metrics_file: str | None = None, max_artifact_bytes: int = 32 * 1024**2,
+    device_provider=None,
 ) -> BashObservation:
     """Read an unmanaged source or ready manifest. A PID grants observation only."""
     diagnostics: list[str] = []
+    from looplab.adapters.compute.accelerators import NvidiaGPUProvider
+    from looplab.adapters.compute.local_process import _boot_id
+
+    _collection_options(metrics_file, max_artifact_bytes)
+    external = []
+    count = 0
     pid = target if type(target) is int else None
     started, process_ids = None, ()
     root: Path | None = None
@@ -315,6 +349,11 @@ def adopt_run(
             pid = int(target)
         if pid is not None:
             location, started, process_ids = _pid_location(pid, diagnostics)
+            if started is not None:
+                if run_dir is not None:
+                    location = Path(run_dir)
+                provider = device_provider or NvidiaGPUProvider()
+                count = sum(bool(set(device.external_pids).intersection(process_ids)) for device in provider.devices())
             if location is None and completed_process_dirs and pid in completed_process_dirs:
                 location = Path(completed_process_dirs[pid])
         else:
@@ -332,11 +371,13 @@ def adopt_run(
             if store is None:
                 # The adopted run's directory stays read-only even when it contains invalid evidence.
                 store = LocalCASArtifactStore(Path.cwd() / ".looplab" / "adopted-artifacts")
-            metrics, artifacts = _collect(root, store, access, diagnostics, extra=extra)
+            metrics, artifacts = _collect(root, store, access, diagnostics, extra=extra, external=external,
+                                          metrics_file=metrics_file, max_artifact_bytes=max_artifact_bytes)
     except (OSError, ValueError, TypeError, RecursionError, ProtocolError) as exc:
         diagnostics.append(f"Could not reconcile the unmanaged run: {exc}")
     return BashObservation(ExecutionProvenance.UNMANAGED_ADOPTED, root, pid=pid,
-                           process_start_time=started, process_ids=process_ids,
+                           process_start_time=started, process_ids=process_ids, accelerator_count=count,
+                           boot_id=_boot_id() if pid is not None else None, external_artifacts=tuple(external),
                            metrics=metrics, artifacts=artifacts, diagnostics=tuple(diagnostics))
 
 

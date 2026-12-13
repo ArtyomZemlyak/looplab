@@ -15,10 +15,11 @@ import logging
 from math import isfinite
 from pathlib import Path
 import sqlite3
+
 from threading import Lock, Thread, current_thread
 from typing import TYPE_CHECKING, Protocol, TypedDict, TypeVar, Unpack
-from uuid import uuid4
 
+from looplab.adapters.sqlite import connect as connect_journal
 from looplab.adapters.compute.local_process import LocalProcessBackend
 from looplab.adapters.delivery.outbox_publisher import (
     FencedPublisher, PublicationDraft, PublicationOutbox, PublicationPhase, PublicationPreview, PublicationStatus,
@@ -100,7 +101,7 @@ class _Journal:
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with closing(connect_journal(self.path)) as db, db:
             db.execute("PRAGMA synchronous=FULL")
             yield db
 
@@ -634,16 +635,14 @@ class RuntimeSupervisor:
         if token is None or token.expires_at_utc <= self._utcnow():
             receipt = self.service.next(c.NextCommand(
                 study_id=obligation.study_id, kinds=(obligation.kind,), claim=True,
+                target_obligation_id=obligation.obligation_id,
                 idempotency_key=f"supervisor:claim:{obligation.obligation_id}:{obligation.claim_rev}",
             ), self.access)
             if not isinstance(receipt, d.CommandReceipt):
                 return False
             _require_receipt(receipt)
             claimed = receipt.response["obligation"]
-            # next() may choose another pending pair. Settle the one it claimed
-            # and leave this outbox item available for the next pass.
-            accepted = self._compare(claimed)
-            return accepted and claimed.obligation_id == obligation.obligation_id
+            return claimed.obligation_id == obligation.obligation_id and self._compare(claimed)
         if (token.holder_principal, token.holder_session_id) != (self.access.principal_id, self.access.session_id):
             return False
         receipt = self.service.ack(c.AckCommand(
@@ -713,6 +712,8 @@ class RuntimeSupervisor:
         boundary_plan = self._boundary_plan(snapshot, stage, fence)
         if not terminal:
             self._compute_for(snapshot, boundary_plan)
+            if saved is None and isinstance(isolation, ProfileIsolationProvider):
+                isolation.require_launch(boundary_plan.request)
         reservation = self._reserve_placement(allocator, stage.spec.resources, item.key, saved)
         if reservation is None:
             return terminal
@@ -925,8 +926,10 @@ class RuntimeSupervisor:
             evidence = replace(evidence, device_hours_spent=max(evidence.device_hours_spent, hours))
         # A runner may legitimately cross RUNNING → UNKNOWN → RUNNING more
         # than once. Each observed transition gets its own authority receipt.
-        receipt = self.service.observe_stage(d.StageUpdate(observed, "supervisor:observe:" + uuid4().hex, evidence),
-                                             self.access)
+        identity = d.content_digest((stage.invocation_key, stage.execution_fence, stage.observation_rev,
+                                     stage.state, observed.state))
+        update = d.StageUpdate(observed, "supervisor:observe:" + identity, evidence)
+        receipt = self.service.observe_stage(update, self.access)
         _require_receipt(receipt)
         return receipt.response["stage"]
 
@@ -960,6 +963,24 @@ class RuntimeSupervisor:
             raise _unknown("Execution reconciliation requires a compute backend")
         return self._accept_observation(stage, compute.reconcile(self._lookup(stage)))
 
+    def _all_pending(self, incarnation: str) -> tuple:
+        limit = self._outbox_limit
+        while True:
+            items = self.authority.pending_outbox(self.access, expected_incarnation=incarnation, limit=limit)
+            if len(items) < limit:
+                return items
+            limit *= 2
+
+    def recovery_targets(self) -> tuple[d.StageRun, ...]:
+        snapshot = self._snapshot()
+        if snapshot.reconciliation_required:
+            raise _unknown("Reconcile restored authority first")
+        pending = {item.subject_id for item in self._all_pending(snapshot.store_incarnation_id)
+                   if item.kind == "release_stage"}
+        return tuple(stage for stage in snapshot.stages if stage.execution_fence
+                     and stage.execution_fence.store_incarnation_id == snapshot.store_incarnation_id
+                     and (stage.state not in TERMINAL_STAGES or stage.invocation_key in pending))
+
     def recover_local_execution(self, invocation_key: str, *, cancel: bool = False) -> d.StageRun:
         """Reconcile one invocation and drain its physical release while the listener is stopped."""
         snapshot = self._snapshot()
@@ -983,9 +1004,7 @@ class RuntimeSupervisor:
             recovered, _ = self._reconcile(recovered)
         if recovered.state in TERMINAL_STAGES:
             latest = self._snapshot()
-            for item in self.authority.pending_outbox(
-                self.access, expected_incarnation=latest.store_incarnation_id, limit=self._outbox_limit,
-            ):
+            for item in self._all_pending(latest.store_incarnation_id):
                 if item.kind != "release_stage" or item.subject_id != invocation_key or item.study_id is None:
                     continue
                 scoped = self._snapshot(item.study_id)

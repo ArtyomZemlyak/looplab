@@ -5,6 +5,7 @@ from dataclasses import replace
 from hashlib import sha256
 from io import StringIO
 import json
+from pathlib import Path
 import subprocess
 import sys
 from threading import Event, Thread
@@ -247,6 +248,7 @@ def test_stdlib_mcp_starts_without_site_packages():
     request = '{"jsonrpc":"2.0","id":9,"method":"tools/list"}\n'
     process = subprocess.run(
         [sys.executable, "-S", "-m", "looplab.clients.stdlib_mcp"], input=request, text=True,
+        cwd=Path(__file__).resolve().parents[1],
         capture_output=True, timeout=5, check=True,
     )
     assert json.loads(process.stdout)["result"]["tools"] == mcp_tools()

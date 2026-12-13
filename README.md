@@ -34,10 +34,16 @@ dashboard, `ll pipeline` controls, and approval endpoints (`/api/approvals/*`).
 To serve the turnkey Unified-OneRec server pack on CPU or with a simulated
 `4xH200` inventory, run
 `ll ui --factory looplab.packs.samokat_ut1.composition:from_env`. For a loopback
-HTTPS listener, supply `--cert`, `--key`, and `LOOPLAB_OWNER_TOKEN`. Durable
+HTTPS listener, supply `--cert`, `--key`, and `LOOPLAB_OWNER_TOKEN`.
+For simultaneous Unix and authenticated local HTTP, supply the owner token
+through the environment and use `ll ui --host 127.0.0.1 --port 8794 --allow-loopback-http`.
+Use `ll backup --to DIR` to export journals and `ll restore DIR --to NEW_LOCAL_DIR`
+to recover with a new authority identity and mandatory reconciliation. Durable
 SQLite authority requires SQLite 3.45+ and a local non-volatile filesystem;
-`--volatile-demo` enables disposable state (such as `/dev/shm`) and CPU-only
-default inventory.
+in containers whose local root filesystem reports `overlay`, set
+`LOOPLAB_ALLOW_OVERLAY_LOCAL=1` and export periodic snapshots via `ll backup`
+(`LOOPLAB_BACKUP_DIR`) to durable storage; `--volatile-demo` enables disposable
+state (such as `/dev/shm`) and CPU-only default inventory.
 
 Use `ll guide` and `ll <command> --help` for the installed CLI. See the
 [operator guide](docs/operator-guide.md) for operations and recovery,

@@ -313,7 +313,7 @@ class SlurmComputeBackend(_SchedulerBackend):
             argv.append(f"--partition={partition}")
         if request.ram_mib:
             argv.append(f"--mem={request.ram_mib}M")
-        if request.exclusive:
+        if request.node_exclusive:
             argv.append("--exclusive")
         if stage.timeout_s is not None:
             argv.append(f"--time={ceil(stage.timeout_s / 60)}")
@@ -461,7 +461,7 @@ class KubernetesComputeBackend(_SchedulerBackend):
         _check_grant(grant)
         stage, request = grant.stage, grant.stage.resources
         needs = _requirements(request)
-        if request.exclusive or request.slurm_partition:
+        if request.node_exclusive or request.slurm_partition:
             raise _unsupported("Kubernetes placement cannot enforce node exclusivity or Slurm partitions")
         nodes = len(needs.groups) or 1
         if nodes > 1 and not self.volcano_queue:
@@ -668,7 +668,7 @@ class RayComputeBackend(_SchedulerBackend):
         if self.gang_state_dir is not None:
             return self._render_gang(grant)
         vendor = self._leased_vendor(grant, needs.vendor, needs.count)
-        if (len(needs.groups) > 1 or request.exclusive or vendor not in (None, *self.vendors)
+        if (len(needs.groups) > 1 or request.node_exclusive or vendor not in (None, *self.vendors)
                 or request.accelerator_model or request.accelerator_memory_mib or request.slurm_partition):
             raise _unsupported("The Ray reference backend requires a single CPU or generic GPU placement")
         argv = ["--no-wait", f"--submission-id={self._job_name(content_digest(grant))}",
@@ -683,7 +683,7 @@ class RayComputeBackend(_SchedulerBackend):
     def _render_gang(self, grant: ExecutionGrant) -> SchedulerCommand:
         stage, request = grant.stage, grant.stage.resources
         needs = _requirements(request)
-        if request.exclusive or request.slurm_partition:
+        if request.node_exclusive or request.slurm_partition:
             raise _unsupported("Ray bundles do not guarantee node exclusivity or Slurm partitions")
         vendor = self._leased_vendor(grant, needs.vendor, needs.count) or AcceleratorVendor.NVIDIA_GPU
         # Ray's GPU resource is shared by NVIDIA and ROCm. A site resource identifies ROCm
@@ -816,7 +816,7 @@ class _SSHNode:
     def render_launch(self, grant: ExecutionGrant) -> SchedulerCommand:
         _check_grant(grant)
         request = grant.stage.resources
-        if _requirements(request).count or request.exclusive or request.slurm_partition:
+        if _requirements(request).count or request.node_exclusive or request.slurm_partition:
             raise _unsupported("The SSH reference backend supports CPU stages on a preconfigured host")
         return self._render("launch", grant)
 
@@ -962,7 +962,7 @@ class SSHComputeBackend(_SSHNode):
         _check_grant(grant)
         stage, request = grant.stage, grant.stage.resources
         needs = _requirements(request)
-        if self._allocator is None and (needs.count or request.exclusive or request.slurm_partition):
+        if self._allocator is None and (needs.count or request.node_exclusive or request.slurm_partition):
             raise _unsupported("SSH accelerator gangs need a configured allocator")
         resources = self._allocator.leased_resources(grant.reservation) if self._allocator is not None else ()
         devices = {}

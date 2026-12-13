@@ -15,11 +15,13 @@ from math import isfinite
 import os
 from pathlib import Path
 import sqlite3
+
 from tempfile import NamedTemporaryFile
 from threading import Event
 from typing import TYPE_CHECKING, Protocol
 from urllib.parse import quote, urlencode
 
+from looplab.adapters.sqlite import connect as connect_journal
 from looplab.adapters.artifacts.local_cas import sync_directory
 from looplab.clients.sdk import HTTPTransport
 from looplab.protocol.dto import (
@@ -164,7 +166,7 @@ class MLflowSink:
 
     @contextmanager
     def _db(self) -> Iterator[sqlite3.Connection]:
-        db = sqlite3.connect(self.spool)
+        db = connect_journal(self.spool)
         try:
             db.row_factory = sqlite3.Row
             with db:

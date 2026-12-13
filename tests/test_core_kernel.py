@@ -595,7 +595,11 @@ def test_meter_reports_slots_prefetch_control_delta_and_resume_hints(lab: Simple
     _settle(lab, _experiment(lab, "control").response["stages"][0], 0.6)
     _settle(lab, _experiment(lab, "best", control="exp-control").response["stages"][0], 0.8)
     snapshot = _snapshot(lab)
-    running = replace(snapshot.attempts[0], attempt_id="running", state=d.AttemptState.RUNNING)
+    current = snapshot.revisions[0]
+    extra = d.EvalContract("empty", "closure", "release", "metric")
+    snapshot = replace(snapshot, revisions=(replace(current, eval_contracts=(extra, *current.eval_contracts)),))
+    running = replace(snapshot.attempts[0], attempt_id="running", state=d.AttemptState.RUNNING,
+                      estimated_device_hours=8, device_hours_spent=2)
     fit = d.StageRun("running", "fit", 1, "fit", "fit-run", state=d.StageState.SUCCEEDED, output_manifest_ref="fit-out")
     evaluate = d.StageRun("running", "eval", 1, "score", "eval-run", state=d.StageState.READY, checkpoint_ref="check")
     other = d.StageRun("running", "post", 1, "postprocess", "post-run", state=d.StageState.UNKNOWN)
@@ -617,6 +621,7 @@ def test_meter_reports_slots_prefetch_control_delta_and_resume_hints(lab: Simple
     result = lab.service.dispatch("status", {"study_id": "study", "scope_key": "other"}, lab.owner)
     assert result["resources"]["active_slots"] == 1
     assert result["resources"]["gpu_h_cap"] == 20
+    assert result["resources"]["gpu_h_reserved"] == 6
     assert result["queue"]["prefetch_depth"] == 3
     assert result["queue"]["prefetch_queued"] == 3
     assert result["guards"]["kill_list_active"] == 2

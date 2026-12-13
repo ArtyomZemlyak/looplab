@@ -13,6 +13,7 @@ import stat
 from pathlib import Path
 import signal
 import socket
+import sys
 from threading import current_thread, main_thread
 from typing import TYPE_CHECKING, Any
 
@@ -130,9 +131,23 @@ def create_app(service: KernelService, *, auth: HeaderAuth | None = None) -> Fas
     return app
 
 
+def validate_tcp(host: str, port: int, cert: str | None, key: str | None, allow_http: bool) -> None:
+    try:
+        address = ip_address(host)
+    except ValueError as error:
+        raise ValueError("TCP requires a loopback address and valid port") from error
+    if not address.is_loopback or not 1 <= port <= 65535:
+        raise ValueError("TCP requires a loopback address and valid port")
+    if bool(cert) != bool(key):
+        raise ValueError("TLS requires both a certificate and a private key")
+    if not cert and not allow_http:
+        raise ValueError("TCP requires TLS (--cert/--key) or explicit --allow-loopback-http with a token")
+
+
 def serve(
     app: FastAPI, *, host: str = "127.0.0.1", port: int = 8765, unix_socket: str | None = None,
     certificate: str | None = None, private_key: str | None = None,
+    tcp: bool = False, allow_loopback_http: bool = False,
 ) -> None:
     """Bind to loopback or a Unix endpoint with owner-only filesystem permissions."""
     import uvicorn
@@ -151,68 +166,80 @@ def serve(
                 for sig, handler in previous.items():
                     signal.signal(sig, handler)
 
-    if bool(certificate) != bool(private_key):
-        raise ValueError("TLS requires both a certificate and a private key")
-    if not unix_socket:
-        if not ip_address(host).is_loopback:
-            raise ValueError("The control plane only binds to loopback or a Unix socket")
-        if certificate is None:
-            raise ValueError("A TCP listener requires TLS. Use a Unix socket for local connections.")
-        config = uvicorn.Config(app, host=host, port=port, ssl_certfile=certificate, ssl_keyfile=private_key)
-        ControlPlaneServer(config).run()
-        return
-    if certificate:
-        raise ValueError("Use TLS with the loopback listener")
+    from contextlib import ExitStack
     from uvicorn.protocols.http.h11_impl import H11Protocol
 
-    if not hasattr(socket, "SO_PEERCRED"):
-        raise ValueError("This host does not support Unix peer credentials")
-
+    tcp = tcp or not unix_socket or allow_loopback_http
+    if tcp:
+        validate_tcp(host, port, certificate, private_key, allow_loopback_http)
+        auth = getattr(app.state, "auth", None)
+        if not isinstance(auth, HeaderAuth) or not (auth.owners or auth.workers):
+            raise ProtocolError(ErrorCode.UNAUTHENTICATED, "TCP requires configured token authentication")
+    if unix_socket and (certificate or private_key or not hasattr(socket, "SO_PEERCRED")):
+        raise ValueError("Unix sockets require peer credentials and a separate listener from TLS")
     server_uid = os.getuid()
 
     class OwnerPeerProtocol(H11Protocol):
-        _peer_authorized = False
+        _connection_accepted = False
 
         def connection_made(self, transport) -> None:
             peer = transport.get_extra_info("socket")
-            try:
-                uid = _peer_uid(peer) if peer is not None else -1
-            except OSError:
+            if peer is None or peer.family not in {socket.AF_UNIX, socket.AF_INET, socket.AF_INET6}:
                 transport.close()
                 return
-            if uid != server_uid:
-                transport.close()
-                return
-            self._peer_authorized = True
+            if peer.family == socket.AF_UNIX:
+                try:
+                    if _peer_uid(peer) != server_uid:
+                        transport.close()
+                        return
+                except OSError:
+                    transport.close()
+                    return
+                # H11Protocol owns a per-connection ASGI callable, including keep-alive requests.
+                original = self.app
+
+                async def authorized(scope, receive, send) -> None:
+                    await original({**scope, "looplab.peer_uid": server_uid}, receive, send)
+
+                self.app = authorized
+            self._connection_accepted = True
             super().connection_made(transport)
 
         def data_received(self, data: bytes) -> None:
-            if not self._peer_authorized:
+            if not self._connection_accepted:
                 return
             super().data_received(data)
 
-    async def peer_authenticated_app(scope, receive, send) -> None:
-        if scope.get("type") in {"http", "websocket"}:
-            scope = {**scope, "looplab.peer_uid": server_uid}
-        await app(scope, receive, send)
-
-    path = Path(unix_socket)
-    with _socket_lock(path), socket.socket(socket.AF_UNIX) as listener:
-        # Bind with restrictive permissions from the first moment the path is visible.
-        previous = os.umask(0o177)
-        try:
-            listener.bind(str(path))
-        finally:
-            os.umask(previous)
-        identity = path.lstat()
-        try:
+    with ExitStack() as stack:
+        listeners = []
+        addresses = []
+        if unix_socket:
+            path = Path(unix_socket)
+            stack.enter_context(_socket_lock(path))
+            listener = stack.enter_context(socket.socket(socket.AF_UNIX))
+            previous = os.umask(0o177)
+            try:
+                listener.bind(str(path))
+            finally:
+                os.umask(previous)
+            stack.callback(_unlink_socket, path, path.lstat())
+            listeners.append(listener)
+            addresses.append(f"unix={path}")
+        if tcp:
+            parsed_ip = ip_address(host)
+            family = socket.AF_INET6 if parsed_ip.version == 6 else socket.AF_INET
+            listener = stack.enter_context(socket.socket(family))
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind((host, port))
+            listeners.append(listener)
+            url_host = f"[{host}]" if parsed_ip.version == 6 else host
+            addresses.append(f"tcp={'https' if certificate else 'http'}://{url_host}:{port}")
+        for listener in listeners:
             listener.listen(128)
-            config = uvicorn.Config(
-                peer_authenticated_app, host=host, port=port, loop="asyncio", http=OwnerPeerProtocol,
-            )
-            ControlPlaneServer(config).run(sockets=[listener])
-        finally:
-            _unlink_socket(path, identity)
+        config = uvicorn.Config(app, host=host, port=port, loop="asyncio", http=OwnerPeerProtocol,
+                                ws="none", ssl_certfile=certificate, ssl_keyfile=private_key)
+        print("LoopLab listening", *addresses, file=sys.stderr, flush=True)
+        ControlPlaneServer(config).run(sockets=listeners)
 
 
 @contextmanager

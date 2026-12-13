@@ -31,6 +31,8 @@ def _schema(model: object) -> dict[str, object]:
     if origin is tuple:
         return {"type": "array", "items": _schema(args[0])}
     if origin is Mapping:
+        if args and args[1] is not object:
+            return {"type": "object", "additionalProperties": _schema(args[1])}
         return {"type": "object"}
     if isinstance(model, type) and issubclass(model, StrEnum):
         return {"type": "string", "enum": [value.value for value in model]}

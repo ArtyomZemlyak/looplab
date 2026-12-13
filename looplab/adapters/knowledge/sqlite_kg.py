@@ -13,10 +13,10 @@ namespace stream, including events that have no knowledge projection.
 """
 
 from __future__ import annotations
-
 import json
 import re
 import sqlite3
+
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
@@ -24,6 +24,7 @@ from pathlib import Path
 from threading import RLock
 from typing import Any
 
+from looplab.adapters.sqlite import connect as connect_journal
 from looplab.core.state_machine import transition_problem
 from looplab.protocol import dto as d
 from looplab.protocol.errors import ErrorCode, ProtocolError
@@ -133,7 +134,7 @@ class SQLiteKnowledgeStore:
         self.path = str(path)
         self._lock = RLock()
         with ExitStack() as cleanup:
-            self._db = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+            self._db = connect_journal(path, isolation_level=None, check_same_thread=False)
             cleanup.callback(self._db.close)
             self._db.row_factory = sqlite3.Row
             self._db.execute("PRAGMA foreign_keys = ON")

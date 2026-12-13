@@ -10,12 +10,14 @@ import json
 import logging
 from pathlib import Path
 import sqlite3
+
 import sys
 from threading import BoundedSemaphore, Event, Lock, Thread
 from time import monotonic
 
 import psutil
 
+from looplab.adapters.sqlite import connect as connect_journal
 from looplab.core.ports import AgentBackend
 from looplab.protocol import dto as d
 from looplab.protocol.commands import decode_value
@@ -146,7 +148,7 @@ class WorkerPool:
 
     def _connect(self) -> sqlite3.Connection:
         assert self._state_path is not None
-        db = sqlite3.connect(self._state_path)
+        db = connect_journal(self._state_path)
         db.execute("PRAGMA synchronous=FULL")
         return db
 

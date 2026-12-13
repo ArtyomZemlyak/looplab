@@ -19,6 +19,7 @@ from looplab.protocol.dto import (
 from looplab.protocol.errors import ErrorCode, ProtocolError
 
 Identifier = Annotated[str, ("minLength", 1), ("maxLength", 256)]
+PathText = Annotated[str, ("minLength", 1), ("maxLength", 4096)]
 NonNegative = Annotated[float, ("minimum", 0)]
 PositiveInt = Annotated[int, ("minimum", 1)]
 Timeout = Annotated[float, ("minimum", 0), ("maximum", 3600)]
@@ -133,6 +134,14 @@ class AdoptPayload(FrozenDTO):
     observed_exit_code: int | None = None
     wrapped: bool = False
     observe_only: bool = False
+    observed_pid: PositiveInt | None = field(default=None, metadata={"omit_empty": True})
+    observed_process_start_time: NonNegative | None = field(default=None, metadata={"omit_empty": True})
+    observed_boot_id: Identifier | None = field(default=None, metadata={"omit_empty": True})
+    observed_run_dir: PathText | None = field(default=None, metadata={"omit_empty": True})
+    observed_device_hours: NonNegative = field(default=0.0, metadata={"omit_empty": True})
+    observed_accelerator_count: Annotated[int, ("minimum", 0)] = field(default=0, metadata={"omit_empty": True})
+    progress: JSONMap = field(default_factory=dict, metadata={"omit_empty": True})
+    update_existing: bool = field(default=False, metadata={"omit_empty": True})
 
 
 @dataclass(frozen=True, slots=True)
@@ -270,6 +279,7 @@ class NextCommand(FrozenDTO):
     lease_ttl_s: LeaseTTL | None = None
     renew_obligation_id: Identifier | None = None
     claim_rev: PositiveInt | None = None
+    target_obligation_id: Identifier | None = field(default=None, metadata={"omit_empty": True})
 
 
 @dataclass(frozen=True, slots=True)
@@ -365,6 +375,8 @@ def decode_value(model: object, value: object, path: str = "$") -> object:
         return tuple(decode_value(args[0], item, f"{path}[{i}]") for i, item in enumerate(value))
     if origin is Mapping and isinstance(value, Mapping):
         canonical_json(value)
+        if args and args[1] is not object:
+            return {decode_value(args[0], k, path): decode_value(args[1], v, path) for k, v in value.items()}
         return value
     if isinstance(model, type) and issubclass(model, StrEnum):
         return model(value)

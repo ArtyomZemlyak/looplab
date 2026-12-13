@@ -44,6 +44,8 @@ class AcceleratorDevice:
     group: str = "local"
     tpu_slice: str | None = None
     slurm_partition: str | None = None
+    externally_busy: bool = False
+    external_pids: tuple[int, ...] = ()
 
     @property
     def spec(self) -> ResourceSpec:
@@ -101,13 +103,21 @@ class NvidiaGPUProvider:
                          "--format=csv,noheader,nounits"))
         if not output:
             return ()
-        occupied = _query(("nvidia-smi", "--query-compute-apps=gpu_uuid", "--format=csv,noheader"),
+        occupied = _query(("nvidia-smi", "--query-compute-apps=gpu_uuid,pid", "--format=csv,noheader"),
                           missing=None)
         if occupied is None:
             return ()  # Absence of occupancy evidence is not evidence of availability.
-        busy = {line.strip() for line in occupied.splitlines() if line.strip()}
-        if any(not uid.startswith(("GPU-", "MIG-")) for uid in busy):
-            return ()
+        busy: dict[str, set[int]] = {}
+        for fields in csv.reader(occupied.splitlines(), skipinitialspace=True):
+            if not fields:
+                continue
+            if len(fields) not in (1, 2) or not fields[0].strip().startswith(("GPU-", "MIG-")):
+                return ()
+            pids = busy.setdefault(fields[0].strip(), set())
+            if len(fields) == 2:
+                if not fields[1].strip().isdigit():
+                    return ()
+                pids.add(int(fields[1]))
         all_rows: list[tuple[str, str, str, int]] = []
         for row in csv.reader(output.splitlines(), skipinitialspace=True):
             if len(row) != 4:
@@ -149,9 +159,9 @@ class NvidiaGPUProvider:
             selected = next_sel
 
         devices = [
-            AcceleratorDevice(f"nvidia:{uid}", AcceleratorVendor.NVIDIA_GPU, model, uid, memory)
+            AcceleratorDevice(f"nvidia:{uid}", AcceleratorVendor.NVIDIA_GPU, model, uid, memory,
+                              externally_busy=uid in busy, external_pids=tuple(sorted(busy.get(uid, ()))))
             for _index, uid, model, memory in selected
-            if uid not in busy
         ]
         return tuple(devices)
 
@@ -215,7 +225,8 @@ class LocalInventoryProvider:
             {"id": device.resource_id, "kind": "accelerator", "vendor": device.vendor,
              "model": device.model, "binding_id": device.binding_id, "memory_mib": device.memory_mib,
              "node": device.node, "group": device.group, "tpu_slice": device.tpu_slice,
-             "slurm_partition": device.slurm_partition}
+             "slurm_partition": device.slurm_partition, "externally_busy": device.externally_busy,
+             "external_pids": device.external_pids}
             for provider in self.accelerators for device in provider.devices()
         ))
 

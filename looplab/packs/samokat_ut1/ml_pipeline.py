@@ -1,7 +1,6 @@
 """CPU admission, managed stage plans, artifact pinning, checkpoint validation, and durable export."""
 
 from __future__ import annotations
-
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, replace
@@ -11,15 +10,26 @@ from math import isfinite
 import os
 from pathlib import Path
 import shutil
-import sqlite3
 import subprocess
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
+from looplab.adapters.sqlite import connect as connect_journal
 from looplab.adapters.compute.accelerators import AcceleratorVendor, SimulatedAcceleratorProvider
 from looplab.protocol import commands as c, dto as d
 from looplab.protocol.commands import EvalPayload
 from looplab.protocol.errors import ErrorCode, ProtocolError
+
+from .checkpoints import (
+    HybridContinuationPassport, VerifiedCheckpointReceipt, can_prune_local_checkpoint,
+    inspect_fullstate_zip_metadata as inspect_fullstate_zip_metadata,
+    select_latest_verified_checkpoint as select_latest_verified_checkpoint, validate_hybrid_continuation,
+    verify_checkpoint,
+)
+from .contracts import (
+    ModelParamContract, load_param_contract as load_param_contract, matches_contract,
+    open_loop_capacity_gate as open_loop_capacity_gate, packing_invariance,
+)
 
 if TYPE_CHECKING:
     from looplab.bootstrap import LocalRuntime
@@ -44,7 +54,9 @@ def h200(count: int, *, paired: bool = False) -> d.ResourceSpec:
     )
 
 
-def simulated_h200_inventory(*, count: int = 4, group_sizes: Sequence[int] = (2, 2)) -> SimulatedAcceleratorProvider:
+def simulated_h200_inventory(
+    *, count: int = 4, group_sizes: Sequence[int] | None = None,
+) -> SimulatedAcceleratorProvider:
     """Build a CPU-safe simulated 4xH200 inventory that keeps CUDA_VISIBLE_DEVICES empty."""
     return SimulatedAcceleratorProvider(
         AcceleratorVendor.NVIDIA_GPU, count, model="H200", memory_mib=143 * 1024,
@@ -102,7 +114,10 @@ def _optimizer_mutated(trainable: set[str], steps: object) -> bool:
     return any(steps[-1][name] != steps[0][name] for name in trainable)
 
 
-def cpu_guards(evidence: Mapping) -> d.AcceptanceReceipt:
+def cpu_guards(
+    evidence: Mapping, *, param_contract: ModelParamContract | None = None,
+    require_packing_invariance: bool = False, minimum_packing_units: int = 1,
+) -> d.AcceptanceReceipt:
     """Evaluate the bound CPU run's measured traces. Missing coverage holds admission."""
     try:
         frozen = evidence["frozen_steps"]
@@ -125,7 +140,8 @@ def cpu_guards(evidence: Mapping) -> d.AcceptanceReceipt:
                          and bool(bans) and all(row["eligible"] > 0 and not set(row["top5"]) & set(row["banned"])
                                                 and len(set(row["top5"])) == len(row["top5"])
                                                 == min(5, row["eligible"]) for row in bans),
-            "bitwise_frozen": len(names) == 465 and len(frozen) == 4 and set(frozen[0]) == names
+            "bitwise_frozen": matches_contract(evidence, param_contract, names, trainable)
+                              and len(frozen) == 4 and set(frozen[0]) == names
                               and all(_is_sha256(value) for value in frozen[0].values())
                               and all(step == frozen[0] for step in frozen)
                               and bool(trainable) and not names & trainable
@@ -137,15 +153,22 @@ def cpu_guards(evidence: Mapping) -> d.AcceptanceReceipt:
             })),
             "disjoint_heads": evidence["composition_case"] is True and not evidence["head_intersections"],
         }
-    except (KeyError, TypeError, IndexError, ValueError):
+        if require_packing_invariance or "packing_invariance" in evidence:
+            gates["packing_invariance"] = packing_invariance(
+                evidence.get("packing_invariance"), minimum=minimum_packing_units,
+            )
+        digest = d.content_digest(evidence)
+    except (KeyError, TypeError, IndexError, ValueError, AttributeError, RecursionError):
         return d.AcceptanceReceipt(False, reason="Guard evidence missing or malformed")
-    return d.AcceptanceReceipt(all(gates.values()), d.content_digest(evidence),
+    return d.AcceptanceReceipt(all(gates.values()), digest,
                                reason="" if all(gates.values()) else "Mandatory CPU guard failed", payload=gates)
 
 
 def run_cpu_preflight(
     argv: Sequence[str], *, cwd: Path, input_digest: str, timeout_s: float,
     expected_source_digest: str, frozen_sources: Mapping[str, Path],
+    param_contract: ModelParamContract | None = None, require_packing_invariance: bool = False,
+    minimum_packing_units: int = 1,
 ) -> tuple[d.AcceptanceReceipt, Mapping]:
     """Run the pinned ML checkout's CPU guard driver and require a bound evidence file."""
     if (not argv or not isfinite(timeout_s) or timeout_s <= 0 or not _is_sha256(input_digest)
@@ -168,22 +191,81 @@ def run_cpu_preflight(
         or bundle.get("source_digest") != expected_source_digest
         or d.content_digest(sha256_manifest(frozen_sources)) != expected_source_digest):
         raise ValueError("CPU evidence did not bind the frozen source and stage inputs")
-    return cpu_guards(bundle), bundle
+    return cpu_guards(bundle, param_contract=param_contract,
+                      require_packing_invariance=require_packing_invariance,
+                      minimum_packing_units=minimum_packing_units), bundle
+
+
+@dataclass(frozen=True, slots=True)
+class UT1LaunchProfile(d.FrozenDTO):
+    examples: int
+    count: int
+    fit_timeout_s: float
+    predict_timeout_s: float
+
+
+LAUNCH_PROFILES = {
+    "pilot_2gpu": UT1LaunchProfile(700_000, 2, 7200, 1800),
+    "full_05b_2gpu": UT1LaunchProfile(7_000_000, 2, 72000, 3600),
+    "full_4b_4gpu": UT1LaunchProfile(7_000_000, 4, 216000, 7200),
+}
+RECEIPT_OUTPUTS = {
+    "fit_complete": "FIT_COMPLETE.json", "progress": "PROGRESS.json",
+    "param_manifest": "trainable_param_manifest.json", "checkpoint_receipt": "latest_fullstate.verified.json",
+}
+
+
+def default_ut1_protocol_spec(
+    *, closure_sha256: str, endpoint: str = "IC ProductRecall@200",
+    protected: Sequence[d.EvalContract] = (),
+) -> c.ProtocolSpec:
+    if not _is_sha256(closure_sha256) or any(
+        row.inferential_tier == d.InferentialTier.EXPLORATORY or not row.protected_release_digest for row in protected
+    ):
+        raise ValueError("Supply the pinned open scorer and complete protected contracts")
+    return c.ProtocolSpec(eval_contracts=(d.EvalContract("open", closure_sha256, "val_explore", endpoint), *protected))
 
 
 def stage_plan(
-    commands: Mapping[str, Sequence[str]], *, count: int, timeout_s: float, paired: bool = False,
+    commands: Mapping[str, Sequence[str]], *, count: int | None = None, timeout_s: float | None = None,
+    paired: bool = False, profile: str | None = None,
+    fit_timeout_s: float | None = None, predict_timeout_s: float | None = None,
+    fit_outputs: Mapping[str, str] | None = None, predict_outputs: Mapping[str, str] | None = None,
+    fit_env: Mapping[str, str] | None = None, predict_env: Mapping[str, str] | None = None,
+    fit_cwd: str = ".", predict_cwd: str = ".",
 ) -> tuple[d.StageSpec, ...]:
-    """Freeze real launcher argv. Gates run ahead of this fit plan before admission."""
-    if not isfinite(timeout_s) or timeout_s <= 0 or any(not commands.get(role) for role in ("fit", "predict")):
+    """Bind launch settings, including the actual producer-to-consumer artifact edge."""
+    if profile is not None and profile not in LAUNCH_PROFILES:
+        raise ValueError("Unknown launch profile")
+    launch = LAUNCH_PROFILES[profile or "pilot_2gpu"]
+    if profile and (count not in {None, launch.count} or paired):
+        raise ValueError("Profile conflicts with the requested topology")
+    resources = h200(launch.count if count is None else count, paired=paired)
+    if profile == "full_4b_4gpu":
+        # Open L0 allocation needs a whole node, without claiming physical isolation.
+        resources = replace(resources, reserve_node=True, exclusive=False)
+    fit = fit_timeout_s if fit_timeout_s is not None else timeout_s
+    predict = predict_timeout_s if predict_timeout_s is not None else timeout_s
+    fit = launch.fit_timeout_s if fit is None else fit
+    predict = launch.predict_timeout_s if predict is None else predict
+    if (any(type(t) not in (int, float) or not isfinite(t) or t <= 0 for t in (fit, predict))
+        or any(not commands.get(role) or isinstance(commands[role], str) for role in ("fit", "predict"))):
         raise ValueError("The plan requires fit and prediction commands and a bounded deadline")
-    resources = h200(count, paired=paired)
-    return (
+    if fit_outputs is None:
+        fit_outputs = RECEIPT_OUTPUTS if profile == "full_4b_4gpu" else {"model": "model.pt", "fullstate": "fullstate"}
+    if profile == "full_4b_4gpu" and not RECEIPT_OUTPUTS.keys() <= fit_outputs.keys():
+        raise ValueError("Full 4B fit requires receipt outputs")
+    inputs = {name: "stage:fit/" + name for name in (("model",) if "model" in fit_outputs else fit_outputs)}
+    stages = (
         d.StageSpec("fit", role="fit", argv=tuple(commands["fit"]), resources=resources,
-                    timeout_s=timeout_s, outputs={"model": "model.pt", "fullstate": "fullstate"}),
+                    cwd=fit_cwd, env=fit_env or {}, timeout_s=fit, outputs=fit_outputs),
         d.StageSpec("predict", needs=("fit",), role="predict", argv=tuple(commands["predict"]), resources=resources,
-                    timeout_s=timeout_s, inputs={"model": "stage:fit/model"}, outputs={"predictions": "predictions"}),
+                    cwd=predict_cwd, env=predict_env or {}, timeout_s=predict, inputs=inputs,
+                    outputs=predict_outputs if predict_outputs is not None else {"predictions": "predictions"}),
     )
+    if not all(stage.valid_environment() for stage in stages):
+        raise ProtocolError(ErrorCode.INVALID_REQUEST, "Invalid stage environment")
+    return stages
 
 
 def score_only(
@@ -203,12 +285,16 @@ def validate_resume(
     """Return the next optimizer update only after exact all-rank restore evidence."""
     names = ("model", "optimizer", "scheduler", "scaler", "rng_by_rank", "sampler", "cursor", "accumulation",
              "world_size", "exposure", "seed", "next_update", "schedule", "protocol_digest")
-    if not previous_terminal or any(key not in previous or previous[key] != restored.get(key) for key in names):
+    if previous_terminal is not True or any(
+        key not in previous or key not in restored or d.canonical_json(previous[key]) != d.canonical_json(restored[key])
+        for key in names
+    ):
         raise ValueError("Fullstate restore diverged or the prior attempt still holds custody")
     if (type(previous["next_update"]) is not int or previous["next_update"] < 1
-        or previous["world_size"] not in {2, 4} or set(previous["rng_by_rank"]) != set(
+        or type(previous["world_size"]) is not int or previous["world_size"] not in {2, 4}
+        or set(previous["rng_by_rank"]) != set(
             map(str, range(previous["world_size"]))
-        ) or not previous.get("dry_run_passed") or restored.get("dry_run_passed") is not True
+        ) or previous.get("dry_run_passed") is not True or restored.get("dry_run_passed") is not True
         or not checkpoint_files or sha256_manifest(checkpoint_files) != previous.get("files")):
         raise ValueError("Fullstate checkpoint or restore receipt is incomplete")
     return previous["next_update"]
@@ -334,15 +420,39 @@ def paired_scoring(
 def resume_plan(
     stages: tuple[d.StageSpec, ...], previous: Mapping, restored: Mapping, *,
     checkpoint_files: Mapping[str, Path], previous_terminal: bool, resume_argv: tuple[str, ...],
+    checkpoint_path: str | Path | None = None, resume_flag: str = "--resume-fullstate",
+    append_next_update: bool = False, passport: HybridContinuationPassport | None = None,
 ) -> tuple[d.StageSpec, ...]:
-    """Build the continuation command with the validated next update and frozen checkpoint identity."""
+    """Resume only the exact file inspected by the dry-run verifier."""
     next_update = validate_resume(previous, restored, checkpoint_files=checkpoint_files,
                                   previous_terminal=previous_terminal)
     if sum(stage.role == "fit" for stage in stages) != 1 or not resume_argv:
         raise ValueError("A continuation needs one fit stage and explicit restore argv")
-    return tuple(replace(stage, argv=(*resume_argv, "--next-update", str(next_update)),
-                         cache="disabled", checkpoint={"next_update": next_update,
-                                                       "manifest": d.content_digest(previous["files"])})
+    fit = next(stage for stage in stages if stage.role == "fit")
+    if fit.resources.accelerator_count != previous["world_size"]:
+        raise ValueError("Restore world size does not match the execution plan")
+    checkpoint = {"next_update": next_update, "manifest": d.content_digest(previous["files"])}
+    if any(arg.split("=")[0] in {resume_flag, "--resume-fullstate", "--next-update"} for arg in resume_argv):
+        raise ValueError("Duplicate resume option")
+    if passport is not None:
+        validate_hybrid_continuation(passport)
+        if passport.resume_step != next_update - 1 or len(passport.prefix_counters_by_rank) != previous["world_size"]:
+            raise ValueError("Continuation counters do not match")
+        checkpoint["passport"] = d.to_wire(passport)
+    elif any(arg.split("=")[0] == "--ignore-config-fingerprint" for arg in resume_argv):
+        raise ValueError("Hybrid continuation requires an audited passport")
+    if checkpoint_path is not None:
+        path = Path(checkpoint_path).absolute()
+        if (path not in {file.absolute() for file in checkpoint_files.values()} or not resume_flag.startswith("--")
+            or previous.get("global_step") != next_update - 1 or restored.get("global_step") != next_update - 1):
+            raise ValueError("Resume file or next update was not verified")
+        checkpoint["checkpoint_path"] = str(path)
+        argv = (*resume_argv, resume_flag, str(path))
+    elif append_next_update:
+        argv = (*resume_argv, "--next-update", str(next_update))
+    else:
+        raise ValueError("Provide checkpoint_path or explicitly opt in to legacy --next-update")
+    return tuple(replace(stage, argv=argv, cache="disabled", checkpoint={**stage.checkpoint, **checkpoint})
                  if stage.role == "fit" else stage for stage in stages)
 
 
@@ -352,7 +462,7 @@ class ArtifactPinRegistry:
     def __init__(self, path: Path) -> None:
         self.path = path.resolve()
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with closing(connect_journal(self.path)) as db, db:
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("""
                 CREATE TABLE IF NOT EXISTS artifact_pins (
@@ -369,7 +479,12 @@ class ArtifactPinRegistry:
             raise ValueError("Artifact pin requires target_id, holder, and reason")
         resolved_path = str(target_path.resolve()) if target_path is not None else None
         identity = pin_id or d.content_digest((target_id, holder, reason, resolved_path))
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with closing(connect_journal(self.path, isolation_level=None)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            prior = db.execute("SELECT target_id, target_path, holder, reason FROM artifact_pins WHERE pin_id=?",
+                               (identity,)).fetchone()
+            if prior and prior != (target_id, resolved_path, holder, reason):
+                raise ValueError("Pin identity already binds another target")
             db.execute(
                 "INSERT INTO artifact_pins (pin_id, target_id, target_path, holder, reason, active) "
                 "VALUES (?, ?, ?, ?, ?, 1) "
@@ -379,13 +494,13 @@ class ArtifactPinRegistry:
         return identity
 
     def unpin(self, pin_id: str) -> bool:
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with closing(connect_journal(self.path)) as db, db:
             return db.execute(
-                "UPDATE artifact_pins SET active = 0 WHERE pin_id = ? AND active = 1", (pin_id,),
+                "UPDATE artifact_pins SET active=0 WHERE pin_id=? AND active=1 AND holder!='rotation'", (pin_id,),
             ).rowcount == 1
 
     def active_pins(self, target_id: str | None = None) -> tuple[dict[str, object], ...]:
-        with closing(sqlite3.connect(self.path)) as db:
+        with closing(connect_journal(self.path)) as db:
             if target_id is None:
                 rows = db.execute(
                     "SELECT pin_id, target_id, target_path, holder, reason FROM artifact_pins WHERE active = 1",
@@ -401,28 +516,71 @@ class ArtifactPinRegistry:
             for row in rows
         )
 
+    def pin_checkpoint(self, local: VerifiedCheckpointReceipt) -> str:
+        if not local.valid():
+            raise ValueError("Invalid local receipt")
+        return self.pin(local.sha256, holder="rotation", reason="awaiting verified mirror",
+                        target_path=Path(local.path))
+
+    def mirror_checkpoint(
+        self, local: VerifiedCheckpointReceipt,
+        publish: Callable[[VerifiedCheckpointReceipt], VerifiedCheckpointReceipt],
+    ) -> VerifiedCheckpointReceipt:
+        """Hold local bytes through publication, including failed writes and interrupted retries."""
+        pin = self.pin_checkpoint(local)
+        path = Path(local.path)
+        if not verify_checkpoint(path, local):
+            raise ProtocolError(ErrorCode.RESOURCE_BUSY, "Invalid local checkpoint")
+        durable = publish(local)
+        self._verify_mirror(local, durable)
+        with closing(connect_journal(self.path)) as db, db:
+            db.execute("UPDATE artifact_pins SET active=0 WHERE pin_id=? AND holder='rotation'", (pin,))
+        return durable
+
+    @staticmethod
+    def _verify_mirror(
+        local: VerifiedCheckpointReceipt, durable: VerifiedCheckpointReceipt | None, *, is_final: bool = False,
+    ) -> None:
+        allowed, reason = can_prune_local_checkpoint(local, durable, is_final=is_final)
+        if not allowed or durable is None:
+            raise ProtocolError(ErrorCode.RESOURCE_BUSY, reason)
+        path, mirror = Path(local.path), Path(durable.path)
+        if path.samefile(mirror) or not verify_checkpoint(mirror, durable) or not verify_checkpoint(path, local):
+            raise ProtocolError(ErrorCode.RESOURCE_BUSY, "Checkpoint readback mismatch")
+
+    def prune_checkpoint(
+        self, local: VerifiedCheckpointReceipt, durable: VerifiedCheckpointReceipt | None, *, is_final: bool = False,
+    ) -> bool:
+        pin = self.pin_checkpoint(local)
+        self._verify_mirror(local, durable, is_final=is_final)
+        return self._cleanup(local.sha256, Path(local.path), pin)
+
     def cleanup_target(self, target_id: str, path: Path) -> bool:
-        """Delete a workspace or checkpoint target only when zero active pins hold it."""
+        return self._cleanup(target_id, path, None)
+
+    def _cleanup(self, target_id: str, path: Path, rotation_pin: str | None) -> bool:
+        if path.is_symlink():
+            raise ValueError("Refusing to clean a symlink")
         resolved = path.resolve()
-        with closing(sqlite3.connect(self.path)) as db:
-            held = db.execute(
-                "SELECT pin_id, holder, reason FROM artifact_pins "
-                "WHERE active = 1 AND (target_id = ? OR target_path = ?)",
-                (target_id, str(resolved)),
-            ).fetchall()
-        if held:
-            pin_id, holder, reason = held[0]
-            raise ProtocolError(
-                ErrorCode.RESOURCE_BUSY,
-                f"Cleanup refused: target {target_id!r} is pinned by {holder} ({reason}, pin={pin_id[:12]})",
-            )
-        if not resolved.exists():
-            return False
-        if resolved.is_dir() and not resolved.is_symlink():
-            shutil.rmtree(resolved)
-        else:
-            resolved.unlink()
-        return True
+        with closing(connect_journal(self.path, isolation_level=None)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if rotation_pin:
+                db.execute("UPDATE artifact_pins SET active=0 WHERE pin_id=? AND holder='rotation'", (rotation_pin,))
+            for target, name in db.execute("SELECT target_id, target_path FROM artifact_pins WHERE active=1"):
+                if target == target_id or name and (
+                    resolved.is_relative_to(name) or Path(name).is_relative_to(resolved)
+                ):
+                    raise ProtocolError(ErrorCode.RESOURCE_BUSY, "Cleanup refused: target is pinned")
+            if not resolved.exists():
+                return False
+            if rotation_pin is None and (resolved.name.endswith("fullstate.pt") or
+                                         resolved.is_dir() and any(resolved.rglob("*fullstate.pt"))):
+                raise ProtocolError(ErrorCode.RESOURCE_BUSY, "Fullstate cleanup requires a verified mirror")
+            if resolved.is_dir():
+                shutil.rmtree(resolved)
+            else:
+                resolved.unlink()
+            return True
 
 
 class UT1MLRunner:
@@ -433,14 +591,20 @@ class UT1MLRunner:
         self.pins = pins
         self._db_path = self.state_dir / "ut1_cpu_evidence.sqlite"
         self.state_dir.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(self._db_path)) as db, db:
+        with closing(connect_journal(self._db_path)) as db, db:
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("""
                 CREATE TABLE IF NOT EXISTS cpu_evidence (
                     input_digest TEXT PRIMARY KEY, payload BLOB NOT NULL
                 )
             """)
+            db.execute("CREATE TABLE IF NOT EXISTS guard_contracts (config TEXT PRIMARY KEY, policy BLOB NOT NULL)")
         self._runtime: LocalRuntime | None = None
+
+    def guard_policy(self, config: str) -> dict:
+        with closing(connect_journal(self._db_path)) as db:
+            row = db.execute("SELECT policy FROM guard_contracts WHERE config=?", (config,)).fetchone()
+        return json.loads(row[0]) if row else {}
 
     def attach(self, runtime: LocalRuntime) -> None:
         self._runtime = runtime
@@ -451,7 +615,7 @@ class UT1MLRunner:
         return self._runtime
 
     def read_cpu_evidence(self, input_digest: str) -> Mapping | None:
-        with closing(sqlite3.connect(self._db_path)) as db:
+        with closing(connect_journal(self._db_path)) as db:
             row = db.execute(
                 "SELECT payload FROM cpu_evidence WHERE input_digest = ?", (input_digest,),
             ).fetchone()
@@ -462,7 +626,7 @@ class UT1MLRunner:
             raise ValueError("CPU evidence requires a 64-hex stage input_digest")
         bound = {**evidence, "input_digest": input_digest}
         raw = d.canonical_json(bound)
-        with closing(sqlite3.connect(self._db_path)) as db, db:
+        with closing(connect_journal(self._db_path)) as db, db:
             db.execute(
                 "INSERT INTO cpu_evidence (input_digest, payload) VALUES (?, ?) "
                 "ON CONFLICT(input_digest) DO UPDATE SET payload = excluded.payload",
@@ -490,8 +654,10 @@ class UT1MLRunner:
             if ob.study_id == study_id and ob.kind == "blade_verdict"
             and ob.state in {d.ObligationState.PENDING, d.ObligationState.RETRY_WAIT}
         ]
-        for _ in range(len(pending)):
-            claimed = runtime.service.next(c.NextCommand(study_id, ("blade_verdict",), True), actor)
+        for target in pending:
+            claimed = runtime.service.next(c.NextCommand(
+                study_id, ("blade_verdict",), True, target_obligation_id=target.obligation_id,
+            ), actor)
             if not isinstance(claimed, d.CommandReceipt) or claimed.error is not None or not claimed.response:
                 break
             obligation: d.Obligation = claimed.response["obligation"]
@@ -501,9 +667,14 @@ class UT1MLRunner:
                 if preflight_argv is not None:
                     if cwd is None or expected_source_digest is None or frozen_sources is None:
                         raise ValueError("Subprocess CPU preflight requires cwd, expected_source_digest, and sources")
+                    policy = self.guard_policy(obligation.envelope.context.get("applied_config_digest", ""))
+                    binding = policy.get("param_contract")
                     _, bundle = run_cpu_preflight(
                         preflight_argv, cwd=cwd, input_digest=digest, timeout_s=timeout_s,
                         expected_source_digest=expected_source_digest, frozen_sources=frozen_sources,
+                        param_contract=ModelParamContract(**binding) if binding else None,
+                        require_packing_invariance=policy.get("require_packing_invariance", False),
+                        minimum_packing_units=policy.get("minimum_packing_units", 1),
                     )
                     self.record_cpu_evidence(digest, bundle)
                 elif evidence_builder is not None:
@@ -523,9 +694,11 @@ class UT1MLRunner:
     def submit_experiment(
         self, study_id: str, *, experiment_id: str, attempt_id: str, arm_name: str,
         commands: Mapping[str, Sequence[str]], workspace: Path, eval_contract_id: str = "open",
-        accelerator_count: int = 2, paired_topology: bool = False, preset_scale: str = "pilot",
+        accelerator_count: int | None = None, paired_topology: bool = False, preset_scale: str = "pilot",
         control_exp_id: str | None = None, scope_key: str = "default", intervention: str = "",
-        timeout_s: float = 600.0, idempotency_key: str | None = None,
+        timeout_s: float | None = None, idempotency_key: str | None = None,
+        profile: str | None = None, param_contract: ModelParamContract | None = None,
+        require_packing_invariance: bool = False, resume: Mapping | None = None, **launch_options,
     ) -> d.CommandReceipt:
         """Freeze workspace source, build H200 fit->predict stages, and submit to authority."""
         from looplab.runtime.managed_stage import capture_source
@@ -536,7 +709,25 @@ class UT1MLRunner:
         source_ref = capture_source(
             workspace.resolve(), runtime.artifacts, runtime.owner, excluded={runtime.state_dir},
         )
-        stages = stage_plan(commands, count=accelerator_count, timeout_s=timeout_s, paired=paired_topology)
+        stages = stage_plan(commands, count=accelerator_count, timeout_s=timeout_s, paired=paired_topology,
+                            profile=profile, **launch_options)
+        if profile:
+            preset_scale = "full" if LAUNCH_PROFILES[profile].examples == PRESETS["full"] else "pilot"
+        if profile == "full_4b_4gpu" and (not param_contract or not param_contract.manifest_sha256
+            or set(param_contract.expected_frozen_names) != {"item_bias", "query_bias", "qwen.embed_tokens.weight"}
+            or param_contract.expected_trainable_count != 589):
+            raise ValueError("Full 4B requires the owner-pinned 3/589 parameter manifest")
+        if resume is not None:
+            stages = resume_plan(stages, **resume)
+        if param_contract is not None or require_packing_invariance:
+            policy = {"param_contract": param_contract, "require_packing_invariance": require_packing_invariance,
+                      "minimum_packing_units": 1536 if profile == "full_4b_4gpu" else 1}
+            policy_digest = d.content_digest(policy)
+            stages = tuple(replace(stage, checkpoint={**stage.checkpoint, "policy_digest": policy_digest})
+                           for stage in stages)
+            with closing(connect_journal(self._db_path)) as db, db:
+                db.execute("INSERT OR IGNORE INTO guard_contracts VALUES (?,?)",
+                           (d.content_digest(stages), d.canonical_json(policy)))
         payload = c.ExperimentPayload(
             experiment_id=experiment_id,
             attempt_id=attempt_id,

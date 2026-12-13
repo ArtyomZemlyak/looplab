@@ -191,6 +191,10 @@ def _resources(
         "active": output.compact(observed.get("active", slots), 40),
         "free_slots": number("free_slots"),
         "gpu_h_spent": number("gpu_h_spent", sum(row.device_hours_spent for row in attempts)),
+        "gpu_h_reserved": number("gpu_h_reserved", sum(
+            max(0, row.estimated_device_hours - row.device_hours_spent) for row in attempts
+            if row.state in _ACTIVE_ATTEMPTS | {AttemptState.QUEUED, AttemptState.READY, AttemptState.EXITED}
+        )),
         "gpu_h_cap": number("gpu_h_cap", revision.budget.device_hours_cap if revision else None),
         "usd_spent": number("usd_spent", sum(row.usd_spent for row in attempts)),
         "usd_cap": number("usd_cap", revision.budget.usd_cap if revision else None),
@@ -241,9 +245,13 @@ def build_meter(
     slots, display_attempt, resumable = _execution_activity(snapshot, attempts)
     revision = next((row for row in snapshot.revisions
                      if (row.study_id, row.protocol_rev) == (study.study_id, study.protocol_rev)), None)
-    contract = revision.eval_contracts[0] if revision and revision.eval_contracts else None
+    contracts = revision.eval_contracts if revision else ()
     experiments = {row.experiment_id: row for row in snapshot.experiments if row.study_id == study.study_id}
-    best = _best_measurement(attempts, experiments, contract, snapshot.science_meter.get("best"))
+    best = None
+    for contract in sorted(contracts, key=lambda row: row.inferential_tier != "EXPLORATORY"):
+        best = _best_measurement(attempts, experiments, contract, snapshot.science_meter.get("best"))
+        if best is not None:
+            break
 
     problems = _open_problems(snapshot, study)
     pending = sorted(
@@ -282,6 +290,11 @@ def build_meter(
         "overflow": output.overflow,
     })
     output.add_rows(resume_rows, resumable[:1], output.resume_row)
+    if display_attempt and display_attempt.observed_process:
+        output.add_field(resources, "observed_accelerators", display_attempt.observed_accelerator_count)
+        for key in ("step", "total_steps"):
+            if key in display_attempt.progress:
+                output.add_field(resources, key, display_attempt.progress[key])
     if "pool" in snapshot.resource_meter:
         output.add_field(resources, "pool", snapshot.resource_meter["pool"])
     if best is not None and "ci95" in best:

@@ -642,6 +642,25 @@ def test_hot_path_filesystem_refuses_remote_volatile_and_unknown_mounts(
     assert SQLiteAuthorityStore(target, volatile_demo=True).health().healthy
 
 
+def test_overlay_filesystem_requires_explicit_opt_in_and_still_refuses_remote(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("LOOPLAB_ALLOW_OVERLAY_LOCAL", raising=False)
+    monkeypatch.setattr(sqlite_store, "_mounts", lambda: iter([(Path("/"), "overlay")]))
+    target = Path("/mock-local/authority.sqlite")
+    with pytest.raises(ProtocolError, match="overlay"):
+        check_local_filesystem(target)
+
+    monkeypatch.setenv("LOOPLAB_ALLOW_OVERLAY_LOCAL", "1")
+    check_local_filesystem(target)
+
+    monkeypatch.setattr(
+        sqlite_store, "_mounts", lambda: iter([(Path("/"), "overlay"), (target.parent, "fuse.geesefs")]),
+    )
+    with pytest.raises(ProtocolError, match="fuse.geesefs"):
+        check_local_filesystem(target)
+
+
 def test_missing_mount_information_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     def denied() -> Iterator[tuple[Path, str]]:
         raise PermissionError("Mount information unavailable")
@@ -1067,9 +1086,10 @@ def test_kernel_grant_and_observation_persist_allocator_custody(tmp_path: Path) 
 
 
 def test_mount_probe_uses_most_specific_local_mount(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    mount = tmp_path.resolve()
+    mount = Path("/mock-local")
     monkeypatch.setattr(sqlite_store, "_mounts", lambda: iter([(Path("/"), "nfs"), (mount, "ext4")]))
-    assert SQLiteAuthorityStore(mount / "authority.sqlite").health().healthy
+    check_local_filesystem(mount / "authority.sqlite")
+    assert SQLiteAuthorityStore(tmp_path / "authority.sqlite", volatile_demo=True).health().healthy
 
 
 def test_mount_probe_refuses_ambiguous_stacked_mounts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

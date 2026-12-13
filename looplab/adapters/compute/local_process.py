@@ -57,6 +57,8 @@ def _check_grant(grant: ExecutionGrant, evaluator: tuple[str, ...] | None = None
     ):
         raise _unknown("Execution grant has an invalid fence")
     stage = grant.stage
+    if not stage.valid_environment():
+        raise ProtocolError(ErrorCode.INVALID_REQUEST, "Invalid or reserved stage environment")
     argv = evaluator if evaluator is not None else stage.argv
     if evaluator is not None and (stage.role != "score" or stage.argv or not stage.evaluator_ref):
         raise ProtocolError(ErrorCode.INVALID_REQUEST, "Evaluator argv require an authority-bound score stage")
@@ -284,7 +286,8 @@ def _wait_for_stage(
     result_path: Path, timeout: float | None, stopping: Callable[[], bool],
 ) -> tuple[StageState, bool]:
     """Wait for exit, cancellation, or timeout while journaling detached processes."""
-    _write(result_path.with_suffix(".running"), {"monotonic": time.monotonic()})
+    launched = heartbeat_at = time.monotonic()
+    _write(result_path.with_suffix(".running"), {"monotonic": launched})
     deadline = None if timeout is None else time.monotonic() + timeout
     scan_at = 0.0
     detached_path = result_path.with_suffix(".detached")
@@ -295,6 +298,11 @@ def _wait_for_stage(
         now = time.monotonic()
         if deadline is not None and now >= deadline:
             return StageState.FAILED, True
+        if now >= heartbeat_at:
+            _write(result_path.with_suffix(".heartbeat"), {
+                "monotonic": now, "elapsed_s": now - launched, "utc": time.strftime("%FT%TZ", time.gmtime()),
+            })
+            heartbeat_at = now + 30
         if now >= scan_at:
             newly_detached = {}
             for pid, started in _supervised_tree(parent, tracked).items():
@@ -461,7 +469,15 @@ class LocalProcessBackend:
             needs = _requirements(grant.stage.resources)
             devices = assigned_devices
             if devices is None:
-                devices = () if self._allocator is None else self._allocator.leased_devices(grant.reservation)
+                try:
+                    devices = () if self._allocator is None else self._allocator.leased_devices(grant.reservation)
+                except ProtocolError as exc:
+                    if exc.code == ErrorCode.RESOURCE_BUSY:
+                        # Under the custody lock, a fresh invocation cannot already have launched.
+                        _write(path, {"invocation_key": grant.invocation_key, "grant_digest": digest,
+                                      "fence": grant.fence, "boot_id": self._boot, "reservation": grant.reservation,
+                                      "resources": grant.stage.resources})
+                    raise
             if len(devices) != needs.count or any(row["node"] != "local" for row in devices) or (
                 needs.vendor is not None and any(row["vendor"] != needs.vendor for row in devices)
             ):
@@ -486,8 +502,9 @@ class LocalProcessBackend:
                          str(path.with_suffix(".result"))),
                         stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
                         env={**accelerator_environment(devices, {
-                            key: value for key, value in os.environ.items()
-                            if key in {"PATH", "LANG", "LC_ALL", "TZ"}
+                            **{k: v for k, v in os.environ.items()
+                               if k in {"PATH", "LANG", "LC_ALL", "TZ", "HOME", "TMPDIR"}},
+                            **grant.stage.env,
                         }), **(rank_environment or {}), **(prepared[1] if prepared else {})},
                     )
                     native = self._open_launch_gate(
@@ -621,7 +638,8 @@ class LocalProcessBackend:
         result = _read(path.with_suffix(".result"))
         if result is None:
             terminal = StageState.CANCELLED if record.get("forced_cancel_delivered") else StageState.CRASHED
-            result = {"state": terminal}
+            heartbeat = _read(path.with_suffix(".heartbeat")) or {}
+            result = {"state": terminal, "elapsed_s": heartbeat.get("elapsed_s", 0.0)}
         return self._terminal(path, record, lookup, result, announce_unknown)
 
     def reconcile(self, lookup: ExecutionLookup) -> ExecutionObservation:

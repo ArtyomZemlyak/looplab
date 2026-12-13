@@ -53,13 +53,13 @@ def test_submit_executes_frozen_tree_and_seals_outputs(runtime, tmp_path, monkey
     source = tmp_path / "source"
     source.mkdir()
     script = source / "train.sh"
-    script.write_text("printf frozen > result")
+    script.write_text('test "$STAGE_VALUE" = frozen && printf "$STAGE_VALUE" > result')
     manifest = source / "stages.yaml"
     manifest.write_text("""api_version: looplab.stages/v1
 stages:
   - id: train
     role: fit
-    run: {argv: [bash, train.sh]}
+    run: {argv: [bash, train.sh], env: {STAGE_VALUE: frozen}}
     outputs: {result: result}
   - id: scan
     role: postprocess
@@ -210,7 +210,9 @@ def test_native_inventory_honors_masks_and_external_occupancy(monkeypatch):
     assert accelerators.NvidiaGPUProvider().devices() == () and not calls
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-a,GPU-b")
     monkeypatch.setenv("NVIDIA_VISIBLE_DEVICES", "all")
-    assert [row.binding_id for row in accelerators.NvidiaGPUProvider().devices()] == ["GPU-b"]
+    rows = accelerators.NvidiaGPUProvider().devices()
+    assert [row.binding_id for row in rows if not row.externally_busy] == ["GPU-b"]
+    assert rows[0].externally_busy
 
 
 def test_supervisor_waiting_placements_enter_aging_queue(runtime, tmp_path, monkeypatch):
@@ -453,8 +455,9 @@ def test_vault_checks_revised_fence_before_burning_ticket(tmp_path):
     assert not reads and ledger.ticket_state("ticket") == TicketState.MINTED
 
 
-def test_owner_can_replace_stale_socket_but_not_live_socket(tmp_path):
-    address = tmp_path / "ll.sock"
+def test_owner_can_replace_stale_socket_but_not_live_socket(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    address = Path("ll.sock")
     with socket.socket(socket.AF_UNIX) as listener:
         listener.bind(str(address))
         listener.listen()
@@ -585,7 +588,9 @@ def test_nvidia_occupancy_ignores_blank_lines_and_filters_mig(monkeypatch):
     monkeypatch.setattr(accelerators, "_query", query)
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     monkeypatch.delenv("NVIDIA_VISIBLE_DEVICES", raising=False)
-    assert [row.binding_id for row in accelerators.NvidiaGPUProvider().devices()] == ["GPU-b"]
+    rows = accelerators.NvidiaGPUProvider().devices()
+    assert [row.binding_id for row in rows if not row.externally_busy] == ["GPU-b"]
+    assert rows[0].externally_busy
 
 
 def test_exec_backend_capabilities_searches_configured_and_env_path(tmp_path):
@@ -776,7 +781,7 @@ def test_ack_paired_comparison_fact_settles_draining_study_and_postgres_capabili
     _until(lambda: _snapshot(runtime).studies[0].state == d.StudyState.COMPLETED, tick=runtime.tick)
 
 
-def test_recover_local_drains_physical_release_and_failed_checkpoint_cleans_run_dir(runtime, tmp_path):
+def test_recover_local_drains_physical_release_and_failed_checkpoint_cleans_run_dir(runtime, tmp_path, monkeypatch):
     _start(runtime)
     stage = d.StageSpec("train", "fit", ("true",), cwd=str(tmp_path), resources=d.ResourceSpec(accelerator_count=1))
     submitted = runtime.service.submit(c.SubmitExperiment(
@@ -791,7 +796,18 @@ def test_recover_local_drains_physical_release_and_failed_checkpoint_cleans_run_
     _until(lambda: runtime.service.compute.reconcile(
         runtime.supervisor._lookup(_snapshot(runtime).stages[0]),
     ).state == d.StageState.SUCCEEDED)
+    pending = runtime.authority.pending_outbox
+    backlog = tuple(d.OutboxItem(d.ActionKey(f"other-{i}"), "local", "study", "other", str(i)) for i in range(125))
+
+    def paged(actor, *, expected_incarnation, limit):
+        items = pending(actor, expected_incarnation=expected_incarnation, limit=limit)
+        return (*backlog, *items)[:limit]
+
+    monkeypatch.setattr(runtime.authority, "pending_outbox", paged)
     recovered = runtime.supervisor.recover_local_execution(invocation)
+    spent = _snapshot(runtime).attempts[0].device_hours_spent
+    runtime.supervisor.recover_local_execution(invocation)
+    assert spent > 0 and _snapshot(runtime).attempts[0].device_hours_spent == spent
     assert recovered.state == d.StageState.SUCCEEDED
     assert recovered.release_pending is False
     plan = runtime.allocator.plan(

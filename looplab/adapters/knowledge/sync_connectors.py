@@ -7,11 +7,11 @@ an atomic version comparison and honor the action key on write retries.
 """
 
 from __future__ import annotations
-
 import json
 import os
 import re
 import sqlite3
+
 import stat
 import tempfile
 from abc import ABC, abstractmethod
@@ -25,6 +25,7 @@ from typing import Any, Literal, Protocol, Self, overload
 import yaml
 from yaml.nodes import MappingNode
 
+from looplab.adapters.sqlite import connect as connect_journal
 from looplab.protocol import dto as d
 from looplab.protocol.errors import ErrorCode, ProtocolError
 
@@ -229,7 +230,7 @@ class _KnowledgeBaseSync(ABC):
             state_path = ":memory:" if store.path == ":memory:" else str(Path(store.path).resolve()) + ".sync.sqlite"
         self._lock = RLock()
         with ExitStack() as cleanup:
-            self._journal = sqlite3.connect(state_path, isolation_level=None, check_same_thread=False)
+            self._journal = connect_journal(state_path, isolation_level=None, check_same_thread=False)
             cleanup.callback(self._journal.close)
             self._journal.row_factory = sqlite3.Row
             self._journal.execute("PRAGMA journal_mode = WAL")

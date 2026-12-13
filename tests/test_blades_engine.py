@@ -641,7 +641,7 @@ def test_real_deadline_holds_worker_slot_and_applies_recorded_fallback(registry:
 
 
 def test_ll_pipeline_table_json_and_owner_toggle(lab: SimpleNamespace, registry: SQLiteBladeRegistry) -> None:
-    import httpx
+    from .test_clients_and_delivery import TestClient
 
     from looplab.clients.cli import main
     from looplab.clients.http_server import HeaderAuth
@@ -662,13 +662,9 @@ def test_ll_pipeline_table_json_and_owner_toggle(lab: SimpleNamespace, registry:
 
     class LocalHTTP:
         def request(self, method: str, path: str, arguments: d.JSONMap | None = None) -> Reply:
-            async def invoke() -> Reply:
-                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test",
-                                             headers={OWNER_HEADER: "test-owner-token"}) as http:
-                    reply = await http.request(method, path, json=arguments)
-                return Reply(reply.status_code, reply.json())
-
-            return asyncio.run(invoke())
+            with TestClient(app, headers={OWNER_HEADER: "test-owner-token"}) as http:
+                reply = http.request(method, path, json=arguments)
+            return Reply(reply.status_code, reply.json())
 
     client = LoopLabClient()
     client.http = LocalHTTP()

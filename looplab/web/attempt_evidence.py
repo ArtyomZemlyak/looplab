@@ -66,9 +66,15 @@ def _stage_files(
     try:
         row = _manifest(store, d.ArtifactRef(stage.output_manifest_ref), actor)
         outputs = row.get("outputs")
-        if (row.get("stage_id") != stage.stage_id
-            or row.get("attempt_id") != (stage.reused_from_attempt or stage.attempt_id)
-            or not isinstance(outputs, Mapping)):
+        has_ids = "stage_id" in row or "attempt_id" in row
+        if has_ids and (row.get("stage_id") != stage.stage_id
+                        or row.get("attempt_id") != (stage.reused_from_attempt or stage.attempt_id)):
+            return
+        if (not has_ids or ("invocation" in row and not stage.reused_from_attempt)) and (
+            not stage.invocation_key or row.get("invocation") != stage.invocation_key
+        ):
+            return
+        if not isinstance(outputs, Mapping):
             return
         for label, output in outputs.items():
             name = stage.spec.outputs.get(label, label) if stage.spec else label

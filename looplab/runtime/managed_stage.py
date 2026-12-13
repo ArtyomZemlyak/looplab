@@ -28,10 +28,13 @@ def capture_source(
 
 class ManagedStageFiles:
     def __init__(
-        self, root: Path, store: ArtifactStore, *,
+        self, root: Path, store: ArtifactStore, *, max_output_bytes: int = 512 * 1024**2,
         open_evaluators: Mapping[str, tuple[str, ...]] | None = None,
         protected_execution: Callable[[d.Attempt, tuple[d.StageSpec, ...], d.AccessContext], None] | None = None,
     ) -> None:
+        if type(max_output_bytes) is not int or max_output_bytes < 1:
+            raise ValueError("Invalid stage output limit")
+        self.max_output_bytes = max_output_bytes
         self.root = root
         self.store = store
         self._protected_execution = protected_execution
@@ -148,8 +151,12 @@ class ManagedStageFiles:
             return observed, ()
         assert stage.spec is not None
         try:
-            outputs = _capture_outputs(stage.spec.outputs, contained_path(work, stage.spec.cwd), self.store, access)
-            ref = _put_json(self.store, access, {"invocation": stage.invocation_key, "outputs": outputs})
+            outputs = _capture_outputs(stage.spec.outputs, contained_path(work, stage.spec.cwd), self.store,
+                                       access, max_bytes=self.max_output_bytes)
+            ref = _put_json(self.store, access, {
+                "invocation": stage.invocation_key, "outputs": outputs,
+                "stage_id": stage.stage_id, "attempt_id": stage.attempt_id,
+            })
         except (OSError, ValueError, ProtocolError):
             return replace(observed, state=d.StageState.FAILED), ()
         return replace(observed, output_manifest_ref=ref.sha256), (ref,)

@@ -344,3 +344,107 @@ def test_guide_formats_guidance_and_file_output(tmp_path, format_name, dial):
     path.write_text("owner edits")
     refused = _process(*args, "--out", str(path), cwd=tmp_path)
     assert refused.returncode == 1 and path.read_text() == "owner edits"
+
+
+@pytest.mark.parametrize("drain", [False, True])
+def test_live_adoption_updates_same_attempt_and_closes_without_rerun(study, tmp_path, drain, monkeypatch):
+    from types import SimpleNamespace
+    from looplab.adapters.compute.accelerators import NvidiaGPUProvider
+    from looplab.clients.http_server import HeaderAuth
+    from looplab.clients.sdk import OWNER_HEADER
+    from looplab.web.app import create_app
+    from tests.test_clients_and_delivery import TestClient
+
+    client, runtime, access = study
+    folder = tmp_path / "training"
+    folder.mkdir()
+    with (folder / "state.pt").open("wb") as stream:
+        stream.truncate(100 * 1024**2)
+    progress = folder / "PROGRESS.json"
+    with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"]) as child:
+        devices = (SimpleNamespace(external_pids=(child.pid,)), SimpleNamespace(external_pids=()))
+        monkeypatch.setattr(NvidiaGPUProvider, "devices", lambda _: devices)
+        args = ("adopt", str(child.pid), "--study-id", "trial", "--run-dir", str(folder))
+        try:
+            for step, hours in ((12000, 78.5), (12500, 81.0), (13000, 80.5)):
+                progress.write_text(json.dumps({"step": step, "total_steps": 46422, "gpu_hours_cum": hours}))
+                observed = _main(client, *args)
+                attempt, manifest = _read_observation_manifest(runtime, access, observed["submission"])
+                assert attempt["state"] == "RUNNING" and attempt["progress"]["step"] == step
+                assert attempt["provenance_level"] == "UNMANAGED_ADOPTED"
+                assert attempt["measurement_validity"] == "UNVERIFIED_SELF_REPORTED"
+                assert manifest["external_artifacts"][0]["skipped_reason"] == "exceeds_cas_limit"
+                meter = client.status(study_id="trial")
+                assert meter["science"]["attempts"] == 1 and "best" not in meter["science"]
+                assert meter["resources"]["gpu_h_spent"] == (78.5 if step == 12000 else 81)
+                assert meter["resources"]["step"] == step
+            assert sum(p.stat().st_size for p in (runtime.state_dir / "artifacts").rglob("*") if p.is_file()) < 2**20
+            assert child.poll() is None
+            app = create_app(runtime.service, auth=HeaderAuth(owners={"fixture": access}))
+            with TestClient(app, headers={OWNER_HEADER: "fixture"}) as http:
+                overview = http.get("/api/overview?study_id=trial").json()["meter"]
+                assert overview["resources"]["observed_accelerators"] == 1
+                assert overview["resources"]["step"] == 13000
+                info = http.get("/api/attempts/" + attempt["attempt_id"]).json()
+                assert info["attempt"]["progress"]["total_steps"] == 46422
+                assert info["badges"]["provenance"] == "UNMANAGED_ADOPTED"
+            if drain:
+                reply = client.invoke("finish", {"study_id": "trial", "intent": "complete",
+                                                 "summary": "done", "fact_refs": []})
+                assert reply.status == 200 and client.status(study_id="trial")["state"] == "DRAINING"
+        finally:
+            child.terminate()
+    closed = _main(client, *args, "--exit-code", "1")["submission"]["response"]["attempt"]
+    assert closed["state"] == "FAILED" and closed["attempt_id"] == attempt["attempt_id"]
+    if drain:
+        assert client.status(study_id="trial")["state"] == "COMPLETED"
+    assert client.status(study_id="trial")["resources"]["active_slots"] == 0
+
+
+def test_wrapped_progress_and_custom_limit(study):
+    client, _, _ = study
+    result = _main(client, "wrap", "--study-id", "trial", "--max-artifact-bytes", "2", "--", "sh", "-c",
+                   """echo '{"step":3}' > "$LOOPLAB_RUN_DIR/PROGRESS.json"; echo large > "$LOOPLAB_OUT_DIR/data" """)
+    assert result["submission"]["response"]["attempt"]["provenance_level"] == "WRAPPED_OBSERVED"
+    assert result["metrics"]["step"] == 3
+    assert result["external_artifacts"][0]["size_bytes"] == 6
+
+
+def test_contract_selection_and_renewal(study):
+    client, _, _ = study
+    term = client.status(study_id="trial")["driver_term"]
+    assert client.renew_driver("trial")["response"]["driver"]["driver_term"] == term
+    with pytest.raises(ValueError, match="amend"):
+        cli._contract_id({"eval_contracts": []}, None)
+    revision = {"eval_contracts": [{"eval_contract_id": name, "inferential_tier": level} for name, level in
+                                   (("open", "EXPLORATORY"), ("closed", "FINAL_LOCKBOX"))]}
+    assert cli._contract_id(revision, None, exploratory_auto=True) == "open"
+    with pytest.raises(ValueError, match="exploratory"):
+        cli._contract_id(revision, "closed", exploratory_auto=True)
+    with pytest.raises(ValueError, match="exploratory"):
+        cli._contract_id({"eval_contracts": revision["eval_contracts"][1:]}, None, exploratory_auto=True)
+    with pytest.raises(ValueError, match="Multiple.*open, closed"):
+        cli._contract_id(revision, None)
+    with pytest.raises(ValueError, match="Unknown.*open, closed"):
+        cli._contract_id(revision, "typo")
+
+
+def test_managed_no_wait_and_chunked_wait(study, monkeypatch):
+    client, runtime, _ = study
+    calls = []
+    original = client.invoke
+
+    def invoke(verb, args):
+        if verb == "wait":
+            calls.append(args)
+            if len(calls) == 1:
+                return cli.Reply(200, {"timed_out": True})
+            return original(verb, {**args, "timeout_s": 5})
+        return original(verb, args)
+
+    monkeypatch.setattr(client, "invoke", invoke)
+    args = ("run", "--study-id", "trial", "--cmd", "true")
+    assert _main(client, *args, "--no-wait")["attempt_id"] and not calls
+    runtime.supervisor.start()
+    _main(client, *args, "--wait-timeout-s", "0")
+    assert len(calls) == 2 and calls[0]["timeout_s"] == 300

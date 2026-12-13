@@ -329,7 +329,13 @@ class KernelService:
             if isinstance(request, cmd.SubmitAmend):
                 return self._amend(request.payload, snapshot, study, revision, access, time, key)
             self._rules.leases.require_driver(study, self._driver(snapshot, study), access, time, request.driver_term)
-            if study.state != d.StudyState.OPEN:
+            closing_observation = (
+                study.state in {d.StudyState.DRAINING, d.StudyState.ABORTING}
+                and isinstance(request, cmd.SubmitAdopt) and request.payload.update_existing
+                and any(row.attempt_id == request.payload.attempt_id and row.observed_process
+                        for row in snapshot.attempts)
+            )
+            if study.state != d.StudyState.OPEN and not closing_observation:
                 raise refuse_admission("study_open", study.study_id, "The study is closed to new submissions")
             if isinstance(request, cmd.SubmitCard):
                 return self._card(request.payload, snapshot, study, revision, access, time, key)
@@ -518,7 +524,8 @@ class KernelService:
     ) -> _WriteResult:
         """Freeze a submission and admit it, or record the gate that holds it."""
         payload = request.payload
-        if any(row.attempt_id == payload.attempt_id for row in snapshot.attempts):
+        previous = next((row for row in snapshot.attempts if row.attempt_id == payload.attempt_id), None)
+        if previous and not (isinstance(payload, cmd.AdoptPayload) and payload.update_existing):
             raise ProtocolError(E.PROTOCOL_REV_CONFLICT, "Attempt ID is already in use")
         contract = self._eval_contract(revision, payload.eval_contract_id)
         admission = getattr(payload, "protected_admission", None)
@@ -534,6 +541,19 @@ class KernelService:
             experiment, attempt = self._evaluation_design(request, snapshot, study, contract, access)
         else:
             experiment, attempt, card = self._new_experiment_design(request, snapshot, study, contract)
+        if previous is not None:
+            current = next((r for r in snapshot.experiments if r.experiment_id == previous.experiment_id), None)
+            if (not current or previous.attempt_kind != "adopted" or not previous.observed_process
+                or previous.provenance_level != d.ExecutionProvenance.UNMANAGED_ADOPTED
+                or previous.state not in {d.AttemptState.RUNNING, d.AttemptState.UNKNOWN}
+                or previous.study_id != study.study_id or previous.protocol_rev != study.protocol_rev
+                or previous.experiment_id != experiment.experiment_id or current.eval_contract != contract
+                or previous.source_digest != attempt.source_digest
+                or previous.applied_config_digest != attempt.applied_config_digest):
+                raise ProtocolError(E.PROTOCOL_REV_CONFLICT, "Cannot replace an unrelated or settled attempt")
+            body, events, changes, outbox = self._adopt_experiment(payload, study, current, previous, access, time, key)
+            changes, terminal = self._settle_study(snapshot, changes, study, key, access, time)
+            return body, (*events, *terminal), changes, outbox
         self._validate_experiment_identity(snapshot, experiment, attempt)
         fingerprint = d.content_digest(
             experiment.intervention or (attempt.source_digest, attempt.applied_config_digest),
@@ -810,17 +830,30 @@ class KernelService:
             d.MeasurementValidity.UNVERIFIED_SELF_REPORTED if payload.self_reported_metrics
             else d.MeasurementValidity.NOT_MEASURED
         )
-        if payload.observe_only:
-            event = self._event(key, access, time, study, "attempt_adoption_observed", {
-                "observation_id": attempt.attempt_id, "artifacts": payload.artifacts,
-            })
-            return {"observation_id": attempt.attempt_id, "observe_only": True}, (event,), d.AuthorityChanges(), ()
+        process = {}
+        if payload.observed_pid is not None:
+            process = {"pid": payload.observed_pid, "started": payload.observed_process_start_time,
+                       "boot_id": payload.observed_boot_id, "run_dir": payload.observed_run_dir}
+            if (payload.wrapped or not payload.observed_boot_id or not payload.observed_run_dir
+                or not payload.observed_process_start_time or payload.observed_pid < 1
+                or (attempt.observed_process and attempt.observed_process != process)
+                or (not attempt.observed_process and not payload.observe_only)):
+                raise ProtocolError(E.INVALID_REQUEST, "Process identity is incomplete or changed")
+        if (payload.observe_only and (not process or payload.observed_exit_code is not None)
+            or attempt.observed_process and not process or not _finite_float(payload.observed_device_hours)
+            or payload.observed_device_hours < 0 or payload.observed_accelerator_count < 0):
+            raise ProtocolError(E.INVALID_REQUEST, "Invalid process observation")
         if payload.wrapped and payload.observed_exit_code is None:
             raise ProtocolError(E.INVALID_REQUEST, "A wrapped terminal requires an observed exit code")
         failed = payload.observed_exit_code not in (0, None)
         attempt = replace(
             attempt, attempt_kind="adopted",
-            state=d.AttemptState.FAILED if failed else d.AttemptState.SUCCEEDED,
+            state=(d.AttemptState.RUNNING if payload.observe_only else
+                   d.AttemptState.UNKNOWN if process and payload.observed_exit_code is None else
+                   d.AttemptState.FAILED if failed else d.AttemptState.SUCCEEDED),
+            observed_process=process, observed_accelerator_count=payload.observed_accelerator_count,
+            device_hours_spent=max(attempt.device_hours_spent, payload.observed_device_hours),
+            progress=payload.progress,
             execution_outcome=(None if payload.observed_exit_code is None else
                                d.ExecutionOutcome.FAILED if failed else d.ExecutionOutcome.SUCCEEDED),
             measurement_validity=validity,
@@ -829,6 +862,10 @@ class KernelService:
             scientific_assessment=d.ScientificAssessment.EXPLORATORY_ONLY,
             metrics=payload.self_reported_metrics, artifact_refs=payload.artifacts,
         )
+        if process and payload.observed_exit_code is None:
+            body = {"observation_id": attempt.attempt_id, "observe_only": True, "attempt": attempt}
+            event = self._event(key, access, time, study, "attempt_adoption_observed", body)
+            return body, (event,), d.AuthorityChanges(experiments=(experiment,), attempts=(attempt,)), ()
         event = self._event(key, access, time, study, "attempt_adopted", {"attempt": attempt})
         return {"attempt": attempt}, (event,), d.AuthorityChanges(experiments=(experiment,), attempts=(attempt,)), (
             self._outbox(key, study, "project_knowledge", attempt.attempt_id),
@@ -840,6 +877,8 @@ class KernelService:
         """Validate stage order, protected scoring, and enforceable resource requests."""
         order = self._rules.state_machine.stage_order(stages)
         for stage in stages:
+            if not stage.valid_environment():
+                raise ProtocolError(E.INVALID_REQUEST, "Invalid or reserved stage environment")
             resource = stage.resources
             if min(
                 resource.cpu_cores, resource.ram_mib, resource.accelerator_count, resource.accelerator_memory_mib,
@@ -953,6 +992,9 @@ class KernelService:
                     envelope = d.TaskEnvelope(obligation_id, digest, revision.protocol_rev,
                                               manifest.manifest.get("output_schema_ref", manifest.manifest_digest),
                                               {"stage_id": stage.stage_id, "blade_id": manifest.blade_id,
+                                               "applied_config_digest": attempt.applied_config_digest,
+                                               "stage_policy_digest": (stage.spec.checkpoint.get("policy_digest")
+                                                                       if stage.spec else None),
                                                "attempt_id": attempt.attempt_id})
                     new_obligations[obligation_id] = d.Obligation(
                         obligation_id, study.namespace_id, study.study_id, "blade_verdict", envelope,
@@ -1070,6 +1112,7 @@ class KernelService:
             row for row in snapshot.obligations
             if row.namespace_id == access.namespace_id
             and (request.study_id is None or row.study_id == request.study_id)
+            and (request.target_obligation_id is None or row.obligation_id == request.target_obligation_id)
             and (not request.kinds or row.kind in request.kinds)
             and (access.role == "owner" or row.acceptance != d.AcceptanceMode.HUMAN_APPROVAL and (
                 "claim" in access.capabilities or f"claim:{row.kind}" in access.capabilities
@@ -1399,6 +1442,7 @@ class KernelService:
                 if observed.state != d.StageState.CRASHED and stage.state != d.StageState.EXITED:
                     stage = self._rules.state_machine.transition_stage(stage, d.StageState.EXITED)
             stage = self._rules.state_machine.transition_stage(stage, observed.state)
+            stage = replace(stage, observation_rev=stage.observation_rev + 1)
             evidence = request.evidence
             self._validate_stage_evidence(evidence, stage, access)
             changes, outbox = self._advance_attempt(snapshot, study, revision, attempt, stage, evidence, key)

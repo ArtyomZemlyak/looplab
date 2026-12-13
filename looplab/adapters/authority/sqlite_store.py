@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, closing, contextmanager
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, field as dataclass_field, fields, replace
 from datetime import datetime, timezone
 from enum import StrEnum
 from graphlib import CycleError, TopologicalSorter
 import json
+from math import isfinite
 import os
 from pathlib import Path
 import re
@@ -61,11 +62,13 @@ def _mounts() -> Iterator[tuple[Path, str]]:
             yield Path(_unescape_mount_path(match[1])), match[2]
 
 
-def check_local_filesystem(path: str | os.PathLike[str], *, volatile_demo: bool = False) -> None:
+def check_local_filesystem(
+    path: str | os.PathLike[str], *, volatile_demo: bool = False, local_demo_only: bool = False,
+) -> None:
     """Refuse remote, FUSE, volatile and unidentified authority storage."""
-    if volatile_demo:
+    if volatile_demo and not local_demo_only:
         return
-    if sqlite3.sqlite_version_info < (3, 45):
+    if not volatile_demo and sqlite3.sqlite_version_info < (3, 45):
         raise ProtocolError(E.ISOLATION_UNENFORCEABLE, "Persistent authority requires SQLite 3.45 or newer")
     remediation = "Place authority.sqlite and its WAL on a persistent local disk"
     try:
@@ -80,7 +83,14 @@ def check_local_filesystem(path: str | os.PathLike[str], *, volatile_demo: bool 
         raise ProtocolError(
             E.ISOLATION_UNENFORCEABLE, f"Cannot verify the authority filesystem. {remediation}.",
         ) from error
-    if not filesystems or filesystems - _LOCAL_FILESYSTEMS or resolved.is_relative_to("/dev/shm"):
+    allowed = (
+        _LOCAL_FILESYSTEMS | {"overlay"}
+        if os.getenv("LOOPLAB_ALLOW_OVERLAY_LOCAL", "").strip().lower() in {"1", "true", "yes"}
+        else _LOCAL_FILESYSTEMS
+    )
+    if volatile_demo:
+        allowed = _LOCAL_FILESYSTEMS | {"overlay", "tmpfs", "ramfs"}
+    if not filesystems or filesystems - allowed or (not volatile_demo and resolved.is_relative_to("/dev/shm")):
         detected = ", ".join(sorted(filesystems)) or "unknown"
         raise ProtocolError(E.ISOLATION_UNENFORCEABLE, f"Authority filesystem refused ({detected}). {remediation}.")
 
@@ -137,9 +147,24 @@ def _reject_json_constant(value: str) -> NoReturn:
     raise ValueError(f"Nonfinite JSON number: {value}")
 
 
+def _finite_record_float(text: str) -> float:
+    value = float(text)
+    if not isfinite(value):
+        raise ValueError("Nonfinite journal number")
+    return value
+
+
+def _unique_record(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    record = dict(pairs)
+    if len(record) != len(pairs):
+        raise ValueError("Duplicate journal field")
+    return record
+
+
 def _read_record(model: type[_T], payload: str) -> _T:
     try:
-        value = _decode(json.loads(payload, parse_constant=_reject_json_constant))
+        value = _decode(json.loads(payload, parse_constant=_reject_json_constant,
+                                   parse_float=_finite_record_float, object_pairs_hook=_unique_record))
     except (ValueError, KeyError, TypeError, RecursionError, OverflowError) as error:
         message = f"The stored authority {model.__name__} record is malformed"
         raise ProtocolError(E.EXECUTION_UNKNOWN, message) from error
@@ -725,6 +750,7 @@ class ExecutionReadback:
     occupied_invocations: tuple[str, ...] = ()
     release_proofs: tuple[d.ReleaseProof, ...] = ()
     executed_invocations: tuple[str, ...] = ()
+    device_hours_by_invocation: Mapping[str, float] = dataclass_field(default_factory=dict)
 
 
 class _SQLAuthorityStore:
@@ -1024,9 +1050,14 @@ def _reconcile_execution(
     if len(proofs) != len(execution.release_proofs):
         raise ProtocolError(E.INVALID_REQUEST, "Recovery proofs must identify distinct invocations")
     executed = frozenset(execution.executed_invocations)
+    costs = dict(execution.device_hours_by_invocation)
+    if any(type(v) not in (int, float) or not isfinite(v) or v < 0 for v in costs.values()):
+        raise ProtocolError(E.INVALID_REQUEST, "Invalid recovery cost")
     for (namespace,) in sql.execute("SELECT namespace_id FROM namespaces ORDER BY namespace_id").fetchall():
         view = _AuthorityView(sql, namespace, health, now)
-        _reconcile_namespace(view, proofs, executed, execution.inventory_evidence_ref, vault_evidence_ref)
+        _reconcile_namespace(view, proofs, executed, execution.inventory_evidence_ref, vault_evidence_ref, costs)
+    if costs:
+        raise ProtocolError(E.INVALID_REQUEST, "Unbound or already settled recovery cost")
     if sql.execute("SELECT 1 FROM resource_reservations WHERE state = 'UNKNOWN_HELD' LIMIT 1").fetchone():
         raise ProtocolError(E.EXECUTION_UNKNOWN, "Restored physical resource custody remains unknown")
     if proofs:
@@ -1035,7 +1066,7 @@ def _reconcile_execution(
 
 def _reconcile_namespace(
     view: _AuthorityView, proofs: dict[str, d.ReleaseProof], executed: frozenset[str],
-    inventory_evidence_ref: str, vault_evidence_ref: str,
+    inventory_evidence_ref: str, vault_evidence_ref: str, costs: dict[str, float],
 ) -> None:
     """Crash previously executed attempts and requeue only unaffected ready stages."""
     snapshot = view.get_snapshot(d.AuthorityQuery(view.namespace))
@@ -1046,23 +1077,33 @@ def _reconcile_namespace(
     resolved = (*uncertain, *rolled_back)
     crashed = {stage.attempt_id for stage in resolved}
     for attempt in snapshot.attempts:
+        if (attempt.attempt_kind == "adopted" and attempt.observed_process
+            and attempt.provenance_level == d.ExecutionProvenance.UNMANAGED_ADOPTED
+            and not any(stage.attempt_id == attempt.attempt_id for stage in snapshot.stages)):
+            continue  # An external observation has no execution grant or allocator custody.
         if attempt.state == d.AttemptState.UNKNOWN and attempt.attempt_id not in crashed:
             raise ProtocolError(E.EXECUTION_UNKNOWN, "An unknown attempt has no reconcilable stage identity")
-    for stage in uncertain:
+    pending = tuple(stage for stage in snapshot.stages if stage.release_pending and stage not in uncertain)
+    for stage in (*uncertain, *pending):
         proof = proofs.pop(stage.invocation_key, None)
         if stage.execution_fence is None:
             raise ProtocolError(E.EXECUTION_UNKNOWN, "A restored invocation has no historical execution fence")
         leases.require_release_proof(stage, proof, stage.execution_fence.store_incarnation_id)
         assert proof is not None  # The release validator rejects absent proofs.
         _release_rows(view.sql, proof, view.now)
+        if stage.release_pending:
+            view._save_entity(_ENTITY_BY_NAME["stages"], replace(stage, release_pending=False))
     for stage in resolved:
         view._save_entity(_ENTITY_BY_NAME["stages"], replace(
-            stage, state=d.StageState.CRASHED, termination_confirmed=True,
+            stage, state=d.StageState.CRASHED, termination_confirmed=True, release_pending=False,
         ))
     for attempt in snapshot.attempts:
         if attempt.attempt_id in crashed:
             view._save_entity(_ENTITY_BY_NAME["attempts"], replace(
                 attempt, state=d.AttemptState.CRASHED, execution_outcome=d.ExecutionOutcome.CRASHED,
+                device_hours_spent=attempt.device_hours_spent + sum(
+                    costs.pop(row.invocation_key, 0) for row in resolved if row.attempt_id == attempt.attempt_id
+                ),
             ))
     current = view.health.store_incarnation_id
     seq = _recovery_event(view.sql, view.namespace, current, view.now, "authority.reconciled", {
@@ -1132,7 +1173,7 @@ class SQLiteAuthorityStore(_SQLAuthorityStore):
     _dialect = "sqlite"
 
     def __init__(
-        self, path: str | os.PathLike[str], *, busy_timeout: int = 5000,
+        self, path: str | os.PathLike[str], *, busy_timeout: int = 15000,
         volatile_demo: bool = False, clock: Callable[[], datetime] | None = None,
         reservation_lookup: Callable[[d.ReservationRef], d.ReservationReceipt | None] | None = None,
     ) -> None:
@@ -1185,10 +1226,13 @@ class SQLiteAuthorityStore(_SQLAuthorityStore):
         check_local_filesystem(target, volatile_demo=self._volatile_demo)
         _require_new_database(target)
         with _temporary_sibling(target) as temporary:
+            package_root = str(Path(__file__).resolve().parents[3])
+            existing = os.environ.get("PYTHONPATH")
+            env = {**os.environ, "PYTHONPATH": f"{package_root}{os.pathsep}{existing}" if existing else package_root}
             result = subprocess.run(
                 [sys.executable, "-m", "looplab.adapters.authority._sqlite_backup",
                  str(self.path), str(temporary), str(self._busy_timeout)],
-                capture_output=True, check=False, timeout=max(30, self._busy_timeout / 1000),
+                capture_output=True, check=False, timeout=max(30, self._busy_timeout / 1000), env=env,
             )
             if result.returncode:
                 raise ProtocolError(E.EXECUTION_UNKNOWN, "The SQLite authority backup worker could not take a snapshot")
@@ -1198,7 +1242,7 @@ class SQLiteAuthorityStore(_SQLAuthorityStore):
     @classmethod
     def restore(
         cls, backup: str | os.PathLike[str], destination: str | os.PathLike[str], *,
-        busy_timeout: int = 5000, volatile_demo: bool = False, clock: Callable[[], datetime] | None = None,
+        busy_timeout: int = 15000, volatile_demo: bool = False, clock: Callable[[], datetime] | None = None,
         reservation_lookup: Callable[[d.ReservationRef], d.ReservationReceipt | None] | None = None,
     ) -> "SQLiteAuthorityStore":
         """Restore into a new database path with a fresh, quarantined incarnation."""

@@ -26,7 +26,9 @@ class Services:
     reporting: Runner
 
 
-def guard_verifier(services: Services) -> Callable[[d.Obligation, d.JSONMap], d.AcceptanceReceipt]:
+def guard_verifier(
+    services: Services, *, policy_for: Callable[[str], Mapping] | None = None,
+) -> Callable[[d.Obligation, d.JSONMap], d.AcceptanceReceipt]:
     """Resolve staged guard evidence by frozen envelope identity, independently of the worker ACK."""
     def verify(obligation: d.Obligation, payload: d.JSONMap) -> d.AcceptanceReceipt:
         envelope = obligation.envelope
@@ -35,7 +37,34 @@ def guard_verifier(services: Services) -> Callable[[d.Obligation, d.JSONMap], d.
         evidence = services.read_cpu_evidence(envelope.input_digest)
         if evidence is None or evidence.get("input_digest") != envelope.input_digest:
             return d.AcceptanceReceipt(False, retryable=True, reason="Current CPU evidence is unavailable")
-        return ml_pipeline.cpu_guards(evidence)
+        context = envelope.context
+        policy = policy_for(context.get("applied_config_digest", "")) if policy_for else {}
+        pinned = context.get("stage_policy_digest")
+        if pinned and (not policy or d.content_digest(policy) != pinned):
+            return d.AcceptanceReceipt(False, reason="Pinned CPU policy is missing or inconsistent")
+        binding = policy.get("param_contract") or context.get("param_contract")
+        expected = context.get("expected_manifest_sha256")
+        param_manifest = evidence.get("param_manifest")
+        if expected and (
+            not binding or not isinstance(param_manifest, Mapping)
+            or param_manifest.get("manifest_sha256") != expected
+        ):
+            return d.AcceptanceReceipt(False, reason="Unexpected parameter manifest")
+        try:
+            contract = (
+                binding if isinstance(binding, ml_pipeline.ModelParamContract)
+                else ml_pipeline.ModelParamContract(**binding) if isinstance(binding, Mapping)
+                else None
+            )
+            if binding is not None and contract is None:
+                return d.AcceptanceReceipt(False, reason="Malformed parameter contract binding")
+        except (TypeError, ValueError):
+            return d.AcceptanceReceipt(False, reason="Malformed parameter contract binding")
+        return ml_pipeline.cpu_guards(
+            evidence, param_contract=contract,
+            require_packing_invariance=bool(policy.get("require_packing_invariance", False)),
+            minimum_packing_units=policy.get("minimum_packing_units", 1),
+        )
     return verify
 
 

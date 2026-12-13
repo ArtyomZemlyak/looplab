@@ -14,7 +14,10 @@ GUIDE = """# LoopLab FreeHand guide
 Use ordinary Bash to inspect files, debug a script, or run a quick probe. Keep
 useful unmanaged evidence with `ll adopt <dir> --study-id <id>`. Put numeric
 metrics in `metrics.json` and artifacts under `artifacts/`. Adopt a live PID
-to observe it in place. These metrics remain self-reported.
+with 'll adopt PID --run-dir DIR --study-id ID'. Repeat to refresh PROGRESS.json.
+These metrics remain self-reported. Use 'll run --no-wait' for managed jobs.
+Use 'll backup --to DIR' and 'll restore DIR --to NEW_LOCAL_DIR' for journals.
+With the listener stopped, inspect 'll recover-local --list' before '--all'.
 
 Open a study with `ll start`, register a control, and keep related arms on
 the same evaluation contract. Queue an experiment with

@@ -13,6 +13,7 @@ import re
 import selectors
 import shutil
 import sqlite3
+
 import signal
 from string import Formatter
 import subprocess
@@ -26,6 +27,7 @@ from typing import Final, TypeGuard
 import psutil
 import yaml
 
+from looplab.adapters.sqlite import connect as connect_journal
 from looplab.protocol import dto as d
 from looplab.protocol.errors import ErrorCode, ProtocolError
 from looplab.protocol.commands import decode_value
@@ -296,7 +298,7 @@ class ExecBackend:
 
     def _connect(self) -> sqlite3.Connection:
         assert self._state_path is not None
-        db = sqlite3.connect(self._state_path)
+        db = connect_journal(self._state_path)
         db.execute("PRAGMA synchronous=FULL")
         return db
 

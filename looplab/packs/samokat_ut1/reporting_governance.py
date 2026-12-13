@@ -1,7 +1,6 @@
 """Report admission, direct-parent routing, publication bundles, append-only projections, and workspace memory."""
 
 from __future__ import annotations
-
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, replace
@@ -11,9 +10,11 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+
 import subprocess
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 
+from looplab.adapters.sqlite import connect as connect_journal
 from looplab.adapters.delivery.outbox_publisher import (
     PublicationDraft, PublicationOutbox, PublicationPhase, PublicationPreview, PublicationStatus,
 )
@@ -105,7 +106,7 @@ class RegistryJournal:
 
     def __init__(self, path: Path) -> None:
         self.path = path
-        with closing(sqlite3.connect(path)) as db, db:
+        with closing(connect_journal(path)) as db, db:
             db.execute("""
                 CREATE TABLE IF NOT EXISTS cycle_bundles (
                     seq INTEGER PRIMARY KEY, digest TEXT UNIQUE NOT NULL, parent TEXT UNIQUE NOT NULL,
@@ -126,14 +127,14 @@ class RegistryJournal:
         return head, projections
 
     def snapshot(self) -> tuple[str, dict[str, dict[str, Mapping]]]:
-        with closing(sqlite3.connect(self.path)) as db:
+        with closing(connect_journal(self.path)) as db:
             return self._project(db)
 
     def append(self, bundle: Mapping, *, verify: Callable[[object], bool]) -> str:
         body = d.canonical_json(bundle)
         digest = sha256(body).hexdigest()
         bundle = json.loads(body)
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with closing(connect_journal(self.path, isolation_level=None)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             if db.execute("SELECT 1 FROM cycle_bundles WHERE digest = ?", (digest,)).fetchone():
                 return digest
@@ -168,7 +169,7 @@ class RegistryJournal:
         for kind in KNOWLEDGE_TYPES.values():
             knowledge.register_entity_type(kind, "samokat-ut1.registry/v1")
         source = f"samokat-ut1.{d.content_digest(study)}"
-        with closing(sqlite3.connect(self.path)) as db:
+        with closing(connect_journal(self.path, isolation_level=None)) as db:
             db.execute("BEGIN")
             self._project(db)
             for position, head, body in db.execute("SELECT seq, digest, body FROM cycle_bundles ORDER BY seq"):
@@ -327,7 +328,7 @@ class PublicationBundleCoordinator:
         self.artifacts = artifacts
         self.knowledge = knowledge
         self.owner = owner
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with closing(connect_journal(self.path)) as db, db:
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("""
                 CREATE TABLE IF NOT EXISTS publication_bundles (
@@ -339,7 +340,7 @@ class PublicationBundleCoordinator:
 
     def status(self, action_key: d.ActionKey) -> PublicationBundleStatus | None:
         job = self.outbox.find(self.owner.namespace_id, action_key)
-        with closing(sqlite3.connect(self.path)) as db:
+        with closing(connect_journal(self.path)) as db:
             row = db.execute(
                 "SELECT state, attachments_digest, mirrors_digest, registry_head, memory_digest, error "
                 "FROM publication_bundles WHERE action_id = ?",
@@ -360,7 +361,7 @@ class PublicationBundleCoordinator:
         attachments_digest: str | None, mirrors_digest: str | None,
         registry_head: str | None, memory_digest: str | None, error: str = "",
     ) -> None:
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with closing(connect_journal(self.path)) as db, db:
             db.execute(
                 "INSERT INTO publication_bundles VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(action_id) DO UPDATE SET state = excluded.state, "

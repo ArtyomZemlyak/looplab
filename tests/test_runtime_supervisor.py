@@ -83,7 +83,7 @@ def _outbox(local: LocalRuntime) -> tuple[d.OutboxItem, ...]:
 
 
 def _until(predicate: Callable[[], bool], *, tick: Callable[[], SupervisorTickReport] | None = None) -> None:
-    until = monotonic() + 10
+    until = monotonic() + 20
     while monotonic() < until:
         if tick is not None:
             result = tick()

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from importlib import import_module
 import os
+from math import isfinite
+from time import monotonic
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -110,6 +112,8 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--study-id", required=True)
     run.add_argument("--detached", action="store_true", help="Run a local DAG outside the study ledger")
     run.add_argument("--idempotency-key")
+    run.add_argument("--no-wait", action="store_true")
+    run.add_argument("--wait-timeout-s", type=float, default=0, help="Overall deadline in seconds (0 waits forever)")
     run.add_argument("--eval-contract-id")
     run.add_argument("--isolated", action="store_true", help="Require a physically enforced boundary")
     run.add_argument("--profile", choices=[profile.value for profile in IsolationContour])
@@ -130,6 +134,11 @@ def _parser() -> argparse.ArgumentParser:
     adopt.add_argument("--study-id")
     adopt.add_argument("--eval-contract-id")
     adopt.add_argument("--store", type=Path)
+    adopt.add_argument("--run-dir", type=Path)
+    adopt.add_argument("--exit-code", type=int, help="Recorded outcome of an already observed, stopped PID")
+    for parser_ in (adopt, wrap):
+        parser_.add_argument("--max-artifact-bytes", type=int, default=32 * 1024**2)
+        parser_.add_argument("--metrics-file")
     verbs.add_parser("stage", help="Register stage starts, checkpoints, and outputs")
     verbs.add_parser("port-test", help="Verify an adapter contract")
     for command in (run, wrap, adopt):
@@ -142,19 +151,34 @@ def _parser() -> argparse.ArgumentParser:
                            help="Owner-managed YAML descriptions of trusted agent launchers")
         serve.add_argument("--volatile-demo", action="store_true", help="Use ephemeral local state for a CPU demo")
         serve.add_argument("--socket", default=os.getenv("LOOPLAB_SOCKET"))
-        serve.add_argument("--host", default="127.0.0.1")
-        serve.add_argument("--port", type=int, default=8765)
+        serve.add_argument("--host")
+        serve.add_argument("--port", type=int)
+        serve.add_argument("--no-unix-socket", action="store_true")
+        serve.add_argument("--allow-loopback-http", action="store_true")
         serve.add_argument("--cert")
         serve.add_argument("--key")
         serve.add_argument("--namespace", default=os.getenv("LOOPLAB_NAMESPACE", "local"))
     recover = verbs.add_parser("recover-local", help="Reconcile an exact local invocation with the listener stopped")
-    recover.add_argument("invocation")
+    recover.add_argument("invocation", nargs="?")
+    recover.add_argument("--all", action="store_true")
+    recover.add_argument("--list", action="store_true")
     recover.add_argument("--factory", default=os.getenv("LOOPLAB_SERVICE_FACTORY"), metavar="MODULE:CALLABLE")
     recover.add_argument("--cancel", action="store_true", help="Request cancellation before reconciliation")
     recover.add_argument("--state-dir", type=Path, default=_state_dir())
     recover.add_argument("--namespace", default=os.getenv("LOOPLAB_NAMESPACE", "local"))
     recover.add_argument("--socket", default=os.getenv("LOOPLAB_SOCKET"))
     recover.add_argument("--volatile-demo", action="store_true")
+    backup = verbs.add_parser("backup", help="Export closed SQLite snapshots to a durable directory")
+    backup.add_argument("--state-dir", type=Path, default=_state_dir())
+    destination = os.getenv("LOOPLAB_BACKUP_DIR")
+    backup.add_argument("--to", type=Path, default=destination, required=not destination)
+    backup.add_argument("--keep-last", type=int, default=5)
+    restore = verbs.add_parser("restore", help="Restore a journal snapshot into a new local directory")
+    restore.add_argument("snapshot", type=Path)
+    restore.add_argument("--to", required=True, type=Path)
+    for operation in (backup, restore):
+        operation.add_argument("--timeout-s", type=float, default=60)
+        operation.add_argument("--volatile-demo", action="store_true")
     verbs.add_parser("mcp", help="Start a stdlib MCP server on stdin and stdout")
     return parser
 
@@ -236,14 +260,28 @@ def _study_context(client: LoopLabClient, study_id: str) -> tuple[dict, dict, di
     return status, study, revision
 
 
-def _contract_id(revision: Mapping, selected: str | None) -> str:
+def _contract_id(revision: Mapping, selected: str | None, *, exploratory_auto: bool = False) -> str:
     selected = selected or os.getenv("LOOPLAB_EVAL_CONTRACT_ID")
-    contracts = [row["eval_contract_id"] for row in revision["eval_contracts"]]
-    if selected in contracts:
+    rows = revision.get("eval_contracts", ())
+    contracts = [row["eval_contract_id"] for row in rows]
+    if not contracts:
+        raise ValueError("Study has no eval_contracts. Add an exploratory contract via ll submit --kind amend")
+    choices = ", ".join(contracts)
+    if selected is not None and selected not in contracts:
+        raise ValueError(f"Unknown --eval-contract-id {selected!r}. Active contracts: {choices}")
+    if exploratory_auto:
+        exploratory = [row["eval_contract_id"] for row in rows
+                       if row.get("inferential_tier", "EXPLORATORY") == "EXPLORATORY"
+                       and not row.get("protected_release_digest")]
+        if not exploratory or selected is not None and selected not in exploratory:
+            raise ValueError(f"Observations require an exploratory contract. Active contracts: {choices}")
+        if len(exploratory) == 1:
+            return exploratory[0]
+    if selected is not None:
         return selected
-    if selected is None and len(contracts) == 1:
+    if len(contracts) == 1:
         return contracts[0]
-    raise ValueError("Select an active evaluation contract with --eval-contract-id")
+    raise ValueError(f"Multiple active evaluation contracts ({choices}). Pass --eval-contract-id")
 
 
 def _fences(study: Mapping) -> dict:
@@ -324,9 +362,11 @@ def _observe_bash(options: argparse.Namespace, client: LoopLabClient | None, out
     if options.study_id:
         active = client or client_from_environment()
         snapshot, study, revision = _study_context(active, options.study_id)
-        if study["state"] != "OPEN":
+        closing_pid = (not wraps and options.target.isascii() and options.target.isdecimal()
+                       and study["state"] in {"DRAINING", "ABORTING"})
+        if study["state"] != "OPEN" and not closing_pid:
             raise ValueError("The study is closed to new observations")
-        contract = _contract_id(revision, options.eval_contract_id)
+        contract = _contract_id(revision, options.eval_contract_id, exploratory_auto=True)
         access = AccessContext("local-runtime", snapshot["namespace_id"], role="owner")
         # The local control plane and the CLI share this CAS. Authority verifies
         # all references under its own authenticated namespace on submission.
@@ -341,15 +381,40 @@ def _observe_bash(options: argparse.Namespace, client: LoopLabClient | None, out
 
     if wraps:
         env = dict.fromkeys(("LOOPLAB_OWNER_TOKEN", "LOOPLAB_WORKER_TOKEN", "LOOPLAB_SOCKET"), "")
-        observation = wrap_command(argv, run_dir, cwd=options.cwd, env=env, store=store, access=access)
+        observation = wrap_command(argv, run_dir, cwd=options.cwd, env=env, store=store, access=access,
+                                   metrics_file=options.metrics_file, max_artifact_bytes=options.max_artifact_bytes)
         exit_code = observation.exit_code
         result = 1 if exit_code is None else 128 - exit_code if exit_code < 0 else exit_code
     else:
-        observation = adopt_run(options.target, store=store, access=access)
+        observation = adopt_run(options.target, store=store, access=access, run_dir=options.run_dir,
+                                metrics_file=options.metrics_file, max_artifact_bytes=options.max_artifact_bytes)
+        if observation.pid is None and (options.run_dir or options.exit_code is not None):
+            raise ValueError("--run-dir and --exit-code require a PID")
+        if observation.pid is not None and observation.process_start_time is None and active:
+            import psutil
+
+            matches = [r["observed_process"] for r in snapshot["attempts"]
+                       if r.get("study_id") == options.study_id
+                       and r.get("observed_process", {}).get("pid") == observation.pid
+                       and r.get("observed_process", {}).get("boot_id") == observation.boot_id
+                       and r["state"] in {"RUNNING", "UNKNOWN"}]
+            if len(matches) != 1 or psutil.pid_exists(observation.pid):
+                raise ValueError("Cannot identify a previously observed stopped PID")
+            previous = matches[0]
+            directory = Path(previous["run_dir"])
+            if options.run_dir and options.run_dir.resolve() != directory:
+                raise ValueError("Observation directory changed")
+            finished = adopt_run(directory, store=store, access=access, metrics_file=options.metrics_file,
+                                 max_artifact_bytes=options.max_artifact_bytes)
+            observation = replace(finished, pid=observation.pid, boot_id=observation.boot_id,
+                                  process_start_time=previous["started"], observe_only=False,
+                                  exit_code=options.exit_code)
+        elif options.exit_code is not None:
+            raise ValueError("--exit-code requires an observed stopped PID")
         result = int(observation.run_dir is None or not observation.run_dir.is_dir())
 
     body = observation.wire()
-    observed = observation.exit_code is not None if wraps else not result or observation.pid is not None
+    observed = observation.exit_code is not None if wraps else not result
     if active is not None and observed:
         try:
             receipt = _submit_observation(active, study, contract, store, access, observation)
@@ -374,16 +439,22 @@ def _submit_observation(client: LoopLabClient, study: Mapping, contract: str, st
         "exit_code": observation.exit_code,
         "observe_only": observation.observe_only,
         "metrics": observation.metrics,
-        "artifacts": observation.artifacts,
+        "artifacts": observation.artifacts, "external_artifacts": observation.external_artifacts,
+        "accelerator_count": observation.accelerator_count, "pid": observation.pid,
+        "process_start_time": observation.process_start_time, "boot_id": observation.boot_id,
+        "run_dir": str(observation.run_dir),
     }
     recorded = store.put(BlobPut(media_type="application/json"), [canonical_json(manifest)], access)
     if not recorded.verified:
         raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "The observation manifest could not be verified")
     source = content_digest((str(observation.run_dir), observation.pid, observation.process_start_time,
                              observation.argv, manifest))
+    if observation.pid is not None:
+        source = content_digest((observation.boot_id, observation.pid, observation.process_start_time))
     identity = content_digest((study["study_id"], study["protocol_rev"], contract, source))
+    delivery = content_digest((identity, recorded.ref, study["driver_term"]))
     return client.invoke("submit", {
-        "study_id": study["study_id"], "kind": "adopt", "idempotency_key": "observe-" + identity,
+        "study_id": study["study_id"], "kind": "adopt", "idempotency_key": "observe-" + delivery,
         **_fences(study),
         "payload": {
             "experiment_id": "observed-exp-" + identity, "attempt_id": "observed-" + identity,
@@ -393,7 +464,13 @@ def _submit_observation(client: LoopLabClient, study: Mapping, contract: str, st
             "artifacts": (*observation.artifacts.values(), recorded.ref),
             "self_reported_metrics": observation.metrics,
             "observed_exit_code": observation.exit_code,
-            "wrapped": observation.provenance_level == "wrapped_observed",
+            "wrapped": observation.provenance_level == "WRAPPED_OBSERVED",
+            "observed_pid": observation.pid, "observed_boot_id": observation.boot_id,
+            "observed_process_start_time": observation.process_start_time,
+            "observed_run_dir": str(observation.run_dir) if observation.pid is not None else None,
+            "observed_device_hours": max(0.0, float(observation.metrics.get("gpu_hours_cum", 0.0))),
+            "observed_accelerator_count": observation.accelerator_count,
+            "progress": observation.metrics, "update_existing": observation.pid is not None,
             "observe_only": observation.observe_only and observation.pid is not None,
         },
     })
@@ -618,6 +695,8 @@ def _run_managed(options: argparse.Namespace, client: LoopLabClient) -> Reply:
     if any((options.run_dir, options.cache_dir, options.resume_of, options.resume_from,
             options.resume_from_checkpoint)):
         raise ProtocolError(ErrorCode.INVALID_REQUEST, "Local cache and resume options require --detached")
+    if not isfinite(options.wait_timeout_s) or options.wait_timeout_s < 0:
+        raise ValueError("Invalid wait deadline")
     dag = _stage_dag(options, cache_dir=_state_dir() / "stage-cache")
     arguments = _staged_arguments(
         {"study_id": options.study_id, "idempotency_key": options.idempotency_key}, options, dag.stages, client,
@@ -626,11 +705,18 @@ def _run_managed(options: argparse.Namespace, client: LoopLabClient) -> Reply:
     if submitted.status >= 400:
         return submitted
     attempt = submitted.body["response"]["attempt"]["attempt_id"]
-    wait = client.invoke("wait", {"targets": [attempt]})
-    if wait.status >= 400:
-        return wait
-    if wait.body["timed_out"]:
-        raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, f"Attempt {attempt} is still pending", retryable=True)
+    if options.no_wait:
+        return Reply(200, {"study_id": options.study_id, "attempt_id": attempt, "stages": {}})
+    deadline = monotonic() + options.wait_timeout_s if options.wait_timeout_s else None
+    while True:
+        remaining = deadline - monotonic() if deadline is not None else 300
+        if remaining <= 0:
+            raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, f"Attempt {attempt} is still pending", retryable=True)
+        wait = client.invoke("wait", {"targets": [attempt], "timeout_s": min(300, remaining)})
+        if wait.status >= 400:
+            return wait
+        if not wait.body["timed_out"]:
+            break
     snapshot, _, _ = _study_context(client, options.study_id)
     rows = {row["stage_id"]: row for row in snapshot["stages"] if row["attempt_id"] == attempt}
     return Reply(200, {"study_id": options.study_id, "attempt_id": attempt, "stages": rows})
@@ -643,6 +729,18 @@ def _serve(options: argparse.Namespace) -> int:
     from looplab.bootstrap import LocalRuntime, build_local_runtime
     from looplab.clients.http_server import HeaderAuth, create_app, serve
 
+    tcp = any(value is not None for value in (options.host, options.port, options.cert, options.key))
+    tcp = tcp or options.allow_loopback_http or options.no_unix_socket
+    host = options.host if options.host is not None else "127.0.0.1"
+    port = options.port if options.port is not None else 8765
+    if (options.cert or options.key) and ((options.socket and not options.no_unix_socket)
+                                          or options.allow_loopback_http):
+        raise ValueError("TLS uses a dedicated TCP listener. Remove --socket and --allow-loopback-http")
+    if tcp:
+        from looplab.clients.http_server import validate_tcp
+        validate_tcp(host, port, options.cert, options.key, options.allow_loopback_http)
+        if not (os.getenv("LOOPLAB_OWNER_TOKEN") or os.getenv("LOOPLAB_WORKER_TOKEN")):
+            raise ProtocolError(ErrorCode.UNAUTHENTICATED, "TCP requires LOOPLAB_OWNER_TOKEN or LOOPLAB_WORKER_TOKEN")
     runtime: LocalRuntime | None = None
     if options.factory:
         if options.factory.count(":") != 1:
@@ -663,7 +761,9 @@ def _serve(options: argparse.Namespace) -> int:
         service = runtime.service
     try:
         state_dir = runtime.state_dir if runtime is not None else options.state_dir
-        unix_socket = options.socket or (str(state_dir / "control.sock") if not options.cert else None)
+        unix_socket = None if options.no_unix_socket or options.cert or options.key else (
+            options.socket or str(state_dir / "control.sock")
+        )
         if isinstance(service, FastAPI):
             app = service
         else:
@@ -691,7 +791,8 @@ def _serve(options: argparse.Namespace) -> int:
                 app = create_app(service, auth=auth)
         if runtime is not None:
             app.router.on_startup.append(runtime.supervisor.start)
-        serve(app, host=options.host, port=options.port, unix_socket=unix_socket,
+        serve(app, host=host, port=port, unix_socket=unix_socket, tcp=tcp,
+              allow_loopback_http=options.allow_loopback_http,
               certificate=options.cert, private_key=options.key)
         return 0
     finally:
@@ -702,6 +803,10 @@ def _serve(options: argparse.Namespace) -> int:
 def _recover_local(options: argparse.Namespace) -> Reply:
     from looplab.bootstrap import LocalRuntime, build_local_runtime
     from looplab.clients.http_server import _socket_lock
+
+    def process_id(handle: Mapping) -> int | None:
+        pid = str(handle.get("native_id", "")).partition(":")[0]
+        return int(pid) if pid.isdecimal() else None
 
     def open_runtime() -> LocalRuntime:
         if options.factory:
@@ -716,8 +821,25 @@ def _recover_local(options: argparse.Namespace) -> Reply:
             options.state_dir, namespace_id=options.namespace, volatile_demo=options.volatile_demo,
         )
 
+    if sum((bool(options.invocation), options.all, options.list)) != 1 or options.list and options.cancel:
+        raise ValueError("Choose one invocation, --all or read-only --list")
     address = Path(options.socket) if options.socket else options.state_dir / "control.sock"
     with _socket_lock(address), open_runtime() as runtime:
+        if options.list or options.all:
+            targets = runtime.supervisor.recovery_targets()
+            if options.list:
+                return Reply(200, {"stages": [{
+                    "invocation_key": stage.invocation_key, "stage_id": stage.stage_id, "state": stage.state,
+                    "pid": process_id(stage.native_handle),
+                } for stage in targets]})
+            outcomes = []
+            for stage in targets:
+                try:
+                    row = runtime.supervisor.recover_local_execution(stage.invocation_key, cancel=options.cancel)
+                    outcomes.append(json_object(canonical_json(row)))
+                except ProtocolError as exc:
+                    outcomes.append({"invocation_key": stage.invocation_key, "error": str(exc)})
+            return Reply(503 if any("error" in row for row in outcomes) else 200, {"stages": outcomes})
         stage = runtime.supervisor.recover_local_execution(options.invocation, cancel=options.cancel)
         return Reply(200, {"stage": json_object(canonical_json(stage))})
 
@@ -783,6 +905,17 @@ def main(
             return _observe_bash(options, client, target)
         if verb in {"serve", "ui"}:
             return _serve(options)
+        if verb in {"backup", "restore"}:
+            from looplab.adapters.authority.state_backup import backup_state_bundle, restore_state_bundle
+
+            params = {"timeout_s": options.timeout_s, "volatile_demo": options.volatile_demo}
+            if verb == "backup":
+                archive = backup_state_bundle(options.state_dir, options.to, keep_last=options.keep_last, **params)
+                result = {"archive": str(archive)}
+            else:
+                restored = restore_state_bundle(options.snapshot, options.to, **params)
+                result = {"health": restored.health(), "next": "Call reconcile_restore with vault and execution proofs"}
+            return _print_reply(verb, Reply(200, result), as_json=options.as_json, out=target)
         if verb == "recover-local":
             return _print_reply(verb, _recover_local(options), as_json=options.as_json, out=target)
         active = client or client_from_environment()
@@ -798,13 +931,21 @@ def main(
                 deliveries = reply.body.get("deliveries", ())
                 return int(not deliveries or any(row["state"] != "SATISFIED" for row in deliveries))
         elif verb == "run":
+            if options.detached and (options.no_wait or options.wait_timeout_s):
+                raise ValueError("Wait options require managed execution")
             reply = _run_stages(options, active) if options.detached else _run_managed(options, active)
             if reply.status < 400:
                 _print_reply(verb, reply, as_json=options.as_json, out=target)
                 return int(any(row["state"] not in {StageState.SUCCEEDED, StageState.REUSED}
                                for row in reply.body["stages"].values()))
         else:
-            reply = active.invoke(verb, _command_arguments(verb, options, source, active))
+            arguments = _command_arguments(verb, options, source, active)
+            reply = active.invoke(verb, arguments)
+            if (verb == "start" and reply.status < 400 and arguments.get("create_spec")
+                and arguments.get("mode", "interactive") == "interactive"
+                and not (arguments.get("protocol") or {}).get("eval_contracts")):
+                print("Study has no eval_contracts. Add one with ll submit --kind amend before run/wrap/adopt.",
+                      file=sys.stderr)
     except ProtocolError as error:
         reply = Reply.refusal(error)
         if verb == "run" and error.code == ErrorCode.ISOLATION_UNENFORCEABLE:

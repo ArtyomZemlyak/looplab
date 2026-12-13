@@ -355,7 +355,7 @@ def test_native_nvidia_void_uses_discovery_without_cuda_mask(monkeypatch):
         if argv[1].startswith("--query-gpu") else "GPU-busy\n"
     ))
     provider = NvidiaGPUProvider()
-    assert [device.binding_id for device in provider.devices()] == ["GPU-free"]
+    assert [device.binding_id for device in provider.devices() if not device.externally_busy] == ["GPU-free"]
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
     assert provider.devices() == ()
 
@@ -1174,4 +1174,34 @@ def test_nvidia_gpu_provider_cvd_void_order_and_stop_at_negative(
     monkeypatch.setenv("NVIDIA_VISIBLE_DEVICES", nvd)
 
     devs = acc.NvidiaGPUProvider().devices()
-    assert [d.binding_id for d in devs] == expected_uids
+    assert [d.binding_id for d in devs if not d.externally_busy] == expected_uids
+
+
+def test_external_load_is_not_a_physical_inventory_revision(monkeypatch, tmp_path):
+    devices = "".join(f"{i},GPU-{i},NVIDIA H200,143360\n" for i in range(4))
+    occupied = ""
+    monkeypatch.setattr(accelerators, "_query", lambda cmd, **kw: devices if "query-gpu" in cmd[1] else occupied)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,3")
+    monkeypatch.setenv("NVIDIA_VISIBLE_DEVICES", "all")
+    provider = LocalInventoryProvider(accelerators.CPUProvider(32, 262144), (NvidiaGPUProvider(),))
+    allocator = GangResourceAllocator(provider, database=tmp_path / "pool.sqlite")
+    request = ResourceSpec(accelerator_count=2, gang=2, accelerator_model="H200")
+    try:
+        initial = allocator.inventory(POOL)
+        a, b = [reserve(allocator, request, str(i)) for i in range(2)]
+        occupied = "GPU-0,100\nGPU-1,101\n"
+        assert initial.inventory_rev == allocator.inventory(POOL).inventory_rev
+        assert [row["binding_id"] for row in allocator.leased_devices(b.ref)] == ["GPU-2", "GPU-3"]
+        with pytest.raises(ProtocolError, match="in use"):
+            allocator.leased_devices(a.ref)
+        release(allocator, a)
+        release(allocator, b)
+        assert isinstance(allocator.plan(replace(request, exclusive=True), allocator.inventory(POOL)), NoPlacement)
+        occupied += "GPU-2,102\nGPU-3,103\n"
+        inventory = allocator.inventory(POOL)
+        busy = [row for row in inventory.resources if row.get("externally_busy")]
+        assert len(busy) == 4 and all(row["busy"] for row in busy)
+        assert busy[0]["external_pids"] == (100,)
+        assert isinstance(allocator.plan(request, inventory), NoPlacement)
+    finally:
+        allocator.close()

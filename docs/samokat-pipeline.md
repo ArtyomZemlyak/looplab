@@ -36,6 +36,79 @@ Callers may omit `services` to use the built-in default runners or inject custom
 
 ## 1. ML pipeline, CPU guards, score-only reuse, and pin custody (`ml_pipeline.py`)
 
+### Профиль UT1-v4.0-7M-4B
+
+Для длинного обучения ограничение в 600 секунд обрывало бы работу задолго до
+первого снимка. Чтобы при продолжении не повторить уже оплаченные обновления,
+владелец фиксирует профиль, манифест тензоров и доказательства восстановления.
+
+| Профиль | Объём примеров | Число устройств | Обучение, с | Предсказание, с |
+| --- | ---: | ---: | ---: | ---: |
+| `pilot_2gpu` | 700 000 | 2 | 7 200 | 1 800 |
+| `full_05b_2gpu` | 7 000 000 | 2 | 72 000 | 3 600 |
+| `full_4b_4gpu` | 7 000 000 | 4 | 216 000 | 7 200 |
+
+Для двух независимых пар устройств подавайте две отдельные задачи по две карты.
+Профиль 4B резервирует весь узел в планировщике. Физическая изоляция требует
+отдельного подтверждения. Состав оборудования и занятость различаются.
+Появление процесса на первой паре сохраняет аренду второй пары.
+
+1. Получите контракт через `ml_pipeline.load_param_contract(path)` из доверенного
+   манифеста. В `FROZEN_ALL` входят `item_bias`, `query_bias`,
+   `qwen.embed_tokens.weight`. Остальные пять групп содержат 589 уникальных
+   обучаемых имён. Проверяются точные имена, отпечаток файла, четыре замера
+   замороженных тензоров и изменение весов оптимизатором. Для старого режима
+   без манифеста сохранена проверка 465 замороженных тензоров.
+2. Передайте в `submit_experiment` профиль `full_4b_4gpu`, `param_contract`,
+   команды `fit` и `predict`, при необходимости `fit_env` и `predict_env`.
+   Для изменения маски укажите `require_packing_invariance=True`.
+   При запуске обеих стадий проверяется закреплённая политика. Предварительная
+   проверка должна подтвердить отсутствие новых связей с будущими событиями
+   и совпадение графа внимания после удаления соседних примеров. Альтернатива
+   при отсутствии сравнения графов требует нулевого отличия логитов и совпадения
+   первых результатов. Для 4B нужно проверить минимум 1 536 примеров. Например,
+   прогноз для покупателя, добавившего молоко, должен сохраняться, когда соседний
+   запрос из общей последовательности убран.
+3. Передавайте между стадиями четыре небольших файла из `RECEIPT_OUTPUTS`.
+   Это подтверждение окончания, прогресс, манифест параметров и квитанция
+   последнего снимка. Веса остаются у поставщика контрольных точек. Для оценки
+   ёмкости перед выпуском вызывайте `open_loop_capacity_gate` отдельно.
+   Нужны независимая подача запросов, целевая длина ответа, физическая проверка
+   при потере одной реплики, восстановление с холодным кешем и минимум
+   10 000 запросов за период от 24 часов. Для FP8 дополнительно подтвердите
+   качество ответов. Для онлайн-версии UT1 задайте `max_p95_ms=20`.
+   Положительный результат проверки сам по себе не запускает выпуск.
+
+### Копирование и продолжение
+
+Сохраняйте `VerifiedCheckpointReceipt` из доверенного процесса записи.
+Функция `select_latest_verified_checkpoint` выбирает максимальный подтверждённый
+шаг по квитанциям и проверяет размер, ZIP-структуру и SHA-256. Задайте
+`min_step` по последней принятой вехе. Счётчики поступают из квитанции,
+код не загружает Python-объекты из файла модели. Передайте запись зеркала
+обратным вызовом в `ArtifactPinRegistry.mirror_checkpoint`. При ошибке
+запрет очистки сохраняется. Для удаления используйте `prune_checkpoint`,
+который повторно проверяет обе копии даже при `is_final=True`.
+
+Для `resume_plan` передайте путь к проверенному файлу, карту сумм, подтверждение
+завершения предыдущей попытки и результат пробного восстановления всех рангов.
+При шаге 12 000 следующее обновление должно иметь номер 12 001. Аргумент
+обучения по умолчанию равен `--resume-fullstate PATH`. Прежний вариант
+`--next-update` включается только через `append_next_update=True` без пути.
+Для продолжения с изменённой конфигурацией приложите `HybridContinuationPassport`
+со счётчиками по рангам, остатком плана, проверками клиентов и персональных
+временных отсечек на NEW19, MB3X и OOT. Такой результат характеризует всю
+систему с историей обучения. Выделить из него чистое влияние размера модели нельзя.
+
+Фабрика `from_env` принимает `LOOPLAB_UT1_OPEN_EVALUATORS_JSON` со словарём
+открытых контрактов и списками аргументов команд. Сохраняется поддержка
+`LOOPLAB_UT1_OPEN_EVAL_SH`. Явная запись в словаре имеет приоритет.
+Для явного копирования журналов вызовите `runtime.backup_journals()`
+с заданным `LOOPLAB_BACKUP_DIR` или используйте `ll backup`.
+Периодичность задаётся внешним расписанием.
+
+### Базовые правила
+
 - **Pre-GPU blocking gate (`ut1-cpu-guards`):** Holds admission whenever
   `accelerator_count > 0` until bound CPU evidence for the exact frozen
   `envelope.input_digest` passes all six checks in `cpu_guards`:
@@ -44,7 +117,7 @@ Callers may omit `services` to use the built-in default runners or inject custom
      64-hex SHA-256 `gradient_digest` and `weights_digest`;
   3. `zero_leak`: live-cart truncation (`>32 -> <=32` with zero future/truncated
      hits) and banned-item checks with unique top-5 candidates;
-  4. `bitwise_frozen`: all 465 frozen tensor SHA-256 digests unchanged across 4
+  4. `bitwise_frozen`: all frozen tensor SHA-256 digests from the pinned manifest unchanged across 4
      steps, disjoint trainable `optimizer_tensors`, zero frozen gradients/shared
      storage, **and** verified `trainable_steps` before/after SHA-256 mutation
      proving the optimizer actually updated trainable parameters;
@@ -100,14 +173,15 @@ signed `protected_disclosure`.
   prior incarnation or expired lease (cancelling orphaned `ExecBackend` process
   groups via `WorkerPool.reconcile` before transitioning the slot to
   `NEEDS_BACKFILL`), claims the newest `PENDING` window, acquires an extended
-  authority obligation lease (`lease_ttl_s` up to 8 hours), and renews both the
+  authority obligation lease for its exact cycle via `target_obligation_id`
+  (`lease_ttl_s` up to 8 hours), and renews both the
   authority `ClaimToken` and `ReviewQueue` lease before **each** of the four
-  sequential waves (`[4, 1, 4, 1]`: `3x Codex gpt-6.2-sol xhigh + 1x Kimi k3.1-pro high → Carbon 4 High` in Round 1 and Round 2).
+  sequential waves (`[5, 1, 5, 1]`: `3x Codex gpt-6.3-astra high + 2x Kimi k3.1-pro high → Carbon 4 High` in Round 1 and Round 2).
 - **Schema and CAS verification (`ROLE_OUTPUT_SCHEMA`):** `role_output_verifier`
   validates every agent's JSON stdout against `samokat-review/v2` (rejecting
   non-JSON, unknown keys, missing `evidence_refs`, undisclosed refs, reused
-  sessions, or leaked credential strings), stores all 10 role outputs in CAS,
-  verifies the 10-slot archive manifest via `archive_wave`, and marks the cycle
+  sessions, or leaked credential strings), stores all 12 role outputs in CAS,
+  verifies the 12-slot archive manifest via `archive_wave`, and marks the cycle
   `ARCHIVED`.
 - **Deep Research (`ut1-deep-research`):** `literature_runner` validates HTTPS
   `VERIFIED_PRIMARY` metadata **before** fetching bytes, verifies
@@ -139,7 +213,7 @@ signed `protected_disclosure`.
 ## 5. Readiness boundary
 
 All pack state machines, gates, schemas, simulated `2+2` gang waves, 5-wave
-statistical vault + one-shot `NEW19` lockbox, 10-slot `ReviewWorker` lease
+statistical vault + one-shot `NEW19` lockbox, 12-slot `ReviewWorker` lease
 renewal & crash recovery, Confluence causal recovery, dual-mirror repair,
 registry lifecycles, and CLI daemon restarts are verified on CPU (`0%` GPU).
 Connecting physical `4xH200` training checkouts, live Confluence Cloud REST v2

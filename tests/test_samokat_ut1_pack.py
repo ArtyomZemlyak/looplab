@@ -274,7 +274,7 @@ class _Waves:
                              tuple(members[:3] if self.incomplete else members), "manifest")
 
 
-def test_redteam_requires_four_reviews_before_carbon():
+def test_redteam_requires_five_reviews_before_carbon():
     roles = {name: research.Role(*value, "verified") for name, value in research.DEFAULT_MODELS.items()}
     roles[research.ARBITER] = research.Role("carbon", "carbon-4-high", "high", "verified")
     waves = _Waves()
@@ -289,6 +289,14 @@ def test_redteam_requires_four_reviews_before_carbon():
         members.extend(rows)
         return d.ArtifactRef(d.content_digest(rows))
 
+    custom = dict(research.DEFAULT_MODELS)
+    member = next(iter(custom))
+    provider, _, reasoning = custom[member]
+    custom[member] = provider, "updated-model", reasoning
+    profiles = {**roles, member: research.Role(*custom[member], "verified")}
+    with pytest.raises(ValueError, match="Unexpected launcher"):
+        research.RedTeam(waves, profiles, wait=waves.wait, verify=verify, archive=archive)
+    research.RedTeam(waves, profiles, wait=waves.wait, verify=verify, archive=archive, expected_models=custom)
     panel = research.RedTeam(waves, roles, wait=waves.wait, verify=verify, archive=archive)
     when = datetime(2026, 12, 8, 8, tzinfo=timezone.utc)
     claim = d.ClaimToken("review", 1, "worker", when)
@@ -297,12 +305,12 @@ def test_redteam_requires_four_reviews_before_carbon():
     waves.incomplete = True
     with pytest.raises(ProtocolError):
         panel.run(slot, inputs, claim, timeout_s=5, budget_usd=1)
-    assert [len(row.invocations) for row in waves.orders] == [4]
+    assert [len(row.invocations) for row in waves.orders] == [5]
     waves.orders.clear()
     waves.incomplete = False
     panel.run(slot, inputs, claim, timeout_s=5, budget_usd=1)
-    assert [len(row.invocations) for row in waves.orders] == [4, 1, 4, 1]
-    assert len(members) == 10 and len({row.session for row in members}) == 10
+    assert [len(row.invocations) for row in waves.orders] == [5, 1, 5, 1]
+    assert len(members) == 12 and len({row.session for row in members}) == 12
 
 
 def test_parent_guard_and_lost_write_reconciliation(tmp_path):
@@ -391,7 +399,7 @@ def test_installed_ports_and_agent_manifest_discovery_agree():
     assert "codex" in BackendRegistry.from_yaml((), discover_plugins=True).backends
     root = files(pack)
     for folder in ("prompts", "skills"):
-        assert len(tuple(path for path in root.joinpath(folder).iterdir() if path.name.endswith(".md"))) == 8
+        assert len(tuple(path for path in root.joinpath(folder).iterdir() if path.name.endswith(".md"))) == 9
 
 
 def test_pack_install_activate_and_issue_native_guard(tmp_path):
@@ -758,15 +766,18 @@ def test_k01_k02_k05_k09_end_to_end_review_worker_lease_renewal_and_crash_recove
         worker = research.ReviewWorker(
             runtime, runtime.ut1_reviews, timeout_s=3600.0, budget_usd=4.0, clock=advancing_clock,
         )
+        old = worker._mint_review_obligation("ml", "0000", {"protocol_rev": 1})
         completed = worker.step("ml")
+        snapshot = runtime.service.status(c.StatusCommand("ml", "full"), runtime.owner)
+        assert next(row for row in snapshot.obligations if row.obligation_id == old).claim_rev == 0
         assert completed is not None
         finished_cycle, archive_ref = completed
         assert archive_ref is not None
         assert runtime.ut1_reviews.state_of(finished_cycle) == ("ARCHIVED", archive_ref.sha256)
         with runtime.artifacts.open(archive_ref, None, runtime.owner) as stream:
             archived_members = json.loads(stream.read().decode("utf-8"))
-        assert len(archived_members) == 10
-        assert len({item["session"] for item in archived_members}) == 10
+        assert len(archived_members) == 12
+        assert len({item["session"] for item in archived_members}) == 12
 
         # Expired claim token must fail validate_invocation with STALE_CLAIM_REV
         expired_claim = d.ClaimToken("ob", 1, "owner", datetime.now(timezone.utc) - timedelta(seconds=5), "s", "inc")
@@ -899,7 +910,7 @@ def test_k06_schema_readback_wave_manifest_and_role_schema_negatives(tmp_path):
         verifier = research.role_output_verifier(
             runtime.artifacts, actor, allowed_evidence_refs=frozenset({"ev-allowed"}),
         )
-        role = research.Role("codex", "gpt-6.2-sol", "xhigh", "digest")
+        role = research.Role("codex", "gpt-6.3-astra", "high", "digest")
         base_doc = {
             "schema_version": "samokat-review/v2",
             "role": "redteam_code",
@@ -1324,3 +1335,321 @@ def test_k07_k08_confluence_create_causality_and_full_publication_bundle(tmp_pat
         assert mirror_writes == [0, 1, 1]
         assert second.registry_head and runtime.ut1_registries["ut1"].snapshot()[0] == second.registry_head
         assert current_md.stat().st_size <= 12_000 and "Cycle 43 active" in current_md.read_text(encoding="utf-8")
+
+
+def _full_contract(tmp_path):
+    groups = {"SHARED": 422, "REC_SHARED": 17, "IC_HEAD": 51, "NB_HEAD": 41, "QUERY_HEAD": 58}
+    manifest = {key: [f"{key}-{idx}" for idx in range(n)] for key, n in groups.items()}
+    manifest["FROZEN_ALL"] = ["item_bias", "query_bias", "qwen.embed_tokens.weight"]
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps(manifest))
+    contract = ml.load_param_contract(path, profile_id="4b")
+    frozen = contract.expected_frozen_names
+    trainable = contract.expected_trainable_names
+    evidence = pack._selftest_context()
+    evidence.update(frozen_tensor_names=frozen, optimizer_tensors=trainable,
+                    frozen_steps=[dict.fromkeys(frozen, "a" * 64) for _ in range(4)],
+                    trainable_steps=[dict.fromkeys(trainable, k * 64) for k in "ab"],
+                    param_manifest={"expected_frozen_names": frozen, "manifest_sha256": contract.manifest_sha256},
+                    packing_invariance={"units_checked": 1536, "new_reach": 0, "isolated_diff": 0})
+    return contract, evidence
+
+
+def test_full_model_contract_and_measured_guards(tmp_path):
+    contract, evidence = _full_contract(tmp_path)
+    assert contract.expected_trainable_count == 589 and len(contract.expected_frozen_names) == 3
+    assert ml.cpu_guards(evidence, param_contract=contract).accepted
+    assert not ml.cpu_guards(evidence).accepted
+    for field, value in (("manifest_sha256", "0" * 64), ("expected_frozen_names", ["item_bias"])):
+        bad = {**evidence, "param_manifest": {**evidence["param_manifest"], field: value}}
+        assert not ml.cpu_guards(bad, param_contract=contract).accepted
+    for key, value in (("isolated_diff", 5013), ("units_checked", 0), ("new_reach", 1), ("new_reach", False)):
+        bad = {**evidence, "packing_invariance": {**evidence["packing_invariance"], key: value}}
+        assert not ml.cpu_guards(bad, param_contract=contract).accepted
+    evidence.pop("packing_invariance")
+    assert not ml.cpu_guards(evidence, param_contract=contract, require_packing_invariance=True).accepted
+    evidence["frozen_steps"][2]["item_bias"] = "b" * 64
+    assert not ml.cpu_guards(evidence, param_contract=contract).accepted
+
+
+def test_missing_stage_policy_cannot_fall_back_to_legacy_guards():
+    context = {"blade_id": pack.BLADE_GUARD, "stage_policy_digest": "a" * 64}
+    envelope = d.TaskEnvelope("gate", "digest", 1, "schema", context)
+    obligation = d.Obligation("gate", "ns", "study", "blade_verdict", envelope)
+    evidence = {**pack._selftest_context(), "input_digest": "digest"}
+    assert ml.cpu_guards(evidence).accepted
+    services = pack.Services(lambda _: evidence, None, None, None)
+    for policy in ({}, {"minimum_packing_units": 1}):
+        verify = pack.guard_verifier(services, policy_for=lambda _, policy=policy: policy)
+        result = verify(obligation, {"input_digest": "digest"})
+        assert not result.accepted and "policy" in result.reason
+
+
+def test_capacity_is_measured():
+    evidence = {"arrival_mode": "open_loop", "response_length_matched": True, "physical_n_minus_1_tested": True,
+                "cold_cache_recovery_ok": True, "canary_duration_hours": 24, "canary_requests": 10000,
+                "quantization": "fp8", "semantic_parity_ok": True, "p95_ms": 20}
+    assert ml.open_loop_capacity_gate(evidence, max_p95_ms=20).accepted
+    for key, value in (("arrival_mode", "closed_loop"), ("physical_n_minus_1_tested", False),
+                       ("canary_duration_hours", 23), ("canary_requests", 9999), ("p95_ms", 12346),
+                       ("semantic_parity_ok", False), ("cold_cache_recovery_ok", False)):
+        result = ml.open_loop_capacity_gate({**evidence, key: value}, max_p95_ms=20)
+        assert not result.accepted and not result.payload[key]
+
+
+def _checkpoint(tmp_path, step):
+    from zipfile import ZipFile
+
+    path = tmp_path / f"step{step}_fullstate.pt"
+    with ZipFile(path, "w") as archive:
+        archive.writestr("run/data.pkl", str(step))
+        archive.writestr("run/version", "3")
+    return ml.VerifiedCheckpointReceipt(
+        step, step // 2, 4, path.stat().st_size, sha256(path.read_bytes()).hexdigest(),
+        "config", "plan", str(path), "2026-12-13T10:00:00Z", True, (0, 1, 2, 3),
+    )
+
+
+def test_rotation_keeps_local_copy_until_confirmed_even_at_final(tmp_path):
+    local = _checkpoint(tmp_path, 12000)
+    earlier = _checkpoint(tmp_path, 8000)
+    path, other = Path(local.path), Path(earlier.path)
+    pins = ml.ArtifactPinRegistry(tmp_path / "pins.sqlite")
+    path.with_suffix(".verified.json").write_bytes(d.canonical_json(local))
+    selected = ml.select_latest_verified_checkpoint([other, path], receipts={other: earlier}, min_step=12000)
+    assert selected == (path, 12000)
+    with pytest.raises(ProtocolError):
+        ml.select_latest_verified_checkpoint([other], receipts={other: earlier}, min_step=12000)
+    sparse = tmp_path / "empty.pt"
+    with sparse.open("wb") as stream:
+        stream.truncate(62 * 1024**3)
+    with pytest.raises(ValueError):
+        ml.inspect_fullstate_zip_metadata(sparse)
+    for mirror in (None, earlier, local, replace(local, sha256="f" * 64, path="bad")):
+        assert not ml.can_prune_local_checkpoint(local, mirror, is_final=True)[0]
+        with pytest.raises(ProtocolError):
+            pins.prune_checkpoint(local, mirror, is_final=True)
+    pin, = pins.active_pins()
+    assert not pins.unpin(pin["pin_id"])
+    with pytest.raises(ProtocolError):
+        pins.cleanup_target("other", path)
+    copy = tmp_path / "durable.pt"
+    copy.write_bytes(path.read_bytes().replace(b"12000", b"12001"))
+    mirror = replace(local, path=str(copy))
+    with pytest.raises(ProtocolError):
+        pins.prune_checkpoint(local, mirror, is_final=True)
+    with pytest.raises(ProtocolError):
+        ml.select_latest_verified_checkpoint([copy], receipts={copy: mirror})
+    assert path.exists()
+    def publish(receipt):
+        assert pins.active_pins(receipt.sha256)
+        copy.write_bytes(path.read_bytes())
+        return mirror
+
+    with pytest.raises(OSError):
+        pins.mirror_checkpoint(local, lambda _: (_ for _ in ()).throw(OSError("offline")))
+    assert pins.active_pins(local.sha256)
+    assert pins.mirror_checkpoint(local, publish) == mirror
+    assert path.exists() and not pins.active_pins()
+    assert pins.prune_checkpoint(local, mirror, is_final=True)
+    assert not path.exists() and not pins.active_pins() and copy.exists()
+
+
+def _restore_parameters(tmp_path):
+    checkpoint = _checkpoint(tmp_path, 12000)
+    path = Path(checkpoint.path)
+    files = {"checkpoint": path}
+    state = dict.fromkeys(("model", "optimizer", "scheduler", "scaler", "sampler", "cursor", "accumulation",
+                           "exposure", "seed", "schedule", "protocol_digest"), "verified")
+    state.update(next_update=12001, global_step=12000, world_size=4, rng_by_rank=dict.fromkeys("0123", "rng"),
+                 dry_run_passed=True, files=ml.sha256_manifest(files))
+    return {"previous": state, "restored": state.copy(), "checkpoint_files": files, "previous_terminal": True,
+            "checkpoint_path": path}
+
+
+def test_hybrid_passport_and_restore_binding(tmp_path):
+    params = _restore_parameters(tmp_path)
+    stages = ml.stage_plan({"fit": ["train"], "predict": ["score"]}, profile="full_4b_4gpu")
+    assert [s.timeout_s for s in stages] == [216000, 7200]
+    assert stages[0].resources.reserve_node and stages[0].resources.gang == 4
+    with pytest.raises(ValueError, match="world size"):
+        ml.resume_plan(ml.stage_plan({"fit": ["train"], "predict": ["score"]}), resume_argv=("train",), **params)
+    argv = ("train", "--ignore-config-fingerprint")
+    with pytest.raises(ValueError, match="passport"):
+        ml.resume_plan(stages, resume_argv=argv, **params)
+    audit = {"overlap_count": 0, "client_ids_checked": True, "personal_cutoffs_checked": True}
+    passport = ml.HybridContinuationPassport(12000, dict.fromkeys("0123", 3000), {"remaining": 34422},
+                                             dict.fromkeys(("NEW19", "MB3X", "OOT"), audit))
+    with pytest.raises(ValueError, match="audit"):
+        ml.validate_hybrid_continuation(replace(passport, holdout_overlap_audit={}))
+    fit, predict = ml.resume_plan(stages, resume_argv=argv, passport=passport, **params)
+    assert fit.argv == (*argv, "--resume-fullstate", str(params["checkpoint_path"]))
+    assert fit.checkpoint["next_update"] == 12001 and set(predict.inputs) == set(fit.outputs)
+    params["restored"]["global_step"] = 8000
+    with pytest.raises(ValueError, match="verified"):
+        ml.resume_plan(stages, resume_argv=argv, passport=passport, **params)
+
+
+def test_full_profile_cpu_fit_after_bundle_restore_and_idempotent_resume(tmp_path):
+    import sys
+    from time import sleep
+
+    from looplab.adapters.authority.sqlite_store import VaultReadback, ExecutionReadback
+    from looplab.adapters.authority.state_backup import backup_state_bundle, restore_state_bundle
+    from looplab.packs.samokat_ut1.composition import build_runtime
+
+    contract, evidence = _full_contract(tmp_path)
+    workspace = tmp_path / "src"
+    workspace.mkdir()
+    fit_log = tmp_path / "calls"
+    (workspace / "train.py").write_text(
+        "import os, sys, pathlib\n"
+        "assert os.environ['CUDA_VISIBLE_DEVICES'] == '' and os.environ['UT1_PACKED_BACKBONE'] == '1'\n"
+        "assert sys.argv[1] == '--resume-fullstate' and pathlib.Path(sys.argv[2]).exists()\n"
+        f"pathlib.Path({str(fit_log)!r}).open('a').write('fit')\n"
+        f"for name in {list(ml.RECEIPT_OUTPUTS.values())!r}: pathlib.Path(name).write_text('{{}}')\n"
+    )
+    fit = (sys.executable, "train.py")
+    resume = {**_restore_parameters(tmp_path), "resume_argv": fit}
+    commands = {"fit": fit, "predict": ("sh", "-c", 'test -n "$LOOPLAB_STAGE_INPUTS" && echo row > predictions')}
+    kwargs = {"studies": frozenset({"ut1"}), "volatile_demo": True, "inventory_provider": ml.simulated_h200_inventory()}
+    with build_runtime(tmp_path / "state", **kwargs) as rt:
+        assert rt.ut1_review_worker.runtime is rt and rt.ut1_ml._require_runtime() is rt
+        receipt = rt.service.start(c.StartCommand(
+            create_spec=c.CreateStudySpec("ut1", "task"), domain="domain", preset="heavy-gpu-ddp",
+            protocol=ml.default_ut1_protocol_spec(closure_sha256="b" * 64),
+        ), rt.owner)
+        assert receipt.error is None
+        marker = tmp_path / "checkpoint-ready"
+
+        def prefix(key):
+            return rt.ut1_ml.submit_experiment(
+                "ut1", experiment_id="prefix", attempt_id="prefix", arm_name="prefix", workspace=workspace,
+                commands={**commands, "fit": (sys.executable, "-c",
+                          f"from pathlib import Path; import time; Path({str(marker)!r}).touch(); time.sleep(20)")},
+                profile="full_4b_4gpu", param_contract=contract, require_packing_invariance=True, idempotency_key=key,
+            )
+
+        assert prefix("prefix-hold").error.code == ErrorCode.ADMISSION_REFUSED
+        assert rt.ut1_ml.satisfy_cpu_gates("ut1", evidence_builder=lambda _: evidence)
+        assert not prefix("prefix-admit").error
+        deadline = monotonic() + 10
+        while monotonic() < deadline:
+            assert not rt.tick().errors
+            state = rt.service.status(c.StatusCommand("ut1", "full"), rt.owner)
+            active = next(stage for stage in state.stages if stage.role == "fit")
+            if marker.exists() and active.state == d.StageState.RUNNING:
+                break
+            sleep(.03)
+        assert active.state == d.StageState.RUNNING
+        lookup = rt.supervisor._lookup(active)
+        try:
+            snapshot = backup_state_bundle(rt.state_dir, tmp_path / "archive", volatile_demo=True)
+        finally:
+            rt.compute.cancel(lookup.native_ref, lookup.fence)
+        stopped = rt.compute.reconcile(lookup)
+        assert stopped.release_proof and stopped.elapsed_s > 0
+    db = restore_state_bundle(snapshot, tmp_path / "fresh", volatile_demo=True)
+    incarnation = db.health().store_incarnation_id
+    db.reconcile_restore(incarnation, lambda *_: VaultReadback(incarnation, {}, "vault-readback"),
+                         lambda *_: ExecutionReadback(
+                             incarnation, "empty-native-inventory", release_proofs=(stopped.release_proof,),
+                             device_hours_by_invocation={active.invocation_key: stopped.elapsed_s * 4 / 3600},
+                         ))
+    with build_runtime(tmp_path / "fresh", **kwargs) as rt:
+        def submit(key):
+            return rt.ut1_ml.submit_experiment(
+                "ut1", experiment_id="exp", attempt_id="att", arm_name="resume", workspace=workspace,
+                commands=commands, profile="full_4b_4gpu", param_contract=contract, require_packing_invariance=True,
+                fit_env={"UT1_PACKED_BACKBONE": "1"}, idempotency_key=key, resume=resume,
+            )
+
+        assert submit("hold").error.code == ErrorCode.ADMISSION_REFUSED
+        assert rt.ut1_ml.satisfy_cpu_gates("ut1", evidence_builder=lambda _: evidence)
+        admitted = submit("resume")
+        assert not admitted.error and submit("resume") == admitted
+        deadline = monotonic() + 15
+        while monotonic() < deadline:
+            report = rt.tick()
+            assert not report.errors
+            full = rt.service.status(c.StatusCommand("ut1", "full"), rt.owner)
+            if any(row.state == d.AttemptState.SUCCEEDED for row in full.attempts):
+                break
+            sleep(.03)
+        attempts = {row.attempt_id: row for row in full.attempts}
+        assert attempts["prefix"].state == d.AttemptState.CRASHED
+        assert attempts["prefix"].device_hours_spent == stopped.elapsed_s * 4 / 3600
+        assert attempts["att"].state == d.AttemptState.SUCCEEDED
+        assert len(attempts) == 2 and len(full.stages) == 4 and fit_log.read_text() == "fit"
+        assert attempts["att"].device_hours_spent > 0
+
+
+def test_factory_open_evaluators_and_explicit_backup(tmp_path, monkeypatch):
+    from looplab.packs.samokat_ut1.composition import from_env
+
+    for name in ("LOOPLAB_UT1_VAULT_KEY_HEX", "LOOPLAB_AGENT_REGISTRY", "LOOPLAB_UT1_ALPHA_FAMILY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("LOOPLAB_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("LOOPLAB_BACKUP_DIR", str(tmp_path / "archives"))
+    monkeypatch.setenv("LOOPLAB_VOLATILE_DEMO", "1")
+    monkeypatch.setenv("LOOPLAB_UT1_OPEN_EVAL_SH", "true")
+    variable = "LOOPLAB_UT1_OPEN_EVALUATORS_JSON"
+    monkeypatch.setenv(variable, '{"contract:":["invalid"]}')
+    with pytest.raises(ValueError, match="contract"):
+        from_env()
+    monkeypatch.setenv(variable, '{"contract:extra":["extra","--flag"]}')
+    with from_env() as runtime:
+        assert runtime.supervisor._stage_files.open_evaluators == {
+            "contract:open": ("sh", "-c", "true"), "contract:extra": ("extra", "--flag"),
+        }
+        archive = runtime.backup_journals()
+        assert archive.parent == tmp_path / "archives" and archive.is_file()
+
+
+def test_nested_trainer_manifest_schema_and_path_alias_guards(tmp_path):
+    import os
+
+    groups = {"SHARED": 422, "REC_SHARED": 17, "IC_HEAD": 51, "NB_HEAD": 41, "QUERY_HEAD": 58}
+    inner = {key: [f"{key}.{idx}" for idx in range(count)] for key, count in groups.items()}
+    inner["FROZEN_ALL"] = ["item_bias", "query_bias", "qwen.embed_tokens.weight"]
+    nested_path = tmp_path / "trainable_param_manifest.json"
+    nested_path.write_text(json.dumps({
+        "arch": "unified_qwen05b_ut1_v12", "serves_tasks": ["IC", "NB", "QUERY"],
+        "plan_meta": {"packer_version": "v4"}, "param_groups": [], "manifest": inner,
+    }))
+    contract = ml.load_param_contract(nested_path, profile_id="ut1_v40_4b_full")
+    assert contract.expected_frozen_names == ("item_bias", "query_bias", "qwen.embed_tokens.weight")
+    assert contract.expected_trainable_count == 589
+
+    bad_path = tmp_path / "ambiguous.json"
+    bad_path.write_text(json.dumps({"FROZEN_ALL": ["item_bias"], "manifest": inner}))
+    with pytest.raises(ValueError, match="nested"):
+        ml.load_param_contract(bad_path)
+
+    missing_path = tmp_path / "missing.json"
+    missing_path.write_text(json.dumps({"manifest": {k: v for k, v in inner.items() if k != "QUERY_HEAD"}}))
+    with pytest.raises(ValueError, match="QUERY_HEAD"):
+        ml.load_param_contract(missing_path)
+
+    envelope = d.TaskEnvelope("gate", "digest", 1, "schema", {
+        "blade_id": pack.BLADE_GUARD, "expected_manifest_sha256": contract.manifest_sha256,
+        "param_contract": contract,
+    })
+    obligation = d.Obligation("gate", "ns", "study", "blade_verdict", envelope)
+    bad_evidence = {**pack._selftest_context(), "input_digest": "digest", "param_manifest": None}
+    verify = pack.guard_verifier(pack.Services(lambda _: bad_evidence, None, None, None))
+    denied = verify(obligation, {"input_digest": "digest"})
+    assert not denied.accepted and "manifest" in denied.reason.lower()
+
+    sub = tmp_path / "run"
+    sub.mkdir()
+    local = _checkpoint(sub, 12000)
+    dotdot = replace(local, path=str(sub / ".." / "run" / Path(local.path).name))
+    assert not ml.can_prune_local_checkpoint(local, dotdot, is_final=True)[0]
+    link_dir = tmp_path / "alias"
+    link_dir.symlink_to(sub, target_is_directory=True)
+    via_dir_link = replace(local, path=str(link_dir / Path(local.path).name))
+    assert not ml.can_prune_local_checkpoint(local, via_dir_link, is_final=True)[0]
+    hardlink = tmp_path / "hardlinked_fullstate.pt"
+    os.link(local.path, hardlink)
+    assert not ml.can_prune_local_checkpoint(local, replace(local, path=str(hardlink)), is_final=True)[0]

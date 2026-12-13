@@ -8,6 +8,7 @@ from datetime import datetime
 from enum import StrEnum
 from hashlib import sha256
 import json
+import re
 from types import MappingProxyType
 from typing import Generic, TypeVar
 
@@ -46,7 +47,8 @@ def to_wire(value: object) -> object:
     if isinstance(value, datetime):
         return value.isoformat()
     if is_dataclass(value):
-        return {item.name: to_wire(getattr(value, item.name)) for item in fields(value)}
+        return {item.name: to_wire(getattr(value, item.name)) for item in fields(value)
+                if not item.metadata.get("omit_empty") or getattr(value, item.name)}
     if isinstance(value, Mapping):
         return {key: to_wire(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
@@ -565,6 +567,9 @@ class Attempt(FrozenDTO):
     device_hours_spent: float = 0.0
     usd_spent: float = 0.0
     source_ref: ArtifactRef | None = None
+    observed_process: JSONMap = field(default_factory=dict, metadata={"omit_empty": True})
+    observed_accelerator_count: int = field(default=0, metadata={"omit_empty": True})
+    progress: JSONMap = field(default_factory=dict, metadata={"omit_empty": True})
 
 
 @dataclass(frozen=True, slots=True)
@@ -581,6 +586,19 @@ class StageSpec(FrozenDTO):
     cache: str = "disabled"
     checkpoint: JSONMap = field(default_factory=dict)
     evaluator_ref: str | None = None
+    env: Mapping[str, str] = field(default_factory=dict, metadata={"omit_empty": True})
+
+    def valid_environment(self) -> bool:
+        """Only the runner may set resource bindings or configure the trusted evaluator."""
+        return isinstance(self.env, Mapping) and (not self.env or (
+            self.role != "score" and not self.evaluator_ref and all(
+                re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*", name)
+                and not name.startswith("LOOPLAB_")
+                and not name.endswith(("_VISIBLE_DEVICES", "_VISIBLE_CHIPS", "_DEVICE_ORDINAL"))
+                and isinstance(value, str) and "\0" not in value
+                for name, value in self.env.items()
+            )
+        ))
 
 
 @dataclass(frozen=True, slots=True)
@@ -604,6 +622,7 @@ class StageRun(FrozenDTO):
     cancel_delivered: bool = False
     termination_confirmed: bool = False
     release_pending: bool = False
+    observation_rev: int = field(default=0, metadata={"omit_empty": True})
 
 
 @dataclass(frozen=True, slots=True)
@@ -919,6 +938,12 @@ class ResourceSpec(FrozenDTO):
     tpu_slice: str | None = None
     slurm_partition: str | None = None
     exclusive: bool = False
+    reserve_node: bool = field(default=False, metadata={"omit_empty": True})
+
+    @property
+    def node_exclusive(self) -> bool:
+        """Scheduler reservation alone never attests physical device isolation."""
+        return self.exclusive or self.reserve_node
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,7 +1,6 @@
 """Transactional placement, exclusive leases, and aging for a physical device pool."""
 
 from __future__ import annotations
-
 import json
 import re
 import sqlite3
@@ -15,6 +14,7 @@ from pathlib import Path
 from threading import RLock
 from typing import NamedTuple
 
+from looplab.adapters.sqlite import connect as connect_journal
 from looplab.protocol.dto import (
     ActionKey, AllocationPlan, AllocationSnapshot, ExecutionFence, InventorySnapshot, JSONMap,
     NoPlacement, PoolRef, ReleaseProof, ReleaseReceipt, ReservationReceipt, ReservationRef,
@@ -196,11 +196,11 @@ def _placement(
     devices = []
     for row in inventory.resources:
         identity, node = str(row["id"]), str(row["node"])
-        if row.get("busy") or (request.exclusive and row.get("node_busy")):
+        if row.get("busy") or (request.node_exclusive and row.get("node_busy")):
             continue
         if request.slurm_partition and row.get("slurm_partition") != request.slurm_partition:
             continue
-        if protected is not None and (identity in protected or request.exclusive and node in protected):
+        if protected is not None and (identity in protected or request.node_exclusive and node in protected):
             continue
         if allowed is not None and identity not in allowed:
             continue
@@ -244,6 +244,11 @@ def _placement(
     return NoPlacement("No available resources match the requested topology")
 
 
+def _static_inventory_digest(rows: Sequence[JSONMap]) -> str:
+    dynamic = {"externally_busy", "external_pids", "busy", "node_busy", "free_ram_mib"}
+    return content_digest([{k: v for k, v in row.items() if k not in dynamic} for row in rows])
+
+
 class GangResourceAllocator:
     """One allocator database per physical inventory, shared by every dispatcher on the host.
 
@@ -266,7 +271,7 @@ class GangResourceAllocator:
         self._clock = clock
         self._store_incarnation = store_incarnation
         self._lock = RLock()
-        db = sqlite3.connect(database, isolation_level=None, check_same_thread=False, timeout=15)
+        db = connect_journal(database, isolation_level=None, check_same_thread=False, timeout=15)
         try:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys=ON")
@@ -313,11 +318,12 @@ class GangResourceAllocator:
         occupied = {item for plan in plans for item in plan.resource_ids
                     if not item.startswith("ram:")}
         busy_nodes = {str(resources[item]["node"]) for item in occupied if item in resources}
+        busy_nodes.update(str(row["node"]) for row in rows if row.get("externally_busy"))
         exclusive_nodes: set[str] = set()
         ram_used: dict[str, int] = defaultdict(int)
         for plan in plans:
             active_rows = [resources[item] for item in plan.resource_ids if item in resources]
-            if plan.request.exclusive:
+            if plan.request.node_exclusive:
                 exclusive_nodes.update(str(row["node"]) for row in active_rows)
             anchor = next((str(row["node"]) for row in active_rows if row["kind"] in {"cpu", "ram"}), None)
             if anchor is not None:
@@ -325,10 +331,10 @@ class GangResourceAllocator:
                 busy_nodes.add(anchor)
         projected = tuple({
             **row, "free_ram_mib": int(row.get("ram_mib", 0)) - ram_used[str(row["node"])],
-            "busy": row["id"] in occupied or str(row["node"]) in exclusive_nodes,
+            "busy": row["id"] in occupied or bool(row.get("externally_busy")) or str(row["node"]) in exclusive_nodes,
             "node_busy": str(row["node"]) in busy_nodes,
         } for row in rows)
-        return InventorySnapshot(pool, inventory_rev or content_digest(rows), projected)
+        return InventorySnapshot(pool, inventory_rev or _static_inventory_digest(rows), projected)
 
     def inventory(self, pool: PoolRef) -> InventorySnapshot:
         rows = self._rows(pool)
@@ -379,7 +385,7 @@ class GangResourceAllocator:
         selected = [row for row in inventory.resources if row["id"] in ids]
         nodes = {str(row["node"]) for row in selected}
         protected = ids | nodes
-        if plan.request.exclusive:
+        if plan.request.node_exclusive:
             protected.update(str(row["id"]) for row in inventory.resources if row["node"] in nodes)
         anchor = next((str(row["node"]) for row in selected if row["kind"] in {"cpu", "ram"}), None)
         return protected, (anchor, plan.request.ram_mib) if anchor and plan.request.ram_mib else None
@@ -596,8 +602,10 @@ class GangResourceAllocator:
             plan = _plan_from_json(record["plan"])
         rows = self._rows(plan.pool)
         selected = [row for row in rows if row["id"] in plan.resource_ids]
-        if len(selected) != len(plan.resource_ids) or content_digest(rows) != plan.inventory_rev:
+        if len(selected) != len(plan.resource_ids) or _static_inventory_digest(rows) != plan.inventory_rev:
             raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Physical inventory changed after reservation")
+        if any(row.get("externally_busy") for row in selected):
+            raise ProtocolError(ErrorCode.RESOURCE_BUSY, "Reserved device now in use", retryable=True)
         return tuple(selected)
 
     def release(self, ref: ReservationRef, proof: ReleaseProof) -> ReleaseReceipt:

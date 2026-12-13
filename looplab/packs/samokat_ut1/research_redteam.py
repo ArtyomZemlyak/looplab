@@ -1,7 +1,6 @@
 """Two independent review rounds, each followed by one Carbon arbitration."""
 
 from __future__ import annotations
-
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
@@ -10,11 +9,11 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import re
-import sqlite3
 from time import monotonic
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
+from looplab.adapters.sqlite import connect as connect_journal
 from looplab.adapters.agents.worker_pool import WorkerPool
 from looplab.core.ports import ArtifactStore, WaveExecutor
 from looplab.protocol import commands as c, dto as d
@@ -25,10 +24,11 @@ if TYPE_CHECKING:
     from looplab.bootstrap import LocalRuntime
 
 CRON = "0 */8 * * *"
-PANEL = ("redteam_code", "redteam_research", "redteam_plan", "redteam_kimi")
+PANEL = ("redteam_code", "redteam_research", "redteam_plan", "redteam_kimi", "redteam_kimi_2")
 ARBITER = "carbon_arbiter"
-DEFAULT_MODELS = dict.fromkeys(PANEL[:3], ("codex", "gpt-6.2-sol", "xhigh")) | {
+DEFAULT_MODELS = dict.fromkeys(PANEL[:3], ("codex", "gpt-6.3-astra", "high")) | {
     "redteam_kimi": ("kimi", "k3.1-pro", "high"),
+    "redteam_kimi_2": ("kimi", "k3.1-pro", "high"),
 }
 
 _SECRET_LEAK = re.compile(
@@ -140,7 +140,7 @@ def default_roles(
     *, carbon_provider: str = "antigravity", carbon_model: str = "gemini-4-carbon-high",
     launcher_digest: str = "verified-local-launcher",
 ) -> dict[str, Role]:
-    """Build the five canonical launcher profiles (3xCodex Sol + 1xKimi + 1xCarbon 4 High)."""
+    """Build the six canonical launcher profiles (3xCodex Astra 6.3 High + 2xKimi k3.1-pro High + 1xCarbon 4 High)."""
     profiles = {name: Role(*spec, launcher_digest) for name, spec in DEFAULT_MODELS.items()}
     profiles[ARBITER] = Role(carbon_provider, carbon_model, "high", launcher_digest)
     return profiles
@@ -206,10 +206,14 @@ class RedTeam:
         verify: Callable[[d.AgentObservation, Role], Mapping],
         archive: Callable[[tuple[RoleArtifact, ...]], d.ArtifactRef],
         on_wave_dispatched: Callable[[str], None] | None = None,
+        expected_models: Mapping[str, tuple[str, str, str]] = DEFAULT_MODELS,
     ) -> None:
         if set(roles) != {*PANEL, ARBITER} or any(not item.launcher_digest for item in roles.values()):
-            raise ValueError("Configure all five exact launcher profiles")
-        for role, expected in DEFAULT_MODELS.items():
+            raise ValueError("Configure all six exact launcher profiles")
+        if (set(expected_models) != set(PANEL) or len({roles[r].provider for r in PANEL}) < 2
+            or roles[ARBITER].model in {roles[r].model for r in PANEL}):
+            raise ValueError("Require a diverse panel and independent arbiter")
+        for role, expected in expected_models.items():
             current = roles[role]
             if (current.provider, current.model, current.reasoning) != expected:
                 raise ValueError(f"Unexpected launcher profile for {role}")
@@ -383,7 +387,7 @@ class ReviewQueue:
 
     def __init__(self, path: Path) -> None:
         self.path = path
-        with closing(sqlite3.connect(path)) as db, db:
+        with closing(connect_journal(path)) as db, db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS reviews (
                     id TEXT PRIMARY KEY, namespace TEXT NOT NULL, study TEXT NOT NULL,
@@ -419,7 +423,7 @@ class ReviewQueue:
         except (ValueError, OverflowError, OSError):
             return d.AcceptanceReceipt(False, reason="Review requires an eight-hour UTC window")
         data = d.canonical_json({**snapshot, "protocol_rev": envelope.protocol_rev})
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with closing(connect_journal(self.path, isolation_level=None)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             existing = db.execute("SELECT snapshot FROM reviews WHERE id = ?", (identity,)).fetchone()
             if existing is not None:
@@ -466,7 +470,7 @@ class ReviewQueue:
             raise ValueError("Review lease duration must be positive and at most eight hours")
         current = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
         expires = current + timedelta(seconds=lease_ttl_s)
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with closing(connect_journal(self.path, isolation_level=None)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             if db.execute(
                 "SELECT 1 FROM reviews WHERE namespace = ? AND study = ? AND state = 'ACTIVE'",
@@ -495,7 +499,7 @@ class ReviewQueue:
             raise ValueError("Review lease duration must be positive and at most eight hours")
         current = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
         expires = current + timedelta(seconds=lease_ttl_s)
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with closing(connect_journal(self.path, isolation_level=None)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
                 "SELECT snapshot, state, holder, incarnation, claim_rev, lease_expires_utc "
@@ -518,7 +522,7 @@ class ReviewQueue:
         return (lease.cycle_id, lease.snapshot) if lease is not None else None
 
     def record_wave_ref(self, cycle: str, wave_id: str) -> None:
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with closing(connect_journal(self.path, isolation_level=None)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT wave_refs_json FROM reviews WHERE id = ?", (cycle,)).fetchone()
             if row is None:
@@ -532,7 +536,7 @@ class ReviewQueue:
                 )
 
     def state_of(self, cycle: str) -> tuple[str, str | None] | None:
-        with closing(sqlite3.connect(self.path)) as db:
+        with closing(connect_journal(self.path, isolation_level=None)) as db:
             row = db.execute("SELECT state, archive FROM reviews WHERE id = ?", (cycle,)).fetchone()
         return (str(row[0]), row[1]) if row is not None else None
 
@@ -543,7 +547,7 @@ class ReviewQueue:
     ) -> str | None:
         """Transition a dead or expired ACTIVE review to NEEDS_BACKFILL after reconciling its wave sessions."""
         current = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
-        with closing(sqlite3.connect(self.path)) as db:
+        with closing(connect_journal(self.path, isolation_level=None)) as db:
             row = db.execute(
                 "SELECT id, incarnation, lease_expires_utc, wave_refs_json FROM reviews "
                 "WHERE namespace = ? AND study = ? AND state = 'ACTIVE'",
@@ -568,7 +572,7 @@ class ReviewQueue:
                         ErrorCode.EXECUTION_UNKNOWN,
                         f"Wave {wave_id} still has unconfirmed live agent sessions",
                     )
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with closing(connect_journal(self.path, isolation_level=None)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             updated = db.execute(
                 "UPDATE reviews SET state = 'NEEDS_BACKFILL' WHERE id = ? AND state = 'ACTIVE'",
@@ -579,7 +583,7 @@ class ReviewQueue:
     def record(self, cycle: str, archive: d.ArtifactRef | None) -> None:
         """A missing archive requires backfill. Do not start a second worker on an UNKNOWN slot."""
         status, digest = ("ARCHIVED", archive.sha256) if archive else ("NEEDS_BACKFILL", None)
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with closing(connect_journal(self.path, isolation_level=None)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT state, archive FROM reviews WHERE id = ?", (cycle,)).fetchone()
             if row == (status, digest):
@@ -597,6 +601,7 @@ class ReviewWorker:
         roles: Mapping[str, Role] | None = None,
         timeout_s: float = 7200.0,
         budget_usd: float = 20.0,
+        expected_models: Mapping[str, tuple[str, str, str]] = DEFAULT_MODELS,
         verify: Callable[[d.AgentObservation, Role], Mapping] | None = None,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
@@ -605,6 +610,7 @@ class ReviewWorker:
         self.roles = dict(roles) if roles is not None else default_roles()
         self.timeout_s = timeout_s
         self.budget_usd = budget_usd
+        self.expected_models = dict(expected_models)
         self._verify = verify
         self._clock = clock or (lambda: datetime.now(timezone.utc))
 
@@ -637,7 +643,7 @@ class ReviewWorker:
         return obligation_id
 
     def step(self, study_id: str, *, cancel_abandoned_sessions: bool = True) -> tuple[str, d.ArtifactRef | None] | None:
-        """Reconcile any crashed active slot, then run one pending 4+1+4+1 Red-Team cycle to completion."""
+        """Reconcile any crashed active slot, then run one pending 5+1+5+1 Red-Team cycle to completion."""
         incarnation = self.runtime.authority.health().store_incarnation_id
         now = self._clock()
         self.queue.reconcile_abandoned(
@@ -654,7 +660,8 @@ class ReviewWorker:
         cycle, frozen = lease.cycle_id, lease.snapshot
         obligation_id = self._mint_review_obligation(study_id, cycle, frozen)
         claimed = self.runtime.service.next(
-            c.NextCommand(study_id=study_id, kinds=("redteam_review",), claim=True, lease_ttl_s=wave_ttl_s),
+            c.NextCommand(study_id=study_id, kinds=("redteam_review",), claim=True, lease_ttl_s=wave_ttl_s,
+                          target_obligation_id=obligation_id),
             self.runtime.owner,
         )
         if not isinstance(claimed, d.CommandReceipt) or claimed.error is not None or not claimed.response:
@@ -713,7 +720,7 @@ class ReviewWorker:
         redteam = RedTeam(
             self.runtime.waves, self.roles,
             wait=self.runtime.waves.wait,
-            verify=verifier,
+            verify=verifier, expected_models=self.expected_models,
             archive=lambda members: archive_wave(members, read=read_cas, write=write_cas, durable=is_durable),
             on_wave_dispatched=lambda wave_id: self.queue.record_wave_ref(cycle, wave_id),
         )
@@ -733,7 +740,7 @@ class ReviewWorker:
             c.AckCommand(
                 obligation_id, token.claim_rev, "ok", ob.envelope,
                 {"input_digest": ob.envelope.input_digest, "artifact_ref": archive_ref.sha256,
-                 "summary": f"Archived 10-slot Red-Team cycle {cycle}"},
+                 "summary": f"Archived 12-slot Red-Team cycle {cycle}"},
             ),
             self.runtime.owner,
         )

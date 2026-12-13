@@ -15,11 +15,13 @@ from math import isfinite
 from pathlib import Path
 import re
 import sqlite3
+
 from threading import BoundedSemaphore, RLock, Thread
 from typing import Any
 
 import yaml
 
+from looplab.adapters.sqlite import connect as connect_journal
 from looplab.core.policy import compile_blocking_if
 from looplab.protocol.dto import (
     AcceptanceReceipt, BladeRevision, BladeSelection, FixtureRef, FrozenManifest, JSONMap,
@@ -532,11 +534,11 @@ class SQLiteBladeRegistry:
         self._running: dict[BladeSelection, int] = {}
         self._manifests: dict[BladeSelection, FrozenManifest] = {}
         with ExitStack() as cleanup:
-            self._db = sqlite3.connect(database, isolation_level=None, check_same_thread=False)
+            self._db = connect_journal(database, isolation_level=None, check_same_thread=False)
             cleanup.callback(self._db.close)
             self._db.row_factory = sqlite3.Row
             self._db.execute("PRAGMA foreign_keys=ON")
-            self._db.execute("PRAGMA busy_timeout=5000")
+            self._db.execute("PRAGMA busy_timeout=15000")
             self._db.execute("PRAGMA journal_mode=WAL")
             self._db.executescript(_SCHEMA)
             with self._write() as db:

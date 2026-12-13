@@ -172,6 +172,7 @@ async function detail(id) {
     if (requestId !== detailId) return;
     body.replaceChildren(node('h3', id), paintBadges(data.badges));
     for (const [title, value] of Object.entries({
+        'Progress':data.attempt.progress, 'Telemetry':data.telemetry,
         'Metrics':data.attempt.metrics, 'Stages':data.stages, 'Artifacts':data.attempt.artifact_refs,
         'Diff':data.diff, 'Logs':data.logs, 'Parquet cohorts':data.cohorts})) {
       const section = node('details'); section.append(node('summary', title));
@@ -265,6 +266,9 @@ function overview(data) {
   const metrics = {'Study':meter.study, 'State':meter.state, 'Attempts':meter.science?.attempts,
     'Best metric':meter.science?.best?.metric, 'Delta vs control':meter.science?.best?.delta_vs_ctrl,
     'Active slots':meter.resources?.active_slots,
+    'Reserved device hours':meter.resources?.gpu_h_reserved,
+    'Observed devices':meter.resources?.observed_accelerators,
+    'Step':budget(meter.resources?.step, meter.resources?.total_steps),
     'Device hours':budget(meter.resources?.gpu_h_spent, meter.resources?.gpu_h_cap),
     'Spend (USD)':budget(meter.resources?.usd_spent, meter.resources?.usd_cap),
     'Alpha remaining':meter.science?.alpha_remaining, 'Active Kill-List':meter.guards?.kill_list_active,
@@ -511,6 +515,10 @@ byId('study').onchange = event => { selected = event.target.value; refresh(); };
 byId('collapse').onchange = () => { openGroups.clear(); refresh(); };
 byId('refresh').onclick = () => { lastPainting = ''; refresh(); };
 navigate(path);
+fetch('/api/overview').then(response => response.ok ? response.json() : null).then(data => {
+  if (!data || auth) return;
+  auth = {}; byId('filters').hidden = false; updateStudies(data.studies); refresh();
+}).catch(() => {});
 setInterval(() => {
   if (!document.hidden && !document.querySelector('dialog[open]') &&
       (path === '/overview' || !screen.contains(document.activeElement))) refresh();

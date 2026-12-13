@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+import json
 import os
 from pathlib import Path
 
@@ -39,6 +40,17 @@ class UT1Runtime(LocalRuntime):
     ut1_bundles: PublicationBundleCoordinator | None = None
     ut1_vault: ProtectedVault | None = None
     ut1_alpha: AlphaSpendingLedger | None = None
+    backup_dir: Path | None = None
+    volatile_demo: bool = False
+
+    def backup_journals(self, *, timeout_s: float = 60, keep_last: int = 5) -> Path:
+        """Explicit snapshot for an operator or scheduler, outside the supervisor tick."""
+        from looplab.adapters.authority.state_backup import backup_state_bundle
+
+        if self.backup_dir is None:
+            raise ValueError("Configure a journal backup destination")
+        return backup_state_bundle(self.state_dir, self.backup_dir, timeout_s=timeout_s,
+                                   keep_last=keep_last, volatile_demo=self.volatile_demo)
 
 
 def _default_builtin_gate(obligation: d.Obligation, payload: d.JSONMap) -> d.AcceptanceReceipt:
@@ -177,6 +189,7 @@ def build_runtime(
     report_routes: Mapping[str, str] | None = None,
     protected_signer: ProtectedSigner | None = None,
     alpha_family_id: str | None = None,
+    backup_dir: Path | None = None,
     **runtime_options,
 ) -> UT1Runtime:
     """Select the pack on named studies, wire cohesive runners, and pin manifests before admission."""
@@ -196,6 +209,8 @@ def build_runtime(
         if not resolved_registries.keys() <= studies:
             raise ValueError("Register research journals only for selected studies")
     preset = "heavy-gpu-ddp"
+    selections = None
+    verify_pack_guard = None
 
     def configure(registry, owner) -> Callable[[d.Study], tuple[d.FrozenManifest, ...]]:
         def resolve(study: d.Study) -> tuple[d.FrozenManifest, ...]:
@@ -205,6 +220,8 @@ def build_runtime(
             if study.preset_id != preset:
                 raise ProtocolError(ErrorCode.INVALID_REQUEST, "Selected studies must use the heavy-gpu-ddp preset")
             revision = d.ProtocolRevision(study.study_id, study.protocol_rev, "", "")
+            if selections is None:
+                raise RuntimeError("Pack registration is incomplete")
             policy = d.PolicySnapshot(revision)
             return (*base, *(registry.activate(selection, policy, owner) for selection in selections))
         return resolve
@@ -228,6 +245,8 @@ def build_runtime(
 
     def verify_guards(obligation: d.Obligation, payload: d.JSONMap) -> d.AcceptanceReceipt:
         if obligation.envelope.context.get("blade_id") == BLADE_GUARD:
+            if verify_pack_guard is None:
+                raise RuntimeError("Guard verifier is unavailable")
             return verify_pack_guard(obligation, payload)
         return builtin_verifier(obligation, payload)
 
@@ -255,7 +274,7 @@ def build_runtime(
             )
         else:
             configured = services(base_runtime) if callable(services) else services
-        verify_pack_guard = guard_verifier(configured)
+        verify_pack_guard = guard_verifier(configured, policy_for=ml_runner.guard_policy)
         selections = register(base_runtime.blades, d.OwnerGrant(base_runtime.owner), services=configured)
         for study, journal in resolved_registries.items():
             journal.project(base_runtime.knowledge, base_runtime.owner, study=study)
@@ -280,7 +299,7 @@ def build_runtime(
     except Exception:
         base_runtime.close()
         raise
-    return UT1Runtime(
+    runtime = UT1Runtime(
         state_dir=base_runtime.state_dir,
         namespace_id=base_runtime.namespace_id,
         owner=base_runtime.owner,
@@ -309,7 +328,11 @@ def build_runtime(
         ut1_bundles=bundles,
         ut1_vault=vault,
         ut1_alpha=alpha_ledger,
+        backup_dir=backup_dir, volatile_demo=bool(runtime_options.get("volatile_demo", False)),
     )
+    ml_runner.attach(runtime)
+    review_worker.runtime = runtime
+    return runtime
 
 
 def from_env() -> UT1Runtime:
@@ -327,6 +350,16 @@ def from_env() -> UT1Runtime:
     agent_registry = BackendRegistry.from_yaml(registry_paths) if registry_paths else None
     open_eval_cmd = os.getenv("LOOPLAB_UT1_OPEN_EVAL_SH")
     open_evaluators = {"contract:open": ("sh", "-c", open_eval_cmd)} if open_eval_cmd else None
+    if raw := os.getenv("LOOPLAB_UT1_OPEN_EVALUATORS_JSON"):
+        commands = json.loads(raw)
+        if not isinstance(commands, dict) or not all(
+            name.startswith("contract:") and name.removeprefix("contract:").strip() and isinstance(argv, list) and argv
+            and all(isinstance(arg, str) and arg and "\0" not in arg for arg in argv)
+            for name, argv in commands.items()
+        ):
+            raise ValueError("Expected contract names mapped to evaluator argument vectors")
+        open_evaluators = {**(open_evaluators or {}), **{name: tuple(args) for name, args in commands.items()}}
+    backup = os.getenv("LOOPLAB_BACKUP_DIR")
     vault_key_hex = os.getenv("LOOPLAB_UT1_VAULT_KEY_HEX")
     signer = ProtectedSigner(bytes.fromhex(vault_key_hex)) if vault_key_hex else None
     alpha_family = os.getenv("LOOPLAB_UT1_ALPHA_FAMILY")
@@ -340,6 +373,7 @@ def from_env() -> UT1Runtime:
         open_evaluators=open_evaluators,
         protected_signer=signer,
         alpha_family_id=alpha_family,
+        backup_dir=Path(backup) if backup else None,
     )
 
 

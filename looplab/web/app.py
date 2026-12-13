@@ -286,6 +286,18 @@ def _mount_overview(
             "parent": row.parent_attempt_id,
             **read_evidence(service, full, row, experiment, stages, actor),
         }
+        telemetry = getattr(service.compute, "telemetry", None)
+        response["telemetry"] = {}
+        if callable(telemetry):
+            for stage in stages:
+                if stage.state != d.StageState.RUNNING or not stage.execution_fence:
+                    continue
+                try:
+                    native = d.ExecutionRef(**stage.native_handle) if stage.native_handle else None
+                    lookup = d.ExecutionLookup(stage.invocation_key, stage.execution_fence, native)
+                    response["telemetry"][stage.stage_id] = telemetry(lookup)
+                except (OSError, ValueError, ProtocolError):
+                    response["telemetry"][stage.stage_id] = None
         if attempt_detail is not None:
             detail = attempt_detail(row, actor)
             response.update({key: detail[key] for key in ("diff", "logs", "cohorts") if key in detail})
