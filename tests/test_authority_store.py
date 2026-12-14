@@ -1120,3 +1120,100 @@ def test_restore_never_requeues_an_invocation_that_executed_after_backup(tmp_pat
     assert snapshot.attempts[0].state == d.AttemptState.CRASHED
     assert snapshot.stages[0].state == d.StageState.CRASHED
     assert not {item.kind for item in _pending(restored)} & {"launch_stage", "place_stage"}
+
+
+@pytest.mark.parametrize("release_pending", [False, True])
+def test_restore_between_stages_places_only_prediction(tmp_path, release_pending):
+    original = SQLiteAuthorityStore(tmp_path / "authority.sqlite", volatile_demo=True)
+    kernel = create_kernel(original)
+    _start(kernel)
+    stages = (d.StageSpec("fit", "fit", ("true",)), d.StageSpec("predict", "predict", ("true",), needs=("fit",)))
+    result = kernel.submit(c.SubmitExperiment("study", c.ExperimentPayload(
+        "exp", "attempt", "arm", CONTRACT.eval_contract_id, "src", "cfg", stages,
+    )), OWNER)
+    fit, predict = result.response["stages"]
+    fence = d.ExecutionFence(original.health().store_incarnation_id, 1)
+    original.transact(SCOPE, lambda *_: d.CommitPlan(changes=d.AuthorityChanges(
+        attempts=(replace(result.response["attempt"], state=d.AttemptState.RUNNING),),
+        stages=(replace(fit, state=d.StageState.SUCCEEDED, execution_fence=fence, termination_confirmed=True,
+                        release_pending=release_pending, output_manifest_ref="verified"),
+                replace(predict, state=d.StageState.READY)),
+    )))
+    restored = SQLiteAuthorityStore.restore(original.backup(tmp_path / "save"), tmp_path / "new", volatile_demo=True)
+    proof = d.ReleaseProof(fit.invocation_key, fence, "exit", tree_terminated=True)
+    restored.reconcile_restore(
+        restored.health().store_incarnation_id, lambda new, _: VaultReadback(new, {}, "vault"),
+        lambda new, _: ExecutionReadback(new, "inventory", release_proofs=(proof,) if release_pending else ()),
+    )
+    snap = restored.snapshot(QUERY, OWNER)
+    assert snap.attempts[0].state == d.AttemptState.READY and not snap.reconciliation_required
+    assert snap.stages[0].state == d.StageState.SUCCEEDED and not snap.stages[0].release_pending
+    assert [item.subject_id for item in _pending(restored) if item.kind == "place_stage"] == [predict.invocation_key]
+
+
+@pytest.mark.parametrize("cost", [None, 0])
+def test_restored_cost_reserve_survives_unknown_charge(tmp_path, cost):
+    original = SQLiteAuthorityStore(tmp_path / "authority", volatile_demo=True)
+    kernel = create_kernel(original)
+    kernel.start(c.StartCommand(create_spec=c.CreateStudySpec("study", "task"), domain="domain",
+                                protocol=c.ProtocolSpec(eval_contracts=(CONTRACT,), device_hours_cap=2)), OWNER)
+    fit = d.StageSpec("fit", "fit", ("true",), resources=d.ResourceSpec(topology="2gpu"), timeout_s=3600)
+    payload = c.ExperimentPayload("e", "a", "arm", "eval", "src", "cfg", (fit,))
+    inv = kernel.submit(c.SubmitExperiment("study", payload), OWNER).response["stages"][0].invocation_key
+    restored = SQLiteAuthorityStore.restore(original.backup(tmp_path / "save"), tmp_path / "new", volatile_demo=True)
+    inc = restored.health().store_incarnation_id
+    restored.reconcile_restore(
+        inc, lambda new, _: VaultReadback(new, {}, "vault"),
+        lambda new, _: ExecutionReadback(new, "inventory", executed_invocations=(inv,),
+                                         device_hours_by_invocation={} if cost is None else {inv: cost}),
+    )
+    assert restored.snapshot(QUERY, OWNER).attempts[0].pending_cost_invocations == (inv,)
+    pending = replace(payload, attempt_id="b", experiment_id="b", stages=(replace(fit, timeout_s=1800),))
+    assert create_kernel(restored).submit(c.SubmitExperiment("study", pending), OWNER).error.code == E.ADMISSION_REFUSED
+    restored.settle_recovery_cost("ns", inc, inv, 1, "runner:bound-time")
+    settled = restored.snapshot(QUERY, OWNER).attempts[0]
+    assert settled.device_hours_spent == 1 and not settled.pending_cost_invocations
+    with pytest.raises(ProtocolError):
+        restored.settle_recovery_cost("ns", inc, inv, 1, "runner:bound-time")
+
+
+def test_bundle_deadline_includes_locked_auxiliary_journal(tmp_path):
+    from time import monotonic
+
+    from looplab.adapters.authority.state_backup import backup_state_bundle
+
+    root = tmp_path / "journals"
+    root.mkdir()
+    SQLiteAuthorityStore(root / "authority.sqlite", volatile_demo=True)
+    with closing(sqlite3.connect(root / "waves.sqlite")) as db:
+        db.execute("CREATE TABLE sample(id INTEGER)")
+        db.execute("BEGIN EXCLUSIVE")
+        start = monotonic()
+        with pytest.raises(ValueError):
+            backup_state_bundle(root, tmp_path / "backup", timeout_s=1, volatile_demo=True)
+        assert monotonic() - start < 4
+        assert not (tmp_path / "backup" / "LATEST_SNAPSHOT.json").exists()
+
+
+@pytest.mark.parametrize("cost", [None, 0.0])
+def test_restored_cpu_stage_does_not_create_phantom_device_cost_debt(tmp_path, cost):
+    original = SQLiteAuthorityStore(tmp_path / "authority", volatile_demo=True)
+    kernel = create_kernel(original)
+    kernel.start(c.StartCommand(create_spec=c.CreateStudySpec("study", "task"), domain="domain",
+                                protocol=c.ProtocolSpec(eval_contracts=(CONTRACT,), device_hours_cap=2)), OWNER)
+    prep = d.StageSpec("prep", "prepare", ("true",), resources=d.ResourceSpec(cpu_cores=2), timeout_s=60)
+    payload = c.ExperimentPayload("e-cpu", "a-cpu", "arm", "eval", "src", "cfg", (prep,))
+    inv = kernel.submit(c.SubmitExperiment("study", payload), OWNER).response["stages"][0].invocation_key
+    restored = SQLiteAuthorityStore.restore(original.backup(tmp_path / "save"), tmp_path / "new", volatile_demo=True)
+    inc = restored.health().store_incarnation_id
+    restored.reconcile_restore(
+        inc, lambda new, _: VaultReadback(new, {}, "vault"),
+        lambda new, _: ExecutionReadback(new, "inventory", executed_invocations=(inv,),
+                                         device_hours_by_invocation={} if cost is None else {inv: cost}),
+    )
+    attempt = restored.snapshot(QUERY, OWNER).attempts[0]
+    assert attempt.state == d.AttemptState.CRASHED and attempt.pending_cost_invocations == ()
+    fit = d.StageSpec("fit", "fit", ("true",), resources=d.ResourceSpec(topology="2gpu"), timeout_s=3600)
+    next_payload = c.ExperimentPayload("e-gpu", "a-gpu", "arm", "eval", "src2", "cfg2", (fit,))
+    admitted = create_kernel(restored).submit(c.SubmitExperiment("study", next_payload), OWNER)
+    assert admitted.error is None

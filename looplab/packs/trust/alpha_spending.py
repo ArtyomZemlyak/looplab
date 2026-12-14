@@ -365,6 +365,14 @@ class AlphaSpendingLedger:
                 raise ProtocolError(ErrorCode.EMBARGO_ACTIVE, "A confirmatory wave is still embargoed")
             db.execute("INSERT INTO lockbox VALUES (1, ?, ?, 'PRE_READ_BURNED', NULL, NULL)", (release_id, arm_id))
 
+    def require_lockbox(self, release_id: str, arm_id: str, result: SealedScore) -> None:
+        with self._transaction(write=False) as db:
+            row = db.execute("SELECT state,score,p_value FROM lockbox WHERE release_id=? AND arm_id=?",
+                             (release_id, arm_id)).fetchone()
+            if not row or (row["state"] != "PRE_READ_BURNED"
+                           and tuple(row) != ("SCORED", result.score, result.p_value)):
+                raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Statistical lockbox differs from stored result")
+
     def finish_lockbox_burn(self, result: SealedScore | None) -> PublicInference:
         """Settle a pre-burned lockbox ticket with a verified score or OUTCOME_UNKNOWN."""
         if result is not None and not isinstance(result, SealedScore):
@@ -398,9 +406,13 @@ class AlphaSpendingLedger:
     def _finish_lockbox(self, state: str, result: SealedScore | None) -> None:
         score, p = _score_values(result)
         with self._transaction() as db:
-            db.execute(
+            changed = db.execute(
                 "UPDATE lockbox SET state=?, score=?, p_value=? WHERE state='PRE_READ_BURNED'", (state, score, p),
-            )
+            ).rowcount
+            if not changed and not db.execute(
+                "SELECT 1 FROM lockbox WHERE state=? AND score IS ? AND p_value IS ?", (state, score, p),
+            ).fetchone():
+                raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Lockbox was not burned or was already settled")
 
     def retract_lockbox(self) -> None:
         with self._transaction() as db:

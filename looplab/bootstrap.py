@@ -280,6 +280,7 @@ def build_local_runtime(
             service, default_owner, state_path=root / "supervisor.sqlite",
             dispatcher=dispatcher, publications=publications, stage_files=stage_files,
         )
+        service.publication_preview = supervisor.publication_preview
         @cache
         def legacy_positions() -> tuple[int, ...]:
             return authority.legacy_public_positions(namespace_id)

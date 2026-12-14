@@ -107,6 +107,7 @@ dialog h2 { margin:0; }
 <button type="button" id="refresh">Refresh</button>
 </div>
 <p class="status" id="status" role="status"></p>
+<small id="freshness"></small>
 <div id="screen"></div>
 </main>
 <dialog id="attempt-drawer"><form method="dialog"><h2>Attempt evidence</h2><button>Close</button></form>
@@ -139,6 +140,7 @@ function message(text, error = false) {
 }
 async function api(url, method='GET', value) {
   const response = await fetch(url, {method, headers:{...auth, 'Content-Type':'application/json'},
+    signal:method === 'GET' ? AbortSignal.timeout(30000) : undefined,
     body:value === undefined ? undefined : JSON.stringify(value)});
   const data = await response.json();
   if (!response.ok) throw Error(data.error?.message || data.message || 'Request could not be completed.');
@@ -163,13 +165,24 @@ function paintBadges(badges) {
   }
   return group;
 }
-async function detail(id) {
+let activeDetail, detailBusy = false, refreshBusy = false;
+async function detail(id, polling = false) {
+  activeDetail = id; detailBusy = true;
   const drawer = byId('attempt-drawer'), body = byId('attempt-evidence'), requestId = ++detailId;
-  body.replaceChildren(node('p', 'Loading attempt…'));
-  if (!drawer.open) drawer.showModal();
+  if (!polling) body.replaceChildren(node('p', 'Loading attempt…'));
+  if (!polling && !drawer.open) drawer.showModal();
   try {
     const data = await api('/api/attempts/' + encodeURIComponent(id));
-    if (requestId !== detailId) return;
+    if (requestId !== detailId || !drawer.open) return;
+    if (polling && body.querySelectorAll('details').length) {
+      const sections = body.querySelectorAll('details');
+      [data.attempt.progress, data.telemetry].forEach((value, i) => {
+        const pre = sections[i]?.querySelector('pre');
+        const present = value != null && (typeof value !== 'object' || Object.keys(value).length > 0);
+        if (pre) pre.textContent = present ? JSON.stringify(value, null, 2) : 'No evidence available.';
+      });
+      return;
+    }
     body.replaceChildren(node('h3', id), paintBadges(data.badges));
     for (const [title, value] of Object.entries({
         'Progress':data.attempt.progress, 'Telemetry':data.telemetry,
@@ -194,6 +207,7 @@ async function detail(id) {
       body.append(section);
     }
   } catch (error) { if (requestId === detailId) body.replaceChildren(node('p', error.message)); }
+  finally { if (requestId === detailId) detailBusy = false; }
 }
 function cohortTable(rows) {
   const keys = {cohort:'Cohort', metric:'Metric', rows:'Rows', eligible_rows:'Eligible', weight:'Weight',
@@ -456,6 +470,7 @@ function knowledge(data) {
 }
 async function refresh() {
   if (!auth) return;
+  refreshBusy = true;
   const id = ++renderId, query = studyQuery();
   try {
     let paint, signature;
@@ -475,8 +490,13 @@ async function refresh() {
       paint = () => screen.replaceChildren(approvals(data[0]), knowledge(data[1]));
       signature = JSON.stringify(data);
     }
-    if (id === renderId && signature !== lastPainting) { lastPainting = signature; paint(); message(''); }
-  } catch (error) { if (id === renderId) message(error.message, true); }
+    if (id !== renderId) return;
+    if (signature !== lastPainting) { lastPainting = signature; paint(); }
+    byId('freshness').textContent = 'Updated ' + new Date().toLocaleTimeString();
+    message('');
+  } catch (error) {
+    if (id === renderId) { message(error.message, true); byId('freshness').textContent = 'Stale data'; }
+  } finally { if (id === renderId) refreshBusy = false; }
 }
 function navigate(next) {
   path = next;
@@ -519,10 +539,14 @@ fetch('/api/overview').then(response => response.ok ? response.json() : null).th
   if (!data || auth) return;
   auth = {}; byId('filters').hidden = false; updateStudies(data.studies); refresh();
 }).catch(() => {});
-setInterval(() => {
-  if (!document.hidden && !document.querySelector('dialog[open]') &&
-      (path === '/overview' || !screen.contains(document.activeElement))) refresh();
-}, 3000);
+async function poll() {
+  try {
+    if (document.hidden || !auth || refreshBusy || detailBusy || byId('approval-drawer').open) return;
+    if (byId('attempt-drawer').open) await detail(activeDetail, true);
+    else if (path === '/overview' || !screen.contains(document.activeElement)) await refresh();
+  } finally { setTimeout(poll, 3000); }
+}
+setTimeout(poll, 3000);
 </script>
 </body>
 </html>

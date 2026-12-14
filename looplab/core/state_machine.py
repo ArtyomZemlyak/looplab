@@ -225,5 +225,9 @@ def completion_blockers(snapshot: AuthoritySnapshot, study: Study, *, abort: boo
             ob.priority_class == PriorityClass.MUST or ob.blocks_transition == "run_finish"
             or ob.kind == "publish" and revision is not None and revision.publication_barrier
         ) and ob.state not in {ObligationState.SATISFIED, ObligationState.SUPERSEDED, ObligationState.CANCELLED})
+        if revision is not None and revision.publication_barrier:
+            blockers.extend(ob.obligation_id for ob in snapshot.obligations
+                            if ob.study_id == study.study_id and ob.kind == "publish"
+                            and ob.envelope.protocol_rev == revision.protocol_rev and not ob.delivery_ref)
         blockers.extend(sorted(set(study.required_evidence) - set(snapshot.fact_refs)))
     return tuple(dict.fromkeys(blockers))

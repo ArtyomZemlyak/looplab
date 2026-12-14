@@ -124,7 +124,7 @@ def test_builtin_update_installs_without_rewriting_the_previous_pin(tmp_path: Pa
     path = tmp_path / "blades.sqlite"
     source = files("looplab.packs").joinpath("manifests", "memory.yaml").read_text(encoding="utf-8")
     _, first, *_ = source.split("\n---\n")
-    installed = parse_manifest(first.replace("version: 1.0.1", "version: 1.0.0"), code_digest=d.content_digest("old"))
+    installed = parse_manifest(first.replace("version: 1.0.2", "version: 1.0.1"), code_digest=d.content_digest("old"))
     previous = d.BladeSelection(installed.blade_id, installed.version)
     with SQLiteBladeRegistry(path) as adapter:
         adapter.install(d.VerifiedBundle(installed, d.ArtifactRef(installed.manifest_digest)), OWNER)
@@ -134,7 +134,7 @@ def test_builtin_update_installs_without_rewriting_the_previous_pin(tmp_path: Pa
         next_policy = replace(POLICY, revision=replace(POLICY.revision, protocol_rev=2))
         updated = install_builtin_packs(adapter, policy=next_policy, actor=OWNER)
         current = next(manifest for manifest in updated if manifest.blade_id == installed.blade_id)
-        assert current.version == "1.0.1"
+        assert current.version == "1.0.2"
         assert current.code_digest != installed.code_digest
         assert adapter.resolve(previous) == installed
         historical, = adapter.active(OWNER.access.namespace_id, POLICY)

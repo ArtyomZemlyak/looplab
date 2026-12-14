@@ -93,7 +93,7 @@ class ProtectedVault:
                     ticket TEXT PRIMARY KEY, binding BLOB NOT NULL, scope_key TEXT NOT NULL,
                     release TEXT NOT NULL, wave_id TEXT, release_id TEXT, slot TEXT NOT NULL,
                     prediction_digest TEXT NOT NULL, state TEXT NOT NULL, result BLOB,
-                    UNIQUE(scope_key, slot)
+                    alpha_synced INTEGER NOT NULL DEFAULT 0, UNIQUE(scope_key, slot)
                 )
             """)
             db.execute("""
@@ -106,6 +106,8 @@ class ProtectedVault:
     @staticmethod
     def _ensure_columns(db: sqlite3.Connection) -> None:
         ticket_cols = {row[1] for row in db.execute("PRAGMA table_info(protected_tickets)")}
+        if "alpha_synced" not in ticket_cols:
+            db.execute("ALTER TABLE protected_tickets ADD COLUMN alpha_synced INTEGER NOT NULL DEFAULT 0")
         if "scope_key" not in ticket_cols:
             db.execute("ALTER TABLE protected_tickets ADD COLUMN scope_key TEXT NOT NULL DEFAULT ''")
             db.execute("UPDATE protected_tickets SET scope_key = release WHERE scope_key = ''")
@@ -251,12 +253,18 @@ class ProtectedVault:
         frozen_binding = d.canonical_json(binding)
         with self._transaction() as db:
             meta = db.execute(
-                "SELECT scope_key, wave_id, release_id FROM protected_tickets WHERE ticket = ? AND binding = ?",
-                (binding.lockbox_ticket, frozen_binding),
+                "SELECT scope_key, wave_id, release_id, state, alpha_synced FROM protected_tickets "
+                "WHERE ticket = ? AND binding = ? AND prediction_digest = ?",
+                (binding.lockbox_ticket, frozen_binding, sha256(predictions).hexdigest()),
             ).fetchone()
             if meta is None:
                 raise ProtocolError(ErrorCode.LOCKBOX_EXHAUSTED, "Ticket is unknown or binding differs")
-            scope_key, wave_id, release_id = meta
+            scope_key, wave_id, release_id, state, synced = meta
+            if state == "SCORED" and not synced and self.alpha_ledger is not None:
+                self._sync_score(db, binding)
+                return
+            if state != "MINTED":
+                raise ProtocolError(ErrorCode.LOCKBOX_EXHAUSTED, "Ticket is spent")
             if binding.tier == d.InferentialTier.CONFIRMATORY_WAVE:
                 assigned = db.execute(
                     "SELECT binding FROM protected_tickets WHERE scope_key = ? ORDER BY slot",
@@ -310,12 +318,32 @@ class ProtectedVault:
                     f"Protected ticket settled concurrently before score commit (state={observed})",
                 )
         if self.alpha_ledger is not None:
-            assert sealed is not None
-            if binding.tier == d.InferentialTier.CONFIRMATORY_WAVE:
-                assert wave_id is not None
-                self.alpha_ledger.settle_slot(wave_id, binding.slot_id, sealed)
-            else:
-                self.alpha_ledger.finish_lockbox_burn(sealed)
+            with self._transaction() as db:
+                self._sync_score(db, binding)
+
+    def _sync_score(self, db: sqlite3.Connection, binding: d.ProtectedBinding) -> None:
+        """Replay the committed result only. Never invoke a plaintext reader on this path."""
+        assert self.alpha_ledger is not None
+        row = db.execute(
+            "SELECT wave_id, release_id, result FROM protected_tickets WHERE ticket=? AND binding=? "
+            "AND state='SCORED' AND alpha_synced=0",
+            (binding.lockbox_ticket, d.canonical_json(binding)),
+        ).fetchone()
+        if not row:
+            return
+        wave, release, raw = row
+        stored = json.loads(raw)
+        sealed = SealedScore(stored["score"], stored["p_value"])
+        found = self.alpha_ledger.release_for_digest(binding.release_digest)
+        if not found or found[0] != release:
+            raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Statistical release differs")
+        if binding.tier == d.InferentialTier.CONFIRMATORY_WAVE:
+            self.alpha_ledger.wave_enrollment(release, wave_id=wave)
+            self.alpha_ledger.settle_slot(wave, binding.slot_id, sealed)
+        else:
+            self.alpha_ledger.require_lockbox(release, binding.slot_id, sealed)
+            self.alpha_ledger.finish_lockbox_burn(sealed)
+        db.execute("UPDATE protected_tickets SET alpha_synced=1 WHERE ticket=?", (binding.lockbox_ticket,))
 
     def invalidate(self, actor: d.AccessContext, binding: d.ProtectedBinding) -> None:
         """Permanently settle an unusable registered slot without refunding its ticket."""
@@ -351,6 +379,8 @@ class ProtectedVault:
     ) -> d.ProtectedDisclosure:
         self._require_owner(actor, "disclose", binding)
         with self._transaction() as db:
+            if self.alpha_ledger is not None:
+                self._sync_score(db, binding)
             row = db.execute("""
                 SELECT t.state, t.result, t.wave_id, t.release_id
                 FROM protected_tickets t JOIN protected_releases r ON t.scope_key = r.scope_key

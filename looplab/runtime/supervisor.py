@@ -10,6 +10,7 @@ from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+import fcntl
 import json
 import logging
 from math import isfinite
@@ -38,7 +39,7 @@ if TYPE_CHECKING:
     from looplab.runtime.managed_stage import ManagedStageFiles
 
 _LOG = logging.getLogger(__name__)
-_STAGE_EFFECTS = ("release_stage", "cancel_stage", "place_stage", "launch_stage")
+_STAGE_EFFECTS = ("release_stage", "cancel_stage", "place_stage", "launch_stage", "collect_outputs")
 _TIMER_STATES = {d.StudyState.OPEN, d.StudyState.PAUSED, d.StudyState.DRAINING}
 _LOCAL_POOL = d.PoolRef("local")
 _ACTIVE_SUPERVISOR: ContextVar[RuntimeSupervisor | None] = ContextVar("active_supervisor", default=None)
@@ -54,6 +55,7 @@ class _RuntimeOptions(TypedDict, total=False):
     pool: d.PoolRef
     utcnow: Callable[[], datetime]
     stage_evidence: Callable[[d.ExecutionObservation], d.StageEvidence] | None
+    stage_files: ManagedStageFiles | None
 
 
 class _OutboxAuthority(AuthorityStore, Protocol):
@@ -119,6 +121,14 @@ class _Journal:
                 "INSERT OR IGNORE INTO consumer_state VALUES (?, ?, ?, ?)",
                 (self.namespace, kind, identity, value),
             ).rowcount == 1
+
+    def commit_spawn_intent(self, invocation: str) -> None:
+        with self.connect() as db:
+            if not db.execute(
+                "UPDATE consumer_state SET value='SPAWN_INTENT' WHERE namespace=? AND kind='launch' "
+                "AND identity=? AND value='PREPARING'", (self.namespace, invocation),
+            ).rowcount:
+                raise _unknown("Preparation no longer owns launch")
 
     def forget(self, kind: str, identity: str, value: str) -> None:
         with self.connect() as db:
@@ -210,6 +220,7 @@ class RuntimeSupervisor:
         options.setdefault("state_path", runtime.state_dir / "supervisor.sqlite")
         options.setdefault("dispatcher", runtime.dispatcher)
         options.setdefault("publications", runtime.publications)
+        options.setdefault("stage_files", runtime.supervisor._stage_files)
         return cls(runtime.service, access, **options)
 
     def _ensure_loop(self) -> None:
@@ -599,7 +610,12 @@ class RuntimeSupervisor:
             return self.service.knowledge is not None and watermark.last_authority_seq >= snapshot.cursor.seq
         if item.kind == "obligation_available":
             obligation = next((row for row in snapshot.obligations if row.obligation_id == item.subject_id), None)
-            if obligation is not None and obligation.kind == "paired_comparison":
+            if obligation is None:
+                current = self._snapshot(item.study_id)
+                obligation = next((row for row in current.obligations if row.obligation_id == item.subject_id), None)
+                if obligation is None or current.store_incarnation_id != incarnation:
+                    return False
+            if obligation.kind == "paired_comparison":
                 return self._compare(obligation)
             return True
         if item.kind in {"publish", "deliver_publication"}:
@@ -622,6 +638,13 @@ class RuntimeSupervisor:
             return self._launch(item, scoped, stage)
         if item.kind == "cancel_stage":
             return self._cancel(stage)
+        if item.kind == "collect_outputs":
+            if stage.state in TERMINAL_STAGES:
+                return True
+            if stage.state != d.StageState.EXITED or not stage.termination_confirmed:
+                return False
+            result = c.decode_value(d.ExecutionObservation, item.payload["exit"])
+            return self._observe(stage, result).state in TERMINAL_STAGES
         return self._release(item, scoped, stage)
 
     def _compare(self, obligation: d.Obligation) -> bool:
@@ -632,7 +655,8 @@ class RuntimeSupervisor:
         if d.AcceptanceMode.KERNEL_RECOMPUTE not in self.service._accept:
             return False
         token = obligation.claim
-        if token is None or token.expires_at_utc <= self._utcnow():
+        if (obligation.state == d.ObligationState.RETRY_WAIT or token is None
+                or token.expires_at_utc <= self._utcnow()):
             receipt = self.service.next(c.NextCommand(
                 study_id=obligation.study_id, kinds=(obligation.kind,), claim=True,
                 target_obligation_id=obligation.obligation_id,
@@ -650,7 +674,9 @@ class RuntimeSupervisor:
             idempotency_key=f"supervisor:compare:{obligation.obligation_id}:{token.claim_rev}",
         ), self.access)
         _require_receipt(receipt)
-        return True
+        return receipt.response["obligation"].state in {
+            d.ObligationState.SATISFIED, d.ObligationState.FAILED, d.ObligationState.NEEDS_BACKFILL,
+        }
 
     @staticmethod
     def _boundary_plan(snapshot: d.AuthoritySnapshot, stage: d.StageRun, fence: d.ExecutionFence) -> d.BoundaryPlan:
@@ -787,6 +813,23 @@ class RuntimeSupervisor:
         return self._journal.remember("launch", stage.invocation_key, mode)
 
     def _launch(self, item: d.OutboxItem, snapshot: d.AuthoritySnapshot, stage: d.StageRun) -> bool:
+        with self._launch_lock(stage):
+            return self._launch_locked(item, snapshot, stage)
+
+    @contextmanager
+    def _launch_lock(self, stage: d.StageRun) -> Iterator[None]:
+        path = self._journal.path.parent / ("launch-" + d.content_digest(stage.invocation_key) + ".lock")
+        with path.open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield
+
+    def _prepared_exit(self, stage: d.StageRun) -> tuple[d.StageRun, int]:
+        proof = self._no_spawn_proof(stage, stage.execution_fence, "interrupted_preparation")
+        return self._accept_observation(stage, d.ExecutionObservation(
+            stage.invocation_key, stage.execution_fence, d.StageState.CRASHED, release_proof=proof,
+        ))
+
+    def _launch_locked(self, item: d.OutboxItem, snapshot: d.AuthoritySnapshot, stage: d.StageRun) -> bool:
         grant = item.payload.get("grant")
         if not isinstance(grant, d.ExecutionGrant) or (
             grant.invocation_key, grant.fence, grant.reservation, grant.boundary, grant.stage, grant.request_digest
@@ -798,7 +841,7 @@ class RuntimeSupervisor:
         if stage.cancel_requested:
             return False  # The cancel outbox action owns cancellation and suppression.
         compute = self._compute_for(snapshot, self._boundary_plan(snapshot, stage, grant.fence))
-        if stage.state == d.StageState.GRANTED and self._launch_state(stage, "started"):
+        if stage.state == d.StageState.GRANTED and self._launch_state(stage, "PREPARING"):
             prepared = None
             if self._stage_files is not None:
                 try:
@@ -810,6 +853,7 @@ class RuntimeSupervisor:
                     )
                     self._accept_observation(stage, failed)
                     return True
+            self._journal.commit_spawn_intent(stage.invocation_key)
             try:
                 evaluator = (self._stage_files.open_evaluators.get(grant.stage.evaluator_ref)
                              if self._stage_files is not None and grant.stage.role == "score" else None)
@@ -827,6 +871,9 @@ class RuntimeSupervisor:
                 stage, d.ExecutionObservation(grant.invocation_key, grant.fence, d.StageState.STARTING, launch.ref),
             )
             return True
+        if self._journal.get("launch", stage.invocation_key) == "PREPARING":
+            self._prepared_exit(stage)
+            return True
         if stage.native_handle:
             return True  # The launch receipt was committed in an earlier pass.
         current, _ = self._reconcile(stage)
@@ -842,6 +889,14 @@ class RuntimeSupervisor:
             return True
         if not stage.cancel_requested:
             raise _unknown("Cancellation has no matching authority request")
+        if stage.state == d.StageState.EXITED and stage.termination_confirmed:
+            if self.service.compute is None:
+                raise _unknown("Cancellation requires a compute backend")
+            reconciled = self.service.compute.reconcile(self._lookup(stage))
+            if reconciled.release_proof is None:
+                return False
+            current, _ = self._accept_observation(stage, replace(reconciled, state=d.StageState.CANCELLED))
+            return current.state in TERMINAL_STAGES
         if stage.state == d.StageState.GRANTED:
             self._launch_state(stage, "suppressed")
         if self._journal.get("launch", stage.invocation_key) == "suppressed":
@@ -917,6 +972,8 @@ class RuntimeSupervisor:
         artifacts = ()
         if self._stage_files is not None:
             observed, artifacts = self._stage_files.settle(stage, observed, self.access)
+            if stage.state == observed.state == d.StageState.EXITED:
+                return stage
         if observed.state in TERMINAL_STAGES and self._evidence is not None:
             evidence = self._evidence(observed)
         if artifacts:
@@ -961,6 +1018,10 @@ class RuntimeSupervisor:
         compute = self.service.compute
         if compute is None:
             raise _unknown("Execution reconciliation requires a compute backend")
+        if not stage.native_handle and self._journal.get("launch", stage.invocation_key) == "PREPARING":
+            with self._launch_lock(stage):
+                if self._journal.get("launch", stage.invocation_key) == "PREPARING":
+                    return self._prepared_exit(stage)
         return self._accept_observation(stage, compute.reconcile(self._lookup(stage)))
 
     def _all_pending(self, incarnation: str) -> tuple:
@@ -1023,6 +1084,8 @@ class RuntimeSupervisor:
             return 0
         count = 0
         for stage in snapshot.stages:
+            if stage.termination_confirmed:
+                continue
             if stage.state not in leases.OCCUPIED_STAGES or stage.state == d.StageState.GRANTED:
                 continue
             if stage.execution_fence is None or stage.execution_fence.store_incarnation_id != incarnation:
@@ -1036,6 +1099,19 @@ class RuntimeSupervisor:
             except Exception as error:  # noqa: BLE001 — keep unknown execution occupancy available for reconciliation
                 errors.append(f"Observe stage {stage.invocation_key}: {error}")
         return count
+
+    def publication_preview(self, study: d.Study, target: str) -> d.JSONMap:
+        if self.publications is None:
+            return {}
+        jobs = [job for job in self.publications.jobs(study.namespace_id)
+                if job.draft.study_id == study.study_id and job.draft.phase == PublicationPhase.POST_RUN
+                and target in {job.draft.target.connector_id, job.key.action_id}
+                and job.status in {PublicationStatus.AWAITING_APPROVAL, PublicationStatus.APPROVED}]
+        if len(jobs) != 1:
+            return {}
+        job, = jobs
+        return {"action_id": job.key.action_id, "draft": d.to_wire(job.draft),
+                "draft_digest": job.draft.digest, "content_sha256": job.draft.content_ref.sha256}
 
     def _publish(self, item: d.OutboxItem, snapshot: d.AuthoritySnapshot) -> bool:
         if self.publications is None:
@@ -1052,6 +1128,7 @@ class RuntimeSupervisor:
                 raise _unknown("Publication draft differs from its authority scope")
             self.publications.enqueue(draft, item.key)
             return True
+        obligation = None
         key = item.payload.get("publication_key")
         if key is None:
             obligation = next((row for row in snapshot.obligations if row.obligation_id == item.subject_id), None)
@@ -1063,6 +1140,10 @@ class RuntimeSupervisor:
         job = self.publications.get(item.namespace_id, key)
         if job.draft.study_id != item.study_id:
             raise _unknown("Publication action differs from its approval scope")
+        if obligation is not None and obligation.kind == "publish" and job.status == PublicationStatus.PUBLISHED:
+            if not job.receipt or not job.approval_ref:
+                return False
+            self.service.record_publication(item.subject_id, key.action_id, job.draft.digest, job.receipt, self.access)
         if job.status in {PublicationStatus.PARTIAL, PublicationStatus.CONFLICT}:
             # PublicationOutbox owns the durable terminal failure evidence.
             _LOG.warning("Publication %s settled as %s: %s", key.action_id, job.status, job.reason)

@@ -15,6 +15,7 @@ import sqlite3
 import subprocess
 import sys
 import tarfile
+from time import monotonic
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
@@ -55,13 +56,20 @@ def _verify_sqlite(path: Path) -> None:
             raise ValueError(f"Invalid database {path.name}")
 
 
-def _snapshot(source: Path, work: Path) -> tuple[Path, dict]:
+def _remaining(deadline: float) -> float:
+    seconds = deadline - monotonic()
+    if not isfinite(seconds) or seconds <= 0:
+        raise ValueError("Snapshot deadline exceeded")
+    return seconds
+
+
+def _snapshot(source: Path, work: Path, deadline: float) -> tuple[Path, dict]:
     authority = source / _AUTHORITY
     if not authority.is_file() or authority.is_symlink():
         raise ValueError("Missing local authority")
-    subprocess.run([sys.executable, "-m", "looplab.adapters.authority._sqlite_backup",
-                    str(authority), str(work / _AUTHORITY), "15000"],
-                   check=True, timeout=60, capture_output=True, env=_subprocess_env())
+    from ._sqlite_backup import _backup
+
+    _backup(authority, work / _AUTHORITY, min(15000, int(_remaining(deadline) * 1000)))
     with closing(sqlite3.connect(work / _AUTHORITY)) as db:
         incarnation = get_meta(db.cursor(), "store_incarnation_id")
         seq = db.execute("SELECT COALESCE(MAX(seq),0) FROM journal_events").fetchone()[0]
@@ -77,9 +85,10 @@ def _snapshot(source: Path, work: Path) -> tuple[Path, dict]:
         local = work / name
         if name != _AUTHORITY:
             local.parent.mkdir(exist_ok=True)
-            with (closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=15)) as src,
+            with (closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True,
+                                          timeout=min(0.1, _remaining(deadline)))) as src,
                   closing(sqlite3.connect(local)) as dst):
-                src.backup(dst, pages=128)
+                src.backup(dst, pages=128, sleep=0.02, progress=lambda *_: _remaining(deadline))
                 if dst.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",):
                     raise ValueError("Cannot close snapshot WAL")
         _verify_sqlite(local)
@@ -160,18 +169,17 @@ def backup_state_bundle(
 ) -> Path:
     import fcntl
 
+    deadline = monotonic() + timeout_s
     source = Path(state_dir).resolve()
     check_local_filesystem(source, volatile_demo=volatile_demo, local_demo_only=True)
     if type(keep_last) is not int or keep_last < 1:
         raise ValueError("Keep at least one snapshot")
     with (source / ".snapshot.lock").open("a") as lock, TemporaryDirectory(dir=source) as tmp:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        try:
-            archive, meta = _snapshot(source, Path(tmp))
-        except (sqlite3.Error, subprocess.SubprocessError) as exc:
-            raise ValueError("Could not verify local SQLite snapshot") from exc
-        return Path(_transfer(timeout_s, "publish", archive, Path(destination).absolute(), _digest(archive),
-                              meta["store_incarnation_id"], meta["authority_cursor_seq"], keep_last))
+        # Bound even blocking SQLite calls, quick_check, hashing and tar writes by the same deadline.
+        meta = json.loads(_transfer(_remaining(deadline), "snapshot", source, tmp, deadline))
+        return Path(_transfer(_remaining(deadline), "publish", Path(tmp) / "bundle.tar",
+                              Path(destination).absolute(), *meta, keep_last))
 
 
 def _unpack(archive: Path, work: Path) -> dict:
@@ -242,7 +250,10 @@ def restore_state_bundle(
 if __name__ == "__main__":
     os.umask(0o077)
     _, operation, src, dst, *params = sys.argv
-    if operation == "publish":
+    if operation == "snapshot":
+        bundle, manifest = _snapshot(Path(src), Path(dst), float(params[0]))
+        print(json.dumps([_digest(bundle), manifest["store_incarnation_id"], manifest["authority_cursor_seq"]]))
+    elif operation == "publish":
         print(_publish(Path(src), Path(dst), params[0], params[1], int(params[2]), int(params[3])))
     elif operation == "fetch":
         print(_fetch(Path(src), Path(dst)))

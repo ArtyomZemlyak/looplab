@@ -72,6 +72,7 @@ def _host_boot_id() -> str:
 
 def _live_session_pids(leader_pid: int, leader_started: float) -> tuple[int, ...]:
     live: set[int] = set()
+    leader_recycled = False
     try:
         proc = psutil.Process(leader_pid)
         if abs(proc.create_time() - leader_started) < 0.05 and proc.status() not in (
@@ -475,11 +476,7 @@ class ExecBackend:
                     )
                     return d.CancelReceipt(True, False, True)
                 if pid is None or started is None:
-                    self._persist_terminal(
-                        db, ref, digest, "CANCELLED",
-                        {"reason": "cancelled_before_spawn", "tree_terminated": True},
-                    )
-                    return d.CancelReceipt(True, False, True)
+                    return d.CancelReceipt(True, False, False)
                 delivered, terminated = self._kill_persisted_session(pid, started)
                 if terminated:
                     self._persist_terminal(
@@ -517,10 +514,7 @@ class ExecBackend:
                         {"reason": "host_rebooted_before_receipt", "tree_terminated": True},
                     )
                 if pid is None or started is None:
-                    return self._persist_terminal(
-                        db, ref, digest, "FAILED",
-                        {"reason": "never_spawned_before_restart", "tree_terminated": True},
-                    )
+                    return self._recovered(ref, None)
                 live = _live_session_pids(pid, started)
                 if live:
                     return d.AgentObservation(
@@ -537,7 +531,7 @@ class ExecBackend:
         deadline = monotonic() + timeout
         try:
             state, output = self._run(ref, invocation.cancelled, request, spec, deadline)
-        except (OSError, ValueError, subprocess.SubprocessError):
+        except (OSError, ValueError, subprocess.SubprocessError, sqlite3.Error, psutil.Error):
             state, output = "FAILED", {"reason": "cli_execution_failed"}
         evidence = "agent:" + d.content_digest((ref, invocation.digest, state, output))
         with self._lock:
@@ -551,19 +545,24 @@ class ExecBackend:
                     receipt = self._recovered(ref, None)
             invocation.observation = receipt
             invocation.completed.set()
+            if self._state_path is not None and len(self._invocations) > 128:
+                done = [key for key, row in self._invocations.items()
+                        if row.completed.is_set() and row.observation.state in TERMINAL_AGENT_STATES]
+                for key in done[:-128]:
+                    del self._invocations[key]
 
     def _record_spawn(self, ref: d.AgentInvocationRef, pid: int) -> None:
         if self._state_path is None:
             return
-        try:
-            started = psutil.Process(pid).create_time()
-            with self._lock, closing(self._connect()) as db, db:
-                db.execute(
-                    "UPDATE invocations SET pid=?, started=?, boot_id=? WHERE action=?",
-                    (pid, started, self._boot, ref.invocation_id),
-                )
-        except (psutil.Error, sqlite3.Error):
-            return
+        started = psutil.Process(pid).create_time()
+        with self._lock, closing(self._connect()) as db, db:
+            changed = db.execute(
+                "UPDATE invocations SET pid=?, started=? WHERE action=? AND boot_id=? "
+                "AND pid IS NULL AND receipt IS NULL",
+                (pid, started, ref.invocation_id, self._boot),
+            ).rowcount
+            if changed != 1:
+                raise ValueError("Invocation no longer owns launch")
 
     def _run(
         self, ref: d.AgentInvocationRef, cancelled: Event, request: d.AgentInvocation,
@@ -588,12 +587,20 @@ class ExecBackend:
             if spec.prompt_stdin:
                 prompt_file.write(prompt.encode("utf-8"))
                 prompt_file.seek(0)
-            with subprocess.Popen(
-                argv, cwd=workdir, env=env, stdin=prompt_file if spec.prompt_stdin else subprocess.DEVNULL,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
-            ) as process:
-                self._record_spawn(ref, process.pid)
+            # EOF before the durable PID commit terminates the helper without running the provider.
+            gate = ("import os,sys; fd=int(sys.argv[1]); "
+                    "os.read(fd,1)==b'1' or sys.exit(125); os.close(fd); os.execvp(sys.argv[2],sys.argv[2:])")
+            reader, writer = os.pipe()
+            with (os.fdopen(reader, "rb") as channel, os.fdopen(writer, "wb", buffering=0) as permit,
+                  subprocess.Popen(
+                      [sys.executable, "-IS", "-c", gate, str(reader), *argv], pass_fds=(reader,),
+                      cwd=workdir, env=env, stdin=prompt_file if spec.prompt_stdin else subprocess.DEVNULL,
+                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+                  ) as process):
                 try:
+                    channel.close()
+                    self._record_spawn(ref, process.pid)
+                    permit.write(b"1")
                     state, stdout, stderr = self._read_output(process, cancelled, deadline)
                 finally:
                     # Always dispose of the process group, including descendants left after a CLI exits.

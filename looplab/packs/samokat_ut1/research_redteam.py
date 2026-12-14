@@ -364,8 +364,19 @@ def literature_runner(
     return run
 
 
+ARCHIVE_SCHEMA = {
+    "type": "object", "required": ["input_digest", "cycle_id", "members"], "additionalProperties": False,
+    "properties": {
+        "input_digest": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "cycle_id": {"type": "string", "minLength": 1},
+        "members": {"type": "array", "minItems": 12, "maxItems": 12, "uniqueItems": True,
+                    "items": {"type": "object", "required": ["role", "ref", "session", "input_digest", "size_bytes"]}},
+    },
+}
+
+
 def archive_wave(
-    members: tuple[RoleArtifact, ...], *, read: Callable[[d.ArtifactRef], bytes],
+    members: tuple[RoleArtifact, ...], *, cycle_id: str, input_digest: str, read: Callable[[d.ArtifactRef], bytes],
     write: Callable[[bytes], d.ArtifactRef], durable: Callable[[d.ArtifactRef], bool],
 ) -> d.ArtifactRef:
     """Verify all role bytes and the archive manifest before accepting a cycle."""
@@ -375,7 +386,7 @@ def archive_wave(
         raw = read(item.ref)
         if (sha256(raw).hexdigest() != item.ref.sha256 or item.size_bytes != len(raw) or not durable(item.ref)):
             raise ValueError("Review artifact is unverified or lacks durable custody")
-    manifest = d.canonical_json(members)
+    manifest = d.canonical_json({"input_digest": input_digest, "cycle_id": cycle_id, "members": members})
     archive = write(manifest)
     if read(archive) != manifest or sha256(manifest).hexdigest() != archive.sha256 or not durable(archive):
         raise ValueError("Archive manifest readback failed")
@@ -575,12 +586,27 @@ class ReviewQueue:
         with closing(connect_journal(self.path, isolation_level=None)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             updated = db.execute(
-                "UPDATE reviews SET state = 'NEEDS_BACKFILL' WHERE id = ? AND state = 'ACTIVE'",
+                "UPDATE reviews SET state = 'NEEDS_BACKFILL' WHERE id = ? AND state = 'ACTIVE' AND archive IS NULL",
                 (cycle,),
             ).rowcount
         return str(cycle) if updated == 1 else None
 
-    def record(self, cycle: str, archive: d.ArtifactRef | None) -> None:
+    def stage_archive(self, cycle: str, archive: d.ArtifactRef) -> None:
+        with closing(connect_journal(self.path)) as db, db:
+            if not db.execute(
+                "UPDATE reviews SET archive=? WHERE id=? AND state='ACTIVE' AND (archive IS NULL OR archive=?)",
+                (archive.sha256, cycle, archive.sha256),
+            ).rowcount:
+                raise ValueError("Review archive differs or lease is no longer active")
+
+    def pending_ack(self, namespace: str, study: str) -> tuple | None:
+        with closing(connect_journal(self.path)) as db:
+            return db.execute(
+                "SELECT id, archive FROM reviews WHERE namespace=? AND study=? AND state='ACTIVE' "
+                "AND archive IS NOT NULL", (namespace, study),
+            ).fetchone()
+
+    def record(self, cycle: str, archive: d.ArtifactRef | None, *, approval: d.Obligation | None = None) -> None:
         """A missing archive requires backfill. Do not start a second worker on an UNKNOWN slot."""
         status, digest = ("ARCHIVED", archive.sha256) if archive else ("NEEDS_BACKFILL", None)
         with closing(connect_journal(self.path, isolation_level=None)) as db, db:
@@ -588,8 +614,14 @@ class ReviewQueue:
             row = db.execute("SELECT state, archive FROM reviews WHERE id = ?", (cycle,)).fetchone()
             if row == (status, digest):
                 return
-            if row is None or row[0] != "ACTIVE":
-                raise ValueError("The cycle is not claimed or the archived result differs")
+            if row != ("ACTIVE", digest):
+                raise ValueError("The cycle is not claimed or the staged archive differs")
+            if archive and (
+                not approval or approval.obligation_id != f"redteam:{cycle}"
+                or approval.state != d.ObligationState.SATISFIED or not approval.receipt
+                or not approval.receipt.accepted or approval.receipt.evidence_ref != digest
+            ):
+                raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Authority did not accept the review archive")
             db.execute("UPDATE reviews SET state = ?, archive = ? WHERE id = ?", (status, digest, cycle))
 
 
@@ -619,7 +651,7 @@ class ReviewWorker:
         digest = d.content_digest(snapshot)
         protocol_rev = int(snapshot["protocol_rev"])
         envelope = d.TaskEnvelope(
-            obligation_id, digest, protocol_rev, "looplab.schema_readback/v1",
+            obligation_id, digest, protocol_rev, "ut1-review-archive/v1",
             {"cycle_id": cycle, "study_id": study_id, "namespace_id": self.runtime.namespace_id},
         )
         obligation = d.Obligation(
@@ -645,6 +677,23 @@ class ReviewWorker:
     def step(self, study_id: str, *, cancel_abandoned_sessions: bool = True) -> tuple[str, d.ArtifactRef | None] | None:
         """Reconcile any crashed active slot, then run one pending 5+1+5+1 Red-Team cycle to completion."""
         incarnation = self.runtime.authority.health().store_incarnation_id
+        pending = self.queue.pending_ack(self.runtime.namespace_id, study_id)
+        if pending:
+            cycle, digest = pending
+            snapshot = self.runtime.service.status(c.StatusCommand(study_id, "full"), self.runtime.owner)
+            ob = next(row for row in snapshot.obligations if row.obligation_id == f"redteam:{cycle}")
+            if ob.state != d.ObligationState.SATISFIED and (
+                ob.claim is None or ob.claim.store_incarnation_id != incarnation
+                or ob.claim.expires_at_utc <= self.runtime.authority.authority_time().now
+                or ob.state == d.ObligationState.RETRY_WAIT
+            ):
+                claim = self.runtime.service.next(c.NextCommand(
+                    study_id, ("redteam_review",), True, target_obligation_id=ob.obligation_id,
+                ), self.runtime.owner)
+                if not isinstance(claim, d.CommandReceipt) or claim.error or not claim.response:
+                    raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Cannot renew pending archive approval")
+                ob = claim.response["obligation"]
+            return self._finish_archive(cycle, d.ArtifactRef(digest), ob)
         now = self._clock()
         self.queue.reconcile_abandoned(
             self.runtime.namespace_id, study_id, current_incarnation=incarnation,
@@ -721,7 +770,10 @@ class ReviewWorker:
             self.runtime.waves, self.roles,
             wait=self.runtime.waves.wait,
             verify=verifier, expected_models=self.expected_models,
-            archive=lambda members: archive_wave(members, read=read_cas, write=write_cas, durable=is_durable),
+            archive=lambda members: archive_wave(
+                members, cycle_id=cycle, input_digest=ob.envelope.input_digest,
+                read=read_cas, write=write_cas, durable=is_durable,
+            ),
             on_wave_dispatched=lambda wave_id: self.queue.record_wave_ref(cycle, wave_id),
         )
         try:
@@ -735,15 +787,22 @@ class ReviewWorker:
                 self.runtime.owner,
             )
             raise
-        self.queue.record(cycle, archive_ref)
-        ack = self.runtime.service.ack(
-            c.AckCommand(
-                obligation_id, token.claim_rev, "ok", ob.envelope,
-                {"input_digest": ob.envelope.input_digest, "artifact_ref": archive_ref.sha256,
-                 "summary": f"Archived 12-slot Red-Team cycle {cycle}"},
-            ),
-            self.runtime.owner,
-        )
-        if ack.error is not None:
-            raise ProtocolError(ack.error.code, ack.error.message)
+        self.queue.stage_archive(cycle, archive_ref)
+        return self._finish_archive(cycle, archive_ref, ob)
+
+    def _finish_archive(
+        self, cycle: str, archive_ref: d.ArtifactRef, ob: d.Obligation,
+    ) -> tuple[str, d.ArtifactRef]:
+        if not self.runtime.artifacts.verify(archive_ref, self.runtime.owner).verified:
+            raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Review archive unavailable")
+        if ob.state != d.ObligationState.SATISFIED:
+            ack = self.runtime.service.ack(c.AckCommand(
+                ob.obligation_id, ob.claim_rev, "ok", ob.envelope,
+                {"input_digest": ob.envelope.input_digest, "artifact_ref": archive_ref.sha256},
+                idempotency_key=f"archive:{cycle}:{ob.claim_rev}:{archive_ref.sha256}",
+            ), self.runtime.owner)
+            if ack.error:
+                raise ProtocolError(ack.error.code, ack.error.message)
+            ob = ack.response["obligation"]
+        self.queue.record(cycle, archive_ref, approval=ob)
         return cycle, archive_ref

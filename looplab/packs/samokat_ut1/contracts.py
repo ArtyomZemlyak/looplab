@@ -84,6 +84,22 @@ def matches_contract(evidence: Mapping, contract: ModelParamContract | None, nam
     )
 
 
+def train_eval_contract_parity(train: Mapping, evaluation: Mapping) -> bool:
+    """Compare the serving assumptions of training and scoring on their shared evaluation cohort."""
+    common = ("event_order", "max_input_length", "max_output_length", "readout", "vocabulary",
+              "preprocessor", "cohort")
+    if not isinstance(train, Mapping) or not isinstance(evaluation, Mapping):
+        return False
+    if "latency_host" in train or "latency_host" in evaluation:
+        common += ("latency_host",)
+    return all(
+        (type(train.get(key)) is int and train[key] > 0 if key.endswith("_length")
+         else isinstance(train.get(key), str) and bool(train[key].strip()))
+        and type(train[key]) is type(evaluation.get(key)) and train[key] == evaluation[key]
+        for key in common
+    )
+
+
 def _number(value: object) -> bool:
     return type(value) is int or type(value) is float and isfinite(value)
 

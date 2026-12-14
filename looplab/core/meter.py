@@ -193,7 +193,9 @@ def _resources(
         "gpu_h_spent": number("gpu_h_spent", sum(row.device_hours_spent for row in attempts)),
         "gpu_h_reserved": number("gpu_h_reserved", sum(
             max(0, row.estimated_device_hours - row.device_hours_spent) for row in attempts
-            if row.state in _ACTIVE_ATTEMPTS | {AttemptState.QUEUED, AttemptState.READY, AttemptState.EXITED}
+            if row.pending_cost_invocations or row.state in _ACTIVE_ATTEMPTS | {
+                AttemptState.QUEUED, AttemptState.READY, AttemptState.EXITED,
+            }
         )),
         "gpu_h_cap": number("gpu_h_cap", revision.budget.device_hours_cap if revision else None),
         "usd_spent": number("usd_spent", sum(row.usd_spent for row in attempts)),

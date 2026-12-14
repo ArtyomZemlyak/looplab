@@ -424,9 +424,14 @@ def test_pack_install_activate_and_issue_native_guard(tmp_path):
             protocol=c.ProtocolSpec(eval_contracts=(contract,)),
         ), actor)
         assert started.error is None, started.error
-        payload = c.ExperimentPayload("exp", "attempt", "arm", "open", "src", "cfg", (
-            d.StageSpec("fit", "fit", ("test",), resources=ml.h200(2)),
-        ))
+        from looplab.runtime.managed_stage import capture_source
+        workspace = tmp_path / "guard-source"
+        workspace.mkdir()
+        (workspace / "train").write_text("test")
+        source = capture_source(workspace, lab.artifacts, actor, excluded=set())
+        stages = (d.StageSpec("fit", "fit", ("test",), resources=ml.h200(2)),)
+        payload = c.ExperimentPayload("exp", "attempt", "arm", "open", source.sha256, d.content_digest(stages),
+                                      stages, source_ref=source)
         command = c.SubmitExperiment("ml", payload)
         denied = lab.service.submit(command, actor)
         assert denied.error is not None
@@ -438,7 +443,7 @@ def test_pack_install_activate_and_issue_native_guard(tmp_path):
             digest = obligation.envelope.input_digest
             is_pack_guard = obligation.envelope.context["blade_id"] == pack.BLADE_GUARD
             if is_pack_guard:
-                evidence[digest] = {**pack._selftest_context(), "input_digest": digest}
+                evidence[digest] = {**pack._selftest_context(), "input_digest": digest, "source_digest": source.sha256}
             ack = c.AckCommand(obligation.obligation_id, obligation.claim_rev, "ok", obligation.envelope,
                                {"input_digest": digest, "fixture_verified": not is_pack_guard})
             accepted = lab.service.ack(ack, actor)
@@ -513,7 +518,14 @@ def test_cron_queue_coalesces_and_preserves_active(tmp_path):
         next_envelope = replace(envelope, context={**envelope.context, "window": slot + 60 * hours})
         newest = queue.offer(next_envelope, {"tag": hours})
     assert queue.claim("ns", "ml") is None
-    queue.record(cycle, d.ArtifactRef("finished"))
+    archive = d.ArtifactRef("a" * 64)
+    queue.stage_archive(cycle, archive)
+    with pytest.raises(ProtocolError, match="did not accept"):
+        queue.record(cycle, archive)
+    assert queue.claim("ns", "ml") is None
+    approved = d.Obligation(f"redteam:{cycle}", "ns", "ml", "redteam_review", envelope,
+                            state=d.ObligationState.SATISFIED, receipt=d.AcceptanceReceipt(True, archive.sha256))
+    queue.record(cycle, archive, approval=approved)
     assert queue.claim("ns", "ml")[0] == newest.evidence_ref
 
 
@@ -697,7 +709,7 @@ def test_bad_literature_metadata_refused_before_fetch():
                                       decide=lambda *_: "distinct")
 
 
-def test_k01_k02_k05_k09_end_to_end_review_worker_lease_renewal_and_crash_recovery(tmp_path):
+def test_k01_k02_k05_k09_end_to_end_review_worker_lease_renewal_and_crash_recovery(tmp_path, monkeypatch):
     from datetime import timedelta
     import os
     import psutil
@@ -767,7 +779,14 @@ def test_k01_k02_k05_k09_end_to_end_review_worker_lease_renewal_and_crash_recove
             runtime, runtime.ut1_reviews, timeout_s=3600.0, budget_usd=4.0, clock=advancing_clock,
         )
         old = worker._mint_review_obligation("ml", "0000", {"protocol_rev": 1})
-        completed = worker.step("ml")
+        with monkeypatch.context() as patch:
+            patch.setattr(runtime.service, "ack", lambda *_: (_ for _ in ()).throw(OSError("lost ACK")))
+            with pytest.raises(OSError, match="lost ACK"):
+                worker.step("ml")
+        cycle, digest = runtime.ut1_reviews.pending_ack(runtime.namespace_id, "ml")
+        assert runtime.ut1_reviews.state_of(cycle) == ("ACTIVE", digest)
+        completed = research.ReviewWorker(runtime, runtime.ut1_reviews).step("ml")
+        assert completed == (cycle, d.ArtifactRef(digest))
         snapshot = runtime.service.status(c.StatusCommand("ml", "full"), runtime.owner)
         assert next(row for row in snapshot.obligations if row.obligation_id == old).claim_rev == 0
         assert completed is not None
@@ -775,7 +794,11 @@ def test_k01_k02_k05_k09_end_to_end_review_worker_lease_renewal_and_crash_recove
         assert archive_ref is not None
         assert runtime.ut1_reviews.state_of(finished_cycle) == ("ARCHIVED", archive_ref.sha256)
         with runtime.artifacts.open(archive_ref, None, runtime.owner) as stream:
-            archived_members = json.loads(stream.read().decode("utf-8"))
+            archive = json.load(stream)
+        accepted = next(row for row in snapshot.obligations if row.obligation_id == f"redteam:{finished_cycle}")
+        assert accepted.state == d.ObligationState.SATISFIED and accepted.receipt.evidence_ref == archive_ref.sha256
+        assert archive["cycle_id"] == finished_cycle and archive["input_digest"] == accepted.envelope.input_digest
+        archived_members = archive["members"]
         assert len(archived_members) == 12
         assert len({item["session"] for item in archived_members}) == 12
 
@@ -1052,6 +1075,26 @@ def test_k03_k10_k14_statistical_vault_five_waves_lockbox_permissions_and_race(t
     assert lock_spent.value.code == ErrorCode.LOCKBOX_EXHAUSTED
 
 
+def _bound_evidence(ob, data):
+    return {**data, "input_digest": ob.envelope.input_digest, "source_digest": ob.envelope.context["source_digest"]}
+
+
+def _builtin_inputs(ob):
+    ctx = ob.envelope.context
+    return _bound_evidence(ob, {
+        "temporal_scan": {"train": [{"row_id": "a", "prediction_at": 1, "latest_feature_at": 0}],
+                          "holdout": [{"row_id": "b", "prediction_at": 3, "latest_feature_at": 2}]},
+        "candidate": {"experiment_id": ctx["attempt_id"], "scope_key": "test",
+                      "code_closure_digest": ctx["source_digest"],
+                      "applied_config_digest": ctx["applied_config_digest"],
+                      "params": {"layers": 1}},
+        "novelty_history": [],
+        "reward_observation": {"attempt_id": ctx["attempt_id"], "claimed_score": .5, "protected_score": .5,
+                               "submitted_digest": "p", "scored_digest": "p"},
+        "alpha_plan": {"inferential_tier": "EXPLORATORY", "alpha": "0", "release_id": "val_explore"},
+    })
+
+
 def test_k04_k13_ut1_ml_runner_gates_optimizer_proof_pins_and_s3_export(tmp_path):
     from time import sleep
     import sys
@@ -1087,8 +1130,7 @@ def test_k04_k13_ut1_ml_runner_gates_optimizer_proof_pins_and_s3_export(tmp_path
     preflight_py = tmp_path / "preflight_driver.py"
     preflight_py.write_text(
         "import json, os, pathlib\n"
-        "from looplab.packs import samokat_ut1 as p\n"
-        "ev = p._selftest_context()\n"
+        f"ev = json.loads({json.dumps(pack._selftest_context())!r})\n"
         "ev['input_digest'] = os.environ['LOOPLAB_INPUT_DIGEST']\n"
         "ev['source_digest'] = os.environ['LOOPLAB_SOURCE_DIGEST']\n"
         "pathlib.Path(os.environ['LOOPLAB_PREFLIGHT_EVIDENCE']).write_text(json.dumps(ev))\n",
@@ -1132,7 +1174,7 @@ def test_k04_k13_ut1_ml_runner_gates_optimizer_proof_pins_and_s3_export(tmp_path
         src_digest = d.content_digest(ml.sha256_manifest(sources))
         settled_gates = runtime.ut1_ml.satisfy_cpu_gates(
             "ut1", preflight_argv=(sys.executable, str(preflight_py)),
-            cwd=workspace, expected_source_digest=src_digest, frozen_sources=sources,
+            cwd=workspace, expected_source_digest=src_digest, frozen_sources=sources, builtin_inputs=_builtin_inputs,
         )
         assert settled_gates and all(ob.state == d.ObligationState.SATISFIED for ob in settled_gates)
 
@@ -1312,7 +1354,7 @@ def test_k07_k08_confluence_create_causality_and_full_publication_bundle(tmp_pat
 
         # First pass: Confluence publishes once, mirror 0 writes, mirror 1 fails -> PARTIAL_OBLIGATIONS
         first = runtime.ut1_bundles.settle(
-            rep_key, study_id="ut1", publisher=publisher, mirrors=mirrors,
+            rep_key, study_id="ut1", publisher=publisher, mirrors=mirrors, mirror_ids=("a", "b"),
             attachments=attachments, read_attachment=lambda _: ("image/png", png_bytes),
             registry_journal=runtime.ut1_registries["ut1"], registry_bundle=reg_bundle,
             verify_ref=lambda r: r in {"arch-ok", "src-ok"},
@@ -1322,9 +1364,13 @@ def test_k07_k08_confluence_create_causality_and_full_publication_bundle(tmp_pat
         assert len(remote.writes) == 1
         assert runtime.ut1_registries["ut1"].snapshot()[0] == ""
 
+        with pytest.raises(ProtocolError) as changed:
+            runtime.ut1_bundles.settle(rep_key, study_id="ut1", publisher=publisher, mirrors=mirrors,
+                                       mirror_ids=("a", "b"))
+        assert changed.value.code == ErrorCode.IDEMPOTENCY_PAYLOAD_MISMATCH
         # Retry: 0 new Confluence writes, 0 new mirror 0 writes, repairs mirror 1, accepts registry & updates memory
         second = runtime.ut1_bundles.settle(
-            rep_key, study_id="ut1", publisher=publisher, mirrors=mirrors,
+            rep_key, study_id="ut1", publisher=publisher, mirrors=mirrors, mirror_ids=("a", "b"),
             attachments=attachments, read_attachment=lambda _: ("image/png", png_bytes),
             registry_journal=runtime.ut1_registries["ut1"], registry_bundle=reg_bundle,
             verify_ref=lambda r: r in {"arch-ok", "src-ok"},
@@ -1449,6 +1495,15 @@ def test_rotation_keeps_local_copy_until_confirmed_even_at_final(tmp_path):
     with pytest.raises(OSError):
         pins.mirror_checkpoint(local, lambda _: (_ for _ in ()).throw(OSError("offline")))
     assert pins.active_pins(local.sha256)
+    with pytest.raises(ProtocolError, match="missing_remote_commit"):
+        pins.mirror_checkpoint(local, publish)
+    with pytest.raises(ProtocolError, match="missing_remote_commit"):
+        pins.prune_checkpoint(local, mirror, is_final=True)
+    assert pins.active_pins() and path.exists()
+    pins.confirm_storage = lambda row: {
+        "backend": "s3", "store_id": "test", "key": "ckpt", "version": "v1",
+        "sha256": row.sha256, "size": row.file_size, "committed": True,
+    }
     assert pins.mirror_checkpoint(local, publish) == mirror
     assert path.exists() and not pins.active_pins()
     assert pins.prune_checkpoint(local, mirror, is_final=True)
@@ -1507,7 +1562,15 @@ def test_full_profile_cpu_fit_after_bundle_restore_and_idempotent_resume(tmp_pat
         "assert os.environ['CUDA_VISIBLE_DEVICES'] == '' and os.environ['UT1_PACKED_BACKBONE'] == '1'\n"
         "assert sys.argv[1] == '--resume-fullstate' and pathlib.Path(sys.argv[2]).exists()\n"
         f"pathlib.Path({str(fit_log)!r}).open('a').write('fit')\n"
-        f"for name in {list(ml.RECEIPT_OUTPUTS.values())!r}: pathlib.Path(name).write_text('{{}}')\n"
+        "import json, hashlib\n"
+        "weights = pathlib.Path('weights.pt').resolve()\n"
+        "weights.write_bytes(b'weights')\n"
+        "digest = hashlib.sha256(weights.read_bytes()).hexdigest()\n"
+        "row = dict(attempt_id=os.environ['LOOPLAB_ATTEMPT_ID'], global_step=46422, world_size=4, "
+        "config_fingerprint=os.environ['LOOPLAB_CONFIG_DIGEST'], plan_contract_fp='plan', available=True, "
+        f"weights_sha256=digest, sha256=digest, manifest_sha256={contract.manifest_sha256!r}, "
+        "path=str(weights), weights_uri=str(weights))\n"
+        f"for name in {list(ml.RECEIPT_OUTPUTS.values())!r}: pathlib.Path(name).write_text(json.dumps(row))\n"
     )
     fit = (sys.executable, "train.py")
     resume = {**_restore_parameters(tmp_path), "resume_argv": fit}
@@ -1531,7 +1594,9 @@ def test_full_profile_cpu_fit_after_bundle_restore_and_idempotent_resume(tmp_pat
             )
 
         assert prefix("prefix-hold").error.code == ErrorCode.ADMISSION_REFUSED
-        assert rt.ut1_ml.satisfy_cpu_gates("ut1", evidence_builder=lambda _: evidence)
+        assert rt.ut1_ml.satisfy_cpu_gates(
+            "ut1", evidence_builder=lambda ob: _bound_evidence(ob, evidence), builtin_inputs=_builtin_inputs,
+        )
         assert not prefix("prefix-admit").error
         deadline = monotonic() + 10
         while monotonic() < deadline:
@@ -1565,7 +1630,9 @@ def test_full_profile_cpu_fit_after_bundle_restore_and_idempotent_resume(tmp_pat
             )
 
         assert submit("hold").error.code == ErrorCode.ADMISSION_REFUSED
-        assert rt.ut1_ml.satisfy_cpu_gates("ut1", evidence_builder=lambda _: evidence)
+        assert rt.ut1_ml.satisfy_cpu_gates(
+            "ut1", evidence_builder=lambda ob: _bound_evidence(ob, evidence), builtin_inputs=_builtin_inputs,
+        )
         admitted = submit("resume")
         assert not admitted.error and submit("resume") == admitted
         deadline = monotonic() + 15
@@ -1653,3 +1720,205 @@ def test_nested_trainer_manifest_schema_and_path_alias_guards(tmp_path):
     hardlink = tmp_path / "hardlinked_fullstate.pt"
     os.link(local.path, hardlink)
     assert not ml.can_prune_local_checkpoint(local, replace(local, path=str(hardlink)), is_final=True)[0]
+
+
+def test_cpu_receipt_immutable_bound_and_no_boolean_acceptance(tmp_path):
+    from looplab.packs.samokat_ut1.composition import _default_builtin_gate
+
+    digest = "d" * 64
+    env = d.TaskEnvelope("gate", digest, 1, "schema", {"blade_id": "temporal-leakage"})
+    ob = d.Obligation("gate", "ns", "study", "blade_verdict", env)
+    assert not _default_builtin_gate(ob, {"input_digest": digest, "builtin_gate_verified": True}).accepted
+    runner = ml.UT1MLRunner(tmp_path, ml.ArtifactPinRegistry(tmp_path / "pins"))
+    data = {**pack._selftest_context(), "input_digest": digest, "source_digest": "a" * 64}
+    with pytest.raises(ValueError):
+        runner.record_cpu_evidence("b" * 64, data)
+    assert runner.record_cpu_evidence(digest, data) == runner.record_cpu_evidence(digest, data)
+    with pytest.raises(ProtocolError) as changed:
+        runner.record_cpu_evidence(digest, {**data, "source_digest": "b" * 64})
+    assert changed.value.code == ErrorCode.IDEMPOTENCY_PAYLOAD_MISMATCH
+    binding = {"blade_id": pack.BLADE_GUARD, "source_digest": "b" * 64, "source_ref": {"sha256": "b" * 64}}
+    guard = pack.guard_verifier(pack.Services(runner.read_cpu_evidence, None, None, None))
+    denied = guard(replace(ob, envelope=replace(env, context=binding)), {"input_digest": digest})
+    assert not denied.accepted and "source" in denied.reason
+
+
+def test_preflight_contract_and_verified_handoff():
+    data = pack._selftest_context()
+    assert ml.cpu_guards(data).payload["train_eval_contract_parity"]
+    for field in data["eval_contract"]:
+        bad = {**data, "eval_contract": {**data["eval_contract"], field: "different"}}
+        assert not ml.cpu_guards(bad).accepted
+    ckpt = {"global_step": 12000, "sha256": "f" * 64, "config_fingerprint": "cfg"}
+    handoff = {"attempt_id": "a", "checkpoint_sha256": ckpt["sha256"], "last_step": 12000,
+               "config_fingerprint": "cfg", "fact_refs": ["observed"], "agent_note": "continue"}
+    args = {"attempt_id": "a", "checkpoint": ckpt, "verified_facts": ["observed"]}
+    assert ml.continuation_state(handoff, **args)["next_update"] == 12001
+    for key, wrong in (("attempt_id", "b"), ("last_step", 12001), ("checkpoint_sha256", "e" * 64),
+                       ("config_fingerprint", "other"), ("fact_refs", ["invented"])):
+        with pytest.raises(ValueError):
+            ml.continuation_state({**handoff, key: wrong}, **args)
+
+
+def test_checkpoint_access_time_and_contract_filter(tmp_path):
+    import os
+
+    older = _checkpoint(tmp_path, 24000)
+    latest = _checkpoint(tmp_path, 28000)
+    os.utime(latest.path, ns=(1, Path(latest.path).stat().st_mtime_ns))
+    receipts = {Path(c.path): c for c in (latest, older)}
+    assert ml.select_latest_verified_checkpoint(tuple(receipts), receipts=receipts)[1] == 28000
+    for field, wrong in (("config_fingerprint", "other"), ("plan_contract_fp", "other"), ("world_size", 2)):
+        with pytest.raises(ProtocolError):
+            ml.select_latest_verified_checkpoint(tuple(receipts), receipts=receipts, **{field: wrong})
+    receipts[Path(latest.path)] = replace(latest, config_fingerprint="other")
+    with pytest.raises(ProtocolError, match="Ambiguous"):
+        ml.select_latest_verified_checkpoint(tuple(receipts), receipts=receipts)
+    assert ml.select_latest_verified_checkpoint(
+        tuple(receipts), receipts=receipts, config_fingerprint="config", plan_contract_fp="plan", world_size=4,
+    )[1] == 24000
+
+
+@pytest.mark.parametrize("profile", ["full_05b_2gpu", "full_4b_4gpu"])
+def test_full_profiles_reject_empty_receipts(tmp_path, profile):
+    from looplab.adapters.artifacts.local_cas import LocalCASArtifactStore
+    from looplab.runtime.managed_stage import ManagedStageFiles
+    from functools import partial
+
+    fit, predict = ml.stage_plan({"fit": ["train"], "predict": ["score"]}, profile=profile)
+    assert fit.outputs == ml.RECEIPT_OUTPUTS and set(predict.inputs) == set(fit.outputs)
+    files = ManagedStageFiles(tmp_path, LocalCASArtifactStore(tmp_path / "store"))
+    files.validate_outputs = partial(ml.validate_fit_outputs, runtime=None, runner=None)
+    stage = d.StageRun("a", "fit", 1, "fit", "inv", spec=fit)
+    work = tmp_path / "inv" / "work"
+    work.mkdir(parents=True)
+    for name in fit.outputs.values():
+        (work / name).write_text("{}")
+    result, refs = files.settle(stage, d.ExecutionObservation(
+        "inv", d.ExecutionFence("inc", 1), d.StageState.SUCCEEDED, exit_code=0,
+    ), d.AccessContext("owner", "ns", "s", "owner"))
+    assert not refs and result.state == d.StageState.FAILED
+
+
+@pytest.mark.parametrize("after_commit", [False, True])
+def test_vault_replays_statistical_write_without_second_label_read(tmp_path, monkeypatch, after_commit):
+    from looplab.packs.trust.alpha_spending import AlphaSpendingLedger
+
+    actor = d.AccessContext("owner", "ns", "session", "owner")
+    signer = ProtectedSigner(b"x" * 32)
+    ledger = AlphaSpendingLedger(tmp_path / "alpha", "family")
+    ledger.register_release(d.DatasetRelease("dev", "1" * 64, "dev"), "development", ["a"])
+    ledger.register_release(d.DatasetRelease("lock", "2" * 64, "lock"), "lockbox", ["b"])
+    opts = {"registered": lambda _: True, "authorize": lambda *_: True, "alpha_ledger": ledger}
+    vault = ProtectedVault(tmp_path / "vault", signer, create=True, **opts)
+    digest = sha256(b"pred").hexdigest()
+    binding = d.ProtectedBinding("ns", "study", 1, "inc", "a", "c" * 64, "2" * 64, "e" * 64,
+                                 "slot", "ticket", d.InferentialTier.FINAL_LOCKBOX, digest)
+    admission = vault.admit(actor, binding, prediction_digest=digest, allowed_slots=("slot",))
+    reads = []
+
+    def score(*_):
+        reads.append(True)
+        return b'{"score":0.8,"p_value":0.01}'
+
+    with pytest.raises(ProtocolError):
+        vault.score(actor, admission, b"wrong", score)
+    assert not reads and not ledger.published_budget().lockbox_spent
+    finish = ledger.finish_lockbox_burn
+
+    def interrupt(result):
+        if after_commit:
+            finish(result)
+        raise OSError("journal unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ledger, "finish_lockbox_burn", interrupt)
+        with pytest.raises(OSError):
+            vault.score(actor, admission, b"pred", score)
+    reopened = ProtectedVault(tmp_path / "vault", signer, **opts)
+    reopened.score(actor, admission, b"pred", score)
+    assert ledger.lockbox_view().slots[0].score == .8 and len(reads) == 1
+    with pytest.raises(ProtocolError):
+        reopened.score(actor, admission, b"pred", score)
+    assert len(reads) == 1
+
+
+@pytest.mark.parametrize("after_commit", [False, True])
+def test_vault_replays_confirmatory_wave_write_without_second_label_read(tmp_path, monkeypatch, after_commit):
+    from looplab.packs.trust.alpha_spending import AlphaSpendingLedger
+
+    actor = d.AccessContext("owner", "ns", "session", "owner")
+    signer = ProtectedSigner(b"y" * 32)
+    ledger = AlphaSpendingLedger(tmp_path / "alpha_wave", "family")
+    ledger.register_release(d.DatasetRelease("dev", "1" * 64, "dev"), "development", ["d1"])
+    ledger.register_release(d.DatasetRelease("conf", "3" * 64, "conf"), "confirmatory", ["u1", "u2"])
+    ledger.open_wave("w1", "conf", ["arm1", "arm2"], ["u1", "u2"])
+    opts = {"registered": lambda _: True, "authorize": lambda *_: True, "alpha_ledger": ledger}
+    vault = ProtectedVault(tmp_path / "vault_wave", signer, create=True, **opts)
+    digest1 = sha256(b"pred1").hexdigest()
+    digest2 = sha256(b"pred2").hexdigest()
+    b1 = d.ProtectedBinding("ns", "study", 1, "inc", "a1", "c" * 64, "3" * 64, "e" * 64,
+                            "arm1", "t1", d.InferentialTier.CONFIRMATORY_WAVE, digest1)
+    b2 = d.ProtectedBinding("ns", "study", 1, "inc", "a2", "c" * 64, "3" * 64, "e" * 64,
+                            "arm2", "t2", d.InferentialTier.CONFIRMATORY_WAVE, digest2)
+    adm1 = vault.admit(actor, b1, prediction_digest=digest1, allowed_slots=("arm1", "arm2"), wave_id="w1")
+    adm2 = vault.admit(actor, b2, prediction_digest=digest2, allowed_slots=("arm1", "arm2"), wave_id="w1")
+    reads = []
+
+    def score(_binding, raw):
+        reads.append(raw)
+        return b'{"score":0.75,"p_value":0.005}'
+
+    vault.score(actor, adm1, b"pred1", score)
+    settle = ledger.settle_slot
+
+    def interrupt(wave_id, arm_id, result):
+        if after_commit:
+            settle(wave_id, arm_id, result)
+        raise OSError("wave journal interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ledger, "settle_slot", interrupt)
+        with pytest.raises(OSError):
+            vault.score(actor, adm2, b"pred2", score)
+    assert reads == [b"pred1", b"pred2"]
+    reopened = ProtectedVault(tmp_path / "vault_wave", signer, **opts)
+    reopened.score(actor, adm2, b"pred2", score)
+    assert reads == [b"pred1", b"pred2"] and ledger.wave_view("w1").state == "RELEASED"
+
+
+def test_pack_upgrade_keeps_frozen_registrations_until_amend(tmp_path, monkeypatch):
+    from looplab.packs.samokat_ut1.composition import build_runtime
+
+    parse = pack.parse_manifest
+
+    def legacy(raw, *, code_digest):
+        doc = json.loads(raw)
+        doc["version"] = "2.0.1"
+        return parse(d.canonical_json(doc), code_digest=d.content_digest(("legacy", code_digest)))
+
+    options = {"studies": frozenset({"ml"}), "volatile_demo": True}
+    with monkeypatch.context() as patch:
+        patch.setattr(pack, "parse_manifest", legacy)
+        with build_runtime(tmp_path, **options) as lab:
+            result = lab.service.start(c.StartCommand(
+                create_spec=c.CreateStudySpec("ml", "training"), domain="domain", preset="heavy-gpu-ddp",
+            ), lab.owner)
+            assert result.error is None, result.error
+            query = d.AuthorityQuery(lab.namespace_id, "ml")
+            old = lab.authority.snapshot(query, lab.owner).revisions[0]
+    with build_runtime(tmp_path, **options) as lab:
+        assert lab.authority.snapshot(query, lab.owner).revisions == (old,)
+        result = lab.service.submit(c.SubmitAmend(
+            "ml", c.AmendPayload("upgrade", preset="heavy-gpu-ddp"), protocol_rev=old.protocol_rev,
+        ), lab.owner)
+        assert result.error is None, result.error
+        previous, current = lab.authority.snapshot(query, lab.owner).revisions
+        assert previous == old
+        for rev, version in ((old, "2.0.1"), (current, "2.0.2")):
+            rows = [r for r in rev.blade_manifests if r.blade_id.startswith("ut1-")]
+            assert len(rows) == 4
+            for row in rows:
+                assert row.version == version
+                selection = d.BladeSelection(row.blade_id, version)
+                assert lab.blades.resolve(selection).manifest_digest == row.manifest_digest

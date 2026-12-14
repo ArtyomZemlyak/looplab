@@ -306,7 +306,9 @@ def outbox_publisher(work: FixtureWorkspace) -> AdapterFixture:
             if base_version != (current.version if current else None):
                 raise ProtocolError(ErrorCode.PROTOCOL_REV_CONFLICT, "Fixture page changed")
             version = str(int(current.version) + 1) if current else "1"
-            self.page = Page("page-1", preview.space, preview.title, version, storage)
+            from looplab.adapters.delivery.confluence_plugin import publication_action_marker
+            self.page = Page("page-1", preview.space, preview.title, version, storage,
+                             preview.expected_parent_id, publication_action_marker(_key))
             return self.page
 
     outbox = PublicationOutbox(work.root / "publications.sqlite")

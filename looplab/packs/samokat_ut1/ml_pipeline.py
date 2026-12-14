@@ -21,13 +21,13 @@ from looplab.protocol.commands import EvalPayload
 from looplab.protocol.errors import ErrorCode, ProtocolError
 
 from .checkpoints import (
-    HybridContinuationPassport, VerifiedCheckpointReceipt, can_prune_local_checkpoint,
+    HybridContinuationPassport, VerifiedCheckpointReceipt, can_prune_local_checkpoint, file_identity,
     inspect_fullstate_zip_metadata as inspect_fullstate_zip_metadata,
     select_latest_verified_checkpoint as select_latest_verified_checkpoint, validate_hybrid_continuation,
     verify_checkpoint,
 )
 from .contracts import (
-    ModelParamContract, load_param_contract as load_param_contract, matches_contract,
+    train_eval_contract_parity, ModelParamContract, load_param_contract as load_param_contract, matches_contract,
     open_loop_capacity_gate as open_loop_capacity_gate, packing_invariance,
 )
 
@@ -153,6 +153,10 @@ def cpu_guards(
             })),
             "disjoint_heads": evidence["composition_case"] is True and not evidence["head_intersections"],
         }
+        if "train_contract" in evidence or "eval_contract" in evidence:
+            gates["train_eval_contract_parity"] = train_eval_contract_parity(
+                evidence.get("train_contract"), evidence.get("eval_contract"),
+            )
         if require_packing_invariance or "packing_invariance" in evidence:
             gates["packing_invariance"] = packing_invariance(
                 evidence.get("packing_invariance"), minimum=minimum_packing_units,
@@ -168,7 +172,7 @@ def run_cpu_preflight(
     argv: Sequence[str], *, cwd: Path, input_digest: str, timeout_s: float,
     expected_source_digest: str, frozen_sources: Mapping[str, Path],
     param_contract: ModelParamContract | None = None, require_packing_invariance: bool = False,
-    minimum_packing_units: int = 1,
+    minimum_packing_units: int = 1, snapshot_digest: str | None = None,
 ) -> tuple[d.AcceptanceReceipt, Mapping]:
     """Run the pinned ML checkout's CPU guard driver and require a bound evidence file."""
     if (not argv or not isfinite(timeout_s) or timeout_s <= 0 or not _is_sha256(input_digest)
@@ -180,7 +184,8 @@ def run_cpu_preflight(
         subprocess.run(
             list(argv), cwd=cwd, timeout=timeout_s, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env={**env, "CUDA_VISIBLE_DEVICES": "", "LOOPLAB_INPUT_DIGEST": input_digest,
-                 "LOOPLAB_PREFLIGHT_EVIDENCE": str(output), "LOOPLAB_SOURCE_DIGEST": expected_source_digest},
+                 "LOOPLAB_PREFLIGHT_EVIDENCE": str(output),
+                 "LOOPLAB_SOURCE_DIGEST": snapshot_digest or expected_source_digest},
         )
         with output.open("rb") as stream:
             raw = stream.read(8 * 1024 * 1024 + 1)
@@ -188,7 +193,7 @@ def run_cpu_preflight(
             raise ValueError("The CPU evidence exceeds its transport budget")
         bundle = json.loads(raw)
     if (not isinstance(bundle, Mapping) or bundle.get("input_digest") != input_digest
-        or bundle.get("source_digest") != expected_source_digest
+        or bundle.get("source_digest") != (snapshot_digest or expected_source_digest)
         or d.content_digest(sha256_manifest(frozen_sources)) != expected_source_digest):
         raise ValueError("CPU evidence did not bind the frozen source and stage inputs")
     return cpu_guards(bundle, param_contract=param_contract,
@@ -215,6 +220,82 @@ RECEIPT_OUTPUTS = {
 }
 
 
+def continuation_state(
+    handoff_manifest: Mapping, *, attempt_id: str, checkpoint: Mapping, verified_facts: Sequence[str],
+) -> dict:
+    """A note never authorizes a restore. Bind every continuation to verified output and fact identities."""
+    facts = handoff_manifest.get("fact_refs")
+    note = handoff_manifest.get("agent_note", "")
+    step = checkpoint.get("global_step")
+    if (handoff_manifest.get("attempt_id") != attempt_id or type(step) is not int or step <= 0
+            or type(handoff_manifest.get("last_step")) is not int or handoff_manifest["last_step"] != step
+            or not _is_sha256(checkpoint.get("sha256"))
+            or handoff_manifest.get("checkpoint_sha256") != checkpoint["sha256"]
+            or not checkpoint.get("config_fingerprint")
+            or handoff_manifest.get("config_fingerprint") != checkpoint["config_fingerprint"]
+            or not isinstance(facts, (list, tuple)) or not all(isinstance(f, str) and f for f in facts)
+            or not set(facts) <= set(verified_facts) or not isinstance(note, str) or len(note) > 2048):
+        raise ValueError("Handoff does not match verified continuation evidence")
+    return {"attempt_id": attempt_id, "next_update": step + 1, "checkpoint_sha256": checkpoint["sha256"],
+            "config_fingerprint": checkpoint["config_fingerprint"], "fact_refs": tuple(facts), "agent_note": note}
+
+
+def validate_fit_outputs(
+    stage: d.StageRun, outputs: Mapping, store, access: d.AccessContext, *, runtime, runner,
+) -> None:
+    from looplab.runtime.bash_reconcile import read_output_receipt
+
+    if stage.role != "fit" or not stage.spec or not stage.spec.checkpoint.get("receipt_profile"):
+        return
+    receipts = {}
+    for key in RECEIPT_OUTPUTS:
+        tree = outputs.get(key)
+        if not tree or tree.is_directory or len(tree.entries) != 1:
+            raise ValueError("Missing fit receipt")
+        row = read_output_receipt(d.ArtifactRef(tree.entries[0].sha256), store, access)
+        if row.get("attempt_id") != stage.attempt_id:
+            raise ValueError("Receipt belongs to a different attempt")
+        receipts[key] = row
+    fit = receipts["fit_complete"]
+    checkpoint = receipts["checkpoint_receipt"]
+    step = fit.get("global_step")
+    weights = fit.get("weights_sha256")
+    if (type(step) is not int or step <= 0 or step < stage.spec.checkpoint.get("next_update", 1)
+            or any(type(r.get("global_step")) is not int or r["global_step"] != step
+                   for r in (receipts["progress"], checkpoint))
+            or not _is_sha256(weights) or not _is_sha256(checkpoint.get("sha256"))
+            or type(checkpoint.get("world_size")) is not int
+            or checkpoint["world_size"] != stage.spec.resources.accelerator_count
+            or not isinstance(checkpoint.get("plan_contract_fp"), str) or not checkpoint["plan_contract_fp"].strip()
+            or stage.spec.checkpoint.get("plan_contract_fp") not in (None, checkpoint["plan_contract_fp"])
+            or not _is_sha256(receipts["param_manifest"].get("manifest_sha256"))
+            or fit.get("available") is not True or checkpoint.get("available") is not True
+            or not fit.get("weights_uri") or not checkpoint.get("path")):
+        raise ValueError("Incomplete fit or checkpoint receipt")
+    snapshot = runtime.authority.snapshot(d.AuthorityQuery(access.namespace_id), access)
+    attempt = next(a for a in snapshot.attempts if a.attempt_id == stage.attempt_id)
+    if checkpoint["config_fingerprint"] != attempt.applied_config_digest:
+        raise ValueError("Unexpected fit configuration")
+    policy = runner.guard_policy(attempt.applied_config_digest)
+    expected = (policy.get("param_contract") or {}).get("manifest_sha256")
+    if expected and receipts["param_manifest"]["manifest_sha256"] != expected:
+        raise ValueError("Parameter manifest differs from the frozen contract")
+    for uri, digest in ((fit["weights_uri"], weights), (checkpoint["path"], checkpoint["sha256"])):
+        if not isinstance(uri, str) or not Path(uri).is_absolute() or Path(uri).is_symlink() or not Path(uri).is_file():
+            raise ValueError("Missing or invalid model location")
+        with Path(uri).open("rb") as stream:
+            before = file_identity(os.fstat(stream.fileno()))
+            if (file_digest(stream, "sha256").hexdigest() != digest
+                    or before != file_identity(os.fstat(stream.fileno()))
+                    or before != file_identity(Path(uri).lstat())):
+                raise ValueError("Model or checkpoint digest mismatch")
+    if "handoff_manifest" in fit:
+        if not isinstance(fit["handoff_manifest"], Mapping):
+            raise ValueError("Malformed handoff")
+        continuation_state(fit["handoff_manifest"], attempt_id=stage.attempt_id, checkpoint=checkpoint,
+                           verified_facts=snapshot.study_fact_refs.get(attempt.study_id, ()))
+
+
 def default_ut1_protocol_spec(
     *, closure_sha256: str, endpoint: str = "IC ProductRecall@200",
     protected: Sequence[d.EvalContract] = (),
@@ -232,7 +313,7 @@ def stage_plan(
     fit_timeout_s: float | None = None, predict_timeout_s: float | None = None,
     fit_outputs: Mapping[str, str] | None = None, predict_outputs: Mapping[str, str] | None = None,
     fit_env: Mapping[str, str] | None = None, predict_env: Mapping[str, str] | None = None,
-    fit_cwd: str = ".", predict_cwd: str = ".",
+    fit_cwd: str = ".", predict_cwd: str = ".", plan_contract_fp: str | None = None,
 ) -> tuple[d.StageSpec, ...]:
     """Bind launch settings, including the actual producer-to-consumer artifact edge."""
     if profile is not None and profile not in LAUNCH_PROFILES:
@@ -251,14 +332,21 @@ def stage_plan(
     if (any(type(t) not in (int, float) or not isfinite(t) or t <= 0 for t in (fit, predict))
         or any(not commands.get(role) or isinstance(commands[role], str) for role in ("fit", "predict"))):
         raise ValueError("The plan requires fit and prediction commands and a bounded deadline")
+    full = profile in {"full_4b_4gpu", "full_05b_2gpu"}
+    checkpoint = {"receipt_profile": profile} if full else {}
+    if plan_contract_fp is not None:
+        if not full or not isinstance(plan_contract_fp, str) or not plan_contract_fp.strip():
+            raise ValueError("A plan fingerprint requires a full profile and a nonempty value")
+        checkpoint["plan_contract_fp"] = plan_contract_fp
     if fit_outputs is None:
-        fit_outputs = RECEIPT_OUTPUTS if profile == "full_4b_4gpu" else {"model": "model.pt", "fullstate": "fullstate"}
-    if profile == "full_4b_4gpu" and not RECEIPT_OUTPUTS.keys() <= fit_outputs.keys():
-        raise ValueError("Full 4B fit requires receipt outputs")
+        fit_outputs = RECEIPT_OUTPUTS if full else {"model": "model.pt", "fullstate": "fullstate"}
+    if full and (not RECEIPT_OUTPUTS.keys() <= fit_outputs.keys() or "model" in fit_outputs):
+        raise ValueError("Full fit requires receipt outputs")
     inputs = {name: "stage:fit/" + name for name in (("model",) if "model" in fit_outputs else fit_outputs)}
     stages = (
         d.StageSpec("fit", role="fit", argv=tuple(commands["fit"]), resources=resources,
-                    cwd=fit_cwd, env=fit_env or {}, timeout_s=fit, outputs=fit_outputs),
+                    cwd=fit_cwd, env=fit_env or {}, timeout_s=fit, outputs=fit_outputs,
+                    checkpoint=checkpoint),
         d.StageSpec("predict", needs=("fit",), role="predict", argv=tuple(commands["predict"]), resources=resources,
                     cwd=predict_cwd, env=predict_env or {}, timeout_s=predict, inputs=inputs,
                     outputs=predict_outputs if predict_outputs is not None else {"predictions": "predictions"}),
@@ -413,7 +501,7 @@ def paired_scoring(
     for key, rows in groups.items():
         before, after, users = zip(*rows, strict=True)
         ci = paired_bootstrap(after, before, clusters=users, seed=seed, replicates=replicates)
-        result[key] = d.to_wire(ci)
+        result[key] = {**d.to_wire(ci), "n_train_runs": 1, "between_run_variance_known": False}
     return result
 
 
@@ -459,7 +547,10 @@ def resume_plan(
 class ArtifactPinRegistry:
     """Durable pin ledger preventing cleanup of active baselines, checkpoints, or pending rescoring artifacts."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(
+        self, path: Path, *, confirm_storage: Callable[[VerifiedCheckpointReceipt], Mapping] | None = None,
+    ) -> None:
+        self.confirm_storage = confirm_storage
         self.path = path.resolve()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(connect_journal(self.path)) as db, db:
@@ -537,11 +628,11 @@ class ArtifactPinRegistry:
             db.execute("UPDATE artifact_pins SET active=0 WHERE pin_id=? AND holder='rotation'", (pin,))
         return durable
 
-    @staticmethod
     def _verify_mirror(
-        local: VerifiedCheckpointReceipt, durable: VerifiedCheckpointReceipt | None, *, is_final: bool = False,
+        self, local: VerifiedCheckpointReceipt, durable: VerifiedCheckpointReceipt | None, *, is_final: bool = False,
     ) -> None:
-        allowed, reason = can_prune_local_checkpoint(local, durable, is_final=is_final)
+        proof = self.confirm_storage(durable) if self.confirm_storage and durable else None
+        allowed, reason = can_prune_local_checkpoint(local, durable, is_final=is_final, storage_confirmation=proof)
         if not allowed or durable is None:
             raise ProtocolError(ErrorCode.RESOURCE_BUSY, reason)
         path, mirror = Path(local.path), Path(durable.path)
@@ -624,19 +715,22 @@ class UT1MLRunner:
     def record_cpu_evidence(self, input_digest: str, evidence: Mapping) -> str:
         if not _is_sha256(input_digest):
             raise ValueError("CPU evidence requires a 64-hex stage input_digest")
-        bound = {**evidence, "input_digest": input_digest}
-        raw = d.canonical_json(bound)
+        if evidence.get("input_digest") != input_digest or not _is_sha256(evidence.get("source_digest")):
+            raise ValueError("CPU evidence must already bind the exact input and source digests")
+        raw = d.canonical_json(evidence)
         with closing(connect_journal(self._db_path)) as db, db:
             db.execute(
-                "INSERT INTO cpu_evidence (input_digest, payload) VALUES (?, ?) "
-                "ON CONFLICT(input_digest) DO UPDATE SET payload = excluded.payload",
-                (input_digest, raw),
+                "INSERT OR IGNORE INTO cpu_evidence (input_digest, payload) VALUES (?, ?)", (input_digest, raw),
             )
+            saved = db.execute("SELECT payload FROM cpu_evidence WHERE input_digest=?", (input_digest,)).fetchone()
+            if saved != (raw,):
+                raise ProtocolError(ErrorCode.IDEMPOTENCY_PAYLOAD_MISMATCH, "Frozen CPU evidence changed")
         return sha256(raw).hexdigest()
 
     def satisfy_cpu_gates(
         self, study_id: str, *,
         evidence_builder: Callable[[d.Obligation], Mapping] | None = None,
+        builtin_inputs: Callable[[d.Obligation], Mapping] | None = None,
         preflight_argv: Sequence[str] | None = None,
         cwd: Path | None = None,
         expected_source_digest: str | None = None,
@@ -655,40 +749,62 @@ class UT1MLRunner:
             and ob.state in {d.ObligationState.PENDING, d.ObligationState.RETRY_WAIT}
         ]
         for target in pending:
+            context = target.envelope.context
+            digest = target.envelope.input_digest
+            is_pack = context.get("blade_id") == "ut1-cpu-guards"
+            builder = evidence_builder if is_pack else builtin_inputs
+            bundle = self.read_cpu_evidence(digest)
+            if is_pack and preflight_argv is not None:
+                from looplab.runtime.stage_dag import OutputTree, _project, _read_manifest
+
+                if not context.get("source_ref"):
+                    raise ValueError("Missing frozen source snapshot")
+                ref = d.ArtifactRef(**context["source_ref"])
+                if ref.sha256 != context["source_digest"] or not runtime.artifacts.verify(ref, actor).verified:
+                    raise ValueError("Invalid source snapshot")
+                tree = OutputTree.from_wire(_read_manifest(runtime.artifacts, actor, ref)["source"])
+                policy = self.guard_policy(context.get("applied_config_digest", ""))
+                binding = policy.get("param_contract")
+                with TemporaryDirectory(prefix="ut1-cpu-") as tmp:
+                    work = Path(tmp) / "source"
+                    _project(tree, work, runtime.artifacts, actor)
+                    sources = {entry.path: work / entry.path for entry in tree.entries if entry.sha256}
+                    fingerprint = d.content_digest(sha256_manifest(sources))
+                    if (expected_source_digest not in (None, ref.sha256, fingerprint)
+                            or frozen_sources and sha256_manifest(frozen_sources) != sha256_manifest(sources)):
+                        raise ValueError("CPU preflight checkout differs from the frozen source")
+                    _, bundle = run_cpu_preflight(
+                        preflight_argv, cwd=work, input_digest=digest, timeout_s=timeout_s,
+                        expected_source_digest=fingerprint, frozen_sources=sources, snapshot_digest=ref.sha256,
+                        param_contract=ModelParamContract(**binding) if binding else None,
+                        require_packing_invariance=policy.get("require_packing_invariance", False),
+                        minimum_packing_units=policy.get("minimum_packing_units", 1),
+                    )
+            elif builder is not None:
+                bundle = builder(target)
+            if bundle is None:
+                continue
+            if bundle.get("source_digest") != context.get("source_digest"):
+                raise ValueError("CPU evidence belongs to another snapshot")
+            self.record_cpu_evidence(digest, bundle)
             claimed = runtime.service.next(c.NextCommand(
                 study_id, ("blade_verdict",), True, target_obligation_id=target.obligation_id,
             ), actor)
             if not isinstance(claimed, d.CommandReceipt) or claimed.error is not None or not claimed.response:
                 break
             obligation: d.Obligation = claimed.response["obligation"]
-            digest = obligation.envelope.input_digest
-            blade_id = obligation.envelope.context.get("blade_id")
-            if blade_id == "ut1-cpu-guards":
-                if preflight_argv is not None:
-                    if cwd is None or expected_source_digest is None or frozen_sources is None:
-                        raise ValueError("Subprocess CPU preflight requires cwd, expected_source_digest, and sources")
-                    policy = self.guard_policy(obligation.envelope.context.get("applied_config_digest", ""))
-                    binding = policy.get("param_contract")
-                    _, bundle = run_cpu_preflight(
-                        preflight_argv, cwd=cwd, input_digest=digest, timeout_s=timeout_s,
-                        expected_source_digest=expected_source_digest, frozen_sources=frozen_sources,
-                        param_contract=ModelParamContract(**binding) if binding else None,
-                        require_packing_invariance=policy.get("require_packing_invariance", False),
-                        minimum_packing_units=policy.get("minimum_packing_units", 1),
-                    )
-                    self.record_cpu_evidence(digest, bundle)
-                elif evidence_builder is not None:
-                    self.record_cpu_evidence(digest, evidence_builder(obligation))
-                payload: dict[str, object] = {"input_digest": digest}
-            else:
-                payload = {"input_digest": digest, "builtin_gate_verified": True}
+            payload = {"input_digest": digest}
             acked = runtime.service.ack(
                 c.AckCommand(obligation.obligation_id, obligation.claim_rev, "ok", obligation.envelope, payload),
                 actor,
             )
             if acked.error is not None:
                 raise ProtocolError(acked.error.code, acked.error.message, retryable=acked.error.retryable)
-            settled.append(acked.response["obligation"])
+            result = acked.response["obligation"]
+            if result.state != d.ObligationState.SATISFIED or not result.receipt or not result.receipt.accepted:
+                reason = result.receipt.reason if result.receipt else "No proof"
+                raise ProtocolError(ErrorCode.ADMISSION_REFUSED, reason)
+            settled.append(result)
         return tuple(settled)
 
     def submit_experiment(

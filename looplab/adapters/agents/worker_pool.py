@@ -87,6 +87,7 @@ class _Wave:
     cancelled: Event = field(default_factory=Event)
     complete: Event = field(default_factory=Event)
     manifest: WaveManifest | None = None
+    persisted: bool = False
 
 
 class WorkerPool:
@@ -364,6 +365,12 @@ class WorkerPool:
                             "UPDATE waves SET receipt_json=?, manifest_json=? WHERE wave_id=?",
                             (d.canonical_json(wave.receipt), d.canonical_json(manifest), manifest.wave.wave_id),
                         )
+                    wave.persisted = True
+                    if len(self._waves) > 64:
+                        done = [key for key, entry in self._waves.items()
+                                if entry.persisted and entry.complete.is_set()]
+                        for key in done[:-63]:
+                            self._actions.pop(self._waves.pop(key).action, None)
                 except sqlite3.Error:
                     _LOG.warning("Failed to persist wave manifest for %s", manifest.wave.wave_id)
             wave.complete.set()

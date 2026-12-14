@@ -302,9 +302,15 @@ class PublicationOutbox:
         assert receipt is not None
         try:
             scoped_readback = getattr(publisher, "readback_approved", None)
-            readback = (scoped_readback(receipt.target, job.draft.preview) if callable(scoped_readback)
+            readback = (scoped_readback(receipt.target, job.draft.preview, job.key) if callable(scoped_readback)
                         else publisher.readback(receipt.target))
         except (OSError, ProtocolError, ValueError, LookupError) as error:
+            if isinstance(error, ProtocolError) and error.code in {
+                ErrorCode.EXECUTION_UNKNOWN, ErrorCode.PROTOCOL_REV_CONFLICT,
+            }:
+                status = (PublicationStatus.CONFLICT if error.code == ErrorCode.PROTOCOL_REV_CONFLICT
+                          else PublicationStatus.UNKNOWN)
+                return self._write_failure(job.draft.target.namespace_id, job.key, job, status, error.detail.message)
             if isinstance(error, OSError) or isinstance(error, ProtocolError) and error.detail.retryable:
                 return job  # A separate worker pass can retry readback without writing again.
             verified = False

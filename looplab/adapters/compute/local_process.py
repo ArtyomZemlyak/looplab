@@ -485,7 +485,7 @@ class LocalProcessBackend:
 
             record = {"invocation_key": grant.invocation_key, "grant_digest": digest, "fence": grant.fence,
                       "reservation": grant.reservation, "resources": grant.stage.resources, "boot_id": self._boot,
-                      "cooperative_cancel": True}
+                      "cooperative_cancel": True, "phase": "PREPARING"}
             _write(path, record)
             if self._allocator is not None:
                 try:
@@ -530,7 +530,7 @@ class LocalProcessBackend:
                 reaping = True
                 started = psutil.Process(runner.pid).create_time()
                 native = ExecutionRef(grant.invocation_key, f"{runner.pid}:{started!r}", self._boot)
-                _write(path, {**record, "pid": runner.pid, "started": started, "ref": native})
+                _write(path, {**record, "phase": "SPAWN_INTENT", "pid": runner.pid, "started": started, "ref": native})
                 config: _StageConfig = {
                     "argv": evaluator if evaluator is not None else grant.stage.argv,
                     "cwd": str(cwd) if cwd is not None else grant.stage.cwd,
@@ -613,6 +613,8 @@ class LocalProcessBackend:
             self._mark(record, lookup, True)
             return unknown
         if ref is None:
+            if record.get("phase") == "SPAWN_INTENT":
+                return unknown
             # No process can start the stage before its fingerprint is durable.
             if self._allocator is not None:
                 self._allocator.bind_execution(ReservationRef(**record["reservation"]), lookup.invocation_key,

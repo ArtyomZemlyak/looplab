@@ -38,10 +38,19 @@ def guard_verifier(
         if evidence is None or evidence.get("input_digest") != envelope.input_digest:
             return d.AcceptanceReceipt(False, retryable=True, reason="Current CPU evidence is unavailable")
         context = envelope.context
+        if "source_digest" in context and (
+            not context.get("source_ref") or context["source_ref"].get("sha256") != context["source_digest"]
+            or evidence.get("source_digest") != context["source_digest"]
+        ):
+            return d.AcceptanceReceipt(False, reason="CPU guard did not verify the frozen source")
         policy = policy_for(context.get("applied_config_digest", "")) if policy_for else {}
         pinned = context.get("stage_policy_digest")
         if pinned and (not policy or d.content_digest(policy) != pinned):
             return d.AcceptanceReceipt(False, reason="Pinned CPU policy is missing or inconsistent")
+        if context.get("source_ref") and not ml_pipeline.train_eval_contract_parity(
+            evidence.get("train_contract"), evidence.get("eval_contract"),
+        ):
+            return d.AcceptanceReceipt(False, reason="Missing or inconsistent training and evaluation conditions")
         binding = policy.get("param_contract") or context.get("param_contract")
         expected = context.get("expected_manifest_sha256")
         param_manifest = evidence.get("param_manifest")
@@ -82,7 +91,10 @@ def _selftest_context() -> d.JSONMap:
     baseline = dict.fromkeys(("features", "candidates", "order", "prediction"), "before")
     cases = ("late_event", "future_label", "future_catalog", "future_join", "test_popularity", "gt_filter")
     tensor_names = [f"tensor-{index}" for index in range(465)]
+    contract = {"event_order": "chronological", "max_input_length": 256, "max_output_length": 20,
+                "readout": "topk", "vocabulary": "v1", "preprocessor": "v1", "cohort": "open"}
     return {
+        "train_contract": contract, "eval_contract": dict(contract),
         "step_0": {"examples": ["a"], "max_abs": 0.0, "input_parity": True},
         "gloo_ranks": [
             {"rank": rank, "exit": 0, "samples": [rank], "weights_digest": digest, "gradient_digest": digest}
@@ -132,7 +144,7 @@ def register(
         blocking = blade_id == BLADE_GUARD
         passing, failing = {"selftest": "positive"}, {"selftest": "negative"}
         manifest = parse_manifest(d.canonical_json({
-            "api_version": "looplab.blade/v1", "id": blade_id, "version": "2.0.1",
+            "api_version": "looplab.blade/v1", "id": blade_id, "version": "2.0.2",
             "authority_tier": "authority" if blocking else "non_authority",
             "pack": f"pack:{PACK}", "kind": kind, "implementation": {"adapter": "python-pure", "entry": blade_id},
             "on": triggers, "blocks": ["accelerator_lease_grant"] if blocking else [],

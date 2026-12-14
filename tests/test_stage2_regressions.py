@@ -332,6 +332,7 @@ def test_supervisor_computes_a_pair_from_attached_producer_manifests(runtime, tm
         for row in _snapshot(runtime).obligations
     ), tick=runtime.tick)
     pair = next(row for row in _snapshot(runtime).obligations if row.kind == "paired_comparison")
+    assert pair.receipt.payload["n_train_runs"] == 1 and pair.receipt.payload["between_run_variance_known"] is False
     assert pair.receipt.payload["delta"] == 0.25
     assert pair.receipt.payload["scientific_assessment"] == d.ScientificAssessment.EXPLORATORY_ONLY
 
@@ -778,6 +779,13 @@ def test_ack_paired_comparison_fact_settles_draining_study_and_postgres_capabili
     halted = runtime.service.finish(c.FinishCommand("study", "complete", "", ()), OWNER)
     assert halted.response["study"].state == d.StudyState.DRAINING
     runtime.supervisor._compare = orig_compare
+    stale = replace(_snapshot(runtime), obligations=())
+    effects = runtime.authority.pending_outbox(
+        runtime.supervisor.access, expected_incarnation=stale.store_incarnation_id, limit=100,
+    )
+    work = next(item for item in effects if item.subject_id == pair.obligation_id)
+    assert runtime.supervisor._consume(work, stale.store_incarnation_id, stale, d.ProjectionWatermark("ns"))
+    assert _snapshot(runtime).studies[0].state == d.StudyState.COMPLETED
     _until(lambda: _snapshot(runtime).studies[0].state == d.StudyState.COMPLETED, tick=runtime.tick)
 
 

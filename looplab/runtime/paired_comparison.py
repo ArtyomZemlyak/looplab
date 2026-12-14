@@ -56,6 +56,7 @@ class LocalComparison:
         return {"statistical_family": contract.statistical_family, "endpoint": contract.endpoint,
                 "attempt_manifest": treatment_ref, "control_manifest": baseline_ref,
                 "delta": bootstrap.delta, "ci95": (bootstrap.lower, bootstrap.upper), "pairs": bootstrap.rows,
+                "n_train_runs": 1, "between_run_variance_known": False, "resampling_unit": "cluster",
                 "clusters": bootstrap.clusters, "scientific_assessment": d.ScientificAssessment.EXPLORATORY_ONLY,
                 "implementation_assessment": d.ImplementationAssessment.NOT_CHECKED}
 

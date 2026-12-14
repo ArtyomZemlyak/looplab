@@ -278,6 +278,7 @@ def test_claim_reclaims_from_authority_clock_and_ack_binds_envelope(lab: SimpleN
     assert _claim(lab, key="claim-replayed") == token1
     assert lab.service.next(c.NextCommand("study", claim=True), lab.worker)["obligation"] is None
     lab.authority.now += timedelta(seconds=leases.CLAIM_TTL_S)
+    assert lab.service.next(c.NextCommand("study"), lab.worker)["obligation"].obligation_id == ob.obligation_id
     second_worker = replace(lab.worker, session_id="second")
     token2 = _claim(lab, actor=second_worker)
     assert token2.claim_rev == token1.claim_rev + 1
@@ -648,3 +649,26 @@ def test_meter_remains_deterministic_and_bounded_under_unicode_overflow() -> Non
     assert value["science"]["attempts"] == 1300
     assert value["overflow"]["fields"] > 0 and value["overflow"]["items"] > 1000
     assert raw == meter.meter_bytes(replace(snapshot, obligations=tuple(reversed(ob))))
+
+
+@pytest.mark.parametrize(("topology", "count"), [("2gpu", 2), ("2+2 DDP", 4)])
+def test_inferred_topology_reserves_device_budget(lab, topology, count):
+    request = d.ResourceSpec(topology=topology)
+    assert request.accelerator_count == count
+    assert d.content_digest(request) == d.content_digest(replace(request, accelerator_count=count))
+    _start(lab, protocol=replace(PROTOCOL, device_hours_cap=count))
+    fit = d.StageSpec("fit", "fit", ("true",), resources=request, timeout_s=3600)
+    assert _experiment(lab, "one", stages=(fit,)).response["attempt"].estimated_device_hours == count
+    assert _experiment(lab, "two", stages=(fit,)).error.code == E.ADMISSION_REFUSED
+
+
+def test_settled_event_retains_admitted_revision(lab):
+    _start(lab)
+    stage, = _experiment(lab, "before").response["stages"]
+    assert not lab.service.submit(c.SubmitAmend(
+        "study", c.AmendPayload("increase budget", replace(PROTOCOL, usd_cap=1)),
+    ), lab.owner).error
+    _settle(lab, stage, .8)
+    events = [row for row in lab.authority.journal
+              if row.event_type in {"execution_intent", "stage_observed", "attempt.settled"}]
+    assert events and {row.protocol_rev for row in events} == {1}

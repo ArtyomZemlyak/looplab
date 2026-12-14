@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from math import fsum, log
+from math import fsum, isfinite, log
 
 from looplab.protocol.dto import (
     AcceptanceMode, AcceptanceReceipt, Obligation, Study, TaskEnvelope, content_digest, to_wire,
@@ -17,6 +17,10 @@ class NicheVisit:
     experiment_id: str
     niche_ids: tuple[str, ...]
     evidence_ref: str
+    delta: float | None = None
+    ci95: tuple[float, float] | None = None
+    comparison_scope: str | None = None
+    implementation_assessment: str = "NOT_CHECKED"
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,6 +31,7 @@ class LockInSignal:
     tagged: int
     samples: int
     fired: bool
+    diagnosis: str = "insufficient_history"
 
 
 def lock_in_signal(
@@ -58,9 +63,30 @@ def lock_in_signal(
     if tagged >= 2:
         distribution = tuple(signatures[signature] / tagged for signature in sorted(signatures))
         diversity = max(0.0, min(1.0, -fsum(p * log(p) for p in distribution) / log(tagged)))
-    fired = (diversity is not None and tagged >= minimum_samples
-             and tagged / len(recent) >= min_tagged_fraction and diversity < threshold)
-    return LockInSignal(diversity, dominant, streak, tagged, len(recent), fired)
+    enough = (diversity is not None and tagged >= minimum_samples
+              and tagged / len(recent) >= min_tagged_fraction)
+    fired = enough and diversity < threshold
+    diagnosis = "insufficient_history" if not enough else ("low_diversity" if fired else "diverse")
+    if fired:
+        same = [row for row in recent if row.evidence_ref and dominant in row.niche_ids]
+        defects = {"DEFECTIVE_IMPL", "INERT_PATH", "LEAKAGE_DETECTED"}
+        if sum(row.implementation_assessment in defects for row in same) >= 2:
+            diagnosis, fired = "implementation_errors", False
+        elif any(row.delta is not None or row.ci95 is not None for row in same):
+            measured = [row for row in same if row.implementation_assessment not in defects]
+            comparable = (len(measured) >= minimum_samples and len({row.comparison_scope for row in measured}) == 1
+                          and all(row.comparison_scope and row.ci95 and len(row.ci95) == 2
+                                  and all(type(x) in (float, int) and isfinite(x) for x in (*row.ci95, row.delta))
+                                  and row.ci95[0] <= row.delta <= row.ci95[1] for row in measured))
+            if not comparable:
+                diagnosis, fired = "noisy_or_incomparable", False
+            elif any(row.ci95[0] > 0 for row in measured):
+                diagnosis, fired = "progress", False
+            elif any(row.ci95[1] > 0 for row in measured):
+                diagnosis, fired = "noisy_or_incomparable", False
+            else:
+                diagnosis = "plateau"
+    return LockInSignal(diversity, dominant, streak, tagged, len(recent), fired, diagnosis)
 
 
 def research_wave_obligation(

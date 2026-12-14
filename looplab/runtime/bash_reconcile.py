@@ -47,6 +47,20 @@ def _parse_json(encoded: bytes, name: str) -> object:
     return json.loads(encoded, object_pairs_hook=unique)
 
 
+def read_output_receipt(ref: ArtifactRef, store: ArtifactStore, access: AccessContext) -> Mapping:
+    """Parse only bounded JSON from the sealed bytes that downstream stages will see."""
+    from hashlib import sha256
+
+    with store.open(ref, None, access) as stream:
+        raw = stream.read(_JSON_LIMIT + 1)
+    if sha256(raw).hexdigest() != ref.sha256:
+        raise ValueError("Receipt exceeds limit or differs from stored bytes")
+    row = _parse_json(raw, "stage receipt")
+    if not isinstance(row, dict) or not row:
+        raise ValueError("Expected a nonempty receipt object")
+    return row
+
+
 def read_json(path: Path) -> object:
     with open_regular(path) as source:
         return _parse_json(source.read(_JSON_LIMIT + 1), path.name)

@@ -226,7 +226,7 @@ _ENTITIES = (
             ("namespace_id", "domain_id", "scope_key", "guard_kind", "fingerprint", "strikes", "active")),
 )
 _ENTITY_BY_NAME = {entity.name: entity for entity in _ENTITIES}
-_COMPUTE_EFFECTS = ("place_stage", "launch_stage", "cancel_stage", "release_stage")
+_COMPUTE_EFFECTS = ("place_stage", "launch_stage", "cancel_stage", "release_stage", "collect_outputs")
 _OCCUPIED_ATTEMPTS = frozenset({d.AttemptState.STARTING, d.AttemptState.RUNNING,
                                d.AttemptState.EXITED, d.AttemptState.UNKNOWN})
 _PRELAUNCH_STAGES = frozenset({d.StageState.READY, d.StageState.WAITING, d.StageState.QUEUED, d.StageState.BLOCKED})
@@ -814,6 +814,9 @@ class _SQLAuthorityStore:
 
         return self._run(operation)
 
+    def authority_time(self) -> d.AuthorityTime:
+        return self._run(lambda sql: d.AuthorityTime(self._now(sql), self._current_health(sql).store_incarnation_id))
+
     def legacy_public_positions(self, namespace: str) -> tuple[int, ...]:
         """Return the raw positions needed to migrate a previously persisted feed checkpoint."""
         return self._run(lambda sql: tuple(row[0] for row in sql.execute(
@@ -934,6 +937,34 @@ class _SQLAuthorityStore:
         _require_incarnation(health.store_incarnation_id, expected_incarnation)
         if health.reconciliation_required:
             raise ProtocolError(E.EXECUTION_UNKNOWN, "Lockbox and alpha spending are held for restore reconciliation")
+
+    def settle_recovery_cost(
+        self, namespace: str, expected_incarnation: str, invocation: str, hours: float, evidence_ref: str,
+    ) -> None:
+        """Trusted operator readback for an already released but financially unsettled invocation."""
+        if type(hours) not in (int, float) or not isfinite(hours) or hours <= 0 or not evidence_ref:
+            raise ProtocolError(E.INVALID_REQUEST, "Expected measured positive hours and readback evidence")
+
+        def operation(sql: SQL) -> None:
+            health = self._current_health(sql)
+            _require_incarnation(health.store_incarnation_id, expected_incarnation)
+            view = _AuthorityView(sql, namespace, health, self._now(sql))
+            snapshot = view.get_snapshot(d.AuthorityQuery(namespace))
+            attempt = next((a for a in snapshot.attempts if invocation in a.pending_cost_invocations), None)
+            if not attempt or health.reconciliation_required:
+                raise ProtocolError(E.INVALID_REQUEST, "No pending financial reservation for this invocation")
+            view._save_entity(_ENTITY_BY_NAME["attempts"], replace(
+                attempt, device_hours_spent=attempt.device_hours_spent + hours,
+                pending_cost_invocations=tuple(i for i in attempt.pending_cost_invocations if i != invocation),
+            ))
+            _append_event(sql, d.AuthorityEvent(
+                d.content_digest((namespace, expected_incarnation, "cost", invocation)),
+                namespace, "authority.cost_reconciled", "authority-recovery",
+                {"invocation_key": invocation, "hours": hours, "evidence_ref": evidence_ref},
+                study_id=attempt.study_id, protocol_rev=attempt.protocol_rev,
+            ), view.now)
+
+        self._run(operation, write=True)
 
     def reconcile_restore(
         self, expected_incarnation: str,
@@ -1082,14 +1113,30 @@ def _reconcile_namespace(
             and not any(stage.attempt_id == attempt.attempt_id for stage in snapshot.stages)):
             continue  # An external observation has no execution grant or allocator custody.
         if attempt.state == d.AttemptState.UNKNOWN and attempt.attempt_id not in crashed:
+            stages = [row for row in snapshot.stages if row.attempt_id == attempt.attempt_id]
+            passed = {d.StageState.SUCCEEDED, d.StageState.REUSED}
+            if (any(row.state == d.StageState.READY for row in stages)
+                and any(row.state in passed for row in stages)
+                and all(row.state in _PRELAUNCH_STAGES or row.state in passed and (
+                    row.state == d.StageState.REUSED or row.termination_confirmed
+                ) for row in stages)):
+                view._save_entity(_ENTITY_BY_NAME["attempts"], replace(
+                    attempt, state=d.AttemptState.READY, execution_outcome=None,
+                ))
+                continue
             raise ProtocolError(E.EXECUTION_UNKNOWN, "An unknown attempt has no reconcilable stage identity")
     pending = tuple(stage for stage in snapshot.stages if stage.release_pending and stage not in uncertain)
+    absent = set()
     for stage in (*uncertain, *pending):
         proof = proofs.pop(stage.invocation_key, None)
         if stage.execution_fence is None:
             raise ProtocolError(E.EXECUTION_UNKNOWN, "A restored invocation has no historical execution fence")
         leases.require_release_proof(stage, proof, stage.execution_fence.store_incarnation_id)
         assert proof is not None  # The release validator rejects absent proofs.
+        if proof.never_spawned:
+            if stage.invocation_key in executed or costs.get(stage.invocation_key):
+                raise ProtocolError(E.INVALID_REQUEST, "Contradictory execution evidence")
+            absent.add(stage.invocation_key)
         _release_rows(view.sql, proof, view.now)
         if stage.release_pending:
             view._save_entity(_ENTITY_BY_NAME["stages"], replace(stage, release_pending=False))
@@ -1099,11 +1146,21 @@ def _reconcile_namespace(
         ))
     for attempt in snapshot.attempts:
         if attempt.attempt_id in crashed:
+            unknown = list(attempt.pending_cost_invocations)
+            spent = attempt.device_hours_spent
+            for row in resolved:
+                if row.attempt_id != attempt.attempt_id:
+                    continue
+                cost = costs.pop(row.invocation_key, None)
+                if cost:
+                    spent += cost
+                elif (row.invocation_key not in absent
+                      and (row.spec is None or row.spec.resources.accelerator_count > 0)
+                      and row.invocation_key not in unknown):
+                    unknown.append(row.invocation_key)
             view._save_entity(_ENTITY_BY_NAME["attempts"], replace(
                 attempt, state=d.AttemptState.CRASHED, execution_outcome=d.ExecutionOutcome.CRASHED,
-                device_hours_spent=attempt.device_hours_spent + sum(
-                    costs.pop(row.invocation_key, 0) for row in resolved if row.attempt_id == attempt.attempt_id
-                ),
+                device_hours_spent=spent, pending_cost_invocations=tuple(unknown),
             ))
     current = view.health.store_incarnation_id
     seq = _recovery_event(view.sql, view.namespace, current, view.now, "authority.reconciled", {

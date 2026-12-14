@@ -256,6 +256,8 @@ class SchemaReadbackVerifier:
                 evidence_ref = ref.sha256
             validate_json_schema(target, schema)
             assert isinstance(target, Mapping)
+            if "cycle_id" in envelope.context and target.get("cycle_id") != envelope.context["cycle_id"]:
+                return d.AcceptanceReceipt(False, reason="Output does not bind the frozen cycle")
             if "input_digest" in target and target["input_digest"] != envelope.input_digest:
                 return d.AcceptanceReceipt(False, reason="Output input_digest does not bind the frozen envelope")
             if "input_digest" in payload and payload["input_digest"] != envelope.input_digest:

@@ -545,3 +545,26 @@ def test_worker_pool_standalone_entrypoint(tmp_path: Path) -> None:
     response = json.loads(completed.stdout)
     assert response["receipt"]["state"] == "SUCCEEDED"
     assert response["manifest"]["synthesis"]["proposals"][0]["output"]["text"].strip() == "cli proposal"
+
+
+def test_agent_cannot_run_before_pid_commit(tmp_path, monkeypatch):
+    import sqlite3
+
+    marker = tmp_path / "started"
+    registry = BackendRegistry({"cli": BackendSpec(("touch", str(marker)), "fixture")})
+    path = tmp_path / "agents.sqlite"
+    backend = ExecBackend(registry, state_path=path)
+    request = _agent("cli", "test", _claim())
+    key = d.ActionKey("gated")
+
+    def fail(*_):
+        raise sqlite3.OperationalError("commit failed")
+
+    monkeypatch.setattr(backend, "_record_spawn", fail)
+    ref = backend.invoke(request, key).ref
+    assert backend.wait(ref, 5).state == "FAILED" and not marker.exists()
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE invocations SET receipt=NULL, pid=NULL, started=NULL")
+    restarted = ExecBackend(registry, state_path=path)
+    assert restarted.reconcile(ref).state == "UNKNOWN"
+    assert not restarted.cancel(ref, request.claim).termination_confirmed

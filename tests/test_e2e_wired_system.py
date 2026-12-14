@@ -86,7 +86,9 @@ class _FakeConfluenceRemote:
             if base_version is not None:
                 raise ProtocolError(ErrorCode.PROTOCOL_REV_CONFLICT, "Unexpected base version for new page")
             version = "1"
-        page = Page(page_id, preview.space, preview.title, version, storage)
+        from looplab.adapters.delivery.confluence_plugin import publication_action_marker
+        page = Page(page_id, preview.space, preview.title, version, storage,
+                    preview.expected_parent_id, publication_action_marker(key))
         self.pages[page_id] = page
         return page
 
@@ -836,7 +838,13 @@ def test_e2e_heavy_gpu_ddp_supervisor_packs_and_waves(tmp_path: Path) -> None:
             l2_req = d.IsolationRequest(contour=d.IsolationContour.L2_CONTAINER)
             assert d.IsolationContour.L2_CONTAINER not in runtime.isolation.probe(l2_req).contours
 
-            # 5. Live Web UI HUMAN_APPROVAL obligation decision settles study to COMPLETED.
+            # Approval alone cannot close a study with a delivery barrier.
+            report = b"<p>Paired results</p>"
+            draft = PublicationDraft(
+                d.PublicationTarget("confluence", "page-1", ns), PublicationPreview("SPACE", "DDP"),
+                d.ArtifactRef(sha256(report).hexdigest()), PublicationPhase.POST_RUN, study_id="study-ddp",
+            )
+            job = runtime.publications.enqueue(draft, d.ActionKey("final-ddp"))
             fin = client.finish({
                 "study_id": "study-ddp", "protocol_rev": 1, "driver_term": 1,
                 "intent": "complete", "summary": "DDP baseline complete",
@@ -853,6 +861,13 @@ def test_e2e_heavy_gpu_ddp_supervisor_packs_and_waves(tmp_path: Path) -> None:
                 headers=owner_hdr,
             )
             assert decided.status_code == 200
+            final_snap = runtime.authority.snapshot(d.AuthorityQuery(ns, "study-ddp"), owner)
+            assert final_snap.studies[0].state == d.StudyState.DRAINING
+            runtime.publications.approve(ApprovalSelection(job.key, job.revision, draft.digest), owner)
+            publisher = ConfluencePublisher(runtime.publications, _FakeConfluenceRemote(),
+                                            lambda *_: report, namespace_id=ns)
+            assert runtime.publications.deliver(ns, job.key, publisher).status == "PUBLISHED"
+            assert not runtime.tick().errors
             final_snap = runtime.authority.snapshot(d.AuthorityQuery(ns, "study-ddp"), owner)
             assert final_snap.studies[0].state == d.StudyState.COMPLETED
 

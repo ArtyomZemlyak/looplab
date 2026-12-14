@@ -294,6 +294,25 @@ def test_scoped_http_auth_guards_control_and_events(lab):
         assert http.post("/v1/wait", json={"targets": ["ranking"]}, headers=_OWNER).status_code == 404
 
 
+def test_mlflow_retries_incomplete_http_page_without_advancing_cursor(tmp_path):
+    from http.client import IncompleteRead
+
+    stop = Event()
+    requests = []
+
+    class Interrupted:
+        def request(self, method, url):
+            requests.append((method, url))
+            if len(requests) == 1:
+                raise IncompleteRead(b"partial")
+            stop.set()
+            return Reply(200, {"items": []})
+
+    sink = MLflowSink(tmp_path / "delivery.sqlite")
+    sink.serve(FileTracker(tmp_path / "tracking"), source="feed", transport=Interrupted(), stop=stop, interval_s=.01)
+    assert requests == [("GET", "/api/events?after=0")] * 2
+
+
 def test_mlflow_event_sink_queues_while_tracker_is_stalled(tmp_path):
     sink = MLflowSink(tmp_path / "delivery.sqlite")
     tracked = FileTracker(tmp_path / "tracking")
@@ -914,3 +933,51 @@ def test_publication_worker_resumes_readback_without_rewriting_and_rejects_title
     assert mlflow_sink.main(args) == 0
     assert outbox.get("ns", job.key).status == PublicationStatus.PARTIAL
     assert len(remote.writes) == 1
+
+
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("lost", [False, True])
+@pytest.mark.parametrize(("marker", "expected"), [
+    (None, PublicationStatus.UNKNOWN), ("other", PublicationStatus.CONFLICT), ("valid", PublicationStatus.PUBLISHED),
+])
+def test_causal_readback_on_create_and_update(lab, tmp_path, existing, lost, marker, expected):
+    class Remote(_Confluence):
+        def write(self, preview, storage, base_version, key):
+            page = super().write(preview, storage, base_version, key)
+            if marker != "valid":
+                self.pages[page.page_id] = replace(page, action_marker=marker)
+            if lost:
+                raise OSError("reply lost")
+            return page
+
+    box = PublicationOutbox(tmp_path / "jobs")
+    remote = Remote()
+    job = _publication(box, PublicationPhase.POST_RUN, "result",
+                       page_id="page" if existing else None, base="2" if existing else None)
+    if existing:
+        remote.pages["page"] = Page("page", "712", job.draft.preview.title, "2", "before")
+    box.approve(_selection(job), lab.owner)
+    publisher = ConfluencePublisher(box, remote, lambda *_: _CONTENT, namespace_id="ns")
+    first = box.deliver("ns", job.key, publisher)
+    if lost:
+        assert first.status == PublicationStatus.UNKNOWN
+    else:
+        assert first.status == expected
+    assert box.deliver("ns", job.key, publisher).status == expected
+    assert len(remote.writes) == 1
+
+
+def test_static_ui_polling_guards_closed_drawer_and_empty_telemetry():
+    import re
+    import shutil
+    import subprocess
+    from looplab.web.static_ui import HTML
+
+    assert "if (!polling && !drawer.open) drawer.showModal();" in HTML
+    assert "sections[i]?.querySelector('pre')" in HTML
+    node_bin = shutil.which("node")
+    if node_bin is not None:
+        script_match = re.search(r"<script>(.*)</script>", HTML, re.DOTALL)
+        assert script_match is not None
+        checked = subprocess.run([node_bin, "--check"], input=script_match[1], text=True, capture_output=True)
+        assert checked.returncode == 0, checked.stderr

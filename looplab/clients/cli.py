@@ -903,8 +903,22 @@ def main(
             return 0
         if verb in {"wrap", "adopt"}:
             return _observe_bash(options, client, target)
-        if verb in {"serve", "ui"}:
-            return _serve(options)
+        if verb in {"serve", "ui", "recover-local"}:
+            from looplab.clients.http_server import _socket_lock
+
+            root = options.state_dir.resolve()
+            with _socket_lock(root / ".runtime"):
+                prior = os.environ.get("LOOPLAB_STATE_DIR")
+                os.environ["LOOPLAB_STATE_DIR"] = str(root)
+                try:
+                    if verb == "recover-local":
+                        return _print_reply(verb, _recover_local(options), as_json=options.as_json, out=target)
+                    return _serve(options)
+                finally:
+                    if prior is None:
+                        os.environ.pop("LOOPLAB_STATE_DIR", None)
+                    else:
+                        os.environ["LOOPLAB_STATE_DIR"] = prior
         if verb in {"backup", "restore"}:
             from looplab.adapters.authority.state_backup import backup_state_bundle, restore_state_bundle
 
@@ -916,8 +930,6 @@ def main(
                 restored = restore_state_bundle(options.snapshot, options.to, **params)
                 result = {"health": restored.health(), "next": "Call reconcile_restore with vault and execution proofs"}
             return _print_reply(verb, Reply(200, result), as_json=options.as_json, out=target)
-        if verb == "recover-local":
-            return _print_reply(verb, _recover_local(options), as_json=options.as_json, out=target)
         active = client or client_from_environment()
         if verb == "mcp":
             from looplab.clients.stdlib_mcp import MCPServer

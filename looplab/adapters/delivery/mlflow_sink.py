@@ -7,6 +7,7 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import datetime
 import fcntl
+from http.client import HTTPException
 from hashlib import sha256
 from importlib import import_module
 import json
@@ -283,16 +284,16 @@ class MLflowSink:
             try:
                 if transport is not None and source is not None:
                     self.poll(transport, source=source, publication_schedule=publication_schedule)
-            except (OSError, ProtocolError) as error:
+            except (OSError, ProtocolError, HTTPException) as error:
                 _LOG.warning("Event polling deferred (%s)", type(error).__name__)
             try:
                 self.drain(tracker)
-            except (OSError, ProtocolError) as error:
+            except (OSError, ProtocolError, HTTPException) as error:
                 _LOG.warning("Tracking delivery deferred (%s)", type(error).__name__)
             if deliver_publications is not None:
                 try:
                     deliver_publications()
-                except (OSError, ProtocolError) as error:
+                except (OSError, ProtocolError, HTTPException) as error:
                     _LOG.warning("Publication delivery deferred (%s)", type(error).__name__)
             stopping.wait(interval_s)
 

@@ -76,24 +76,18 @@ def _requirements(request: ResourceSpec) -> _Requirements:
     count = request.accelerator_count
     groups: tuple[int, ...] = ()
     gpu_only = False
-    if topology.endswith("gpu") and topology[:-3].isdigit():
-        inferred = int(topology[:-3])
-        if inferred < 1 or count not in (0, inferred):
+    if request.gpu_groups:
+        widths = request.gpu_groups
+        if min(widths) < 1 or count != sum(widths):
             raise ValueError("GPU topology and device count disagree")
-        count, gpu_only = inferred, True
-    elif "+" in topology and all(part.isdigit() for part in topology.split("+")):
-        groups = tuple(int(part) for part in topology.split("+"))
-        if min(groups) < 1 or count not in (0, sum(groups)):
-            raise ValueError("Gang topology and device count disagree")
-        count, gpu_only = sum(groups), True
+        groups = widths if "+" in topology else ()
+        gpu_only = True
     elif topology == "tpu" or vendor == AcceleratorVendor.GOOGLE_TPU or request.tpu_slice:
         if vendor not in (None, AcceleratorVendor.GOOGLE_TPU):
             raise ValueError("TPU topology requires a TPU vendor")
         vendor, count = AcceleratorVendor.GOOGLE_TPU, count or 1
     elif topology not in ("", "cpu", "slurm", "ddp", "gpu"):
         raise ValueError("Unsupported resource topology")
-    elif topology == "gpu":
-        count, gpu_only = count or 1, True
     if request.gang is True and count and not groups:
         groups = (count,)
     elif type(request.gang) is int:

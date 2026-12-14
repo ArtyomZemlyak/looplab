@@ -220,6 +220,15 @@ def test_lock_in_emits_nonblocking_wave_for_current_evidence() -> None:
     visits = tuple(NicheVisit(str(n), ("mining",), f"ref-{n}") for n in range(6))
     signal = lock_in_signal(visits, window=4)
     assert signal.fired and signal.diversity == 0 and signal.current_streak == 4
+    progress = tuple(replace(v, delta=.2, ci95=(.1, .3), comparison_scope="same") for v in visits)
+    assert lock_in_signal(progress).diagnosis == "progress"
+    assert research_wave_obligation(STUDY, progress) is None
+    noise = tuple(replace(v, ci95=(-.1, .3)) for v in progress)
+    assert lock_in_signal(noise).diagnosis == "noisy_or_incomparable" and not lock_in_signal(noise).fired
+    plateau = tuple(replace(v, delta=0, ci95=(0, 0)) for v in progress)
+    assert lock_in_signal(plateau).diagnosis == "plateau" and lock_in_signal(plateau).fired
+    broken = tuple(replace(v, implementation_assessment="INERT_PATH") for v in plateau)
+    assert lock_in_signal(broken).diagnosis == "implementation_errors" and not lock_in_signal(broken).fired
     first = research_wave_obligation(STUDY, visits, window=4)
     assert first.kind == "research_wave" and first.acceptance == AcceptanceMode.WAVE_MANIFEST
     assert first.envelope.context["experiment_ids"] == ("2", "3", "4", "5")
@@ -229,6 +238,13 @@ def test_lock_in_emits_nonblocking_wave_for_current_evidence() -> None:
     assert first.coalesce_key == newer.coalesce_key and first.obligation_id != newer.obligation_id
     diverse = tuple(NicheVisit(str(n), (f"niche-{n}",), f"ref-{n}") for n in range(6))
     assert research_wave_obligation(STUDY, (*visits, *diverse), window=4) is None
+    diverse_measured = tuple(
+        NicheVisit(f"m-{n}", (f"niche-{n % 4}",), f"ref-{n}", delta=0.1, ci95=(0.05, 0.15), comparison_scope="same")
+        for n in range(8)
+    )
+    diverse_signal = lock_in_signal(diverse_measured, window=8, minimum_samples=4)
+    assert not diverse_signal.fired and diverse_signal.diagnosis == "diverse"
+    assert lock_in_signal(visits[:2], window=4).diagnosis == "insufficient_history"
     assert research_wave_obligation(STUDY, visits[:2], window=4) is None
     repeated = tuple(replace(visit, niche_ids=("mining", "weighting", "sampling", "batching"))
                      for visit in visits)

@@ -36,6 +36,16 @@ Callers may omit `services` to use the built-in default runners or inject custom
 
 ## 1. ML pipeline, CPU guards, score-only reuse, and pin custody (`ml_pipeline.py`)
 
+### Переход на пакет 2.0.2
+
+При запуске регистрируются новые версии обработчиков. Старые ревизии исследования
+сохраняют привязку к 2.0.1. Для перехода примените `heavy-gpu-ddp` через
+`SubmitAmend` с текущей ревизией. До оценки проверьте наличие контракта оценки.
+Если протокол требует доставку отчёта, перед `finish` подготовьте один черновик
+`POST_RUN` на каждую цель. После одобрения исследование остаётся в `DRAINING`
+до подтверждения `PUBLISHED`. При вызове `PublicationBundleCoordinator.settle`
+передавайте два постоянных идентификатора `mirror_ids` в порядке зеркал.
+
 ### Профиль UT1-v4.0-7M-4B
 
 Для длинного обучения ограничение в 600 секунд обрывало бы работу задолго до
@@ -79,6 +89,17 @@ Callers may omit `services` to use the built-in default runners or inject custom
    качество ответов. Для онлайн-версии UT1 задайте `max_p95_ms=20`.
    Положительный результат проверки сам по себе не запускает выпуск.
 
+В обоих профилях на 7 млн примеров во всех четырёх квитанциях укажите
+`attempt_id` из `LOOPLAB_ATTEMPT_ID`. В `progress`, `fit_complete` и
+`checkpoint_receipt` должен совпасть `global_step`. Последние две квитанции
+требуют `available=true` и доступных для чтения абсолютных путей. Для весов
+нужны `weights_uri` и `weights_sha256`, для снимка нужны `path`, `sha256`,
+`world_size`, `plan_contract_fp` и `config_fingerprint` из `LOOPLAB_CONFIG_DIGEST`.
+Для сверки с планом задайте `plan_contract_fp` и при подаче задания.
+В `param_manifest` укажите `manifest_sha256`. Необязательный `handoff_manifest`
+внутри `fit_complete` связывает `attempt_id`, `last_step`, `checkpoint_sha256`,
+`config_fingerprint`, `fact_refs` и заметку `agent_note`. Автозапуска он не даёт.
+
 ### Копирование и продолжение
 
 Сохраняйте `VerifiedCheckpointReceipt` из доверенного процесса записи.
@@ -88,7 +109,12 @@ Callers may omit `services` to use the built-in default runners or inject custom
 код не загружает Python-объекты из файла модели. Передайте запись зеркала
 обратным вызовом в `ArtifactPinRegistry.mirror_checkpoint`. При ошибке
 запрет очистки сохраняется. Для удаления используйте `prune_checkpoint`,
-который повторно проверяет обе копии даже при `is_final=True`.
+который повторно проверяет обе копии даже при `is_final=True`. При выборе снимка
+указывайте ожидаемые `config_fingerprint`, `plan_contract_fp` и `world_size`.
+Для снятия защиты задайте доверенный обработчик `confirm_storage` в
+`ArtifactPinRegistry`. Он должен подтвердить запись объекта по полям `backend`
+(`s3` либо `object_store`), `committed=true`, `store_id`, `key`, `version`, `size`
+и `sha256`. Одного чтения файла с примонтированного диска недостаточно.
 
 Для `resume_plan` передайте путь к проверенному файлу, карту сумм, подтверждение
 завершения предыдущей попытки и результат пробного восстановления всех рангов.
@@ -111,7 +137,7 @@ Callers may omit `services` to use the built-in default runners or inject custom
 
 - **Pre-GPU blocking gate (`ut1-cpu-guards`):** Holds admission whenever
   `accelerator_count > 0` until bound CPU evidence for the exact frozen
-  `envelope.input_digest` passes all six checks in `cpu_guards`:
+  `envelope.input_digest` passes the following checks in `cpu_guards`:
   1. `step_0`: non-empty examples, input parity, and exact `max_abs == 0.0`;
   2. `gloo_ddp`: two disjoint-sample `gloo` ranks with zero exit and matching
      64-hex SHA-256 `gradient_digest` and `weights_digest`;
@@ -125,6 +151,12 @@ Callers may omit `services` to use the built-in default runners or inject custom
      `future_label`, `future_catalog`, `future_join`, `test_popularity`,
      `gt_filter`);
   6. `disjoint_heads`: composition parity and zero head intersections.
+  7. Для замороженных исходников укажите `train_contract` и `eval_contract`
+     с совпадающими полями `event_order`, `max_input_length`, `max_output_length`,
+     `readout`, `vocabulary`, `preprocessor`, `cohort` и, если задан, `latency_host`.
+     Передавайте входы встроенных проверок через `builtin_inputs`. Каждый набор
+     доказательств должен содержать исходные `input_digest` и `source_digest` из
+     задания. Предварительная проверка запускается на копии замороженных исходников.
 - **Turnkey execution (`UT1MLRunner`):**
   - `submit_experiment(...)` snapshots workspace source into CAS and builds
     `fit -> predict` stages (`PRESETS`: `pilot = 700,000`, `full = 7,000,000`)

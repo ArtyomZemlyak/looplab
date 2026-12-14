@@ -72,6 +72,7 @@ class KernelService:
         self.waves = waves
         self.event_sink = event_sink
         self.publisher = publisher
+        self.publication_preview: Callable[[d.Study, str], d.JSONMap] | None = None
         self.blades = blades
         self._accept = dict(accept or {})
         self._wait_hook = wait_for_change
@@ -126,10 +127,15 @@ class KernelService:
         key: d.CommandKey, actor: d.AccessContext, time: d.AuthorityTime, study: d.Study | None,
         event_type: str, payload: d.JSONMap, *, discriminator: str = "",
     ) -> d.AuthorityEvent:
+        attempt = payload.get("attempt")
+        if isinstance(attempt, d.Attempt):
+            discriminator_rev = attempt.protocol_rev
+        else:
+            discriminator_rev = study.protocol_rev if study else None
         return d.AuthorityEvent(
             d.content_digest((key, event_type, discriminator)),
             actor.namespace_id, event_type, actor.principal_id, payload,
-            study.study_id if study else None, study.protocol_rev if study else None, created_at_utc=time.now,
+            study.study_id if study else None, discriminator_rev, created_at_utc=time.now,
         )
 
     @staticmethod
@@ -915,7 +921,8 @@ class KernelService:
         ):
             raise ProtocolError(E.INVALID_REQUEST, "Estimated costs must be finite nonnegative numbers")
         attempts = tuple(row for row in snapshot.attempts if row.study_id == study.study_id)
-        live = [row for row in attempts if row.state not in self._rules.state_machine.TERMINAL_ATTEMPTS]
+        live = [row for row in attempts
+                if row.pending_cost_invocations or row.state not in self._rules.state_machine.TERMINAL_ATTEMPTS]
         budget = replace(
             revision.budget, device_hours_spent=sum(row.device_hours_spent for row in attempts),
             usd_spent=sum(row.usd_spent for row in attempts),
@@ -924,6 +931,9 @@ class KernelService:
         )
         device_hours = payload.estimated_device_hours
         if budget.device_hours_cap is not None:
+            if any(row.pending_cost_invocations and row.estimated_device_hours <= row.device_hours_spent
+                   for row in live):
+                raise refuse_admission("device_budget", study.study_id, "Unbounded recovery costs require settlement")
             accelerated = tuple(stage for stage in payload.stages if stage.resources.accelerator_count)
             if any(stage.timeout_s is None for stage in accelerated):
                 raise refuse_admission("device_budget", study.study_id, "A capped accelerator stage needs a deadline")
@@ -992,6 +1002,11 @@ class KernelService:
                     envelope = d.TaskEnvelope(obligation_id, digest, revision.protocol_rev,
                                               manifest.manifest.get("output_schema_ref", manifest.manifest_digest),
                                               {"stage_id": stage.stage_id, "blade_id": manifest.blade_id,
+                                               "blade_version": manifest.version,
+                                               "manifest_digest": manifest.manifest_digest,
+                                               "inferential_tier": attempt.inferential_tier.value,
+                                               "source_ref": d.to_wire(attempt.source_ref),
+                                               "source_digest": attempt.source_digest,
                                                "applied_config_digest": attempt.applied_config_digest,
                                                "stage_policy_digest": (stage.spec.checkpoint.get("policy_digest")
                                                                        if stage.spec else None),
@@ -1105,7 +1120,7 @@ class KernelService:
 
     def _eligible(
         self, snapshot: d.AuthoritySnapshot, request: cmd.NextCommand, access: d.AccessContext,
-        time: d.AuthorityTime | None = None,
+        time: d.AuthorityTime,
     ) -> d.Obligation | None:
         priority = {"must": 0, "should": 1, "info": 2}
         return next(iter(sorted((
@@ -1117,7 +1132,7 @@ class KernelService:
             and (access.role == "owner" or row.acceptance != d.AcceptanceMode.HUMAN_APPROVAL and (
                 "claim" in access.capabilities or f"claim:{row.kind}" in access.capabilities
             ))
-            and (self._claimable(row, time) if time else row.state == d.ObligationState.PENDING)
+            and self._claimable(row, time)
         ), key=lambda row: (priority[row.priority_class], row.obligation_id))), None)
 
     def next(self, request: cmd.NextCommand, access: d.AccessContext) -> d.CommandReceipt | dict[str, object]:
@@ -1181,7 +1196,9 @@ class KernelService:
             else:
                 snapshot = self.authority.snapshot(query, access)
                 cursor = snapshot.cursor
-                ob = self._eligible(snapshot, request, access)
+                clock = getattr(self.authority, "authority_time", None)
+                now = clock() if clock else d.AuthorityTime(self.authority.now, snapshot.store_incarnation_id)
+                ob = self._eligible(snapshot, request, access, now)
                 if ob is not None:
                     return {"obligation": ob, "cursor": cursor}
             remaining = deadline - monotonic()
@@ -1299,6 +1316,11 @@ class KernelService:
                 for target_id in dict.fromkeys(revision.publishers):
                     ob_id = "publish:" + d.content_digest((study.study_id, study.protocol_rev, target_id))
                     context = {"target": target_id, "summary": request.summary, "fact_refs": request.fact_refs}
+                    if self.publication_preview:
+                        context.update(self.publication_preview(study, target_id))
+                        if revision.publication_barrier and not context.get("action_id"):
+                            raise refuse_admission("publication", study.study_id,
+                                                   "Queue one post-run draft per required publisher before finish")
                     envelope = d.TaskEnvelope(ob_id, d.content_digest(context), study.protocol_rev,
                                               "looplab.human_approval/v1", context)
                     publications.append(d.Obligation(ob_id, study.namespace_id, study.study_id, "publish", envelope,
@@ -1312,6 +1334,36 @@ class KernelService:
             return {"study": current, "blockers": blockers}, events + terminal, changes, outbox
 
         return self._write("finish", request, access, request.study_id, apply).receipt
+
+    def record_publication(
+        self, subject: str, action: str, draft_digest: str, delivery: d.PublicationReceipt, access: d.AccessContext,
+    ) -> None:
+        """Only the trusted delivery consumer may attach verified readback to a human approval."""
+        self._require(access, "outbox:deliver")
+
+        def confirm(view: Any, time: d.AuthorityTime) -> d.CommitPlan:
+            snapshot = view.get_snapshot(d.AuthorityQuery(access.namespace_id))
+            ob = next((row for row in snapshot.obligations if row.obligation_id == subject), None)
+            if (not ob or ob.kind != "publish" or ob.state != d.ObligationState.SATISFIED
+                    or not ob.receipt or not ob.receipt.accepted or not ob.study_id
+                    or ob.envelope.context.get("action_id") != action
+                    or ob.envelope.context.get("draft_digest") != draft_digest
+                    or delivery.target.namespace_id != access.namespace_id or not delivery.version
+                    or delivery.digest != ob.envelope.context.get("content_sha256")):
+                raise ProtocolError(E.PROTOCOL_REV_CONFLICT, "Delivery does not match approval")
+            ref = d.content_digest((action, draft_digest, delivery))
+            if ob.delivery_ref == ref:
+                return d.CommitPlan()
+            study = self._study(snapshot, ob.study_id)
+            key = d.CommandKey(access.principal_id, subject, ref)
+            changes = d.AuthorityChanges(obligations=(replace(ob, delivery_ref=ref),))
+            changes, terminal = self._settle_study(snapshot, changes, study, key, access, time)
+            event = self._event(key, access, time, study, "publication.confirmed",
+                                {"obligation_id": subject, "action_id": action, "delivery": delivery})
+            return d.CommitPlan(events=(event, *terminal), changes=changes)
+
+        committed = self.authority.transact(d.LockScope(access.namespace_id, ("namespace",)), confirm)
+        self._notify(access.namespace_id, committed.cursor)
 
     def _abort(
         self, snapshot: d.AuthoritySnapshot, study: d.Study, key: d.CommandKey,
@@ -1398,7 +1450,8 @@ class KernelService:
             )
             grant = d.ExecutionGrant(stage.invocation_key, d.content_digest(stage.spec), fence,
                                      request.reservation.ref, request.boundary.ref, stage.spec)
-            event = self._event(key, access, time, study, "execution_intent", {"grant": grant})
+            event = self._event(key, access, time, replace(study, protocol_rev=attempt.protocol_rev),
+                                "execution_intent", {"grant": grant})
             return {"grant": grant}, (event,), d.AuthorityChanges(attempts=(attempt,), stages=(stage,)), (
                 self._outbox(key, study, "launch_stage", stage.invocation_key, grant=grant),
             )
@@ -1428,25 +1481,33 @@ class KernelService:
             terminal_states = {
                 d.StageState.SUCCEEDED, d.StageState.FAILED, d.StageState.CANCELLED, d.StageState.CRASHED,
             }
-            if observed.state in terminal_states:
+            collecting = observed.state == d.StageState.EXITED and observed.exit_code == 0
+            first_exit = (collecting or observed.state in terminal_states) and not stage.termination_confirmed
+            if collecting or observed.state in terminal_states:
                 self._rules.leases.require_release_proof(stage, observed.release_proof, time.store_incarnation_id)
-                if observed.state == d.StageState.SUCCEEDED and (
+                if (observed.state == d.StageState.SUCCEEDED and attempt.source_ref and stage.spec
+                        and stage.spec.outputs and not observed.output_manifest_ref):
+                    raise ProtocolError(E.EXECUTION_UNKNOWN, "Managed stage requires verified outputs")
+                if (collecting or observed.state == d.StageState.SUCCEEDED) and (
                     observed.exit_code != 0 or observed.release_proof.never_spawned or not native
                 ):
                     raise ProtocolError(E.EXECUTION_UNKNOWN, "Successful execution requires a confirmed zero exit")
                 stage = replace(
                     stage, termination_confirmed=True,
-                    release_pending=stage.reservation_ref is not None
+                    release_pending=stage.release_pending or first_exit and stage.reservation_ref is not None
                     and self.authority.capabilities().get("physical_release_confirmation", False),
                 )
-                if observed.state != d.StageState.CRASHED and stage.state != d.StageState.EXITED:
+                if not collecting and observed.state != d.StageState.CRASHED and stage.state != d.StageState.EXITED:
                     stage = self._rules.state_machine.transition_stage(stage, d.StageState.EXITED)
             stage = self._rules.state_machine.transition_stage(stage, observed.state)
             stage = replace(stage, observation_rev=stage.observation_rev + 1)
             evidence = request.evidence
             self._validate_stage_evidence(evidence, stage, access)
             changes, outbox = self._advance_attempt(snapshot, study, revision, attempt, stage, evidence, key)
-            if observed.state in terminal_states:
+            if collecting:
+                exit_record = d.to_wire(replace(observed, state=d.StageState.SUCCEEDED))
+                outbox += (self._outbox(key, study, "collect_outputs", stage.invocation_key, exit=exit_record),)
+            if first_exit:
                 outbox += (self._outbox(key, study, "release_stage", stage.invocation_key,
                                         reservation=stage.reservation_ref, proof=observed.release_proof),)
             event = self._event(key, access, time, study, "stage_observed",
@@ -1469,7 +1530,7 @@ class KernelService:
         self._require(access, "compute:observe")
 
         def apply(snapshot: d.AuthoritySnapshot, time: d.AuthorityTime, key: d.CommandKey) -> _WriteResult:
-            study, _, _, stage = self._stage_context(snapshot, request.invocation_key)
+            study, revision, _, stage = self._stage_context(snapshot, request.invocation_key)
             self._rules.leases.require_execution_fence(stage.execution_fence, request.fence, time.store_incarnation_id)
             if request.release is not None and request.cancellation is None:
                 self._rules.leases.require_release_proof(stage, request.release, time.store_incarnation_id)
@@ -1484,7 +1545,8 @@ class KernelService:
                 event_type = "stage.cancel_delivered"
             else:
                 raise ProtocolError(E.INVALID_REQUEST, "Missing or inconsistent physical custody receipt")
-            event = self._event(key, access, time, study, event_type, {"stage": stage})
+            event = self._event(key, access, time, replace(study, protocol_rev=revision.protocol_rev),
+                                event_type, {"stage": stage})
             scoped = replace(snapshot, fact_refs=snapshot.study_fact_refs.get(study.study_id, ()))
             changes, terminal = self._settle_study(
                 scoped, d.AuthorityChanges(stages=(stage,)), study, key, access, time,
@@ -1599,7 +1661,8 @@ class KernelService:
         self, snapshot: d.AuthoritySnapshot, study: d.Study, revision: d.ProtocolRevision, stage: d.StageRun,
     ) -> tuple[d.Obligation, ...]:
         attempts = [row for row in snapshot.attempts if row.study_id == study.study_id]
-        live = [row for row in attempts if row.state not in self._rules.state_machine.TERMINAL_ATTEMPTS]
+        live = [row for row in attempts
+                if row.pending_cost_invocations or row.state not in self._rules.state_machine.TERMINAL_ATTEMPTS]
         if any(cap is not None and spent + reserved >= cap for cap, spent, reserved in (
             (
                 revision.budget.device_hours_cap,

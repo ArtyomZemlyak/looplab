@@ -5,6 +5,7 @@ from dataclasses import dataclass, replace
 from hashlib import file_digest
 import json
 import os
+import stat
 from pathlib import Path
 from zipfile import BadZipFile, ZipFile
 
@@ -45,7 +46,12 @@ def inspect_fullstate_zip_metadata(path: Path) -> Mapping[str, object]:
     info = path.stat()
     if not info.st_size or not getattr(info, "st_blocks", 1):
         raise ValueError("Empty or sparse placeholder")
-    with ZipFile(path) as archive:
+    with path.open("rb") as stream:
+        return _zip_info(stream, info)
+
+
+def _zip_info(stream, info: os.stat_result) -> Mapping[str, object]:
+    with ZipFile(stream) as archive:
         members = archive.infolist()
         names = {m.filename for m in members if m.file_size > 0}
         roots = [n.removesuffix("data.pkl") for n in names if n.split("/")[-1] == "data.pkl"]
@@ -54,23 +60,30 @@ def inspect_fullstate_zip_metadata(path: Path) -> Mapping[str, object]:
     return {"file_size": info.st_size, "zip_valid": True, "entries": len(members)}
 
 
+def file_identity(info: os.stat_result) -> tuple[int, ...]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 def verify_checkpoint(path: Path, receipt: VerifiedCheckpointReceipt) -> bool:
     receipt_path = Path(receipt.path)
     if (not receipt.valid() or path.is_symlink() or receipt_path.is_symlink()
         or receipt_path.resolve() != path.resolve()):
         return False
-    before = path.stat()
-    if inspect_fullstate_zip_metadata(path)["file_size"] != receipt.file_size:
-        return False
     with path.open("rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size != receipt.file_size or not getattr(info, "st_blocks", 1):
+            return False
+        _zip_info(stream, info)
+        stream.seek(0)
         digest = file_digest(stream, "sha256").hexdigest()
-    after = path.stat()
-    return digest == receipt.sha256 and before == after and before.st_mtime_ns == after.st_mtime_ns
+        return (digest == receipt.sha256 and file_identity(info) == file_identity(os.fstat(stream.fileno()))
+                == file_identity(path.lstat()) == file_identity(receipt_path.lstat()))
 
 
 def select_latest_verified_checkpoint(
     candidates: Sequence[Path], *, min_step: int = 0, receipts: Mapping[Path, VerifiedCheckpointReceipt] | None = None,
-    require_sha256_receipt: bool = True,
+    require_sha256_receipt: bool = True, config_fingerprint: str | None = None,
+    plan_contract_fp: str | None = None, world_size: int | None = None,
 ) -> tuple[Path, int]:
     """Trusted step counters come from receipts, never a filename or unpickled code."""
     if not require_sha256_receipt:
@@ -86,10 +99,15 @@ def select_latest_verified_checkpoint(
                 if sidecar.is_symlink() or sidecar.stat().st_size > 65536:
                     continue
                 receipt = VerifiedCheckpointReceipt(**json.loads(sidecar.read_bytes()))
-            if receipt.valid() and receipt.global_step >= min_step:
+            if (receipt.valid() and receipt.global_step >= min_step
+                    and config_fingerprint in (None, receipt.config_fingerprint)
+                    and plan_contract_fp in (None, receipt.plan_contract_fp)
+                    and world_size in (None, receipt.world_size)):
                 eligible.append((receipt.global_step, path, receipt))
         except (OSError, ValueError, TypeError, RecursionError):
             continue
+    if len({(r.config_fingerprint, r.plan_contract_fp, r.world_size) for _, _, r in eligible}) > 1:
+        raise ProtocolError(ErrorCode.INVALID_REQUEST, "Ambiguous checkpoint contracts, pin the expected configuration")
     for step, path, receipt in sorted(eligible, key=lambda row: row[0], reverse=True):
         try:
             if verify_checkpoint(path, receipt):
@@ -101,7 +119,7 @@ def select_latest_verified_checkpoint(
 
 def can_prune_local_checkpoint(
     local_receipt: VerifiedCheckpointReceipt, durable_receipt: VerifiedCheckpointReceipt | None, *,
-    is_final: bool = False,
+    is_final: bool = False, storage_confirmation: Mapping | None = None,
 ) -> tuple[bool, str]:
     """Final and intermediate steps share the same durability rule."""
     if durable_receipt is None or not durable_receipt.valid() or not local_receipt.valid():
@@ -116,6 +134,11 @@ def can_prune_local_checkpoint(
     if (same_target
         or replace(durable_receipt, path=local_receipt.path, verified_utc=local_receipt.verified_utc) != local_receipt):
         return False, "checkpoint_identity_mismatch"
+    proof = storage_confirmation or {}
+    if (proof.get("backend") not in {"s3", "object_store"} or proof.get("committed") is not True
+            or not all(isinstance(proof.get(k), str) and proof[k].strip() for k in ("store_id", "key", "version"))
+            or proof.get("sha256") != durable_receipt.sha256 or proof.get("size") != durable_receipt.file_size):
+        return False, "missing_remote_commit"
     return True, "verified_durable_mirror_matches"
 
 

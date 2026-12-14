@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -18,12 +19,12 @@ from looplab.protocol import dto as d
 from looplab.protocol.errors import ErrorCode, ProtocolError, refuse_admission
 
 from . import BLADE_GUARD, Services, guard_verifier, register
-from .ml_pipeline import ArtifactPinRegistry, UT1MLRunner, simulated_h200_inventory
+from .ml_pipeline import ArtifactPinRegistry, UT1MLRunner, simulated_h200_inventory, validate_fit_outputs
 from .reporting_governance import (
     PublicationBundleCoordinator, RegistryJournal, ReportInput, ReportRunner,
 )
 from .research_redteam import (
-    LITERATURE_OUTPUT_SCHEMA, ROLE_OUTPUT_SCHEMA, ReviewQueue, ReviewWorker, Role, literature_runner,
+    ARCHIVE_SCHEMA, LITERATURE_OUTPUT_SCHEMA, ROLE_OUTPUT_SCHEMA, ReviewQueue, ReviewWorker, Role, literature_runner,
 )
 
 
@@ -53,13 +54,23 @@ class UT1Runtime(LocalRuntime):
                                    keep_last=keep_last, volatile_demo=self.volatile_demo)
 
 
-def _default_builtin_gate(obligation: d.Obligation, payload: d.JSONMap) -> d.AcceptanceReceipt:
-    digest = obligation.envelope.input_digest
-    if payload.get("input_digest") == digest and (
-        payload.get("builtin_gate_verified") is True or payload.get("fixture_verified") is True
-    ):
-        return d.AcceptanceReceipt(True, f"builtin-gate:{digest}")
-    return d.AcceptanceReceipt(False, retryable=True, reason="The built-in guard needs a verified receipt")
+def _default_builtin_gate(
+    obligation: d.Obligation, payload: d.JSONMap, *, runtime: LocalRuntime | None = None,
+    runner: UT1MLRunner | None = None,
+) -> d.AcceptanceReceipt:
+    envelope = obligation.envelope
+    context = envelope.context
+    evidence = runner.read_cpu_evidence(envelope.input_digest) if runner else None
+    if (not runtime or not evidence or not context.get("blade_version")
+            or payload.get("input_digest") != envelope.input_digest
+            or evidence.get("input_digest") != envelope.input_digest
+            or not context.get("source_ref") or evidence.get("source_digest") != context["source_digest"]):
+        return d.AcceptanceReceipt(False, retryable=True, reason="Missing frozen built-in guard inputs")
+    selection = d.BladeSelection(context["blade_id"], context["blade_version"])
+    manifest = runtime.blades.resolve(selection)
+    if manifest.manifest_digest != context["manifest_digest"]:
+        return d.AcceptanceReceipt(False, reason="Built-in guard revision changed")
+    return runtime.blades.execute(manifest, replace(envelope, context={**evidence, **context}))
 
 
 def _default_services(
@@ -193,6 +204,8 @@ def build_runtime(
     **runtime_options,
 ) -> UT1Runtime:
     """Select the pack on named studies, wire cohesive runners, and pin manifests before admission."""
+    if protected_signer is not None and not alpha_family_id:
+        raise ValueError("Protected scoring requires a statistical family")
     if not studies:
         raise ValueError("Select the studies on which to activate the pack")
     root = Path(state_dir).resolve()
@@ -227,7 +240,7 @@ def build_runtime(
         return resolve
 
     extra = dict(runtime_options.pop("accept", {}))
-    builtin_verifier = extra.get(d.AcceptanceMode.BLADE_RECEIPT, _default_builtin_gate)
+    builtin_verifier = extra.get(d.AcceptanceMode.BLADE_RECEIPT)
     inherited_admission = runtime_options.pop("validate_admission", None)
     if protected_signer is not None and "verify_protected" not in runtime_options:
         runtime_options["verify_protected"] = protected_signer.verify
@@ -248,7 +261,9 @@ def build_runtime(
             if verify_pack_guard is None:
                 raise RuntimeError("Guard verifier is unavailable")
             return verify_pack_guard(obligation, payload)
-        return builtin_verifier(obligation, payload)
+        if builtin_verifier:
+            return builtin_verifier(obligation, payload)
+        return _default_builtin_gate(obligation, payload, runtime=base_runtime, runner=ml_runner)
 
     extra[d.AcceptanceMode.BLADE_RECEIPT] = verify_guards
     base_runtime = build_local_runtime(
@@ -259,11 +274,15 @@ def build_runtime(
         pins = ArtifactPinRegistry(pack_dir / "pins.sqlite")
         ml_runner = UT1MLRunner(pack_dir, pins)
         ml_runner.attach(base_runtime)
+        base_runtime.supervisor._stage_files.validate_outputs = partial(
+            validate_fit_outputs, runtime=base_runtime, runner=ml_runner,
+        )
         review_queue = ReviewQueue(pack_dir / "reviews.sqlite")
         bundles = PublicationBundleCoordinator(
             pack_dir / "publication_bundles.sqlite", base_runtime.publications,
             base_runtime.artifacts, base_runtime.knowledge, base_runtime.owner,
         )
+        base_runtime.register_schema("ut1-review-archive/v1", ARCHIVE_SCHEMA)
         base_runtime.register_schema("samokat-review/v2", ROLE_OUTPUT_SCHEMA)
         base_runtime.register_schema("samokat-literature/v2", LITERATURE_OUTPUT_SCHEMA)
         if services is None:

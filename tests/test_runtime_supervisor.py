@@ -525,3 +525,82 @@ def test_final_node_cadence_is_offered_when_study_finishes_between_ticks(
     assert supervisor.tick().timer_dispatches == 0
     assert supervisor.stop(timeout_s=10)
     assert seen == [(EVERY_NODES, 1)]
+
+
+def test_interrupted_preparation_releases_without_spawn(local, tmp_path):
+    _start(local)
+    stage, = _submit(local, tmp_path, ("train", "touch should-not-exist"))
+    assert not local.tick().errors
+    assert local.supervisor._journal.remember("launch", stage.invocation_key, "PREPARING")
+    _until(lambda: not _outbox(local), tick=local.tick)
+    stage, = _snapshot(local).stages
+    assert stage.termination_confirmed and stage.state == d.StageState.CRASHED
+    assert local.allocator.reconcile(stage.reservation_ref).state == "RELEASED"
+    assert not (tmp_path / "should-not-exist").exists()
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_zero_exit_needs_verified_outputs_and_retries_storage_only(local, tmp_path, monkeypatch, missing):
+    import errno
+    from looplab.runtime.managed_stage import capture_source
+
+    _start(local)
+    src = tmp_path / "workspace"
+    src.mkdir()
+    marker = tmp_path / "calls"
+    source = capture_source(src, local.artifacts, OWNER, excluded=set())
+    script = f"printf x >> {marker} && echo result > output"
+    if missing:
+        script += " && rm output && rmdir ../work"
+    spec = d.StageSpec("train", "fit", ("bash", "-c", script), outputs={"result": "output"})
+    submitted = local.service.submit(c.SubmitExperiment("study", c.ExperimentPayload(
+        "exp", "attempt", "arm", "eval", source.sha256, d.content_digest((spec,)), (spec,), source_ref=source,
+    )), OWNER)
+    assert not submitted.error
+    put = local.artifacts.put
+
+    def full(*_args, **_kwargs):
+        raise OSError(errno.ENOSPC, "disk full")
+
+    if missing:
+        _until(lambda: _snapshot(local).stages[0].termination_confirmed, tick=local.tick)
+        assert _snapshot(local).stages[0].state == d.StageState.FAILED
+    else:
+        monkeypatch.setattr(local.artifacts, "put", full)
+        _until(lambda: _snapshot(local).stages[0].termination_confirmed, tick=local.tick)
+        assert _snapshot(local).stages[0].state == d.StageState.EXITED
+        assert any(item.kind == "collect_outputs" for item in _outbox(local))
+        _until(lambda: not _snapshot(local).stages[0].release_pending, tick=local.tick)
+        monkeypatch.setattr(local.artifacts, "put", put)
+        _until(lambda: _snapshot(local).stages[0].state == d.StageState.SUCCEEDED, tick=local.tick)
+        assert _snapshot(local).stages[0].output_manifest_ref
+    assert marker.read_text() == "x"
+
+
+def test_abort_settles_exited_stage_when_output_storage_is_full(local, tmp_path, monkeypatch):
+    import errno
+    from looplab.runtime.managed_stage import capture_source
+
+    _start(local)
+    src = tmp_path / "workspace"
+    src.mkdir()
+    source = capture_source(src, local.artifacts, OWNER, excluded=set())
+    spec = d.StageSpec("train", "fit", ("bash", "-c", "echo result > output"), outputs={"result": "output"})
+    submitted = local.service.submit(c.SubmitExperiment("study", c.ExperimentPayload(
+        "exp", "attempt", "arm", "eval", source.sha256, d.content_digest((spec,)), (spec,), source_ref=source,
+    )), OWNER)
+    assert not submitted.error
+
+    def full(*_args, **_kwargs):
+        raise OSError(errno.ENOSPC, "disk full")
+
+    monkeypatch.setattr(local.artifacts, "put", full)
+    _until(lambda: _snapshot(local).stages[0].termination_confirmed, tick=local.tick)
+    assert _snapshot(local).stages[0].state == d.StageState.EXITED
+    aborted = local.service.finish(c.FinishCommand("study", "abort", "disk full", ()), OWNER)
+    assert not aborted.error
+    _until(lambda: _snapshot(local).studies[0].state == d.StudyState.ABORTED, tick=local.tick)
+    snap = _snapshot(local)
+    assert snap.stages[0].state == d.StageState.CANCELLED
+    assert snap.attempts[0].state == d.StageState.CANCELLED
+    assert not [item for item in _outbox(local) if item.kind in {"cancel_stage", "collect_outputs"}]

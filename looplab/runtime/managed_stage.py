@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from collections.abc import Callable, Mapping
+import errno
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -34,6 +35,7 @@ class ManagedStageFiles:
     ) -> None:
         if type(max_output_bytes) is not int or max_output_bytes < 1:
             raise ValueError("Invalid stage output limit")
+        self.validate_outputs: Callable | None = None
         self.max_output_bytes = max_output_bytes
         self.root = root
         self.store = store
@@ -108,6 +110,7 @@ class ManagedStageFiles:
             _project(tree, target, self.store, access)
             inputs[label] = str(target)
         return cwd, {
+            "LOOPLAB_ATTEMPT_ID": stage.attempt_id, "LOOPLAB_CONFIG_DIGEST": attempt.applied_config_digest,
             "LOOPLAB_RUN_DIR": str(root), "LOOPLAB_STAGE_DIR": str(root),
             "LOOPLAB_STAGE_ID": stage.stage_id, "LOOPLAB_OUT_DIR": str(cwd),
             "LOOPLAB_STAGE_INPUTS": d.canonical_json(inputs).decode(),
@@ -147,16 +150,26 @@ class ManagedStageFiles:
         self, stage: d.StageRun, observed: d.ExecutionObservation, access: d.AccessContext,
     ) -> tuple[d.ExecutionObservation, tuple[d.ArtifactRef, ...]]:
         work = self.root / stage.invocation_key / "work"
-        if observed.state != d.StageState.SUCCEEDED or not work.is_dir():
+        if observed.state != d.StageState.SUCCEEDED:
             return observed, ()
         assert stage.spec is not None
+        if not work.is_dir():
+            return (replace(observed, state=d.StageState.FAILED) if stage.spec.outputs else observed), ()
         try:
             outputs = _capture_outputs(stage.spec.outputs, contained_path(work, stage.spec.cwd), self.store,
                                        access, max_bytes=self.max_output_bytes)
+            for tree in outputs.values():
+                _verify_tree(tree, self.store, access)
+            if self.validate_outputs:
+                self.validate_outputs(stage, outputs, self.store, access)
             ref = _put_json(self.store, access, {
                 "invocation": stage.invocation_key, "outputs": outputs,
                 "stage_id": stage.stage_id, "attempt_id": stage.attempt_id,
             })
-        except (OSError, ValueError, ProtocolError):
-            return replace(observed, state=d.StageState.FAILED), ()
+        except OSError as error:
+            retry = error.errno in {errno.ENOSPC, errno.EDQUOT, errno.EIO, errno.EAGAIN, errno.ETIMEDOUT}
+            return replace(observed, state=d.StageState.EXITED if retry else d.StageState.FAILED), ()
+        except (ValueError, ProtocolError) as error:
+            retry = isinstance(error, ProtocolError) and error.detail.retryable
+            return replace(observed, state=d.StageState.EXITED if retry else d.StageState.FAILED), ()
         return replace(observed, output_manifest_ref=ref.sha256), (ref,)

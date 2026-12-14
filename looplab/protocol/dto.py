@@ -568,6 +568,7 @@ class Attempt(FrozenDTO):
     usd_spent: float = 0.0
     source_ref: ArtifactRef | None = None
     observed_process: JSONMap = field(default_factory=dict, metadata={"omit_empty": True})
+    pending_cost_invocations: tuple[str, ...] = field(default=(), metadata={"omit_empty": True})
     observed_accelerator_count: int = field(default=0, metadata={"omit_empty": True})
     progress: JSONMap = field(default_factory=dict, metadata={"omit_empty": True})
 
@@ -669,6 +670,7 @@ class Obligation(FrozenDTO):
     claim: ClaimToken | None = None
     receipt: AcceptanceReceipt | None = None
     coalesce_key: str | None = None
+    delivery_ref: str | None = field(default=None, metadata={"omit_empty": True})
 
 
 @dataclass(frozen=True, slots=True)
@@ -939,6 +941,22 @@ class ResourceSpec(FrozenDTO):
     slurm_partition: str | None = None
     exclusive: bool = False
     reserve_node: bool = field(default=False, metadata={"omit_empty": True})
+
+    def __post_init__(self) -> None:
+        FrozenDTO.__post_init__(self)
+        if type(self.accelerator_count) is int and self.accelerator_count == 0:
+            object.__setattr__(self, "accelerator_count", sum(self.gpu_groups))
+
+    @property
+    def gpu_groups(self) -> tuple[int, ...]:
+        topology = (self.topology or "").strip().lower().removesuffix(" ddp").strip()
+        if topology == "gpu":
+            return (self.accelerator_count or 1,)
+        if topology.endswith("gpu") and topology[:-3].isdecimal():
+            return (int(topology[:-3]),)
+        if "+" in topology and all(part.isdecimal() for part in topology.split("+")):
+            return tuple(map(int, topology.split("+")))
+        return ()
 
     @property
     def node_exclusive(self) -> bool:

@@ -6,6 +6,7 @@ from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from hashlib import file_digest, sha256
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -21,6 +22,7 @@ from looplab.adapters.delivery.outbox_publisher import (
 from looplab.adapters.knowledge.sqlite_kg import SQLiteKnowledgeStore
 from looplab.core.ports import ArtifactStore, Publisher
 from looplab.protocol import dto as d
+from looplab.protocol.errors import ErrorCode, ProtocolError
 
 REDTEAM_PARENT = "4576592951"
 PASSPORT_PARENT = "4575802152"
@@ -375,6 +377,19 @@ class PublicationBundleCoordinator:
     def settle(
         self, action_key: d.ActionKey, *, study_id: str, publisher: Publisher,
         mirrors: Sequence[tuple[Callable[[bytes], None], Callable[[], bytes]]],
+        mirror_ids: tuple[str, str], **options,
+    ) -> PublicationBundleStatus:
+        """Freeze destination identities and serialize retries, including their external effects."""
+        digest = d.content_digest(action_key)
+        with self.path.with_name(f".bundle-{digest}.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            return self._settle(action_key, study_id=study_id, publisher=publisher, mirrors=mirrors,
+                                mirror_ids=mirror_ids, **options)
+
+    def _settle(
+        self, action_key: d.ActionKey, *, study_id: str, publisher: Publisher,
+        mirrors: Sequence[tuple[Callable[[bytes], None], Callable[[], bytes]]],
+        mirror_ids: tuple[str, str],
         attachments: Mapping[str, Mapping] | None = None,
         read_attachment: Callable[[str], tuple[str, bytes]] | None = None,
         registry_journal: RegistryJournal | None = None,
@@ -385,7 +400,25 @@ class PublicationBundleCoordinator:
         expected_memory_digest: str | None = None,
     ) -> PublicationBundleStatus:
         """Deliver Confluence once, verify attachments and both mirrors, then accept registries and update memory."""
+        job = self.outbox.get(self.owner.namespace_id, action_key)
+        if (len(mirrors) != 2 or not isinstance(mirror_ids, tuple) or len(mirror_ids) != 2
+                or not all(isinstance(s, str) and s.strip() for s in mirror_ids) or len(set(mirror_ids)) != 2):
+            raise ValueError("Two distinct mirror identities are required")
+        if len({item is None for item in (memory_path, memory_block, expected_memory_digest)}) != 1:
+            raise ValueError("Incomplete memory update")
+        contract = d.content_digest((
+            self.owner.namespace_id, study_id, job.draft.digest, attachments, mirror_ids, registry_bundle,
+            str(memory_path.resolve()) if memory_path else None, memory_block, expected_memory_digest,
+        ))
         prior = self.status(action_key)
+        with closing(connect_journal(self.path)) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS bundle_inputs (action_id TEXT PRIMARY KEY, digest TEXT NOT NULL)")
+            saved = db.execute("SELECT digest FROM bundle_inputs WHERE action_id=?", (action_key.action_id,)).fetchone()
+            if (saved != (contract,) and (saved or prior)) or job.draft.study_id not in {None, study_id}:
+                raise ProtocolError(ErrorCode.IDEMPOTENCY_PAYLOAD_MISMATCH, "Publication obligations changed")
+            db.execute("INSERT OR IGNORE INTO bundle_inputs VALUES (?,?)", (action_key.action_id, contract))
+        if prior and prior.completed:
+            return prior
         attachments_digest = prior.attachments_digest if prior else None
         mirrors_digest = prior.mirrors_digest if prior else None
         registry_head = prior.registry_head if prior else None

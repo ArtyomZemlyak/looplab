@@ -276,13 +276,12 @@ class ConfluencePublisher:
             raise ProtocolError(
                 ErrorCode.PROTOCOL_REV_CONFLICT, "Live Confluence page belongs to a different publication action",
             )
-        if preview.page_id is None:
-            if not self.outbox.has_write_intent(self.namespace_id, job.key):
-                raise ProtocolError(
-                    ErrorCode.PROTOCOL_REV_CONFLICT, "A pre-existing Confluence page already occupies this destination",
-                )
-            if page.action_marker != expected_marker:
-                return None
+        if not self.outbox.has_write_intent(self.namespace_id, job.key):
+            if preview.page_id is None:
+                raise ProtocolError(ErrorCode.PROTOCOL_REV_CONFLICT, "A page already occupies this destination")
+            return None
+        if page.action_marker != expected_marker:
+            return None
         return PublicationReceipt(PublicationTarget(self.connector_id, page.page_id, self.namespace_id),
                                   page.version, page.digest)
 
@@ -345,12 +344,27 @@ class ConfluencePublisher:
     def readback(self, target: PublicationTarget) -> ReadbackReceipt:
         return self._readback(target, None)
 
-    def readback_approved(self, target: PublicationTarget, preview: PublicationPreview) -> ReadbackReceipt:
-        return self._readback(target, preview)
+    def readback_approved(
+        self, target: PublicationTarget, preview: PublicationPreview, key: ActionKey,
+    ) -> ReadbackReceipt:
+        job = self.outbox.get(self.namespace_id, key)
+        if (job.draft.preview != preview or not job.approval_ref or not job.receipt
+                or job.receipt.target != target or not self.outbox.has_write_intent(self.namespace_id, key)):
+            raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Missing approved write intent")
+        return self._readback(target, preview, job)
 
-    def _readback(self, target: PublicationTarget, preview: PublicationPreview | None) -> ReadbackReceipt:
+    def _readback(
+        self, target: PublicationTarget, preview: PublicationPreview | None, job: PublicationJob | None = None,
+    ) -> ReadbackReceipt:
         self._scope(target)
         page = self.remote.get(target.remote_id)
+        if job is not None:
+            if page is None or not page.action_marker:
+                raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Confluence action marker is unavailable")
+            if page.action_marker != publication_action_marker(job.key):
+                raise ProtocolError(ErrorCode.PROTOCOL_REV_CONFLICT, "Confluence action marker differs")
+            if page.version != str(_next_version(job.draft.base_version)):
+                raise ProtocolError(ErrorCode.PROTOCOL_REV_CONFLICT, "Unexpected page revision")
         if page is None:
             return ReadbackReceipt(target, "", "", False)
         matches = page.page_id == target.remote_id and page.storage is not None
