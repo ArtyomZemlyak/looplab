@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from email.message import Message
 from hashlib import sha256
@@ -186,6 +187,205 @@ class ConfluenceREST:
         })
         data = self._request("PUT", f"/pages/{quote(preview.page_id, safe='')}", body)
         return replace(self._page(data), action_marker=marker)
+
+
+class ConfluenceDataCenterREST(ConfluenceREST):
+    """Data Center REST v1 with version fences and mandatory live readback."""
+
+    def __init__(self, base_url: str, authorization: str, *, timeout_s: float = 15) -> None:
+        from math import isfinite
+
+        super().__init__(base_url, authorization, timeout_s=timeout_s)
+        parsed = urlsplit(base_url)
+        if (parsed.password is not None or not authorization or "\n" in authorization
+            or "\r" in authorization or not isfinite(timeout_s) or timeout_s <= 0):
+            raise ValueError("Invalid Confluence connection settings")
+        self.site = base_url.rstrip("/").removesuffix("/rest/api")
+        self.base_url = self.site + "/rest/api"
+
+    @staticmethod
+    def _dc_page(data: object) -> Page:
+        try:
+            if not isinstance(data, Mapping):
+                raise ValueError
+            ancestors = data.get("ancestors", [])
+            if not isinstance(ancestors, list):
+                raise ValueError
+            value = {
+                "id": data["id"], "spaceId": data["space"]["key"], "title": data["title"],
+                "version": data["version"], "body": data.get("body", {}),
+                "parentId": ancestors[-1]["id"] if ancestors else None,
+            }
+            return ConfluenceREST._page(value)
+        except (KeyError, TypeError, AttributeError, ValueError):
+            raise OSError("Incomplete Data Center page response") from None
+
+    def get(self, page_id: str) -> Page | None:
+        query = urlencode({"expand": "body.storage,version,space,ancestors"})
+        row = self._request("GET", "/content/" + quote(page_id, safe="") + "?" + query)
+        if row is None:
+            return None
+        page = self._dc_page(row)
+        if page.page_id != page_id:
+            raise OSError("Page identity changed during readback")
+        return page
+
+    def find(self, space: str, title: str) -> Page | None:
+        query = urlencode({
+            "spaceKey": space, "title": title, "type": "page", "status": "current",
+            "limit": 2, "expand": "body.storage,version,space,ancestors",
+        })
+        result = self._request("GET", "/content?" + query)
+        if not isinstance(result, Mapping) or not isinstance(result.get("results"), list):
+            raise OSError("Page lookup was not confirmed")
+        rows = [self._dc_page(row) for row in result["results"]]
+        links = result.get("_links", {})
+        if (not isinstance(links, Mapping) or links.get("next") or len(rows) > 1
+            or any((row.space, row.title) != (space, title) for row in rows)):
+            raise ProtocolError(ErrorCode.PROTOCOL_REV_CONFLICT, "Ambiguous page lookup")
+        return rows[0] if rows else None
+
+    def write(self, preview: PublicationPreview, storage: str,
+              base_version: str | None, key: ActionKey) -> Page:
+        if (preview.page_id is None) != (base_version is None):
+            raise ProtocolError(ErrorCode.INVALID_REQUEST, "Page ID and base version must agree")
+        marker = publication_action_marker(key)
+        expected = str(_next_version(base_version))
+        digest = sha256(storage.encode("utf-8")).hexdigest()
+
+        def read() -> Page | None:
+            return self.get(preview.page_id) if preview.page_id is not None else self.find(
+                preview.space, preview.title,
+            )
+
+        def matches(page: Page | None) -> bool:
+            return (page is not None and page.space == preview.space and page.title == preview.title
+                    and (preview.page_id is None or preview.page_id == page.page_id)
+                    and (preview.expected_parent_id is None or preview.expected_parent_id == page.parent_id)
+                    and page.version == expected and page.digest == digest and page.action_marker == marker)
+
+        current = read()
+        if matches(current):
+            return current
+        if preview.page_id is None:
+            if current is not None:
+                raise ProtocolError(ErrorCode.PROTOCOL_REV_CONFLICT, "Page title is already occupied")
+        elif (current is None or current.version != base_version or current.space != preview.space
+              or current.title != preview.title
+              or preview.expected_parent_id is not None and current.parent_id != preview.expected_parent_id):
+            raise ProtocolError(ErrorCode.PROTOCOL_REV_CONFLICT, "Page differs from the approved base")
+        body = {
+            "type": "page", "title": preview.title, "space": {"key": preview.space},
+            "body": {"storage": {"value": storage, "representation": "storage"}},
+            "version": {"number": int(expected), "message": marker},
+        }
+        if preview.expected_parent_id is not None:
+            body["ancestors"] = [{"id": preview.expected_parent_id}]
+        path = "/content"
+        method = "POST"
+        if preview.page_id is not None:
+            method = "PUT"
+            path += "/" + quote(preview.page_id, safe="")
+            body["id"] = preview.page_id
+        response = None
+        # The write may have committed. A second mutation is never issued here.
+        with suppress(OSError, TimeoutError):
+            response = self._request(method, path, body)
+        if preview.page_id is None and isinstance(response, Mapping) and response.get("id"):
+            page = self.get(str(response["id"]))
+        else:
+            page = read()
+        if not matches(page):
+            if page is not None and page.version == expected:
+                raise ProtocolError(ErrorCode.PROTOCOL_REV_CONFLICT, "Page readback differs from approved content")
+            raise OSError("Publication is unconfirmed. Reconcile before another write")
+        return page
+
+    def _attachment(self, page_id: str, filename: str) -> Mapping | None:
+        query = urlencode({"filename": filename, "limit": 2, "expand": "version,extensions"})
+        path = "/content/" + quote(page_id, safe="") + "/child/attachment?" + query
+        response = self._request("GET", path)
+        if not isinstance(response, Mapping) or not isinstance(response.get("results"), list):
+            raise OSError("Attachment lookup was not confirmed")
+        rows = response["results"]
+        links = response.get("_links", {})
+        if (not isinstance(links, Mapping) or links.get("next") or len(rows) > 1
+            or any(not isinstance(row, Mapping) or row.get("title") != filename for row in rows)):
+            raise ProtocolError(ErrorCode.PROTOCOL_REV_CONFLICT, "Ambiguous attachment lookup")
+        return rows[0] if rows else None
+
+    def _attachment_digest(self, page_id: str, filename: str, expected_size: int) -> str:
+        path = "/download/attachments/" + quote(page_id, safe="") + "/" + quote(filename, safe="")
+        request = Request(self.site + path, headers={"Authorization": self.authorization}, method="GET")
+        digest = sha256()
+        size = 0
+        try:
+            with self.opener.open(request, timeout=self.timeout_s) as stream:
+                while chunk := stream.read(1024 * 1024):
+                    size += len(chunk)
+                    if size > expected_size:
+                        raise OSError("Attachment size differs")
+                    digest.update(chunk)
+        except (OSError, URLError, HTTPError):
+            raise OSError("Attachment download could not be verified") from None
+        if size != expected_size:
+            raise OSError("Attachment size differs")
+        return digest.hexdigest()
+
+    def _upload(self, path: str, filename: str, data: bytes) -> None:
+        from uuid import uuid4
+
+        boundary = "looplab-" + uuid4().hex
+        header = (
+            "--" + boundary + "\r\n"
+            'Content-Disposition: form-data; name="file"; filename="' + filename + '"\r\n'
+            "Content-Type: application/octet-stream\r\n\r\n"
+        ).encode("utf-8")
+        body = header + data + ("\r\n--" + boundary + "--\r\n").encode("ascii")
+        request = Request(self.base_url + path, data=body, method="POST", headers={
+            "Authorization": self.authorization, "X-Atlassian-Token": "no-check",
+            "Content-Type": "multipart/form-data; boundary=" + boundary, "Accept": "application/json",
+        })
+        try:
+            with self.opener.open(request, timeout=self.timeout_s) as stream:
+                stream.read(65536)
+        except HTTPError as exc:
+            code = exc.code
+            exc.close()
+            if code in {401, 403}:
+                raise ProtocolError(ErrorCode.FORBIDDEN_CAPABILITY, "Attachment upload denied") from None
+            if code < 500 and code not in {408, 429}:
+                raise ProtocolError(ErrorCode.INVALID_REQUEST, "Attachment upload refused") from None
+            raise OSError("Attachment upload unconfirmed") from None
+        except (OSError, URLError, ValueError):
+            raise OSError("Attachment upload unconfirmed") from None
+
+    def upload_attachment(self, page_id: str, filename: str, data: bytes) -> dict:
+        if (not isinstance(data, bytes) or not page_id or not filename or filename in {".", ".."}
+            or any(character in filename for character in ('/', '\\', '"', '\r', '\n', '\0'))):
+            raise ValueError("Invalid attachment")
+        digest = sha256(data).hexdigest()
+
+        def verify() -> dict[str, object] | None:
+            row = self._attachment(page_id, filename)
+            if row is None:
+                return None
+            actual = self._attachment_digest(page_id, filename, len(data))
+            if actual != digest:
+                raise ProtocolError(ErrorCode.PROTOCOL_REV_CONFLICT, "Attachment content differs")
+            return {"id": row.get("id"), "filename": filename, "size_bytes": len(data),
+                    "sha256": digest, "verified": True}
+
+        previous = verify()
+        if previous is not None:
+            return previous
+        path = "/content/" + quote(page_id, safe="") + "/child/attachment"
+        with suppress(OSError):
+            self._upload(path, filename, data)
+        result = verify()
+        if result is None:
+            raise OSError("Attachment write is unconfirmed. Reconcile before another upload")
+        return result
 
 
 class ConfluenceSchedule:

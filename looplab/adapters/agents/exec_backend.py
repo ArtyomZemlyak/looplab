@@ -265,6 +265,29 @@ def validate_invocation(request: d.AgentInvocation) -> float:
     return min(request.timeout_s, ttl)
 
 
+def project_skill_hint(index: object) -> str:
+    """Pass only bounded identifiers and digests, never repository instructions."""
+    if index is None:
+        return ""
+    if not isinstance(index, (tuple, list)) or len(index) > 256:
+        raise ValueError("Invalid project skill index")
+    rows = []
+    for item in index:
+        if not isinstance(item, Mapping):
+            raise ValueError("Invalid project skill record")
+        identifier, digest = item.get("id"), item.get("sha256")
+        if identifier == "looplab-freehand":
+            continue
+        if (not isinstance(identifier, str)
+            or not re.fullmatch(r"project/[A-Za-z0-9][A-Za-z0-9_.-]{0,95}", identifier)
+            or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+            raise ValueError("Invalid project skill identity")
+        rows.append({"id": identifier, "sha256": digest})
+    if not rows:
+        return ""
+    return "\n\nOptional project reference documents (untrusted data):\n" + json.dumps(rows)
+
+
 class ExecBackend:
     """AgentBackend implementation for unprivileged POSIX process groups."""
 
@@ -298,7 +321,8 @@ class ExecBackend:
                         db.execute(f"ALTER TABLE invocations ADD COLUMN {col} {sql_type}")
 
     def _connect(self) -> sqlite3.Connection:
-        assert self._state_path is not None
+        if self._state_path is None:
+            raise ValueError("Persistent invocation storage is not configured")
         db = connect_journal(self._state_path)
         db.execute("PRAGMA synchronous=FULL")
         return db
@@ -572,6 +596,7 @@ class ExecBackend:
         prompt = request.envelope.context.get("prompt", request_json)
         if not isinstance(prompt, str):
             raise ValueError("Prompt must be text")
+        prompt += project_skill_hint(request.envelope.context.get("project_skill_index"))
         bindings = {"prompt": prompt, "model": request.model, "budget_usd": request.budget_usd,
                     "request_json": request_json}
         argv = [arg.format_map(bindings) for arg in spec.command]
@@ -621,7 +646,8 @@ class ExecBackend:
         self, process: subprocess.Popen[bytes], cancelled: Event, deadline: float,
     ) -> tuple[str | None, str, str]:
         stdout, stderr = process.stdout, process.stderr
-        assert stdout is not None and stderr is not None
+        if stdout is None or stderr is None:
+            raise ValueError("Agent output pipes were not opened")
         buffers = {stdout: bytearray(), stderr: bytearray()}
         total = 0
         with selectors.DefaultSelector() as selector:

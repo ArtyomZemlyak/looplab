@@ -163,6 +163,23 @@ class LessonPayload(FrozenDTO):
     applicability_scope: Annotated[JSONMap, ("minProperties", 1)]
     evidence_refs: Annotated[tuple[Identifier, ...], ("minItems", 1)]
 
+    def __post_init__(self) -> None:
+        FrozenDTO.__post_init__(self)
+        branch = self.applicability_scope.get("looplab_branch")
+        if branch is None:
+            return
+        if not isinstance(branch, Mapping):
+            raise ValueError("Invalid branch metadata")
+        if (
+            branch.get("decision") == "KILL"
+            and branch.get("verdict_scope") == "hypothesis"
+            and (
+                branch.get("impl_status") != "CLEAN"
+                or self.implementation_status != ImplementationStatus.VALID_IMPL
+            )
+        ):
+            raise ValueError("Defective implementation cannot kill a hypothesis")
+
 
 @dataclass(frozen=True, slots=True)
 class _Submit(FrozenDTO):

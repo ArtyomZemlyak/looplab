@@ -19,7 +19,52 @@ if TYPE_CHECKING:
 
 _HEX64 = r"^[0-9a-f]{64}$"
 
+def evaluate_gate_receipt(
+    receipt: Mapping[str, object], required_check_ids: object = None,
+) -> dict:
+    """Derive completeness and outcome independently from supplied summaries."""
+    if not isinstance(receipt, Mapping):
+        raise ValueError("Gate receipt must be an object")
+    declared = receipt.get("required_check_ids")
+    checks = receipt.get("computed_checks")
+    if (not isinstance(declared, (list, tuple)) or not declared
+        or any(type(item) is not str or not item.strip() for item in declared)
+        or len(set(declared)) != len(declared) or not isinstance(checks, Mapping)
+        or any(type(item) is not str or not item.strip() for item in checks)):
+        raise ValueError("Gate receipt needs distinct required IDs and computed checks")
+    expected = declared if required_check_ids is None else required_check_ids
+    if (not isinstance(expected, (list, tuple)) or not expected
+        or any(type(item) is not str or not item.strip() for item in expected)
+        or len(set(expected)) != len(expected)):
+        raise ValueError("Invalid frozen required check IDs")
+    complete = set(expected) == set(declared) == set(checks)
+    statuses = {}
+    for key, item in checks.items():
+        status = item.get("status") if isinstance(item, Mapping) else item
+        statuses[key] = status if status in ("PASS", "FAIL", "UNKNOWN") else "UNKNOWN"
+    return {
+        "required_check_ids": list(expected),
+        "computed_checks": statuses,
+        "complete": complete,
+        "overall_pass": complete and all(value == "PASS" for value in statuses.values()),
+    }
+
+
 BUILTIN_SCHEMAS: dict[str, dict[str, object]] = {
+    "looplab.gate_receipt/v1": {
+        "type": "object",
+        "required": ["required_check_ids", "computed_checks"],
+        "properties": {
+            "required_check_ids": {
+                "type": "array", "minItems": 1, "uniqueItems": True,
+                "items": {"type": "string", "minLength": 1},
+            },
+            "computed_checks": {"type": "object", "minProperties": 1},
+            "overall_pass": {"type": "boolean"},
+            "input_digest": {"type": "string", "minLength": 1},
+        },
+        "additionalProperties": True,
+    },
     "looplab.schema_readback/v1": {
         "type": "object",
         "required": ["input_digest"],
@@ -255,7 +300,16 @@ class SchemaReadbackVerifier:
                 target = stored
                 evidence_ref = ref.sha256
             validate_json_schema(target, schema)
-            assert isinstance(target, Mapping)
+            if not isinstance(target, Mapping):
+                return d.AcceptanceReceipt(False, reason="Expected a receipt object")
+            gate = None
+            if envelope.output_schema_ref == "looplab.gate_receipt/v1":
+                gate = evaluate_gate_receipt(target, envelope.context.get("required_check_ids"))
+                if not gate["overall_pass"]:
+                    return d.AcceptanceReceipt(
+                        False, evidence_ref, reason="Required checks are incomplete or did not pass",
+                        payload=gate,
+                    )
             if "cycle_id" in envelope.context and target.get("cycle_id") != envelope.context["cycle_id"]:
                 return d.AcceptanceReceipt(False, reason="Output does not bind the frozen cycle")
             if "input_digest" in target and target["input_digest"] != envelope.input_digest:
@@ -273,7 +327,9 @@ class SchemaReadbackVerifier:
                     evidence_ref = stored_receipt.ref.sha256
                 else:
                     evidence_ref = "schema:" + sha256(raw_bytes).hexdigest()
-            return d.AcceptanceReceipt(True, evidence_ref, payload={"schema_ref": envelope.output_schema_ref})
+            return d.AcceptanceReceipt(True, evidence_ref, payload={
+                "schema_ref": envelope.output_schema_ref, **(gate or {}),
+            })
         except (OSError, TypeError, ValueError, RecursionError) as exc:
             return d.AcceptanceReceipt(False, reason=f"Schema validation failed: {exc}")
 
@@ -349,6 +405,7 @@ class WaveManifestVerifier:
 
 __all__ = [
     "BUILTIN_SCHEMAS",
+    "evaluate_gate_receipt",
     "SchemaReadbackVerifier",
     "WaveManifestVerifier",
     "validate_json_schema",

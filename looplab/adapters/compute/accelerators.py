@@ -296,3 +296,140 @@ def accelerator_environment(
         env.pop("HIP_VISIBLE_DEVICES")
         env.pop("CUDA_VISIBLE_DEVICES")
     return env
+
+
+class GPUTelemetry:
+    """On-demand sampling with one bounded background refresh and no polling daemon."""
+
+    def __init__(self, *, ttl_s=15.0, clock=None, sampler=None):
+        from math import isfinite
+        from threading import Lock
+        from time import time
+
+        if not isfinite(ttl_s) or ttl_s <= 0:
+            raise ValueError("Telemetry TTL must be positive")
+        self.ttl_s = float(ttl_s)
+        self.clock = clock or time
+        self.sampler = sampler or self._read
+        self._lock = Lock()
+        self._samples = {}
+        self._idle_since = {}
+        self._refreshing = False
+        self._last_attempt = None
+
+    @staticmethod
+    def _read():
+        from math import isfinite
+
+        devices = {device.binding_id: device for device in NvidiaGPUProvider().devices()}
+        if not devices:
+            return []
+        raw = _query((
+            "nvidia-smi",
+            "--query-gpu=uuid,utilization.gpu,utilization.memory,memory.used,memory.total,power.draw",
+            "--format=csv,noheader,nounits",
+        ), missing=None)
+        if raw is None:
+            raise OSError("GPU telemetry unavailable")
+        result = []
+        for fields in csv.reader(raw.splitlines(), skipinitialspace=True):
+            if len(fields) != 6:
+                continue
+            uid = fields[0].strip()
+            device = devices.get(uid)
+            if device is None:
+                continue
+            try:
+                sm, mem, used, total, power = map(float, fields[1:])
+            except ValueError:
+                continue
+            if (not all(map(isfinite, (sm, mem, used, total, power)))
+                or not 0 <= sm <= 100 or not 0 <= mem <= 100
+                or not 0 <= used <= total or total <= 0 or power < 0):
+                continue
+            result.append({
+                "id": device.resource_id, "sm_util_pct": sm, "mem_util_pct": mem,
+                "vram_used_mib": used, "vram_total_mib": total, "power_w": power,
+                "free": not device.externally_busy,
+            })
+        return result
+
+    def record(self, samples, *, sampled_at=None, reserved=()) -> None:
+        """Record a complete successful sample. Missing devices break idle continuity."""
+        from math import isfinite
+
+        now = self.clock() if sampled_at is None else sampled_at
+        if not isfinite(now):
+            raise ValueError("Invalid telemetry timestamp")
+        reserved = set(reserved)
+        with self._lock:
+            next_samples, idle = {}, {}
+            for source in samples:
+                row = dict(source)
+                key = row["id"]
+                if not isinstance(key, str) or not key or key in next_samples:
+                    raise ValueError("Invalid telemetry device ID")
+                required = ("sm_util_pct", "mem_util_pct", "vram_used_mib", "vram_total_mib", "power_w")
+                if any(type(row.get(k)) not in (int, float) or not isfinite(row[k]) for k in required):
+                    raise ValueError("Incomplete telemetry sample")
+                if (not 0 <= row["sm_util_pct"] <= 100 or not 0 <= row["mem_util_pct"] <= 100
+                    or not 0 <= row["vram_used_mib"] <= row["vram_total_mib"]
+                    or row["vram_total_mib"] <= 0 or row["power_w"] < 0):
+                    raise ValueError("Invalid telemetry sample")
+                row["free"] = row.get("free") is True and key not in reserved
+                previous = self._samples.get(key)
+                if row["free"] and row["sm_util_pct"] == 0:
+                    continuous = previous and 0 <= now - previous["sampled_at"] <= self.ttl_s
+                    idle[key] = self._idle_since.get(key, now) if continuous else now
+                row["sampled_at"] = now
+                next_samples[key] = row
+            self._samples, self._idle_since = next_samples, idle
+
+    def _refresh(self):
+        try:
+            self.record(self.sampler())
+        except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+            with self._lock:
+                self._idle_since.clear()
+        finally:
+            with self._lock:
+                self._refreshing = False
+
+    def snapshot(self, *, refresh=True, reserved=()) -> dict[str, object]:
+        from threading import Thread
+
+        now = self.clock()
+        reserved = set(reserved)
+        launch = False
+        with self._lock:
+            if refresh and not self._refreshing and (
+                self._last_attempt is None or now - self._last_attempt >= min(2.0, self.ttl_s / 2)
+            ):
+                self._refreshing = True
+                self._last_attempt = now
+                launch = True
+            rows = []
+            for key, sample in sorted(self._samples.items()):
+                row = dict(sample)
+                age = now - row["sampled_at"]
+                stale = age < 0 or age > self.ttl_s
+                row["age_s"] = max(0, age)
+                row["status"] = "UNKNOWN" if stale else "OK"
+                if stale or key in reserved:
+                    row["free"] = False
+                    self._idle_since.pop(key, None)
+                row["free_idle_s"] = (
+                    max(0, row["sampled_at"] - self._idle_since[key])
+                    if key in self._idle_since and row["free"] else 0
+                )
+                rows.append(row)
+        if launch:
+            try:
+                Thread(target=self._refresh, name="looplab-gpu-sample", daemon=True).start()
+            except RuntimeError:
+                with self._lock:
+                    self._refreshing = False
+        return {
+            "status": "OK" if rows and all(row["status"] == "OK" for row in rows) else "UNKNOWN",
+            "devices": rows, "ttl_s": self.ttl_s,
+        }

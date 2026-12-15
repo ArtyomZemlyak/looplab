@@ -508,16 +508,78 @@ def _mount_approval_actions(
 
 
 def _mount_knowledge(app: FastAPI, service: KernelService) -> None:
-    """Register the scoped knowledge and guard projections."""
+    """Register authenticated knowledge, lineage and telemetry projections."""
+    from looplab.adapters.compute.accelerators import GPUTelemetry
+    from looplab.runtime.lineage import annotate_graph, dag_layout, project_lineage
+    import os
+
+    try:
+        sampler = GPUTelemetry(ttl_s=float(os.getenv("LOOPLAB_GPU_TELEMETRY_TTL_S", "15")))
+    except ValueError:
+        sampler = GPUTelemetry()
+
+    @app.get("/api/telemetry", include_in_schema=False)
+    def telemetry(request: Request) -> Response:
+        actor = _access(request)
+        full = _snapshot(service, actor)
+        reserved = full.resource_meter.get("reserved_resource_ids", ())
+        if not isinstance(reserved, (tuple, list)):
+            reserved = ()
+        result = sampler.snapshot(reserved=reserved)
+        # Without an allocation-to-device map, never advertise a free leased GPU.
+        occupied = any(
+            stage.state in {d.StageState.GRANTED, d.StageState.STARTING, d.StageState.RUNNING}
+            and stage.spec is not None and stage.spec.resources.accelerator_count > 0
+            and not stage.termination_confirmed for stage in full.stages
+        )
+        if occupied and not reserved:
+            for row in result["devices"]:
+                row["free"] = False
+                row["free_idle_s"] = 0
+        return http_server.json_response(result)
+
+    def visible_facts(actor, domain) -> tuple[list[dict], list[dict]]:
+        if service.knowledge is None:
+            return [], []
+        records, edges = [], {}
+        cursor = None
+        seen = set()
+        while True:
+            page = service.knowledge.query(d.GraphQuery(
+                actor.namespace_id, type_ids=("Lesson", "Attempt", "Experiment"),
+                domain_ids=(domain,) if domain else (), limit=100, cursor=cursor,
+            ), actor)
+            records.extend(page.entities or page.items)
+            for edge in page.edges:
+                edges[d.content_digest(edge)] = edge
+            cursor = page.next_cursor
+            if cursor is None:
+                return records, list(edges.values())
+            if cursor.seq in seen:
+                raise _refuse("Knowledge cursor did not advance")
+            seen.add(cursor.seq)
 
     @app.get("/api/knowledge", include_in_schema=False)
     def knowledge(request: Request, kind: str = "Problem", domain: str | None = None, after: int = 0,
-                  scope: str | None = None, proven: bool = False) -> Response:
+                  scope: str | None = None, proven: bool = False, study_id: str | None = None,
+                  affected_by: str | None = None, defect_stage: str | None = None) -> Response:
         actor = _access(request)
-        full = _snapshot(service, actor)
+        full = _snapshot(service, actor, study_id or None)
         domain, scope = domain or None, scope or None
-        if kind not in {"Problem", "Concept", "Kill-List"}:
-            raise _refuse("Choose Problem, Concept, or Kill-List")
+        kind = {"Hypotheses": "Hypothesis", "Lessons": "Lesson", "lineage": "Lineage"}.get(kind, kind)
+        if kind not in {"Problem", "Concept", "Kill-List", "Hypothesis", "Lesson", "Lineage"}:
+            raise _refuse("Unsupported knowledge type")
+        if kind == "Lineage":
+            records, edges = visible_facts(actor, domain)
+            try:
+                graph = project_lineage(full, records, edges, study_id=study_id or None, domain=domain)
+                result = dag_layout(annotate_graph(graph, affected_by or None, defect_stage or None))
+            except ValueError as exc:
+                raise _refuse(str(exc)) from None
+            result["knowledge_available"] = service.knowledge is not None
+            result["items"] = result["nodes"]
+            result["next_cursor"] = None
+            return http_server.json_response(result)
         if after < 0:
             raise _refuse("Use a nonnegative cursor")
         if kind == "Kill-List":
@@ -533,6 +595,13 @@ def _mount_knowledge(app: FastAPI, service: KernelService) -> None:
                 limit=100, cursor=d.Cursor(after) if after else None,
             ), actor)
             rows = page.entities or page.items
+            if kind == "Hypothesis":
+                rows = [row for row in rows if row.get("state", "OPEN") not in {
+                    "CLOSED", "RESOLVED", "RETRACTED", "REFUTED",
+                } and (not isinstance(row.get("payload"), Mapping)
+                       or row["payload"].get("state", "OPEN") not in {
+                           "CLOSED", "RESOLVED", "RETRACTED", "REFUTED",
+                       })]
             return http_server.json_response({"items": rows, "next_cursor": page.next_cursor})
         elif kind == "Problem":
             rows = _problems(full, domain)

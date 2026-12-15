@@ -71,6 +71,13 @@ pre { white-space:pre-wrap; overflow-wrap:anywhere; font-size:13px; }
 table { border-collapse:collapse; width:100%; font-size:14px; }
 th, td { padding:7px; border-bottom:1px solid var(--line); text-align:left; overflow-wrap:anywhere; }
 .table-wrap { overflow:auto; }
+.lineage-view { overflow:auto; max-height:72vh; border:1px solid var(--line); border-radius:8px; }
+.lineage-view svg { display:block; background:#fbfdff; }
+.lineage-view text { fill:var(--ink); font-family:system-ui,sans-serif; font-size:12px; }
+.lineage-view g[tabindex] { cursor:pointer; }
+.lineage-view g[tabindex]:focus rect { stroke:var(--accent); stroke-width:3; }
+.knowledge-tabs { display:flex; flex-wrap:wrap; gap:7px; margin:0 0 16px; }
+.knowledge-tabs button[aria-pressed=true] { color:white; background:var(--accent); }
 dialog {
   width:min(660px,100%); max-width:100%; max-height:100dvh; height:100dvh;
   margin:0 0 0 auto; border:0; border-left:1px solid var(--line); padding:22px;
@@ -121,6 +128,7 @@ const sections = {'/overview':'Overview / Graph / Attempt','/pipeline':'Pipeline
 let path = location.pathname in sections ? location.pathname : '/overview';
 let auth, selected = '', knowledgeKind = 'Problem', domain = '', knowledgeAfter = 0, renderId = 0;
 let lastPainting = '', detailId = 0, knowledgeScope = '', provenOnly = false;
+let affectedBy = '', defectStage = '';
 const openGroups = new Map();
 const screen = byId('screen');
 const node = (tag, text, cls) => {
@@ -433,11 +441,83 @@ function approvals(data) {
   }
   return inbox;
 }
+function lineageView(data) {
+  const box = node('div', undefined, 'lineage-view');
+  const svgNode = (tag, attrs = {}, text) => {
+    const element = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    for (const [key, value] of Object.entries(attrs)) element.setAttribute(key, String(value));
+    if (text !== undefined) element.textContent = String(text);
+    return element;
+  };
+  const svg = svgNode('svg', {width:data.width, height:data.height, role:'img',
+    'aria-label':'Experiment dependencies and scientific decisions'});
+  const defs = svgNode('defs');
+  const marker = svgNode('marker', {id:'lineage-arrow', markerWidth:8, markerHeight:8,
+    refX:7, refY:4, orient:'auto'});
+  marker.append(svgNode('path', {d:'M0 0 L7 4 L0 8 Z', fill:'#62758a'}));
+  defs.append(marker); svg.append(defs);
+  const records = new Map(data.nodes.map(row => [row.id, row]));
+  for (const edge of data.edges) {
+    const source = records.get(edge.from), target = records.get(edge.to);
+    if (!source || !target) continue;
+    const x = source.x + 220, y = source.y + 44, end = target.x, bottom = target.y + 44;
+    const middle = (x + end) / 2;
+    const line = svgNode('path', {
+      d:`M${x} ${y} C${middle} ${y} ${middle} ${bottom} ${end} ${bottom}`,
+      stroke:edge.type === 'stack' ? '#2056a9' : '#62758a',
+      'stroke-width':edge.type === 'stack' ? 2 : 1.4,
+      'stroke-dasharray':edge.type === 'compared_to' ? '5 4' : 'none',
+      fill:'none', 'marker-end':'url(#lineage-arrow)'
+    });
+    line.append(svgNode('title', {}, edge.type)); svg.append(line);
+  }
+  for (const row of data.nodes) {
+    const group = svgNode('g', {transform:`translate(${row.x} ${row.y})`});
+    const fill = row.review ? '#fff1df' : row.kind === 'artifact' ? '#edf7ef' : '#edf4ff';
+    group.append(svgNode('rect', {width:220, height:88, rx:8, stroke:'#8ca7c5', fill}));
+    group.append(svgNode('title', {}, JSON.stringify(row)));
+    const delta = Number.isFinite(row.metric_delta) ? row.metric_delta.toPrecision(4) : '—';
+    const hours = Number.isFinite(row.gpu_hours) ? row.gpu_hours.toFixed(2) : '—';
+    const lines = [
+      String(row.label || row.id).slice(0, 29),
+      row.verdict || row.kind,
+      `Δ ${delta} · GPU h ${hours}`,
+      row.classification || row.review || ''
+    ];
+    lines.forEach((value, i) => group.append(svgNode('text', {x:9, y:18 + i * 19}, value)));
+    if (row.kind === 'attempt') {
+      group.setAttribute('tabindex', '0');
+      group.setAttribute('role', 'button');
+      group.setAttribute('aria-label', 'Inspect ' + row.id);
+      group.onclick = () => detail(row.id);
+      group.onkeydown = event => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault(); detail(row.id);
+        }
+      };
+    }
+    svg.append(group);
+  }
+  box.append(svg);
+  return box;
+}
+
+
 function knowledge(data) {
   const group = panel('Global knowledge');
   const toolbar = node('div', undefined, 'controls'), select = node('select'), input = node('input');
   select.setAttribute('aria-label', 'Knowledge type');
-  for (const option of ['Problem','Concept','Kill-List']) select.add(new Option(option, option));
+  const tabs = node('div', undefined, 'knowledge-tabs');
+  for (const [option, label] of [['Problem','Problems'], ['Concept','Concepts'],
+      ['Hypothesis','Hypotheses'], ['Lesson','Lessons'], ['Lineage','Lineage'], ['Kill-List','Kill-List']]) {
+    select.add(new Option(label, option));
+    const tab = button(label, () => {
+      knowledgeKind = option; knowledgeAfter = 0; lastPainting = ''; refresh();
+    });
+    tab.setAttribute('aria-pressed', String(option === knowledgeKind));
+    tabs.append(tab);
+  }
+  group.append(tabs);
   select.value = knowledgeKind;
   select.onchange = () => { knowledgeKind = select.value; knowledgeAfter = 0; refresh(); };
   input.placeholder = 'Filter by domain'; input.value = domain; input.setAttribute('aria-label', 'Filter by domain');
@@ -454,6 +534,36 @@ function knowledge(data) {
     checkbox.type = 'checkbox'; checkbox.checked = provenOnly;
     checkbox.onchange = () => { provenOnly = checkbox.checked; knowledgeAfter = 0; refresh(); };
     label.append(checkbox, node('span', 'Proven problems')); toolbar.append(label);
+  }
+  if (knowledgeKind === 'Lineage') {
+    const affected = node('input'), stage = node('select');
+    affected.placeholder = 'Attempt or artifact ID';
+    affected.value = affectedBy;
+    affected.setAttribute('aria-label', 'Affected reference');
+    stage.setAttribute('aria-label', 'Defect stage');
+    stage.add(new Option('Choose defect stage', ''));
+    for (const item of ['train_data','infer_input','metric_code','gate_rule','report'])
+      stage.add(new Option(item.replaceAll('_', ' '), item));
+    stage.value = defectStage;
+    toolbar.append(affected, stage, button('Trace impact', () => {
+      if (!affected.value.trim() || !stage.value) {
+        message('Choose a reference and defect stage.', true); return;
+      }
+      affectedBy = affected.value.trim(); defectStage = stage.value;
+      lastPainting = ''; refresh();
+    }), button('Clear impact', () => {
+      affectedBy = ''; defectStage = ''; lastPainting = ''; refresh();
+    }));
+    group.append(toolbar, node('p',
+      'Solid arrows show dependencies. Dashed arrows show comparisons. Amber nodes require review.',
+      'muted'), lineageView(data));
+    if (!data.nodes.length) group.append(node('p', 'No attempts in this view.', 'empty'));
+    if (affectedBy) {
+      for (const item of data.nodes.filter(row => row.review)) {
+        group.append(node('p', [item.id, item.classification, item.action].filter(Boolean).join(' · ')));
+      }
+    }
+    return group;
   }
   group.append(toolbar);
   for (const row of data.items) {
@@ -485,7 +595,9 @@ async function refresh() {
       const data = await Promise.all([
         auth['X-LoopLab-Owner'] ? api('/api/approvals?' + query) : Promise.resolve(null),
         api('/api/knowledge?' + new URLSearchParams({kind:knowledgeKind, domain,
-          scope:knowledgeKind === 'Kill-List' ? knowledgeScope : '', proven:provenOnly, after:knowledgeAfter})),
+          scope:knowledgeKind === 'Kill-List' ? knowledgeScope : '', proven:provenOnly, after:knowledgeAfter,
+          ...(knowledgeKind === 'Lineage' ? {study_id:selected, affected_by:affectedBy,
+            defect_stage:defectStage} : {})})),
       ]);
       paint = () => screen.replaceChildren(approvals(data[0]), knowledge(data[1]));
       signature = JSON.stringify(data);

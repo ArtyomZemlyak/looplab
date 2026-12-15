@@ -101,16 +101,43 @@ def _digest(value: str) -> bool:
     return len(value) == 64 and all(char in "0123456789abcdef" for char in value)
 
 
+def holm_bonferroni(
+    p_values: Iterable[float], alpha: float = 0.05,
+) -> tuple[tuple[float, ...], tuple[bool, ...]]:
+    """Return monotone Holm-adjusted probabilities and decisions in input order."""
+    from math import isfinite
+    from numbers import Real
+
+    if (not isinstance(alpha, (Real, Decimal)) or isinstance(alpha, bool)
+        or not isfinite(alpha) or not 0 < alpha < 1):
+        raise ValueError("Alpha must be a finite probability strictly between zero and one")
+    try:
+        values = tuple(p_values)
+    except TypeError:
+        raise ValueError("Expected a nonempty family of probabilities") from None
+    if not values:
+        raise ValueError("An empty statistical family is not admissible")
+    if any(not isinstance(p, (Real, Decimal)) or isinstance(p, bool)
+           or not 0 <= p <= 1 or not isfinite(p) for p in values):
+        raise ValueError("Invalid p-value")
+    decimal_values = [Decimal(str(value)) for value in values]
+    adjusted = [Decimal(0)] * len(values)
+    running = Decimal(0)
+    for rank, position in enumerate(sorted(range(len(values)), key=decimal_values.__getitem__)):
+        running = max(running, decimal_values[position] * (len(values) - rank))
+        adjusted[position] = min(Decimal(1), running)
+    cutoff = Decimal(str(alpha))
+    return tuple(map(float, adjusted)), tuple(value <= cutoff for value in adjusted)
+
+
 def _holm(rows: tuple[sqlite3.Row, ...], alpha: Decimal) -> set[str]:
     """Apply the step-down rule over the entire preregistered arm family."""
-    ranked = sorted(rows, key=lambda row: (row["p_value"] if row["state"] == "SCORED" else 1.0, row["arm_id"]))
-    rejected = set()
-    for rank, row in enumerate(ranked):
-        p = row["p_value"]
-        if row["state"] != "SCORED" or Decimal(str(p)) * (len(rows) - rank) > alpha:
-            break
-        rejected.add(row["arm_id"])
-    return rejected
+    if not rows:
+        return set()
+    _, flags = holm_bonferroni(
+        (row["p_value"] if row["state"] == "SCORED" else 1.0 for row in rows), alpha,
+    )
+    return {row["arm_id"] for row, flag in zip(rows, flags, strict=True) if flag and row["state"] == "SCORED"}
 
 
 def verify_private_sqlite_files(path: Path) -> None:

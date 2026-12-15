@@ -13,7 +13,10 @@ from pathlib import Path
 import sqlite3
 import stat
 
-from looplab.packs.trust.alpha_spending import AlphaSpendingLedger, SealedScore, verify_private_sqlite_files
+from looplab.packs.trust.alpha_spending import (
+    AlphaSpendingLedger, LOCKBOX_ALPHA, SEQUENTIAL_ALPHA_SPENDING_FULL_SPLIT,
+    SealedScore, holm_bonferroni, verify_private_sqlite_files,
+)
 from looplab.protocol import dto as d
 from looplab.protocol.commands import decode_value
 from looplab.protocol.errors import ErrorCode, ProtocolError
@@ -42,6 +45,108 @@ def _parse_statistical_score(raw: bytes) -> tuple[SealedScore, dict[str, object]
     return sealed, extras
 
 
+def _unique_json(pairs: list[tuple[str, object]]) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate JSON field in protected bundle")
+        result[key] = value
+    return result
+
+
+def _vector_contract(binding: d.ProtectedBinding) -> None:
+    for values in (binding.required_check_ids, binding.primary_check_ids, binding.ordered_arm_sequence):
+        if (not isinstance(values, tuple) or any(type(x) is not str or not x.strip() for x in values)
+            or len(values) != len(set(values))):
+            raise ValueError("Protected check and arm identifiers must be distinct")
+    if bool(binding.required_check_ids) != bool(binding.primary_check_ids):
+        raise ValueError("A vector contract requires primary and required check IDs")
+    if not set(binding.primary_check_ids) <= set(binding.required_check_ids):
+        raise ValueError("Primary endpoints must be required checks")
+    if binding.ordered_arm_sequence and (
+        binding.tier != d.InferentialTier.FINAL_LOCKBOX or not binding.primary_check_ids
+    ):
+        raise ValueError("Ordered arms require a preregistered final vector contract")
+
+
+def _check_prediction_order(binding: d.ProtectedBinding, predictions: bytes) -> None:
+    if not binding.ordered_arm_sequence:
+        return
+    try:
+        bundle = json.loads(predictions.decode("utf-8"), object_pairs_hook=_unique_json)
+        arms = bundle["arms"]
+        actual = tuple(row["arm_id"] for row in arms)
+    except (ValueError, KeyError, TypeError, UnicodeError):
+        raise ValueError("Expected a prediction bundle with an ordered arms array") from None
+    if not isinstance(arms, list) or actual != binding.ordered_arm_sequence:
+        raise ValueError("Prediction arm order differs from the frozen contract")
+
+
+def _vector_score(
+    binding: d.ProtectedBinding, raw: bytes, alpha: float,
+) -> tuple[SealedScore, dict]:
+    """Seal a complete intersection of Holm endpoints and deterministic guardrails."""
+    obj = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_json)
+    if not isinstance(obj, dict) or set(obj) & _STATISTICAL_RESERVED_KEYS:
+        raise ValueError("Invalid vector score or reserved ledger field")
+    primary = obj.get("primary")
+    guards = obj.get("guardrails", {})
+    required = obj.get("required_check_ids")
+    if (not isinstance(primary, dict) or not isinstance(guards, dict)
+        or not isinstance(required, list) or any(type(x) is not str for x in required)
+        or len(set(required)) != len(required)
+        or set(required) != set(binding.required_check_ids)
+        or set(primary) != set(binding.primary_check_ids)
+        or set(primary) & set(guards)
+        or set(primary) | set(guards) != set(binding.required_check_ids)):
+        raise ValueError("Computed checks differ from the preregistered family")
+    sequence = obj.get("ordered_arm_sequence", [])
+    if not isinstance(sequence, list) or tuple(sequence) != binding.ordered_arm_sequence:
+        raise ValueError("Scored arm order differs from the frozen contract")
+    endpoints = []
+    for name in binding.primary_check_ids:
+        row = primary[name]
+        if not isinstance(row, dict) or "score" not in row or "p_value" not in row:
+            raise ValueError("A primary endpoint requires score and p_value")
+        endpoints.append(SealedScore(row["score"], row["p_value"]))
+    adjusted, rejected = holm_bonferroni((row.p_value for row in endpoints), alpha)
+    checks = {}
+    reported = {}
+    for name, row, adj, reject in zip(binding.primary_check_ids, endpoints, adjusted, rejected, strict=True):
+        direction = primary[name].get("direction_pass", True)
+        if type(direction) is not bool:
+            raise ValueError("Endpoint direction_pass must be boolean")
+        checks[name] = "PASS" if reject and direction else "FAIL"
+        reported[name] = {
+            "score": row.score, "p_value": row.p_value,
+            "adjusted_p_value": adj, "rejected": reject, "direction_pass": direction,
+        }
+    for name, row in guards.items():
+        status = row.get("status") if isinstance(row, Mapping) else row
+        if status not in ("PASS", "FAIL", "UNKNOWN"):
+            raise ValueError("Invalid guardrail status")
+        checks[name] = status
+    overall = all(status == "PASS" for status in checks.values())
+    # One contracted arm occupies one ledger slot. All primary claims must hold.
+    # A failed guardrail can never produce a statistical rejection for the arm.
+    eligible = all(checks[name] == "PASS" for name in guards) and all(
+        item["direction_pass"] for item in reported.values()
+    )
+    sealed = SealedScore(
+        sum(status == "PASS" for status in checks.values()) / len(checks),
+        max(adjusted) if eligible else 1.0,
+    )
+    return sealed, {
+        "schema": "looplab.vector_score/v1",
+        "required_check_ids": list(binding.required_check_ids),
+        "computed_checks": checks,
+        "ordered_arm_sequence": list(binding.ordered_arm_sequence),
+        "primary": reported,
+        "overall_pass": overall,
+        "family_alpha": alpha,
+    }
+
+
 class ProtectedSigner:
     def __init__(self, key: bytes) -> None:
         if len(key) < 32:
@@ -65,12 +170,14 @@ class ProtectedVault:
         authorize: Callable[[d.AccessContext, str, d.ProtectedBinding], bool],
         create: bool = False,
         alpha_ledger: AlphaSpendingLedger | None = None,
+        pre_burn_check: Callable[[d.ProtectedBinding, bytes], bool] | None = None,
     ) -> None:
         self.path = path.absolute()
         self.signer = signer
         self.registered = registered
         self.authorize = authorize
         self.alpha_ledger = alpha_ledger
+        self.pre_burn_check = pre_burn_check
         verify_private_sqlite_files(self.path)
         if create:
             flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
@@ -182,6 +289,7 @@ class ProtectedVault:
     def admit(
         self, actor: d.AccessContext, binding: d.ProtectedBinding, *, prediction_digest: str,
         allowed_slots: tuple[str, ...], wave_id: str | None = None,
+        ordered_arm_sequence: tuple[str, ...] | None = None,
     ) -> d.ProtectedAdmission:
         if (actor.namespace_id != binding.namespace_id or actor.role != "owner" or not actor.session_id
             or not self.authorize(actor, "admit", binding)):
@@ -194,6 +302,12 @@ class ProtectedVault:
             or any(len(value) != 64 or set(value) - set("0123456789abcdef")
                    for value in (binding.release_digest, prediction_digest))):
             raise ValueError("The release, frozen predictions, and preregistered slots must be exact")
+        _vector_contract(binding)
+        if ordered_arm_sequence is not None and (
+            isinstance(ordered_arm_sequence, str)
+            or tuple(ordered_arm_sequence) != binding.ordered_arm_sequence
+        ):
+            raise ValueError("Admission arm order differs from the locked contract")
         release_id, resolved_wave_id = self._resolve_statistical_scope(binding, allowed_slots, wave_id)
         scope_key = (
             f"{binding.release_digest}:{resolved_wave_id}"
@@ -243,7 +357,9 @@ class ProtectedVault:
 
     def score(
         self, actor: d.AccessContext, admission: d.ProtectedAdmission, predictions: bytes,
-        scorer: Callable[[d.ProtectedBinding, bytes], bytes],
+        scorer: Callable[[d.ProtectedBinding, bytes], bytes], *,
+        pre_burn_check: Callable[[d.ProtectedBinding, bytes], bool] | None = None,
+        ordered_arm_sequence: tuple[str, ...] | None = None,
     ) -> None:
         binding = admission.binding
         if (actor.namespace_id != binding.namespace_id or not actor.principal_id or not actor.session_id
@@ -277,9 +393,26 @@ class ProtectedVault:
                     self.registered(decode_value(d.ProtectedBinding, json.loads(row[0]))) for row in assigned
                 ):
                     raise ProtocolError(ErrorCode.EMBARGO_ACTIVE, "The protected wave is not fully registered")
-            if self.alpha_ledger is not None and binding.tier == d.InferentialTier.FINAL_LOCKBOX:
-                assert release_id is not None
-                self.alpha_ledger.begin_lockbox_burn(release_id, binding.slot_id)
+            _vector_contract(binding)
+            if ordered_arm_sequence is not None and (
+                isinstance(ordered_arm_sequence, str)
+                or tuple(ordered_arm_sequence) != binding.ordered_arm_sequence
+            ):
+                raise ValueError("Scoring arm order differs from the locked contract")
+            _check_prediction_order(binding, predictions)
+            for check in (self.pre_burn_check, pre_burn_check):
+                if check is not None and check(binding, predictions) is not True:
+                    raise ValueError("Protected pre-burn validation did not pass")
+            family_alpha = 0.05
+            if self.alpha_ledger is not None:
+                if release_id is None:
+                    raise ValueError("Missing statistical release")
+                if binding.tier == d.InferentialTier.FINAL_LOCKBOX:
+                    family_alpha = float(LOCKBOX_ALPHA)
+                    self.alpha_ledger.begin_lockbox_burn(release_id, binding.slot_id)
+                elif binding.primary_check_ids:
+                    _, number, _ = self.alpha_ledger.wave_enrollment(release_id, wave_id=wave_id)
+                    family_alpha = float(SEQUENTIAL_ALPHA_SPENDING_FULL_SPLIT[number - 1])
             burned = db.execute("""
                 UPDATE protected_tickets SET state = 'PRE_READ_BURNED'
                 WHERE ticket = ? AND binding = ? AND prediction_digest = ? AND state = 'MINTED'
@@ -292,7 +425,13 @@ class ProtectedVault:
             result = scorer(binding, predictions)
             if not isinstance(result, bytes) or not result:
                 raise ValueError("Protected scorer must return the exact immutable result bytes")
-            if self.alpha_ledger is not None:
+            if binding.primary_check_ids:
+                sealed, extras = _vector_score(binding, result, family_alpha)
+                result = d.canonical_json({
+                    "score": sealed.score, "p_value": sealed.p_value,
+                    "overall_pass": extras["overall_pass"], "details": extras,
+                })
+            elif self.alpha_ledger is not None:
                 sealed, extras = _parse_statistical_score(result)
                 result = d.canonical_json({"score": sealed.score, "p_value": sealed.p_value, "details": extras})
         except Exception:
@@ -311,7 +450,8 @@ class ProtectedVault:
                 ).fetchone()
                 observed = current[0] if current is not None else "MISSING"
                 if self.alpha_ledger is not None and binding.tier == d.InferentialTier.FINAL_LOCKBOX:
-                    assert release_id is not None
+                    if release_id is None:
+                        raise ValueError("Missing statistical lockbox release")
                     self.alpha_ledger.invalidate_unburned_or_burned_lockbox(release_id, binding.slot_id)
                 raise ProtocolError(
                     ErrorCode.EXECUTION_UNKNOWN,
@@ -323,7 +463,8 @@ class ProtectedVault:
 
     def _sync_score(self, db: sqlite3.Connection, binding: d.ProtectedBinding) -> None:
         """Replay the committed result only. Never invoke a plaintext reader on this path."""
-        assert self.alpha_ledger is not None
+        if self.alpha_ledger is None:
+            raise ValueError("Statistical synchronization requires a ledger")
         row = db.execute(
             "SELECT wave_id, release_id, result FROM protected_tickets WHERE ticket=? AND binding=? "
             "AND state='SCORED' AND alpha_synced=0",
@@ -363,10 +504,12 @@ class ProtectedVault:
             wave_id, release_id = meta
         if self.alpha_ledger is not None:
             if binding.tier == d.InferentialTier.CONFIRMATORY_WAVE:
-                assert wave_id is not None
+                if wave_id is None:
+                    raise ValueError("Missing statistical wave")
                 self.alpha_ledger.retract_slot(wave_id, binding.slot_id)
             else:
-                assert release_id is not None
+                if release_id is None:
+                    raise ValueError("Missing statistical release")
                 self.alpha_ledger.invalidate_unburned_or_burned_lockbox(release_id, binding.slot_id)
 
     def _require_owner(self, actor: d.AccessContext, action: str, binding: d.ProtectedBinding) -> None:
@@ -416,6 +559,10 @@ class ProtectedVault:
                 "rejected": slot_view.rejected,
             }
             if details:
+                if binding.primary_check_ids:
+                    passed = details.get("overall_pass") is True and slot_view.rejected is True
+                    details = {**details, "overall_pass": passed}
+                    payload["overall_pass"] = passed
                 payload["details"] = details
             result = d.canonical_json(payload)
         else:

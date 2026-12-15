@@ -132,3 +132,81 @@ def run_hook(event: str, stdin: TextIO | None = None, stdout: TextIO | None = No
                              "before reporting a finished study.",
         }
     print(json.dumps(output), file=target)
+
+
+def _frontmatter(content: str) -> dict:
+    """A deliberately small metadata grammar. No constructors or interpolation."""
+    lines = content.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return {}
+    try:
+        end = next(i for i, line in enumerate(lines[1:], 1) if line.strip() == "---")
+    except StopIteration:
+        raise ValueError("Unterminated skill frontmatter") from None
+    values = {}
+    current = None
+    for line in lines[1:end]:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if line.lstrip().startswith("- ") and current == "roles":
+            values["roles"].append(line.lstrip()[2:].strip().strip("'\""))
+            continue
+        key, sep, raw = line.partition(":")
+        key, raw = key.strip(), raw.strip()
+        current = None
+        if not sep or key not in {"name", "description", "roles", "role"}:
+            continue
+        if key in values:
+            raise ValueError("Duplicate skill metadata field")
+        if key in {"roles", "role"}:
+            current = "roles"
+            if "roles" in values:
+                raise ValueError("Duplicate skill role definition")
+            values["roles"] = [
+                part.strip().strip("'\"") for part in raw.strip("[]").split(",") if part.strip()
+            ]
+        else:
+            values[key] = raw.strip("'\"")
+    return values
+
+
+def discover_skills(workspace: Path, *, role: str | None = None,
+                    guidance: AgentGuidanceDial = AgentGuidanceDial.FREEHAND) -> dict[str, dict]:
+    from hashlib import sha256
+    from looplab.runtime.workspace import project_skill_files
+
+    builtin = skill_markdown(guidance).encode("utf-8")
+    skills = {}
+
+    def add(identifier: str, path: str, raw: bytes) -> None:
+        content = raw.decode("utf-8")
+        metadata = _frontmatter(content)
+        roles = tuple(dict.fromkeys(metadata.get("roles", ())))
+        if role and roles and role not in roles and "*" not in roles:
+            return
+        if identifier in skills:
+            raise ValueError("Duplicate skill identifier")
+        skills[identifier] = {
+            "id": identifier,
+            "name": metadata.get("name") or identifier,
+            "description": metadata.get("description", ""),
+            "roles": roles,
+            "path": path,
+            "sha256": sha256(raw).hexdigest(),
+            "content": content,
+        }
+
+    add("looplab-freehand", "builtin/looplab-freehand/SKILL.md", builtin)
+    for name, data in project_skill_files(Path(workspace)).items():
+        parts = Path(name).parts
+        if len(parts) == 4 and parts[-1] == "SKILL.md":
+            add("project/" + parts[2], name, data)
+    return skills
+
+
+def skill_index(workspace: Path, *, role: str | None = None,
+                guidance: AgentGuidanceDial = AgentGuidanceDial.FREEHAND) -> list[dict]:
+    return [
+        {key: value for key, value in row.items() if key != "content"}
+        for row in discover_skills(workspace, role=role, guidance=guidance).values()
+    ]

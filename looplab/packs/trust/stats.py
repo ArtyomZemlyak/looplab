@@ -10,6 +10,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from looplab.protocol.dto import ScientificAssessment
+from looplab.packs.trust.alpha_spending import holm_bonferroni as holm_bonferroni
 
 EXPLORATORY_ONLY = ScientificAssessment.EXPLORATORY_ONLY
 _NORMAL = NormalDist()
@@ -206,3 +207,24 @@ def tost_equivalence(
     else:
         p = 0.0 if abs(delta) < margin else 0.5 if abs(delta) == margin else 1.0
     return EquivalenceResult(delta, lower, upper, p, p < alpha, margin)
+
+
+def p_value(delta: float, standard_error: float = 1.0) -> float:
+    """Two-sided normal-test probability for an estimate and its standard error."""
+    from math import erfc
+
+    if (isinstance(delta, bool) or isinstance(standard_error, bool)
+        or not isfinite(delta) or not isfinite(standard_error) or standard_error < 0):
+        raise ValueError("Expected a finite estimate and nonnegative standard error")
+    if standard_error == 0:
+        return 1.0 if delta == 0 else 0.0
+    return erfc(abs(delta / standard_error) / sqrt(2.0))
+
+
+def paired_p_value(
+    treatment: Sequence[float], control: Sequence[float], *,
+    clusters: Sequence[Hashable] | None = None,
+) -> float:
+    """Two-sided probability using the same paired variance estimator as power."""
+    estimate, error, _ = _paired_error(treatment, control, clusters)
+    return p_value(estimate, error)

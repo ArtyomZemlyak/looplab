@@ -200,10 +200,48 @@ class ImplementationAssessment(StrEnum):
 class ScientificAssessment(StrEnum):
     PENDING = "PENDING"
     GO = "GO"
+    STACK = "STACK"
+    PIVOT = "PIVOT"
     KILL = "KILL"
     INCONCLUSIVE = "INCONCLUSIVE"
     EXPLORATORY_ONLY = "EXPLORATORY_ONLY"
     RETRACTED = "RETRACTED"
+
+
+class BranchDecision(StrEnum):
+    GO = "GO"
+    STACK = "STACK"
+    PIVOT = "PIVOT"
+    KILL = "KILL"
+
+
+class VerdictScope(StrEnum):
+    IMPLEMENTATION = "implementation"
+    HYPOTHESIS = "hypothesis"
+
+
+@dataclass(frozen=True, slots=True)
+class BranchVerdict(FrozenDTO):
+    attempt_id: str
+    decision: BranchDecision
+    summary: str
+    impl_status: ImplementationAssessment = ImplementationAssessment.CLEAN
+    verdict_scope: VerdictScope = VerdictScope.IMPLEMENTATION
+    parent_attempt_ids: tuple[str, ...] = ()
+    reason: str = ""
+
+    def __post_init__(self) -> None:
+        FrozenDTO.__post_init__(self)
+        if not self.attempt_id or not self.summary.strip():
+            raise ValueError("A verdict requires an attempt and a summary")
+        if self.impl_status == ImplementationAssessment.NOT_CHECKED:
+            raise ValueError("An explicit implementation assessment is required")
+        if (self.decision == BranchDecision.KILL
+            and self.verdict_scope == VerdictScope.HYPOTHESIS
+            and self.impl_status != ImplementationAssessment.CLEAN):
+            object.__setattr__(self, "decision", BranchDecision.PIVOT)
+            object.__setattr__(self, "verdict_scope", VerdictScope.IMPLEMENTATION)
+            object.__setattr__(self, "reason", "Implementation defects cannot refute a hypothesis")
 
 
 class DirectionAssessment(StrEnum):
@@ -238,6 +276,16 @@ class PriorityClass(StrEnum):
     MUST = "must"
     SHOULD = "should"
     INFO = "info"
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceSnapshot(FrozenDTO):
+    """The content digest is authoritative. Git fields are diagnostic metadata."""
+
+    source_digest: str
+    git_head_sha: str | None = None
+    git_branch: str | None = None
+    git_dirty: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -409,6 +457,9 @@ class ProtectedBinding(FrozenDTO):
     lockbox_ticket: str
     tier: InferentialTier
     prediction_digest: str
+    required_check_ids: tuple[str, ...] = field(default=(), metadata={"omit_empty": True})
+    primary_check_ids: tuple[str, ...] = field(default=(), metadata={"omit_empty": True})
+    ordered_arm_sequence: tuple[str, ...] = field(default=(), metadata={"omit_empty": True})
 
 
 @dataclass(frozen=True, slots=True)
@@ -491,6 +542,7 @@ class CardDependencies(FrozenDTO):
     parent_attempt_id: str | None = None
     measurement_digest: str | None = None
     admission_digest: str | None = None
+    parent_attempt_ids: tuple[str, ...] = field(default=(), metadata={"omit_empty": True})
 
 
 @dataclass(frozen=True, slots=True)
@@ -571,6 +623,11 @@ class Attempt(FrozenDTO):
     pending_cost_invocations: tuple[str, ...] = field(default=(), metadata={"omit_empty": True})
     observed_accelerator_count: int = field(default=0, metadata={"omit_empty": True})
     progress: JSONMap = field(default_factory=dict, metadata={"omit_empty": True})
+    parent_attempt_ids: tuple[str, ...] = field(default=(), metadata={"omit_empty": True})
+    hypothesis_id: str | None = field(default=None, metadata={"omit_empty": True})
+    compared_to: tuple[str, ...] = field(default=(), metadata={"omit_empty": True})
+    impl_status: ImplementationAssessment | None = field(default=None, metadata={"omit_empty": True})
+    verdict_scope: VerdictScope | None = field(default=None, metadata={"omit_empty": True})
 
 
 @dataclass(frozen=True, slots=True)

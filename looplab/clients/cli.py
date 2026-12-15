@@ -76,6 +76,28 @@ def _flag(parser: argparse.ArgumentParser, name: str, schema: dict) -> None:
         parser.add_argument(option, type=convert, choices=schema.get("enum"), **options)
 
 
+def _branch_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--from", dest="branch_parents", action="append", metavar="ATTEMPT_ID")
+    parser.add_argument("--vs", dest="branch_control", metavar="ATTEMPT_ID")
+    parser.add_argument("--hyp", dest="branch_hypothesis", metavar="HYPOTHESIS_ID")
+
+
+def _branch_options(options) -> dict:
+    parents = getattr(options, "branch_parents", None) or []
+    control = getattr(options, "branch_control", None)
+    hypothesis = getattr(options, "branch_hypothesis", None)
+    if len(set(parents)) != len(parents) or any(not item.strip() for item in parents):
+        raise ValueError("Parent attempt IDs must be distinct and nonempty")
+    result = {}
+    if parents:
+        result["parent_attempt_ids"] = parents
+    if control:
+        result["compared_to"] = [control]
+    if hypothesis:
+        result["hypothesis_id"] = hypothesis
+    return result
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="ll", description="LoopLab study and experiment controls")
     parser.add_argument("--json", action="store_true", dest="as_json")
@@ -92,8 +114,14 @@ def _parser() -> argparse.ArgumentParser:
             command.add_argument("subject", nargs="*", help="Targets to wait for")
         if name == "submit":
             _stage_flags(command)
+            _branch_flags(command)
+            command.add_argument("--forbid-dirty-git", action="store_true")
             command.add_argument("--eval-contract-id", help="Select a contract when the study has several")
     onboarding = verbs.add_parser("guide", help="Read the FreeHand guide or generate onboarding files")
+    onboarding.add_argument("--workspace", type=Path)
+    onboarding.add_argument("--role")
+    onboarding.add_argument("--skill")
+    onboarding.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
     onboarding.add_argument("--generate", type=Path, metavar="DIRECTORY")
     onboarding.add_argument("--hook", choices=["PreToolUse", "Stop"])
     onboarding.add_argument("--format", choices=["text", "skill", "agents-md", "hooks"])
@@ -109,6 +137,8 @@ def _parser() -> argparse.ArgumentParser:
     pipeline.add_argument("--request", metavar="JSON|@FILE|-", help="Inputs for a manual blade run")
     run = verbs.add_parser("run", help="Submit and wait for an authority-managed Stage DAG")
     _stage_flags(run)
+    _branch_flags(run)
+    run.add_argument("--forbid-dirty-git", action="store_true")
     run.add_argument("--study-id", required=True)
     run.add_argument("--detached", action="store_true", help="Run a local DAG outside the study ledger")
     run.add_argument("--idempotency-key")
@@ -124,6 +154,7 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--resume-from", metavar="STAGE")
     run.add_argument("--resume-from-checkpoint", type=Path, metavar="FILE")
     wrap = verbs.add_parser("wrap", help="Run and observe a local shell command")
+    _branch_flags(wrap)
     wrap.add_argument("--study-id")
     wrap.add_argument("--eval-contract-id")
     wrap.add_argument("--run-dir", type=Path)
@@ -179,6 +210,31 @@ def _parser() -> argparse.ArgumentParser:
     for operation in (backup, restore):
         operation.add_argument("--timeout-s", type=float, default=60)
         operation.add_argument("--volatile-demo", action="store_true")
+    verify = verbs.add_parser("verify-state", help="Read-only SQLite integrity checks")
+    verify.add_argument("--state-dir", type=Path, default=_state_dir())
+    amend = verbs.add_parser("amend", help="Preview or submit a protocol amendment")
+    amend.add_argument("--study", "--study-id", dest="study_id", required=True)
+    amend.add_argument("--protocol-file", type=Path, required=True)
+    amend.add_argument("--preview", action="store_true")
+    amend.add_argument("--reason", default="Protocol file amendment")
+    amend.add_argument("--idempotency-key")
+    lineage = verbs.add_parser("lineage", help="Read attempt dependencies and defect impact")
+    lineage.add_argument("--study", "--study-id", dest="study_id")
+    lineage.add_argument("--affected-by")
+    lineage.add_argument("--defect-stage", choices=[
+        "train_data", "infer_input", "metric_code", "gate_rule", "report",
+    ])
+    verdict = verbs.add_parser("verdict", help="Record a scoped scientific decision")
+    verdict.add_argument("attempt_id")
+    verdict.add_argument("--study", "--study-id", dest="study_id")
+    verdict.add_argument("--decision", choices=["GO", "STACK", "PIVOT", "KILL"], required=True)
+    verdict.add_argument("--impl", choices=[
+        "CLEAN", "DEFECTIVE_IMPL", "INERT_PATH", "LEAKAGE_DETECTED",
+    ], default="CLEAN")
+    verdict.add_argument("--scope", choices=["implementation", "hypothesis"], default="implementation")
+    verdict.add_argument("--summary", required=True)
+    for command in (verify, amend, lineage, verdict):
+        command.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
     verbs.add_parser("mcp", help="Start a stdlib MCP server on stdin and stdout")
     return parser
 
@@ -226,7 +282,8 @@ def _stage_dag(options: argparse.Namespace, *, cache_dir: Path) -> StageDAG:
 
 def _command_arguments(verb: str, options: argparse.Namespace, source: TextIO, client: LoopLabClient) -> dict:
     flags = vars(options).copy()
-    for internal in ("verb", "as_json", "request", "subject", "stages", "cmd", "stage", "eval_contract_id"):
+    for internal in ("verb", "as_json", "request", "subject", "stages", "cmd", "stage", "eval_contract_id",
+                     "branch_parents", "branch_control", "branch_hypothesis", "forbid_dirty_git"):
         flags.pop(internal, None)
     arguments = {**_read_request(options.request, source), **flags}
     subject = getattr(options, "subject", None)
@@ -288,6 +345,14 @@ def _fences(study: Mapping) -> dict:
     return {name: study[name] for name in ("protocol_rev", "driver_term")}
 
 
+def _require_clean_source(options, workspace: Path):
+    if getattr(options, "forbid_dirty_git", False):
+        from looplab.runtime.workspace import git_provenance
+
+        if git_provenance(workspace)["git_dirty"] is True:
+            raise ProtocolError(ErrorCode.ADMISSION_REFUSED, "A clean Git workspace is required")
+
+
 def _source_reference(workspace: Path, namespace: str) -> ArtifactRef:
     from looplab.adapters.artifacts.local_cas import LocalCASArtifactStore
     from looplab.runtime.managed_stage import capture_source
@@ -306,7 +371,9 @@ def _staged_arguments(arguments: dict, options: argparse.Namespace, stages: tupl
     contract = _contract_id(revision, options.eval_contract_id)
     attempt = arguments.get("idempotency_key") or uuid4().hex
     experiment = os.getenv("LOOPLAB_EXPERIMENT_ID") or attempt
-    source = _source_reference(getattr(options, "workspace", Path.cwd()).resolve(), snapshot["namespace_id"])
+    workspace = getattr(options, "workspace", Path.cwd()).resolve()
+    _require_clean_source(options, workspace)
+    source = _source_reference(workspace, snapshot["namespace_id"])
     return {**_fences(study), **arguments, "study_id": study_id, "kind": "experiment",
             "idempotency_key": attempt, "payload": {
         "eval_contract_id": contract,
@@ -315,6 +382,227 @@ def _staged_arguments(arguments: dict, options: argparse.Namespace, stages: tupl
         "experiment_id": experiment, "attempt_id": attempt,
         "arm_name": os.getenv("LOOPLAB_ARM_NAME") or experiment,
     }}
+
+
+def _verify_state(root: Path) -> Reply:
+    from contextlib import closing
+    import sqlite3
+    import stat
+
+    root = Path(root)
+    rows = []
+    if root.is_symlink() or not root.is_dir():
+        raise ValueError("State directory is missing or unsafe")
+    root = root.resolve(strict=True)
+
+    def failed(error: OSError) -> None:
+        rows.append({"path": str(error.filename or root), "status": "UNREADABLE"})
+
+    for directory, dirs, names in os.walk(root, followlinks=False, onerror=failed):
+        dirs.sort()
+        for child in list(dirs):
+            path = Path(directory) / child
+            if path.is_symlink():
+                dirs.remove(child)
+                rows.append({"path": str(path.relative_to(root)), "status": "UNSAFE_SYMLINK"})
+        for name in sorted(names):
+            path = Path(directory) / name
+            if path.suffix.lower() not in {".sqlite", ".sqlite3", ".db"}:
+                continue
+            row = {"path": str(path.relative_to(root))}
+            try:
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode) or info.st_size < 100:
+                    raise ValueError("Missing, empty or unsafe database")
+                for suffix in ("-wal", "-shm", "-journal"):
+                    if Path(str(path) + suffix).is_symlink():
+                        raise ValueError("Unsafe SQLite sidecar")
+                with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=3)) as db:
+                    db.execute("PRAGMA query_only=ON")
+                    result = [record[0] for record in db.execute("PRAGMA quick_check")]
+                row["status"] = "OK" if result == ["ok"] else "CORRUPT"
+                if result != ["ok"]:
+                    row["diagnostics"] = result[:10]
+            except (OSError, sqlite3.Error, ValueError) as error:
+                row.update(status="UNREADABLE", reason=type(error).__name__)
+            rows.append(row)
+    ok = bool(rows) and all(item["status"] == "OK" for item in rows)
+    return Reply(200 if ok else 422, {
+        "ok": ok, "databases": rows, "count": len(rows),
+        "checked": sum(row["status"] == "OK" for row in rows),
+    })
+
+
+def _amend_protocol(options, client):
+    from dataclasses import fields
+    from looplab.protocol.commands import ProtocolSpec, decode_value
+    from looplab.protocol.dto import to_wire
+
+    _, study, revision = _study_context(client, options.study_id)
+    update = json_object(options.protocol_file.read_bytes())
+    allowed = {item.name for item in fields(ProtocolSpec)}
+    if not update or set(update) - allowed:
+        raise ValueError("Protocol file must contain only ProtocolSpec fields")
+    current = {key: revision[key] for key in allowed if key in revision}
+    for key in ("device_hours_cap", "usd_cap"):
+        current[key] = revision.get("budget", {}).get(key)
+    old = to_wire(decode_value(ProtocolSpec, current))
+    new = to_wire(decode_value(ProtocolSpec, {**old, **update}))
+    diff = [
+        {"field": key, "before": old.get(key), "after": new.get(key)}
+        for key in sorted(set(old) | set(new)) if old.get(key) != new.get(key)
+    ]
+    request = {
+        "kind": "amend", "study_id": options.study_id, **_fences(study),
+        "payload": {"reason": options.reason, "protocol": new},
+    }
+    request["idempotency_key"] = options.idempotency_key or "amend-" + content_digest(request)
+    if options.preview or not diff:
+        return Reply(200, {
+            "study_id": options.study_id, "protocol_rev": study["protocol_rev"],
+            "preview": options.preview, "changed": bool(diff), "diff": diff, "protocol": new,
+        })
+    return client.invoke("submit", request)
+
+
+def _branch_context(client, study_id, attempt_id=None, metadata=None):
+    snapshot = client.status(study_id=study_id, detail="full") if study_id else client.status(detail="full")
+    rows = {r["attempt_id"]: r for r in snapshot.get("attempts", ())}
+    if attempt_id is not None:
+        if attempt_id not in rows:
+            raise ValueError("Unknown or inaccessible attempt")
+        study_id = rows[attempt_id]["study_id"]
+    study = next((s for s in snapshot.get("studies", ()) if s["study_id"] == study_id), None)
+    if study is None:
+        raise ValueError("A current study is required")
+    for field in ("parent_attempt_ids", "compared_to"):
+        for ref in (metadata or {}).get(field, ()):
+            if ref == attempt_id or ref not in rows or rows[ref]["study_id"] != study_id:
+                raise ValueError("Branch references must identify existing attempts in this study")
+    return snapshot, study, rows
+
+
+def _record_branch(client, study_id, attempt_id, metadata):
+    from looplab.runtime.lineage import lesson_payload
+
+    snapshot, study, rows = _branch_context(client, study_id, attempt_id, metadata)
+    attempt = rows[attempt_id]
+    evidence = list(attempt.get("evidence_refs", ()))
+    if not evidence:
+        evidence = [r["sha256"] for r in attempt.get("artifact_refs", ()) if isinstance(r, Mapping)]
+    if not evidence:
+        evidence = [attempt_id]
+    payload = lesson_payload(attempt_id, metadata, evidence)
+    return client.invoke("submit", {
+        "study_id": study["study_id"], "kind": "lesson", **_fences(study),
+        "idempotency_key": payload["lesson_id"], "payload": payload,
+    })
+
+
+def _prepare_branch(client, arguments, metadata):
+    if not metadata:
+        return arguments
+    if arguments.get("kind") not in {"experiment", "adopt", "eval"}:
+        raise ValueError("Branch flags require an attempt submission")
+    payload = dict(arguments.get("payload") or {})
+    _, _, rows = _branch_context(
+        client, arguments.get("study_id"), None, metadata,
+    )
+    if payload.get("attempt_id") in (
+        *metadata.get("parent_attempt_ids", ()), *metadata.get("compared_to", ())
+    ):
+        raise ValueError("An attempt cannot depend on itself")
+    if metadata.get("compared_to") and arguments["kind"] == "experiment":
+        control = rows[metadata["compared_to"][0]]["experiment_id"]
+        if payload.get("control_exp_id") not in (None, control):
+            raise ValueError("Explicit control differs from --vs")
+        payload["control_exp_id"] = control
+    return {**arguments, "payload": payload}
+
+
+def _submit_with_branch(client, arguments, options):
+    metadata = _branch_options(options)
+    arguments = _prepare_branch(client, arguments, metadata)
+    reply = client.invoke("submit", arguments)
+    if reply.status >= 400 or not metadata:
+        return reply
+    identity = arguments["payload"]["attempt_id"]
+    try:
+        recorded = _record_branch(client, arguments["study_id"], identity, metadata)
+    except (OSError, ValueError, ProtocolError) as error:
+        return Reply(409, {"attempt_id": identity, "submission": reply.body,
+                           "branch_recorded": False, "reason": str(error)})
+    if recorded.status >= 400:
+        return Reply(409, {"attempt_id": identity, "submission": reply.body,
+                           "branch_recorded": False, "branch_error": recorded.body})
+    return reply
+
+
+def _verdict(options, client):
+    from looplab.runtime.lineage import branch_verdict
+    from looplab.protocol.dto import to_wire
+
+    verdict = branch_verdict(options.attempt_id, options.decision, options.summary,
+                             impl=options.impl, scope=options.scope)
+    record = to_wire(verdict)
+    reply = _record_branch(client, options.study_id, options.attempt_id, record)
+    if reply.status >= 400:
+        return reply
+    return Reply(200, {"verdict": record, "receipt": reply.body})
+
+
+def _lineage(options, client):
+    from looplab.runtime.lineage import annotate_graph, project_lineage
+
+    if bool(options.affected_by) != bool(options.defect_stage):
+        raise ValueError("Specify both --affected-by and --defect-stage")
+    if getattr(client, "http", None) is not None:
+        params = {"kind": "Lineage"}
+        for key in ("study_id", "affected_by", "defect_stage"):
+            if value := getattr(options, key):
+                params[key] = value
+        reply = client.http.request("GET", "/api/knowledge?" + urlencode(params))
+        if reply.status != 404:
+            return reply
+    snapshot = client.status(study_id=options.study_id, detail="full") if options.study_id else (
+        client.status(detail="full")
+    )
+    graph = project_lineage(snapshot, snapshot.get("lessons", ()), study_id=options.study_id)
+    result = annotate_graph(graph, options.affected_by, options.defect_stage)
+    result["knowledge_available"] = "lessons" in snapshot
+    return Reply(200, result)
+
+
+def _status_telemetry(client, reply):
+    if reply.status >= 400 or not isinstance(reply.body, Mapping):
+        return reply
+    body = dict(reply.body)
+    telemetry = None
+    transport = getattr(client, "http", None)
+    if transport is not None:
+        try:
+            sample = transport.request("GET", "/api/telemetry")
+            if sample.status == 200 and isinstance(sample.body, Mapping):
+                telemetry = sample.body
+        except (OSError, ValueError, ProtocolError):
+            pass
+    if telemetry is not None:
+        body["gpu_telemetry"] = telemetry
+    if "attempts" in body:
+        rows = body["attempts"]
+        if isinstance(rows, (tuple, list)):
+            hours = {"gpu_hours": 0.0, "useful_gpu_hours": 0.0, "failed_gpu_hours": 0.0}
+            for row in rows:
+                spent = row.get("device_hours_spent", 0)
+                if type(spent) not in (int, float) or not isfinite(spent) or spent < 0:
+                    continue
+                hours["gpu_hours"] += spent
+                if row.get("state") in ("SUCCEEDED", "REUSED"):
+                    hours["useful_gpu_hours"] += spent
+                elif row.get("state") in ("FAILED", "CANCELLED", "CRASHED"):
+                    hours["failed_gpu_hours"] += spent
+            body["gpu_accounting"] = hours
+    return Reply(reply.status, body)
 
 
 def _print_reply(verb: str, reply: Reply, *, as_json: bool, out: TextIO) -> int:
@@ -352,6 +640,9 @@ def _observe_bash(options: argparse.Namespace, client: LoopLabClient | None, out
 
     wraps = options.verb == "wrap"
     if wraps:
+        metadata = _branch_options(options)
+        if metadata and not options.study_id:
+            raise ValueError("Branch flags on wrap require --study-id")
         argv = options.argv[1:] if options.argv[:1] == ["--"] else options.argv
         if not argv:
             raise ValueError("Supply the command after --")
@@ -362,6 +653,8 @@ def _observe_bash(options: argparse.Namespace, client: LoopLabClient | None, out
     if options.study_id:
         active = client or client_from_environment()
         snapshot, study, revision = _study_context(active, options.study_id)
+        if wraps and metadata:
+            _branch_context(active, options.study_id, metadata=metadata)
         closing_pid = (not wraps and options.target.isascii() and options.target.isdecimal()
                        and study["state"] in {"DRAINING", "ABORTING"})
         if study["state"] != "OPEN" and not closing_pid:
@@ -418,6 +711,15 @@ def _observe_bash(options: argparse.Namespace, client: LoopLabClient | None, out
     if active is not None and observed:
         try:
             receipt = _submit_observation(active, study, contract, store, access, observation)
+            if wraps and metadata and receipt.status < 400:
+                observed_attempt = receipt.body.get("response", {}).get("attempt", {})
+                identity = observed_attempt.get("attempt_id")
+                if not identity:
+                    raise ValueError("The wrapped attempt ID was not returned")
+                branch_reply = _record_branch(active, options.study_id, identity, metadata)
+                body["branch"] = branch_reply.body
+                if branch_reply.status >= 400:
+                    result = result or 1
         except ProtocolError as error:
             receipt = Reply.refusal(error)
         except (OSError, ValueError) as error:
@@ -656,6 +958,7 @@ def _run_stages(options: argparse.Namespace, client: LoopLabClient) -> Reply:
     isolated = contour != IsolationContour.L0
     attempt = uuid4().hex
     workspace = options.workspace.resolve(strict=True)
+    _require_clean_source(options, workspace)
     run_dir = _outside_git(options.run_dir or _state_dir() / "runs" / attempt)
     scope = content_digest((snapshot["namespace_id"], options.study_id))
     cache_dir = _outside_git(options.cache_dir or _state_dir() / "stage-cache" / scope)
@@ -701,7 +1004,7 @@ def _run_managed(options: argparse.Namespace, client: LoopLabClient) -> Reply:
     arguments = _staged_arguments(
         {"study_id": options.study_id, "idempotency_key": options.idempotency_key}, options, dag.stages, client,
     )
-    submitted = client.invoke("submit", arguments)
+    submitted = _submit_with_branch(client, arguments, options)
     if submitted.status >= 400:
         return submitted
     attempt = submitted.body["response"]["attempt"]["attempt_id"]
@@ -789,6 +1092,8 @@ def _serve(options: argparse.Namespace) -> int:
                 app = create_web_app(service, auth=auth)
             else:
                 app = create_app(service, auth=auth)
+                from looplab.web.app import _mount_knowledge
+                _mount_knowledge(app, service)
         if runtime is not None:
             app.router.on_startup.append(runtime.supervisor.start)
         serve(app, host=host, port=port, unix_socket=unix_socket, tcp=tcp,
@@ -886,6 +1191,24 @@ def main(
         if verb == "guide":
             dial = options.guidance or os.getenv("LOOPLAB_GUIDANCE") or AgentGuidanceDial.FREEHAND
             dial = AgentGuidanceDial(dial)
+            if options.workspace is not None or options.role or options.skill:
+                if options.hook or options.generate or options.out or options.format:
+                    raise ValueError("Choose workspace skill discovery or guide generation")
+                skills = guide.discover_skills(options.workspace or Path.cwd(), role=options.role, guidance=dial)
+                if options.skill:
+                    if options.skill not in skills:
+                        raise ValueError("Unknown skill or skill unavailable for this role")
+                    row = skills[options.skill]
+                    target.write(canonical_json(row).decode() if options.as_json else row["content"])
+                else:
+                    rows = [{k: v for k, v in item.items() if k != "content"} for item in skills.values()]
+                    if options.as_json:
+                        target.write(canonical_json({"skills": rows}).decode())
+                    else:
+                        for row in rows:
+                            print(row["id"], row["name"], row["description"],
+                                  ",".join(row["roles"]), row["path"], row["sha256"], sep="  ", file=target)
+                return 0
             if (options.hook or options.generate) and (options.format or options.out):
                 raise ValueError("Choose guide output, --generate, or --hook")
             if options.hook and options.generate:
@@ -901,6 +1224,8 @@ def main(
                 else:
                     target.write(content)
             return 0
+        if verb == "verify-state":
+            return _print_reply(verb, _verify_state(options.state_dir), as_json=options.as_json, out=target)
         if verb in {"wrap", "adopt"}:
             return _observe_bash(options, client, target)
         if verb in {"serve", "ui", "recover-local"}:
@@ -936,13 +1261,21 @@ def main(
 
             MCPServer(active).serve(source, target)
             return 0
-        if verb == "pipeline":
+        if verb == "amend":
+            reply = _amend_protocol(options, active)
+        elif verb == "lineage":
+            reply = _lineage(options, active)
+        elif verb == "verdict":
+            reply = _verdict(options, active)
+        elif verb == "pipeline":
             reply = _pipeline(options, active, source)
             if options.operation == "run" and reply.status < 400:
                 _print_reply(verb, reply, as_json=options.as_json, out=target)
                 deliveries = reply.body.get("deliveries", ())
                 return int(not deliveries or any(row["state"] != "SATISFIED" for row in deliveries))
         elif verb == "run":
+            if options.detached and _branch_options(options):
+                raise ValueError("Branch links require managed execution")
             if options.detached and (options.no_wait or options.wait_timeout_s):
                 raise ValueError("Wait options require managed execution")
             reply = _run_stages(options, active) if options.detached else _run_managed(options, active)
@@ -952,7 +1285,14 @@ def main(
                                for row in reply.body["stages"].values()))
         else:
             arguments = _command_arguments(verb, options, source, active)
-            reply = active.invoke(verb, arguments)
+            if verb == "submit":
+                if options.forbid_dirty_git and not (options.stages or options.stage or options.cmd is not None):
+                    raise ValueError("The dirty Git guard requires a local source snapshot")
+                reply = _submit_with_branch(active, arguments, options)
+            else:
+                reply = active.invoke(verb, arguments)
+            if verb == "status":
+                reply = _status_telemetry(active, reply)
             if (verb == "start" and reply.status < 400 and arguments.get("create_spec")
                 and arguments.get("mode", "interactive") == "interactive"
                 and not (arguments.get("protocol") or {}).get("eval_contracts")):

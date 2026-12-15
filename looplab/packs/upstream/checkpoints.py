@@ -4,12 +4,116 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from hashlib import sha256
 import json
-from pathlib import PurePosixPath, PureWindowsPath
+import os
+from pathlib import Path, PurePosixPath, PureWindowsPath
+import stat
 
 from looplab.core.leases import require_execution_fence
 from looplab.core.ports import ArtifactStore, AuthorityStore, AuthorityView
 from looplab.protocol import dto as d
 from looplab.protocol.errors import ErrorCode, ProtocolError
+
+
+DURABILITY_LEVELS = (
+    "LOCAL_WRITTEN", "COPY_RETURNED", "MOUNT_READBACK_OK",
+    "REMOTE_OBJECT_CONFIRMED", "RESTORE_VERIFIED",
+)
+EXTERNAL_CHUNK_BYTES = 4 * 1024 * 1024
+
+
+@dataclass(frozen=True, slots=True)
+class ExternalArtifactPin(d.FrozenDTO):
+    path: str
+    sha256: str
+    st_dev: int
+    st_ino: int
+    st_size: int
+    st_mtime_ns: int
+    durability: str = "LOCAL_WRITTEN"
+
+    def __post_init__(self) -> None:
+        if (not Path(self.path).is_absolute() or self.durability not in DURABILITY_LEVELS
+            or len(self.sha256) != 64 or set(self.sha256) - set("0123456789abcdef")
+            or any(type(value) is not int or value < 0
+                   for value in (self.st_dev, self.st_ino, self.st_size))
+            or type(self.st_mtime_ns) is not int):
+            raise ValueError("Invalid external artifact pin")
+
+    @property
+    def identity(self) -> tuple[int, int, int, int]:
+        return self.st_dev, self.st_ino, self.st_size, self.st_mtime_ns
+
+
+def _external_identity(info: os.stat_result) -> tuple[int, int, int, int]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def _external_path(path: str | os.PathLike[str]) -> Path:
+    raw = Path(path)
+    if ".." in raw.parts:
+        raise ValueError("External artifact paths cannot contain parent traversal")
+    path = raw.absolute()
+    current = Path(path.anchor)
+    for part in path.parts[1:]:
+        current /= part
+        info = current.lstat()
+        if stat.S_ISLNK(info.st_mode):
+            raise ValueError("External artifact paths cannot traverse symlinks")
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError("External artifact must be a regular file")
+    return path
+
+
+def register_external(
+    path: str | os.PathLike[str], *, durability: str = "LOCAL_WRITTEN",
+) -> ExternalArtifactPin:
+    """Hash a stable external file with one reusable four-MiB buffer."""
+    if durability not in DURABILITY_LEVELS:
+        raise ValueError("Unknown durability level")
+    target = _external_path(path)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    initial = target.lstat()
+    with os.fdopen(os.open(target, flags), "rb", buffering=0) as stream:
+        start = os.fstat(stream.fileno())
+        if not stat.S_ISREG(start.st_mode) or _external_identity(initial) != _external_identity(start):
+            raise ValueError("External file changed before hashing")
+        digest = sha256()
+        buffer = bytearray(EXTERNAL_CHUNK_BYTES)
+        view = memoryview(buffer)
+        total = 0
+        while True:
+            size = stream.readinto(buffer)
+            if not size:
+                break
+            total += size
+            if total > start.st_size:
+                raise ValueError("External artifact grew while being hashed")
+            digest.update(view[:size])
+        end = os.fstat(stream.fileno())
+    final = _external_path(target).lstat()
+    if (total != start.st_size or _external_identity(start) != _external_identity(end)
+        or _external_identity(start) != _external_identity(final)
+        or start.st_ctime_ns != end.st_ctime_ns or end.st_ctime_ns != final.st_ctime_ns):
+        raise ValueError("External artifact changed while being hashed")
+    return ExternalArtifactPin(str(target), digest.hexdigest(), *_external_identity(start), durability)
+
+
+def verify_external(pin: ExternalArtifactPin) -> dict:
+    """Return evidence without mutating the pin or the historical checkpoint chain."""
+    if not isinstance(pin, ExternalArtifactPin):
+        raise TypeError("Expected ExternalArtifactPin")
+    try:
+        current = register_external(pin.path, durability=pin.durability)
+    except FileNotFoundError:
+        return {"status": "EXTERNAL_OBJECT_MISSING", "verified": False}
+    except (OSError, ValueError):
+        return {"status": "EXTERNAL_OBJECT_UNREADABLE", "verified": False}
+    if current.identity != pin.identity:
+        return {"status": "EXTERNAL_OBJECT_CHANGED", "verified": False}
+    if current.sha256 != pin.sha256:
+        return {"status": "EXTERNAL_DIGEST_MISMATCH", "verified": False}
+    return {"status": "VERIFIED", "verified": True, "durability": pin.durability,
+            "size_bytes": pin.st_size, "sha256": pin.sha256}
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,6 +153,54 @@ def _put(artifacts: ArtifactStore, data: bytes, access: d.AccessContext, media_t
 class CheckpointHistory:
     def __init__(self, authority: AuthorityStore, artifacts: ArtifactStore) -> None:
         self._authority, self._artifacts = authority, artifacts
+
+    verify_external = staticmethod(verify_external)
+
+    def register_external(
+        self, access: d.AccessContext, action: d.ActionKey, invocation_key: str,
+        fence: d.ExecutionFence, step: int, path: str | os.PathLike[str], *,
+        durability: str = "LOCAL_WRITTEN",
+    ) -> d.CommandReceipt:
+        """Journal pin metadata under the execution fence, without any CAS writes."""
+        if access.role != "owner" and "compute:observe" not in access.capabilities:
+            raise ProtocolError(ErrorCode.FORBIDDEN_CAPABILITY, "Runner authority is required")
+        if not action.action_id or not invocation_key or type(step) is not int or step < 0:
+            raise ValueError("Invalid external checkpoint identity")
+        pin = register_external(path, durability=durability)
+        key = d.CommandKey(
+            access.principal_id,
+            d.content_digest((access.namespace_id, "external-checkpoint", invocation_key)),
+            action.action_id,
+        )
+        digest = d.content_digest((access.session_id, invocation_key, fence, step, pin))
+
+        def apply(view: AuthorityView, now: d.AuthorityTime) -> d.CommitPlan:
+            previous = view.get_receipt(key)
+            if previous is not None:
+                if previous.request_digest != digest:
+                    raise ProtocolError(ErrorCode.IDEMPOTENCY_PAYLOAD_MISMATCH, "External pin changed")
+                return d.CommitPlan(previous, replayed=True)
+            snapshot = view.get_snapshot(d.AuthorityQuery(access.namespace_id))
+            stage = next((s for s in snapshot.stages if s.invocation_key == invocation_key), None)
+            if stage is None or stage.state != d.StageState.RUNNING or snapshot.reconciliation_required:
+                raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "A current running stage is required")
+            require_execution_fence(stage.execution_fence, fence, now.store_incarnation_id)
+            attempt = next((a for a in snapshot.attempts if a.attempt_id == stage.attempt_id), None)
+            if attempt is None:
+                raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Unknown checkpoint attempt")
+            payload = {"attempt_id": stage.attempt_id, "invocation_key": invocation_key,
+                       "step": step, "external_pin": d.to_wire(pin)}
+            event = d.AuthorityEvent(
+                "external-checkpoint:" + d.content_digest(key), access.namespace_id,
+                "stage.external_checkpoint_registered", access.principal_id, payload,
+                study_id=attempt.study_id, protocol_rev=attempt.protocol_rev, created_at_utc=now.now,
+            )
+            return d.CommitPlan(d.CommandReceipt(key, digest, payload), (event,))
+
+        committed = self._authority.transact(d.LockScope(access.namespace_id, ("namespace",)), apply)
+        if committed.receipt is None:
+            raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "External pin was not committed")
+        return committed.receipt
 
     def _read(self, ref: d.ArtifactRef, access: d.AccessContext) -> CheckpointManifest:
         with self._artifacts.open(ref, None, access) as stream:

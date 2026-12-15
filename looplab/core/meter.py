@@ -177,6 +177,21 @@ class _MeterOutput:
         return {"id": self.compact(row.obligation_id), "kind": self.compact(row.kind), "class": row.priority_class}
 
 
+def gpu_accounting(attempts: Iterable[Attempt]) -> dict[str, float]:
+    """Separate completed useful work and failed work without guessing pending outcomes."""
+    total = useful = failed = 0.0
+    for row in attempts:
+        hours = row.device_hours_spent
+        if not _finite_number(hours) or hours < 0:
+            continue
+        total += hours
+        if row.state in {AttemptState.SUCCEEDED, AttemptState.REUSED}:
+            useful += hours
+        elif row.state in {AttemptState.FAILED, AttemptState.CRASHED, AttemptState.CANCELLED}:
+            failed += hours
+    return {"gpu_hours": total, "useful_gpu_hours": useful, "failed_gpu_hours": failed}
+
+
 def _resources(
     output: _MeterOutput, observed: Mapping[str, object], attempts: list[Attempt],
     revision: ProtocolRevision | None, slots: int,
@@ -291,6 +306,10 @@ def build_meter(
         "queue": {**_queue(snapshot, study, revision, pending, output), "pending_obligations": obligation_rows},
         "overflow": output.overflow,
     })
+    accounting = gpu_accounting(attempts)
+    accounting["gpu_hours"] = resources["gpu_h_spent"]
+    for key, value in accounting.items():
+        output.add_field(resources, key, value)
     output.add_rows(resume_rows, resumable[:1], output.resume_row)
     if display_attempt and display_attempt.observed_process:
         output.add_field(resources, "observed_accelerators", display_attempt.observed_accelerator_count)
