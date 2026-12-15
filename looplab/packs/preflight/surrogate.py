@@ -9,7 +9,12 @@ from operator import index
 from sys import float_info
 
 from looplab.protocol.dto import (
-    Attempt, AttemptState, FrozenDTO, ImplementationAssessment, JSONMap, MeasurementValidity,
+    Attempt,
+    AttemptState,
+    FrozenDTO,
+    ImplementationAssessment,
+    JSONMap,
+    MeasurementValidity,
     ScientificAssessment,
 )
 
@@ -31,16 +36,28 @@ class SurrogatePrediction:
 
 
 class NumericSurrogate:
-    """Fit on finite, comparable measurements and propose from explicit candidate points."""
+    """Fit on finite, comparable measurements and propose from explicit candidate points.
+
+    Protected measurements are excluded unless explicitly enabled.
+    """
 
     def __init__(
-        self, bounds: Mapping[str, tuple[float, float]], *, ruler: str, endpoint: str,
-        direction: str, neighbors: int = 5, warmup: int = 3,
+        self,
+        bounds: Mapping[str, tuple[float, float]],
+        *,
+        ruler: str,
+        endpoint: str,
+        direction: str,
+        neighbors: int = 5,
+        warmup: int = 3,
+        allow_protected: bool = False,
     ) -> None:
         try:
             neighbors, warmup = index(neighbors), index(warmup)
         except TypeError as error:
             raise ValueError("Surrogate neighbor and warmup counts must be integers") from error
+        if not isinstance(allow_protected, bool):
+            raise ValueError("allow_protected must be a boolean")
         if not bounds or not ruler or not endpoint or direction not in {"min", "max"} or neighbors < 1 or warmup < 1:
             raise ValueError("Invalid surrogate definition")
         for key, (low, high) in bounds.items():
@@ -51,6 +68,7 @@ class NumericSurrogate:
         self.direction = direction
         self.neighbors = neighbors
         self.warmup = warmup
+        self.allow_protected = allow_protected
         self._bounds = tuple(sorted(bounds.items()))
         self._history: tuple[tuple[tuple[float, ...], float, Attempt], ...] = ()
 
@@ -66,14 +84,21 @@ class NumericSurrogate:
     def fit(self, samples: Iterable[SurrogateSample]) -> NumericSurrogate:
         observations = []
         seen = set()
+        allowed = {MeasurementValidity.VALID_OBSERVED}
+        if self.allow_protected is True:
+            allowed.add(MeasurementValidity.VALID_PROTECTED)
+
         for sample in samples:
             attempt = sample.attempt
-            if (sample.ruler != self.ruler or sample.trust_flags or attempt.state != AttemptState.SUCCEEDED
-                    or not attempt.evidence_refs or attempt.implementation_assessment != ImplementationAssessment.CLEAN
-                    or attempt.scientific_assessment == ScientificAssessment.RETRACTED
-                    or attempt.measurement_validity not in {
-                        MeasurementValidity.VALID_OBSERVED, MeasurementValidity.VALID_PROTECTED,
-                    }):
+            if (
+                sample.ruler != self.ruler
+                or sample.trust_flags
+                or attempt.state != AttemptState.SUCCEEDED
+                or not attempt.evidence_refs
+                or attempt.implementation_assessment != ImplementationAssessment.CLEAN
+                or attempt.scientific_assessment == ScientificAssessment.RETRACTED
+                or attempt.measurement_validity not in allowed
+            ):
                 continue
             metric = attempt.metrics.get(self.endpoint)
             point = self._point(sample.params)
@@ -108,11 +133,14 @@ class NumericSurrogate:
         scale = max(map(abs, values))
         estimate = 0.0
         if scale:
-            estimate = max(-1.0, min(1.0, fsum(
-                weight * (value / scale) for weight, value in zip(weights, values, strict=True)
-            ))) * scale
+            estimate = max(
+                -1.0,
+                min(1.0, fsum(weight * (value / scale) for weight, value in zip(weights, values, strict=True))),
+            ) * scale
         return SurrogatePrediction(
-            estimate, nearest, tuple(attempt.attempt_id for _, _, attempt in selected),
+            estimate,
+            nearest,
+            tuple(attempt.attempt_id for _, _, attempt in selected),
             tuple(sorted({ref for _, _, attempt in selected for ref in attempt.evidence_refs})),
         )
 

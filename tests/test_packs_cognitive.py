@@ -370,9 +370,20 @@ def test_asha_uses_exact_rung_and_candidate_reported_trajectory_only_vetoes() ->
 
 
 def test_foresight_surrogate_asha_and_ablation_work_as_one_preflight_flow() -> None:
-    samples = [SurrogateSample(evaluated(f"history-{i}", metric)[1], "full", {"weight": i})
-               for i, metric in enumerate((0.20, 0.6, 0.85))]
-    flagged = SurrogateSample(evaluated("flagged-history", 1.0)[1], "full", {"weight": 0}, ("leakage",))
+    samples = [
+        SurrogateSample(
+            evaluated(f"history-{i}", metric, validity=MeasurementValidity.VALID_OBSERVED)[1],
+            "full",
+            {"weight": i},
+        )
+        for i, metric in enumerate((0.20, 0.6, 0.85))
+    ]
+    flagged = SurrogateSample(
+        evaluated("flagged-history", 1.0, validity=MeasurementValidity.VALID_OBSERVED)[1],
+        "full",
+        {"weight": 0},
+        ("leakage",),
+    )
     surrogate = NumericSurrogate({"weight": (0, 3)}, ruler="full", endpoint="score", direction="max")
     surrogate.fit((*samples, flagged))
     assert surrogate.predict({"weight": 0}).estimate == 0.20
@@ -452,7 +463,11 @@ def test_surrogate_rejects_nonfinite_inputs_and_accepts_constant_history() -> No
     point = {"weight": 1}
     assert surrogate.fit(()).predict(point) is None
     surrogate.fit(
-        SurrogateSample(evaluated(f"sample-{i}", metric)[1], "full", {"weight": i % 2})
+        SurrogateSample(
+            evaluated(f"sample-{i}", metric, validity=MeasurementValidity.VALID_OBSERVED)[1],
+            "full",
+            {"weight": i % 2},
+        )
         for i, metric in enumerate((0.25, nan, 0.25, inf, 10**400))
     )
     assert surrogate.predict({"weight": nan}) is None
