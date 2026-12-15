@@ -32,7 +32,7 @@ def evaluate_gate_receipt(
         or len(set(declared)) != len(declared) or not isinstance(checks, Mapping)
         or any(type(item) is not str or not item.strip() for item in checks)):
         raise ValueError("Gate receipt needs distinct required IDs and computed checks")
-    expected = declared if required_check_ids is None else required_check_ids
+    expected = required_check_ids
     if (not isinstance(expected, (list, tuple)) or not expected
         or any(type(item) is not str or not item.strip() for item in expected)
         or len(set(expected)) != len(expected)):
@@ -53,7 +53,7 @@ def evaluate_gate_receipt(
 BUILTIN_SCHEMAS: dict[str, dict[str, object]] = {
     "looplab.gate_receipt/v1": {
         "type": "object",
-        "required": ["required_check_ids", "computed_checks"],
+        "required": ["required_check_ids", "computed_checks", "input_digest"],
         "properties": {
             "required_check_ids": {
                 "type": "array", "minItems": 1, "uniqueItems": True,
@@ -304,7 +304,12 @@ class SchemaReadbackVerifier:
                 return d.AcceptanceReceipt(False, reason="Expected a receipt object")
             gate = None
             if envelope.output_schema_ref == "looplab.gate_receipt/v1":
-                gate = evaluate_gate_receipt(target, envelope.context.get("required_check_ids"))
+                if not envelope.input_digest or target.get("input_digest") != envelope.input_digest:
+                    return d.AcceptanceReceipt(False, reason="Gate does not bind the frozen input")
+                expected = envelope.context.get("required_check_ids")
+                if not expected:
+                    return d.AcceptanceReceipt(False, reason="Frozen gate check IDs are unavailable")
+                gate = evaluate_gate_receipt(target, expected)
                 if not gate["overall_pass"]:
                     return d.AcceptanceReceipt(
                         False, evidence_ref, reason="Required checks are incomplete or did not pass",

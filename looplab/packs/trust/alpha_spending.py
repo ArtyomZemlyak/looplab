@@ -104,29 +104,42 @@ def _digest(value: str) -> bool:
 def holm_bonferroni(
     p_values: Iterable[float], alpha: float = 0.05,
 ) -> tuple[tuple[float, ...], tuple[bool, ...]]:
-    """Return monotone Holm-adjusted probabilities and decisions in input order."""
-    from math import isfinite
-    from numbers import Real
+    """Use exact rational comparisons, including Decimal and Fraction inputs."""
+    from fractions import Fraction
+    from numbers import Rational, Real
 
-    if (not isinstance(alpha, (Real, Decimal)) or isinstance(alpha, bool)
-        or not isfinite(alpha) or not 0 < alpha < 1):
-        raise ValueError("Alpha must be a finite probability strictly between zero and one")
+    def probability(value: object) -> Fraction:
+        if isinstance(value, bool) or not isinstance(value, (Real, Decimal)):
+            raise ValueError("Expected a finite probability")
+        try:
+            if isinstance(value, Decimal):
+                if not value.is_finite():
+                    raise ValueError("Non-finite probability")
+                result = Fraction(value)
+            elif isinstance(value, Rational):
+                result = Fraction(value)
+            else:
+                result = Fraction(str(value))
+        except (ArithmeticError, TypeError, ValueError, OverflowError) as error:
+            raise ValueError("Invalid probability") from error
+        if not 0 <= result <= 1:
+            raise ValueError("Probability outside the unit interval")
+        return result
+
+    cutoff = probability(alpha)
+    if not 0 < cutoff < 1:
+        raise ValueError("Alpha must lie strictly between zero and one")
     try:
-        values = tuple(p_values)
-    except TypeError:
-        raise ValueError("Expected a nonempty family of probabilities") from None
+        values = tuple(probability(value) for value in p_values)
+    except TypeError as error:
+        raise ValueError("Expected a nonempty statistical family") from error
     if not values:
         raise ValueError("An empty statistical family is not admissible")
-    if any(not isinstance(p, (Real, Decimal)) or isinstance(p, bool)
-           or not 0 <= p <= 1 or not isfinite(p) for p in values):
-        raise ValueError("Invalid p-value")
-    decimal_values = [Decimal(str(value)) for value in values]
-    adjusted = [Decimal(0)] * len(values)
-    running = Decimal(0)
-    for rank, position in enumerate(sorted(range(len(values)), key=decimal_values.__getitem__)):
-        running = max(running, decimal_values[position] * (len(values) - rank))
-        adjusted[position] = min(Decimal(1), running)
-    cutoff = Decimal(str(alpha))
+    adjusted = [Fraction(0)] * len(values)
+    running = Fraction(0)
+    for rank, position in enumerate(sorted(range(len(values)), key=values.__getitem__)):
+        running = max(running, values[position] * (len(values) - rank))
+        adjusted[position] = min(Fraction(1), running)
     return tuple(map(float, adjusted)), tuple(value <= cutoff for value in adjusted)
 
 
@@ -400,6 +413,15 @@ class AlphaSpendingLedger:
                            and tuple(row) != ("SCORED", result.score, result.p_value)):
                 raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Statistical lockbox differs from stored result")
 
+    def require_spent_lockbox(self, release_id: str, arm_id: str) -> None:
+        with self._transaction(write=False) as db:
+            row = db.execute(
+                "SELECT state FROM lockbox WHERE release_id=? AND arm_id=?",
+                (release_id, arm_id),
+            ).fetchone()
+        if row is None or row["state"] not in {"PRE_READ_BURNED", "OUTCOME_UNKNOWN"}:
+            raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Statistical lockbox identity differs")
+
     def finish_lockbox_burn(self, result: SealedScore | None) -> PublicInference:
         """Settle a pre-burned lockbox ticket with a verified score or OUTCOME_UNKNOWN."""
         if result is not None and not isinstance(result, SealedScore):
@@ -410,7 +432,9 @@ class AlphaSpendingLedger:
     def invalidate_unburned_or_burned_lockbox(self, release_id: str, arm_id: str) -> None:
         """Permanently invalidate the one-shot lockbox slot without refunding its ticket."""
         with self._transaction() as db:
-            existing = db.execute("SELECT 1 FROM lockbox").fetchone()
+            existing = db.execute("SELECT release_id, arm_id FROM lockbox").fetchone()
+            if existing is not None and tuple(existing) != (release_id, arm_id):
+                raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Lockbox invalidation identity differs")
             if existing is None:
                 release = db.execute("SELECT kind FROM releases WHERE id=?", (release_id,)).fetchone()
                 if release is None or release["kind"] != "lockbox":

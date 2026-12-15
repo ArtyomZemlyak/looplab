@@ -180,6 +180,7 @@ def stale_cards(
         for card in cards
         if card.study_id == revision.study_id and card.state in {C.PREPARING, C.PREPARED} and (
             card.depends_on.parent_attempt_id in invalid_parents
+            or not set(card.depends_on.parent_attempt_ids).isdisjoint(invalid_parents)
             or card.depends_on.measurement_digest not in (None, revision.measurement_digest)
             or card.depends_on.admission_digest not in (None, revision.admission_digest)
         )

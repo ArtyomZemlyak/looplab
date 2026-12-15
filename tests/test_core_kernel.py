@@ -144,7 +144,8 @@ def test_same_command_shapes_for_every_transport() -> None:
         assert generated == request
         assert tool["inputSchema"] == {"type": "object", **request}
     assert [row["properties"]["kind"]["const"] for row in command_schema("submit")["oneOf"]] == [
-        "card", "artifact", "experiment", "eval", "amend", "adopt", "problem", "lesson", "protected_disclosure",
+        "card", "artifact", "experiment", "eval", "amend", "adopt", "problem", "lesson", "verdict",
+        "protected_disclosure",
     ]
     assert isinstance(c.parse_command("next", {"targets": ["attempt"]}), c.WaitCommand)
     assert isinstance(c.parse_command("wait", {"targets": ["attempt"]}), c.WaitCommand)

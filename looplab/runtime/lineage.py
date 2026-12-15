@@ -1,14 +1,17 @@
-"""Read-only lineage derived from authority snapshots and visible knowledge facts."""
+"""Experiment ancestry and strategy projections derived from authority facts."""
 
 from __future__ import annotations
 
 from collections import defaultdict, deque
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
+from contextlib import suppress
 from graphlib import CycleError, TopologicalSorter
 from html import escape
 from math import isfinite
 import re
+from types import SimpleNamespace
 
+from looplab.packs.upstream.promotion import current_base
 from looplab.protocol import dto as d
 
 DEFECT_STAGES = ("train_data", "infer_input", "metric_code", "gate_rule", "report")
@@ -20,195 +23,232 @@ ACTIONS = {
     "gate_rule": "RECOMPUTE_GATE_ONLY",
     "report": "REPORT_ONLY",
 }
+_VALID = {"VALID_OBSERVED", "VALID_PROTECTED"}
+_SUCCESS = {"SUCCEEDED", "REUSED"}
 
 
-def _wire(value):
-    return d.to_wire(value)
-
-
-def _mapping(value):
+def _mapping(value: object) -> Mapping:
     return value if isinstance(value, Mapping) else {}
 
 
-def _digest(value):
+def _digest(value: object) -> str | None:
     if isinstance(value, Mapping):
         value = value.get("sha256")
     if not isinstance(value, str):
         return None
-    value = value.removeprefix("artifact:").removeprefix("sha256:").lower()
+    for prefix in ("artifact:", "sha256:", "external:"):
+        value = value.removeprefix(prefix)
+    value = value.lower()
     return value if re.fullmatch("[0-9a-f]{64}", value) else None
 
 
-def _branch(row):
-    row = _mapping(row)
-    payload = _mapping(row.get("payload", row))
-    if not payload.get("applicability_scope") and isinstance(row.get("data"), Mapping):
-        payload = row["data"]
-    scope = _mapping(payload.get("applicability_scope"))
-    return _mapping(scope.get("looplab_branch"))
+def _measured(row: Mapping) -> bool:
+    return row.get("state") in _SUCCESS and row.get("measurement_validity") in _VALID
 
 
-def branch_verdict(attempt_id, decision, summary, *, impl="CLEAN", scope="implementation",
-                   parent_attempt_ids=()) -> d.BranchVerdict:
-    return d.BranchVerdict(
-        attempt_id, d.BranchDecision(decision), summary, d.ImplementationAssessment(impl),
-        d.VerdictScope(scope), tuple(parent_attempt_ids),
-    )
+def _number(value: object) -> bool:
+    if type(value) not in (int, float):
+        return False
+    try:
+        return isfinite(value)
+    except OverflowError:
+        return False
 
 
-def lesson_payload(attempt_id: str, metadata: Mapping, evidence_refs: Iterable[str]) -> dict:
-    """Encode lineage in the existing authenticated, append-only lesson channel."""
-    branch = dict(metadata)
-    branch["attempt_id"] = attempt_id
-    decision = branch.get("decision")
-    implementation = branch.get("impl_status", "CLEAN")
-    if decision:
-        verdict = branch_verdict(
-            attempt_id, decision, branch.get("summary", ""),
-            impl=implementation, scope=branch.get("verdict_scope", "implementation"),
-            parent_attempt_ids=branch.get("parent_attempt_ids", ()),
-        )
-        branch.update(_wire(verdict))
-        decision = verdict.decision
-    status = {
-        "CLEAN": "VALID_IMPL", "INERT_PATH": "INERT_PATH",
-        "LEAKAGE_DETECTED": "LEAKY_IMPL", "DEFECTIVE_IMPL": "REFUTED_DESIGN_INSTANCE",
-    }.get(implementation)
-    if status is None:
-        raise ValueError("Unknown implementation assessment")
-    direction = "INCONCLUSIVE"
-    if implementation != "CLEAN":
-        direction = "UNTESTED_DUE_TO_IMPL"
-    elif decision in ("GO", "STACK"):
-        direction = "SUPPORTED"
-    elif decision == "KILL" and branch.get("verdict_scope") == "hypothesis":
-        direction = "REFUTED"
-    evidence = tuple(dict.fromkeys(evidence_refs))
-    if not evidence:
-        raise ValueError("A branch record needs authority evidence")
+def _anchor(data: Mapping, study_id: str) -> object:
+    # current_base consumes only fact_refs and the attempt identity/source fields.
+    rows = tuple(SimpleNamespace(
+        attempt_id=row["attempt_id"], study_id=row["study_id"], source_digest=row.get("source_digest", ""),
+    ) for row in data.get("attempts", ()))
+    snapshot = SimpleNamespace(fact_refs=tuple(data.get("fact_refs", ())), attempts=rows)
+    return current_base(snapshot, study_id)
+
+
+def _parents(row: Mapping, card: Mapping) -> list[str]:
+    dependencies = _mapping(card.get("depends_on"))
+    values = list(row.get("parent_attempt_ids", ()))
+    if row.get("parent_attempt_id"):
+        values.append(row["parent_attempt_id"])
+    if not values:
+        values.extend(dependencies.get("parent_attempt_ids", ()))
+        if dependencies.get("parent_attempt_id"):
+            values.append(dependencies["parent_attempt_id"])
+    return list(dict.fromkeys(values))
+
+
+def _summary(
+    strategy: Mapping, anchor: str | None, nodes: dict, attempts: Mapping, experiments: Mapping,
+    study_id: str,
+) -> dict:
+    fast = strategy.get("fast_contract_id")
+    spokes = []
+    wins = []
+    used = {
+        parent for row in nodes.values()
+        if row.get("study_id") == study_id and len(row.get("parent_attempt_ids", ())) > 1
+        for parent in row["parent_attempt_ids"]
+    }
+    designs = set()
+    for identity, node in sorted(nodes.items()):
+        if node.get("kind") != "attempt" or node.get("study_id") != study_id:
+            continue
+        if not anchor or node.get("parent_attempt_ids") != [anchor]:
+            continue
+        if not fast or node.get("eval_contract_id") != fast:
+            continue
+        attempt = attempts[identity]
+        if attempt.get("attempt_kind") == "eval":
+            continue
+        spokes.append(identity)
+        design = experiments.get(attempt.get("experiment_id"), {})
+        fingerprint = design.get("fingerprint") or design.get("experiment_id") or identity
+        if (node.get("verdict") == "GO" and node.get("implementation_assessment") == "CLEAN"
+                and _measured(attempt) and attempt.get("evidence_refs") and not node.get("review")
+                and identity not in used and fingerprint not in designs):
+            wins.append(identity)
+            designs.add(fingerprint)
+    threshold = strategy["min_clean_wins_to_stack"]
+    enabled = strategy["mode"] == "anchor_spoke_stack"
+    ready = enabled and len(wins) >= threshold
     return {
-        "lesson_id": "branch-" + d.content_digest((attempt_id, branch, evidence)),
-        "direction_assessment": direction,
-        "implementation_status": status,
-        "applicability_scope": {"looplab_branch": branch},
-        "evidence_refs": list(evidence),
+        "study_id": study_id,
+        "mode": strategy["mode"],
+        "anchor_attempt_id": anchor,
+        "fast_contract_id": fast,
+        "full_contract_id": strategy.get("full_contract_id"),
+        "target_fanout": strategy["target_fanout"],
+        "fanout": len(spokes),
+        "spokes": spokes,
+        "clean_wins": wins,
+        "clean_wins_since_anchor": len(wins),
+        "min_clean_wins_to_stack": threshold,
+        "threshold_reached": len(wins) >= threshold,
+        "ready_for_stack": ready,
+        "advisory": True,
+        "skill_id": strategy.get("skill_id"),
+        "selection_notes": strategy.get("selection_notes", ""),
+        "strategy": strategy,
     }
 
 
-def project_lineage(snapshot, lessons=(), knowledge_edges=(), *, study_id=None, domain=None) -> dict[str, object]:
-    """All edges point from the dependency to its consumer."""
-    data = _wire(snapshot)
-    studies = {s["study_id"]: s for s in data.get("studies", ())}
+def project_lineage(
+    snapshot: object, lessons: tuple = (), knowledge_edges: tuple = (), *,
+    study_id: str | None = None, domain: str | None = None,
+) -> dict[str, object]:
+    """Project authority assessments without depending on an asynchronous knowledge store."""
+    del lessons, knowledge_edges
+    data = d.to_wire(snapshot)
+    studies = {
+        row["study_id"]: row for row in data.get("studies", ())
+        if (study_id is None or row["study_id"] == study_id)
+        and (domain is None or row.get("domain_id") == domain)
+    }
     attempts = {
         row["attempt_id"]: row for row in data.get("attempts", ())
-        if (study_id is None or row.get("study_id") == study_id)
-        and (domain is None or studies.get(row.get("study_id"), {}).get("domain_id") == domain)
+        if row.get("study_id") in studies
     }
-    experiments = {r["experiment_id"]: r for r in data.get("experiments", ())}
-    cards = {r["card_id"]: r for r in data.get("cards", ())}
+    experiments = {
+        row["experiment_id"]: row for row in data.get("experiments", ())
+        if row.get("study_id") in studies
+    }
+    cards = {row["card_id"]: row for row in data.get("cards", ())}
+    revisions = {
+        (row["study_id"], row["protocol_rev"]): row for row in data.get("revisions", ())
+    }
+    anchors = {key: _anchor(data, key) for key in studies}
+    strategies = {
+        key: d.experiment_strategy_defaults(
+            revisions.get((key, row.get("protocol_rev", 1)), {}).get("experiment_strategy", {}),
+        )
+        for key, row in studies.items()
+    }
     controls = {}
-    for row in sorted(attempts.values(), key=lambda x: (x.get("attempt_no", 1), x["attempt_id"])):
-        controls.setdefault(row["experiment_id"], row["attempt_id"])
-
-    facts = defaultdict(list)
-    for item in _wire(tuple(lessons)):
-        branch = _branch(item)
-        if branch.get("attempt_id") in attempts:
-            facts[branch["attempt_id"]].append(branch)
+    for row in sorted(attempts.values(), key=lambda item: (item.get("attempt_no", 1), item["attempt_id"])):
+        if _measured(row):
+            controls[(row["study_id"], row["experiment_id"], row["measurement_validity"])] = row
     nodes = {}
     edges = set()
 
-    def edge(source, target, kind) -> None:
-        if isinstance(source, str) and isinstance(target, str) and source != target:
-            edges.add((source, target, kind))
+    def edge(origin: str, target: str, kind: str) -> None:
+        if origin != target:
+            edges.add((origin, target, kind))
 
-    def artifact(value) -> str | None:
+    def artifact(value: object) -> str | None:
         digest = _digest(value)
         if digest is None:
             return None
-        key = "artifact:" + digest
-        nodes.setdefault(key, {"id": key, "kind": "artifact", "label": digest[:12]})
-        return key
+        identity = "artifact:" + digest
+        if identity in attempts:
+            raise ValueError("Attempt identity collides with an artifact identity")
+        nodes.setdefault(identity, {"id": identity, "kind": "artifact", "label": digest[:12]})
+        return identity
 
     for identity, row in sorted(attempts.items()):
-        experiment = experiments.get(row["experiment_id"], {})
-        card = cards.get(experiment.get("card_id"), {})
-        dependencies = _mapping(card.get("depends_on"))
-        parents = list(row.get("parent_attempt_ids", ()))
-        parents.extend(dependencies.get("parent_attempt_ids", ()))
-        for parent in (row.get("parent_attempt_id"), dependencies.get("parent_attempt_id")):
-            if parent:
-                parents.append(parent)
-        comparisons = list(row.get("compared_to", ()))
-        control = controls.get(experiment.get("control_exp_id"))
-        if control and control != identity:
-            comparisons.append(control)
-        hypothesis = row.get("hypothesis_id") or card.get("hypothesis_id")
-        verdicts = []
-        for fact in facts[identity]:
-            parents.extend(fact.get("parent_attempt_ids", ()))
-            comparisons.extend(fact.get("compared_to", ()))
-            hypothesis = fact.get("hypothesis_id") or hypothesis
-            if fact.get("decision"):
-                try:
-                    verdicts.append(_wire(branch_verdict(
-                        identity, fact["decision"], fact.get("summary", ""),
-                        impl=fact.get("impl_status", "NOT_CHECKED"),
-                        scope=fact.get("verdict_scope", "implementation"),
-                        parent_attempt_ids=fact.get("parent_attempt_ids", ()),
-                    )))
-                except (TypeError, ValueError):
-                    continue
-        parents = list(dict.fromkeys(parents))
-        comparisons = list(dict.fromkeys(comparisons))
-        decisions = {v["decision"] for v in verdicts}
-        verdict = next(iter(decisions)) if len(decisions) == 1 else (
-            "REVIEW_REQUIRED" if decisions else row.get("scientific_assessment", "PENDING")
-        )
-        impl = row.get("impl_status") or row.get("implementation_assessment", "NOT_CHECKED")
-        if verdicts:
-            impls = {v["impl_status"] for v in verdicts}
-            impl = next(iter(impls)) if len(impls) == 1 else "NOT_CHECKED"
-        if verdict == "KILL" and impl not in ("CLEAN", "NOT_CHECKED"):
-            verdict = "PIVOT"
-        unresolved = [p for p in (*parents, *comparisons) if p not in attempts]
+        study = row["study_id"]
+        design = experiments.get(row["experiment_id"], {})
+        contract = _mapping(design.get("eval_contract"))
+        card = cards.get(design.get("card_id"), {})
+        parents = _parents(row, card)
+        unresolved = [
+            parent for parent in parents
+            if parent not in attempts or attempts[parent].get("study_id") != study or parent == identity
+        ]
         for parent in parents:
-            if parent in attempts:
+            if parent not in unresolved:
                 edge(parent, identity, "stack" if len(parents) > 1 else "derived_from")
-        for compared in comparisons:
-            if compared in attempts:
-                edge(compared, identity, "compared_to")
-        valid = {"VALID_OBSERVED", "VALID_PROTECTED"}
+        baseline = controls.get((study, design.get("control_exp_id"), row.get("measurement_validity")))
+        if baseline is None and design.get("control_exp_id") and not _measured(row):
+            possible = [
+                candidate for (sid, eid, _), candidate in controls.items()
+                if sid == study and eid == design["control_exp_id"]
+            ]
+            if possible:
+                baseline = max(possible, key=lambda item: (item.get("attempt_no", 1), item["attempt_id"]))
         delta = None
-        endpoint = _mapping(experiment.get("eval_contract")).get("endpoint")
-        if endpoint and len(comparisons) == 1 and comparisons[0] in attempts:
-            baseline = attempts[comparisons[0]]
-            baseline_exp = experiments.get(baseline["experiment_id"], {})
-            a = _mapping(row.get("metrics")).get(endpoint)
-            b = _mapping(baseline.get("metrics")).get(endpoint)
-            if (experiment.get("eval_contract") == baseline_exp.get("eval_contract")
-                and row.get("measurement_validity") in valid
-                and row.get("measurement_validity") == baseline.get("measurement_validity")
-                and row.get("state") in ("SUCCEEDED", "REUSED")
-                and baseline.get("state") in ("SUCCEEDED", "REUSED")
-                and type(a) in (float, int) and type(b) in (float, int)):
-                try:
-                    difference = a - b
-                    if isfinite(difference):
-                        delta = difference
-                except OverflowError:
-                    pass
+        raw_delta = None
+        control_id = None
+        if baseline is not None and baseline["attempt_id"] != identity:
+            baseline_design = experiments.get(baseline["experiment_id"], {})
+            if baseline_design.get("eval_contract") == contract:
+                control_id = baseline["attempt_id"]
+                edge(control_id, identity, "compared_to")
+                endpoint = contract.get("endpoint")
+                a = _mapping(row.get("metrics")).get(endpoint)
+                b = _mapping(baseline.get("metrics")).get(endpoint)
+                if (_measured(row) and row.get("measurement_validity") == baseline.get("measurement_validity")
+                        and _number(a) and _number(b)):
+                    with suppress(OverflowError):
+                        value = a - b
+                        if _number(value):
+                            raw_delta = value
+                            delta = -value if contract.get("direction") == "min" else value
+        verdict = row.get("scientific_assessment", "PENDING")
+        implementation = row.get("implementation_assessment", "NOT_CHECKED")
+        conflict = verdict in {"GO", "KILL"} and (
+            implementation != "CLEAN" or not _measured(row) or not row.get("evidence_refs")
+        )
+        if conflict:
+            verdict = "REVIEW_REQUIRED"
+        anchor = anchors[study]
+        is_anchor = anchor is not None and anchor.attempt_id == identity
+        review = bool(unresolved or conflict or design.get("control_exp_id") and not control_id)
+        role = "anchor" if is_anchor else (
+            "stack" if len(parents) > 1 else "spoke" if parents else "standalone"
+        )
         nodes[identity] = {
-            "id": identity, "kind": "attempt", "label": experiment.get("arm_name", identity),
-            "study_id": row.get("study_id"), "state": row.get("state"),
-            "hypothesis_id": hypothesis, "parent_attempt_ids": parents,
-            "verdict": verdict, "verdicts": verdicts, "impl_status": impl,
-            "metric_delta": delta, "gpu_hours": row.get("device_hours_spent", 0),
-            "review": "REVIEW_REQUIRED" if unresolved or len(decisions) > 1 else None,
-            "legacy": bool(unresolved) or (
-                not parents and not comparisons and not facts[identity]
-                and not row.get("source_digest") and not row.get("artifact_refs")
-            ),
+            "id": identity, "kind": "attempt", "label": design.get("arm_name") or identity,
+            "study_id": study, "state": row.get("state"), "role": role,
+            "is_anchor": is_anchor, "anchor_rev": anchor.protocol_rev if is_anchor else None,
+            "hypothesis_id": card.get("hypothesis_id"), "parent_attempt_ids": parents,
+            "control_attempt_id": control_id, "verdict": verdict,
+            "implementation_assessment": implementation,
+            "metric_delta": delta, "raw_metric_delta": raw_delta,
+            "direction": contract.get("direction", "max"),
+            "eval_contract_id": contract.get("eval_contract_id"),
+            "inferential_tier": contract.get("inferential_tier", row.get("inferential_tier")),
+            "gpu_hours": row.get("device_hours_spent", 0),
+            "review": "REVIEW_REQUIRED" if review else None,
+            "legacy": bool(unresolved),
         }
         for reference in row.get("artifact_refs", ()):
             if key := artifact(reference):
@@ -223,60 +263,76 @@ def project_lineage(snapshot, lessons=(), knowledge_edges=(), *, study_id=None, 
         for value in _mapping(_mapping(stage.get("spec")).get("inputs")).values():
             if key := artifact(value):
                 edge(key, target, "uses_artifact")
-        source = stage.get("reused_from_attempt")
-        if source in attempts:
-            edge(source, target, "derived_from")
+        origin = stage.get("reused_from_attempt")
+        if origin in attempts and attempts[origin]["study_id"] == attempts[target]["study_id"]:
+            edge(origin, target, "derived_from")
         if key := artifact(stage.get("checkpoint_ref")):
             edge(target, key, "produces")
+        external = _mapping(stage.get("external_checkpoint"))
+        if key := artifact(external.get("external_pin")):
+            nodes[key]["external"] = True
+            nodes[key]["checkpoint_step"] = external.get("step")
+            edge(target, key, "produces")
 
-    for item in _wire(tuple(knowledge_edges)):
-        source, target = item.get("source_id"), item.get("target_id")
-        kind = item.get("edge_type_id")
-        if source in nodes and target in nodes and kind in EDGE_TYPES:
-            if kind in {"derived_from", "stack", "compared_to", "uses_artifact"}:
-                source, target = target, source
-            edge(source, target, kind)
+    summaries = {}
+    for key in sorted(studies):
+        anchor = anchors[key]
+        summary = _summary(
+            strategies[key], anchor.attempt_id if anchor else None, nodes, attempts, experiments, key,
+        )
+        summaries[key] = summary
+        for identity in summary["clean_wins"]:
+            nodes[identity]["ready_to_stack"] = True
+    single = next(iter(summaries.values())) if len(summaries) == 1 else None
     return {
         "nodes": [nodes[key] for key in sorted(nodes)],
         "edges": [{"from": a, "to": b, "type": kind} for a, b, kind in sorted(edges)],
+        "strategy_summary": single,
+        "strategy_summaries": summaries,
+        "projection_source": "authority",
     }
 
 
 def compute_blast_radius(
-    affected_by: str, defect_stage: str, graph=None, *, snapshot=None, lessons=(),
+    affected_by: str, defect_stage: str, graph: dict | None = None, *,
+    snapshot: object = None, lessons: tuple = (),
 ) -> dict[str, dict[str, str]]:
-    """Propagate evidence downstream without changing or deleting authority history."""
+    """Separate contamination of a dependency from a comparison requiring renewed evidence."""
     if defect_stage not in DEFECT_STAGES:
         raise ValueError("Unknown defect stage")
     if graph is None:
         if snapshot is None:
             raise ValueError("Supply a lineage graph or authority snapshot")
         graph = project_lineage(snapshot, lessons)
-    nodes = {row["id"]: dict(row) for row in graph["nodes"]}
+    nodes = {row["id"]: row for row in graph["nodes"]}
     root = affected_by
-    if root not in nodes and "artifact:" + root in nodes:
-        root = "artifact:" + root
+    if root not in nodes and (digest := _digest(root)):
+        root = "artifact:" + digest
     if root not in nodes:
         raise ValueError("Affected reference is unavailable in this projection")
     outgoing = defaultdict(list)
     for edge in graph["edges"]:
-        if edge["type"] not in EDGE_TYPES:
-            continue
-        if edge["from"] in nodes and edge["to"] in nodes:
+        if edge["type"] in EDGE_TYPES and edge["from"] in nodes and edge["to"] in nodes:
             outgoing[edge["from"]].append((edge["to"], edge["type"]))
     strength = {root: 2}
+    comparisons = set()
     queue = deque([root])
     while queue:
         current = queue.popleft()
         for target, relation in outgoing[current]:
             if defect_stage == "report":
                 continue
-            if defect_stage in ("metric_code", "gate_rule") and relation in ("produces", "uses_artifact"):
+            if (defect_stage in {"metric_code", "gate_rule"}
+                    and relation in {"produces", "uses_artifact"} and current != root):
+                continue
+            if (defect_stage in {"metric_code", "gate_rule"}
+                    and relation == "produces" and nodes[current]["kind"] == "attempt"):
                 continue
             level = strength[current]
-            if relation == "compared_to" or (
-                defect_stage != "train_data" and relation in ("derived_from", "stack")
-            ):
+            if relation == "compared_to":
+                level = 1
+                comparisons.add(target)
+            elif relation in {"derived_from", "stack"} and defect_stage != "train_data":
                 level = 1
             if level > strength.get(target, 0):
                 strength[target] = level
@@ -291,14 +347,20 @@ def compute_blast_radius(
         action = ACTIONS[defect_stage] if level == 2 else (
             "REVIEW_REQUIRED" if level or row.get("legacy") else "NONE"
         )
-        if level == 1 and any(e["to"] == key and e["type"] == "compared_to"
-                              and e["from"] in strength for e in graph["edges"]):
-            action = "RECOMPUTE_METRICS_ONLY" if defect_stage != "gate_rule" else "RECOMPUTE_GATE_ONLY"
+        if level == 1 and key in comparisons:
+            if defect_stage == "metric_code":
+                action = "RECOMPUTE_METRICS_ONLY"
+            elif defect_stage == "gate_rule":
+                action = "RECOMPUTE_GATE_ONLY"
+            elif defect_stage in {"train_data", "infer_input"}:
+                action = "REVIEW_REQUIRED"
         result[key] = {"classification": classification, "action": action}
     return result
 
 
-def annotate_graph(graph, affected_by=None, defect_stage=None) -> dict[str, object]:
+def annotate_graph(
+    graph: dict, affected_by: str | None = None, defect_stage: str | None = None,
+) -> dict[str, object]:
     if bool(affected_by) != bool(defect_stage):
         raise ValueError("Specify both affected-by and defect-stage")
     blast = compute_blast_radius(affected_by, defect_stage, graph) if affected_by else {}
@@ -310,11 +372,11 @@ def annotate_graph(graph, affected_by=None, defect_stage=None) -> dict[str, obje
             if row["classification"] != "UNAFFECTED":
                 row["review"] = "REVIEW_REQUIRED"
         rows.append(row)
-    return {"nodes": rows, "edges": list(graph["edges"]), "blast_radius": blast}
+    return {**graph, "nodes": rows, "edges": list(graph["edges"]), "blast_radius": blast}
 
 
-def dag_layout(graph) -> dict[str, object]:
-    """Compute stable coordinates; render cycles as reviewable rows."""
+def dag_layout(graph: dict) -> dict[str, object]:
+    """Use an anchor spine, parallel spokes and converging multi-parent dependencies."""
     nodes = {row["id"]: dict(row) for row in graph["nodes"]}
     parents = {key: set() for key in nodes}
     for edge in graph["edges"]:
@@ -322,59 +384,100 @@ def dag_layout(graph) -> dict[str, object]:
             parents[edge["to"]].add(edge["from"])
     depths = {}
     try:
-        order = TopologicalSorter({k: sorted(v) for k, v in sorted(parents.items())}).static_order()
+        order = TopologicalSorter({key: sorted(value) for key, value in sorted(parents.items())}).static_order()
         for key in order:
             depths[key] = 1 + max((depths[parent] for parent in parents[key]), default=-1)
     except CycleError:
         for index, key in enumerate(sorted(nodes)):
             depths[key] = index
             nodes[key]["review"] = "REVIEW_REQUIRED"
-    counts = defaultdict(int)
-    for key in sorted(nodes, key=lambda item: (depths[item], item)):
-        depth = depths[key]
-        nodes[key]["x"] = 20 + 270 * depth
-        nodes[key]["y"] = 20 + 114 * counts[depth]
-        counts[depth] += 1
+    columns = defaultdict(list)
+    for key in nodes:
+        columns[depths[key]].append(key)
+    tallest = max((len(column) for column in columns.values()), default=1)
+    for depth, column in sorted(columns.items()):
+        column.sort(key=lambda key: (
+            not nodes[key].get("is_anchor", False),
+            not nodes[key].get("ready_to_stack", False),
+            nodes[key].get("kind") == "artifact",
+            key,
+        ))
+        center = (tallest - 1) * 62
+        start = center - (len(column) - 1) * 62
+        for index, key in enumerate(column):
+            nodes[key]["x"] = 24 + 300 * depth
+            nodes[key]["y"] = 96 + start + 124 * index
     return {
         **graph, "nodes": list(nodes.values()),
-        "width": 40 + 270 * (max(depths.values(), default=0) + 1),
-        "height": 40 + 114 * max(counts.values(), default=1),
+        "width": max(900, 48 + 300 * (max(depths.values(), default=0) + 1)),
+        "height": 130 + 124 * tallest,
     }
 
 
-def svg_dag(graph) -> str:
-    """Return self-contained SVG. User-controlled values are text only."""
+def svg_dag(graph: dict) -> str:
+    """Return standalone escaped SVG with an accessible decision legend."""
     data = dag_layout(graph)
     nodes = {row["id"]: row for row in data["nodes"]}
+    summary = data.get("strategy_summary") or {}
+    title = (
+        f'{summary.get("mode", "Experiment lineage")} · '
+        f'Anchor {summary.get("anchor_attempt_id") or "—"} · '
+        f'Spokes {summary.get("fanout", 0)} · '
+        f'Clean wins {summary.get("clean_wins_since_anchor", 0)}'
+        f'/{summary.get("min_clean_wins_to_stack", "—")}'
+    )
+    if summary.get("ready_for_stack"):
+        title += " · READY TO STACK"
     parts = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{data["width"]}" '
         f'height="{data["height"]}" role="img" aria-label="Experiment lineage">',
         '<defs><marker id="arrow" markerWidth="7" markerHeight="7" refX="6" refY="3" '
         'orient="auto"><path d="M0,0 L6,3 L0,6 Z" fill="#62758a"/></marker></defs>',
+        f'<text x="24" y="28" font-size="16" font-family="sans-serif">{escape(title)}</text>',
+        '<text x="24" y="55" font-size="12" font-family="sans-serif">'
+        '⚓ Managed base · Solid dependency · Dashed comparison · Blue merge · Green clean GO · Amber review'
+        '</text>',
     ]
     for edge in data["edges"]:
         a, b = nodes.get(edge["from"]), nodes.get(edge["to"])
         if a is None or b is None:
             continue
+        x1, y1 = a["x"] + 240, a["y"] + 48
+        x2, y2 = b["x"], b["y"] + 48
+        middle = (x1 + x2) / 2
         dash = ' stroke-dasharray="5 4"' if edge["type"] == "compared_to" else ""
+        color = "#2056a9" if edge["type"] == "stack" else "#62758a"
+        width = 2.5 if edge["type"] == "stack" else 1.2
         parts.append(
-            f'<path d="M{a["x"]+220},{a["y"]+40} L{b["x"]},{b["y"]+40}" '
-            f'fill="none" stroke="#62758a" marker-end="url(#arrow)"{dash}>'
+            f'<path d="M{x1},{y1} C{middle},{y1} {middle},{y2} {x2},{y2}" '
+            f'fill="none" stroke="{color}" stroke-width="{width}" marker-end="url(#arrow)"{dash}>'
             f'<title>{escape(str(edge["type"]))}</title></path>'
         )
     for row in nodes.values():
-        x, y = row["x"], row["y"]
-        color = "#fff1df" if row.get("review") else "#edf4ff"
-        parts.append(f'<g transform="translate({x} {y})"><rect width="220" height="88" '
-                     f'rx="8" fill="{color}" stroke="#8ca7c5"/>')
+        color = "#fff1df" if row.get("review") else (
+            "#ddf5e5" if row.get("ready_to_stack") else "#dce9ff" if row.get("is_anchor") else "#f2f6fb"
+        )
+        label = str(row.get("label") or row["id"])
+        role = "⚓ ANCHOR" if row.get("is_anchor") else str(row.get("role") or row["kind"]).upper()
+        delta = row.get("metric_delta")
+        delta_text = f"{delta:+.5g}" if _number(delta) else "—"
+        hours = row.get("gpu_hours")
+        hour_text = f"{hours:.2f}" if _number(hours) else "—"
         labels = [
-            str(row.get("label") or row["id"])[:31],
-            str(row.get("verdict") or row["kind"]),
-            f'Δ {row.get("metric_delta")} · GPU h {row.get("gpu_hours", "—")}',
-            str(row.get("review") or row.get("classification") or ""),
+            label[:33],
+            f'{role} · {row.get("verdict") or row["kind"]}',
+            f'{row.get("eval_contract_id") or "—"} · Δ {delta_text} · GPU h {hour_text}',
+            str(row.get("review") or ("READY TO STACK" if row.get("ready_to_stack") else "")
+                or row.get("implementation_assessment") or ""),
         ]
-        for index, label in enumerate(labels):
-            parts.append(f'<text x="9" y="{18 + index * 19}" font-size="12" '
-                         f'font-family="sans-serif">{escape(label)}</text>')
+        parts.append(
+            f'<g transform="translate({row["x"]} {row["y"]})"><title>{escape(label)}</title>'
+            f'<rect width="240" height="96" rx="8" fill="{color}" stroke="#8ca7c5"/>'
+        )
+        for index, line in enumerate(labels):
+            parts.append(
+                f'<text x="9" y="{18 + index * 21}" font-size="12" '
+                f'font-family="sans-serif">{escape(line[:38])}</text>'
+            )
         parts.append("</g>")
     return "".join(parts) + "</svg>"

@@ -76,11 +76,25 @@ def _promotion_revision(
             d.MeasurementValidity.VALID_OBSERVED, d.MeasurementValidity.VALID_PROTECTED,
         }
         or attempt.implementation_assessment != d.ImplementationAssessment.CLEAN
-        or attempt.scientific_assessment in {d.ScientificAssessment.KILL, d.ScientificAssessment.RETRACTED}
+        or attempt.scientific_assessment in {
+            d.ScientificAssessment.KILL, d.ScientificAssessment.RETRACTED, d.ScientificAssessment.INCONCLUSIVE,
+        }
     ):
         raise ProtocolError(
             ErrorCode.ADMISSION_REFUSED, "Promotion requires a clean measured attempt and its exact source",
         )
+    strategy = d.experiment_strategy_defaults(revision.experiment_strategy)
+    if strategy["require_full_contract_for_base"]:
+        design = next((
+            row for row in snapshot.experiments
+            if row.experiment_id == attempt.experiment_id and row.study_id == study_id
+        ), None)
+        full = next((
+            row for row in revision.eval_contracts
+            if row.eval_contract_id == strategy["full_contract_id"]
+        ), None)
+        if design is None or full is None or design.eval_contract != full:
+            raise ProtocolError(ErrorCode.ADMISSION_REFUSED, "Promotion requires the configured full contract")
     origin = revisions.get(attempt.protocol_rev)
     if origin is None or origin.measurement_digest != revision.measurement_digest:
         raise ProtocolError(

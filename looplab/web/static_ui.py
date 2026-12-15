@@ -259,7 +259,8 @@ function graph(data) {
         members.style.setProperty('--columns', Math.min(group.attempts.length, group.columns));
         for (const attempt of group.attempts) {
           const card = node('article', undefined, 'attempt');
-          card.append(button(attempt.id, () => detail(attempt.id)),
+          const title = (attempt.is_anchor ? '⚓ ANCHOR · ' : '') + attempt.id;
+          card.append(button(title, () => detail(attempt.id)),
             node('small', attempt.arm + ' · ' + attempt.study_id, 'muted'), paintBadges(attempt.badges));
           const ids = predecessors.get(attempt.id) || [];
           if (ids.length) {
@@ -456,11 +457,23 @@ function lineageView(data) {
     refX:7, refY:4, orient:'auto'});
   marker.append(svgNode('path', {d:'M0 0 L7 4 L0 8 Z', fill:'#62758a'}));
   defs.append(marker); svg.append(defs);
+  const summary = data.strategy_summary;
+  if (summary) {
+    const status = [
+      summary.mode, '⚓ ' + (summary.anchor_attempt_id || '—'),
+      'Spokes ' + summary.fanout + '/' + summary.target_fanout,
+      'Clean wins ' + summary.clean_wins_since_anchor + '/' + summary.min_clean_wins_to_stack,
+      summary.ready_for_stack ? 'READY TO STACK' : ''
+    ].filter(Boolean).join(' · ');
+    svg.append(svgNode('text', {x:24, y:28}, status));
+  }
+  svg.append(svgNode('text', {x:24, y:56},
+    'Solid dependency · Dashed comparison · Blue merge · Green clean GO · Amber review'));
   const records = new Map(data.nodes.map(row => [row.id, row]));
   for (const edge of data.edges) {
     const source = records.get(edge.from), target = records.get(edge.to);
     if (!source || !target) continue;
-    const x = source.x + 220, y = source.y + 44, end = target.x, bottom = target.y + 44;
+    const x = source.x + 240, y = source.y + 48, end = target.x, bottom = target.y + 48;
     const middle = (x + end) / 2;
     const line = svgNode('path', {
       d:`M${x} ${y} C${middle} ${y} ${middle} ${bottom} ${end} ${bottom}`,
@@ -473,16 +486,19 @@ function lineageView(data) {
   }
   for (const row of data.nodes) {
     const group = svgNode('g', {transform:`translate(${row.x} ${row.y})`});
-    const fill = row.review ? '#fff1df' : row.kind === 'artifact' ? '#edf7ef' : '#edf4ff';
-    group.append(svgNode('rect', {width:220, height:88, rx:8, stroke:'#8ca7c5', fill}));
-    group.append(svgNode('title', {}, JSON.stringify(row)));
+    const fill = row.review ? '#fff1df' : row.ready_to_stack ? '#ddf5e5' :
+      row.is_anchor ? '#dce9ff' : row.kind === 'artifact' ? '#edf7ef' : '#edf4ff';
+    group.append(svgNode('rect', {width:240, height:96, rx:8, stroke:'#8ca7c5', fill}));
+    group.append(svgNode('title', {}, [
+      row.label, row.id, row.eval_contract_id, row.verdict, row.implementation_assessment, row.action
+    ].filter(Boolean).join(' · ')));
     const delta = Number.isFinite(row.metric_delta) ? row.metric_delta.toPrecision(4) : '—';
     const hours = Number.isFinite(row.gpu_hours) ? row.gpu_hours.toFixed(2) : '—';
     const lines = [
       String(row.label || row.id).slice(0, 29),
-      row.verdict || row.kind,
-      `Δ ${delta} · GPU h ${hours}`,
-      row.classification || row.review || ''
+      [row.is_anchor ? '⚓ ANCHOR' : row.role, row.verdict || row.kind].filter(Boolean).join(' · '),
+      `${row.eval_contract_id || '—'} · Δ ${delta} · GPU h ${hours}`,
+      row.review || (row.ready_to_stack ? 'READY TO STACK' : row.implementation_assessment) || ''
     ];
     lines.forEach((value, i) => group.append(svgNode('text', {x:9, y:18 + i * 19}, value)));
     if (row.kind === 'attempt') {
@@ -499,6 +515,20 @@ function lineageView(data) {
     svg.append(group);
   }
   box.append(svg);
+  const fallback = node('details');
+  fallback.append(node('summary', 'Accessible experiment table'));
+  const table = node('table'), head = table.createTHead().insertRow();
+  for (const label of ['Attempt', 'Role', 'Contract', 'Parents', 'Decision', 'Implementation', 'Delta']) {
+    const cell = node('th', label); cell.scope = 'col'; head.append(cell);
+  }
+  const body = table.createTBody();
+  for (const item of data.nodes.filter(row => row.kind === 'attempt')) {
+    const line = body.insertRow();
+    const values = [item.id, item.role, item.eval_contract_id, item.parent_attempt_ids.join(', '),
+      item.verdict, item.implementation_assessment, item.metric_delta];
+    for (const value of values) line.insertCell().textContent = value ?? '—';
+  }
+  fallback.append(table); box.append(fallback);
   return box;
 }
 

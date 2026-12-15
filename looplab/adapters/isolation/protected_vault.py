@@ -55,22 +55,21 @@ def _unique_json(pairs: list[tuple[str, object]]) -> dict:
 
 
 def _vector_contract(binding: d.ProtectedBinding) -> None:
-    for values in (binding.required_check_ids, binding.primary_check_ids, binding.ordered_arm_sequence):
-        if (not isinstance(values, tuple) or any(type(x) is not str or not x.strip() for x in values)
-            or len(values) != len(set(values))):
-            raise ValueError("Protected check and arm identifiers must be distinct")
-    if bool(binding.required_check_ids) != bool(binding.primary_check_ids):
-        raise ValueError("A vector contract requires primary and required check IDs")
-    if not set(binding.primary_check_ids) <= set(binding.required_check_ids):
-        raise ValueError("Primary endpoints must be required checks")
-    if binding.ordered_arm_sequence and (
-        binding.tier != d.InferentialTier.FINAL_LOCKBOX or not binding.primary_check_ids
-    ):
-        raise ValueError("Ordered arms require a preregistered final vector contract")
+    d.validate_vector_contract(
+        binding.tier, binding.required_check_ids,
+        binding.primary_check_ids, binding.ordered_arm_sequence,
+    )
 
 
 def _check_prediction_order(binding: d.ProtectedBinding, predictions: bytes) -> None:
     if not binding.ordered_arm_sequence:
+        if binding.primary_check_ids:
+            try:
+                bundle = json.loads(predictions.decode("utf-8"), object_pairs_hook=_unique_json)
+            except (ValueError, UnicodeError):
+                return
+            if isinstance(bundle, Mapping) and ("arms" in bundle or "ordered_arm_sequence" in bundle):
+                raise ValueError("An arm bundle requires a preregistered arm order")
         return
     try:
         bundle = json.loads(predictions.decode("utf-8"), object_pairs_hook=_unique_json)
@@ -80,6 +79,10 @@ def _check_prediction_order(binding: d.ProtectedBinding, predictions: bytes) -> 
         raise ValueError("Expected a prediction bundle with an ordered arms array") from None
     if not isinstance(arms, list) or actual != binding.ordered_arm_sequence:
         raise ValueError("Prediction arm order differs from the frozen contract")
+    if "ordered_arm_sequence" in bundle:
+        declared = bundle["ordered_arm_sequence"]
+        if not isinstance(declared, list) or tuple(declared) != binding.ordered_arm_sequence:
+            raise ValueError("Prediction order declaration differs from the frozen contract")
 
 
 def _vector_score(
@@ -100,6 +103,12 @@ def _vector_score(
         or set(primary) & set(guards)
         or set(primary) | set(guards) != set(binding.required_check_ids)):
         raise ValueError("Computed checks differ from the preregistered family")
+    if "arms" in obj:
+        arms = obj["arms"]
+        if (not binding.ordered_arm_sequence or not isinstance(arms, list)
+                or not all(isinstance(item, Mapping) for item in arms)
+                or tuple(item.get("arm_id") for item in arms) != binding.ordered_arm_sequence):
+            raise ValueError("The scorer returned an unregistered arm bundle")
     sequence = obj.get("ordered_arm_sequence", [])
     if not isinstance(sequence, list) or tuple(sequence) != binding.ordered_arm_sequence:
         raise ValueError("Scored arm order differs from the frozen contract")
@@ -109,17 +118,27 @@ def _vector_score(
         if not isinstance(row, dict) or "score" not in row or "p_value" not in row:
             raise ValueError("A primary endpoint requires score and p_value")
         endpoints.append(SealedScore(row["score"], row["p_value"]))
-    adjusted, rejected = holm_bonferroni((row.p_value for row in endpoints), alpha)
+    wave = binding.tier == d.InferentialTier.CONFIRMATORY_WAVE
+    if wave:
+        # The confirmatory claim is a conjunction of every primary endpoint.
+        # Its valid intersection-union p-value is max(raw p_i).
+        # Only the ledger performs Holm, once, across preregistered arms.
+        adjusted = tuple(row.p_value for row in endpoints)
+        rejected = tuple(False for _ in endpoints)
+    else:
+        adjusted, rejected = holm_bonferroni((row.p_value for row in endpoints), alpha)
     checks = {}
     reported = {}
     for name, row, adj, reject in zip(binding.primary_check_ids, endpoints, adjusted, rejected, strict=True):
         direction = primary[name].get("direction_pass", True)
         if type(direction) is not bool:
             raise ValueError("Endpoint direction_pass must be boolean")
-        checks[name] = "PASS" if reject and direction else "FAIL"
+        checks[name] = "UNKNOWN" if wave else ("PASS" if reject and direction else "FAIL")
         reported[name] = {
             "score": row.score, "p_value": row.p_value,
-            "adjusted_p_value": adj, "rejected": reject, "direction_pass": direction,
+            "adjusted_p_value": None if wave else adj,
+            "rejected": None if wave else reject,
+            "direction_pass": direction,
         }
     for name, row in guards.items():
         status = row.get("status") if isinstance(row, Mapping) else row
@@ -133,7 +152,8 @@ def _vector_score(
         item["direction_pass"] for item in reported.values()
     )
     sealed = SealedScore(
-        sum(status == "PASS" for status in checks.values()) / len(checks),
+        (sum(row.score for row in endpoints) / len(endpoints) if wave
+         else sum(status == "PASS" for status in checks.values()) / len(checks)),
         max(adjusted) if eligible else 1.0,
     )
     return sealed, {
@@ -144,7 +164,29 @@ def _vector_score(
         "primary": reported,
         "overall_pass": overall,
         "family_alpha": alpha,
+        "correction": "holm_across_arms_iut" if wave else "holm_across_primary_endpoints",
     }
+
+
+def _disclosed_vector(
+    binding: d.ProtectedBinding, details: Mapping[str, object], rejected: bool,
+) -> dict:
+    """Render one consistent decision from the preregistered statistical family."""
+    checks = dict(details["computed_checks"])
+    primary = {key: dict(value) for key, value in details["primary"].items()}
+    if set(checks) != set(binding.required_check_ids) or set(primary) != set(binding.primary_check_ids):
+        raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Stored vector family differs from its binding")
+    if binding.tier == d.InferentialTier.CONFIRMATORY_WAVE:
+        if details.get("correction") != "holm_across_arms_iut":
+            raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Legacy wave requires statistical reconciliation")
+        for name, endpoint in primary.items():
+            endpoint["rejected"] = rejected
+            endpoint["rejection_scope"] = "joint_arm"
+            checks[name] = "PASS" if rejected and endpoint["direction_pass"] else "FAIL"
+    passed = all(value == "PASS" for value in checks.values())
+    if passed != rejected:
+        raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Vector checks disagree with the statistical ledger")
+    return {**details, "computed_checks": checks, "primary": primary, "overall_pass": passed}
 
 
 class ProtectedSigner:
@@ -256,6 +298,8 @@ class ProtectedVault:
         self, binding: d.ProtectedBinding, allowed_slots: tuple[str, ...], wave_id: str | None,
     ) -> tuple[str | None, str | None]:
         if self.alpha_ledger is None:
+            if binding.primary_check_ids and binding.tier == d.InferentialTier.CONFIRMATORY_WAVE:
+                raise ValueError("A confirmatory vector requires its statistical ledger")
             if binding.tier == d.InferentialTier.FINAL_LOCKBOX and wave_id is not None:
                 raise ValueError("Final lockbox does not take a wave identifier")
             return None, wave_id
@@ -376,6 +420,8 @@ class ProtectedVault:
             if meta is None:
                 raise ProtocolError(ErrorCode.LOCKBOX_EXHAUSTED, "Ticket is unknown or binding differs")
             scope_key, wave_id, release_id, state, synced = meta
+            if (release_id is None) != (self.alpha_ledger is None):
+                raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Statistical ledger configuration changed")
             if state == "SCORED" and not synced and self.alpha_ledger is not None:
                 self._sync_score(db, binding)
                 return
@@ -393,32 +439,36 @@ class ProtectedVault:
                     self.registered(decode_value(d.ProtectedBinding, json.loads(row[0]))) for row in assigned
                 ):
                     raise ProtocolError(ErrorCode.EMBARGO_ACTIVE, "The protected wave is not fully registered")
-            _vector_contract(binding)
-            if ordered_arm_sequence is not None and (
-                isinstance(ordered_arm_sequence, str)
-                or tuple(ordered_arm_sequence) != binding.ordered_arm_sequence
-            ):
-                raise ValueError("Scoring arm order differs from the locked contract")
-            _check_prediction_order(binding, predictions)
-            for check in (self.pre_burn_check, pre_burn_check):
-                if check is not None and check(binding, predictions) is not True:
-                    raise ValueError("Protected pre-burn validation did not pass")
-            family_alpha = 0.05
-            if self.alpha_ledger is not None:
-                if release_id is None:
-                    raise ValueError("Missing statistical release")
-                if binding.tier == d.InferentialTier.FINAL_LOCKBOX:
-                    family_alpha = float(LOCKBOX_ALPHA)
-                    self.alpha_ledger.begin_lockbox_burn(release_id, binding.slot_id)
-                elif binding.primary_check_ids:
-                    _, number, _ = self.alpha_ledger.wave_enrollment(release_id, wave_id=wave_id)
-                    family_alpha = float(SEQUENTIAL_ALPHA_SPENDING_FULL_SPLIT[number - 1])
+        _vector_contract(binding)
+        if ordered_arm_sequence is not None and (
+            isinstance(ordered_arm_sequence, str)
+            or tuple(ordered_arm_sequence) != binding.ordered_arm_sequence
+        ):
+            raise ValueError("Scoring arm order differs from the locked contract")
+        _check_prediction_order(binding, predictions)
+        for check in (self.pre_burn_check, pre_burn_check):
+            if check is not None and check(binding, predictions) is not True:
+                raise ValueError("Protected pre-burn validation did not pass")
+        family_alpha = float(LOCKBOX_ALPHA)
+        if self.alpha_ledger is not None:
+            if release_id is None:
+                raise ValueError("Missing statistical release")
+            if binding.tier == d.InferentialTier.CONFIRMATORY_WAVE and binding.primary_check_ids:
+                _, number, _ = self.alpha_ledger.wave_enrollment(release_id, wave_id=wave_id)
+                family_alpha = float(SEQUENTIAL_ALPHA_SPENDING_FULL_SPLIT[number - 1])
+        elif binding.tier == d.InferentialTier.CONFIRMATORY_WAVE and binding.primary_check_ids:
+            raise ValueError("A confirmatory vector requires its statistical ledger")
+        if not self.registered(binding):
+            raise ProtocolError(ErrorCode.ADMISSION_REFUSED, "Protected admission changed before burning")
+        with self._transaction() as db:
             burned = db.execute("""
                 UPDATE protected_tickets SET state = 'PRE_READ_BURNED'
                 WHERE ticket = ? AND binding = ? AND prediction_digest = ? AND state = 'MINTED'
             """, (binding.lockbox_ticket, frozen_binding, sha256(predictions).hexdigest())).rowcount
             if burned != 1:
                 raise ProtocolError(ErrorCode.LOCKBOX_EXHAUSTED, "Ticket is spent or predictions differ")
+            if self.alpha_ledger is not None and binding.tier == d.InferentialTier.FINAL_LOCKBOX:
+                self.alpha_ledger.begin_lockbox_burn(release_id, binding.slot_id)
         # Commit before the scorer can access labels, including if the worker crashes while scoring.
         sealed: SealedScore | None = None
         try:
@@ -430,13 +480,22 @@ class ProtectedVault:
                 result = d.canonical_json({
                     "score": sealed.score, "p_value": sealed.p_value,
                     "overall_pass": extras["overall_pass"], "details": extras,
+                    "rejected": extras["overall_pass"],
                 })
             elif self.alpha_ledger is not None:
                 sealed, extras = _parse_statistical_score(result)
                 result = d.canonical_json({"score": sealed.score, "p_value": sealed.p_value, "details": extras})
-        except Exception:
-            if self.alpha_ledger is not None and binding.tier == d.InferentialTier.FINAL_LOCKBOX:
-                self.alpha_ledger.finish_lockbox_burn(None)
+        except Exception:  # noqa: BLE001 — Every scorer failure permanently consumes the ticket.
+            outcome = "OUTCOME_UNKNOWN" if binding.tier == d.InferentialTier.FINAL_LOCKBOX else "FAILED"
+            with self._transaction() as db:
+                db.execute(
+                    "UPDATE protected_tickets SET state=?, result=NULL, alpha_synced=0 "
+                    "WHERE ticket=? AND binding=? AND state='PRE_READ_BURNED'",
+                    (outcome, binding.lockbox_ticket, frozen_binding),
+                )
+            if self.alpha_ledger is not None:
+                with self._transaction() as db:
+                    self._sync_score(db, binding)
             raise
         with self._transaction() as db:
             updated = db.execute(
@@ -466,23 +525,33 @@ class ProtectedVault:
         if self.alpha_ledger is None:
             raise ValueError("Statistical synchronization requires a ledger")
         row = db.execute(
-            "SELECT wave_id, release_id, result FROM protected_tickets WHERE ticket=? AND binding=? "
-            "AND state='SCORED' AND alpha_synced=0",
+            "SELECT wave_id, release_id, result, state FROM protected_tickets WHERE ticket=? AND binding=? "
+            "AND state IN ('SCORED','FAILED','OUTCOME_UNKNOWN','INVALIDATED') AND alpha_synced=0",
             (binding.lockbox_ticket, d.canonical_json(binding)),
         ).fetchone()
         if not row:
             return
-        wave, release, raw = row
-        stored = json.loads(raw)
-        sealed = SealedScore(stored["score"], stored["p_value"])
+        wave, release, raw, state = row
+        sealed = None
+        if state == "SCORED":
+            stored = json.loads(raw)
+            sealed = SealedScore(stored["score"], stored["p_value"])
         found = self.alpha_ledger.release_for_digest(binding.release_digest)
         if not found or found[0] != release:
             raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Statistical release differs")
         if binding.tier == d.InferentialTier.CONFIRMATORY_WAVE:
             self.alpha_ledger.wave_enrollment(release, wave_id=wave)
-            self.alpha_ledger.settle_slot(wave, binding.slot_id, sealed)
+            if state == "INVALIDATED":
+                self.alpha_ledger.retract_slot(wave, binding.slot_id)
+            else:
+                self.alpha_ledger.settle_slot(wave, binding.slot_id, sealed)
+        elif state == "INVALIDATED":
+            self.alpha_ledger.invalidate_unburned_or_burned_lockbox(release, binding.slot_id)
         else:
-            self.alpha_ledger.require_lockbox(release, binding.slot_id, sealed)
+            if sealed is not None:
+                self.alpha_ledger.require_lockbox(release, binding.slot_id, sealed)
+            else:
+                self.alpha_ledger.require_spent_lockbox(release, binding.slot_id)
             self.alpha_ledger.finish_lockbox_burn(sealed)
         db.execute("UPDATE protected_tickets SET alpha_synced=1 WHERE ticket=?", (binding.lockbox_ticket,))
 
@@ -496,21 +565,17 @@ class ProtectedVault:
                 (binding.lockbox_ticket, frozen_binding),
             ).fetchone()
             changed = db.execute("""
-                UPDATE protected_tickets SET state = 'INVALIDATED', result = NULL
-                WHERE ticket = ? AND binding = ? AND state IN ('MINTED', 'PRE_READ_BURNED', 'INVALIDATED')
+                UPDATE protected_tickets SET state = 'INVALIDATED', result = NULL, alpha_synced=0
+                WHERE ticket = ? AND binding = ?
+                AND state IN ('MINTED', 'PRE_READ_BURNED', 'INVALIDATED', 'FAILED', 'OUTCOME_UNKNOWN')
             """, (binding.lockbox_ticket, frozen_binding)).rowcount
             if not changed or meta is None:
                 raise ProtocolError(ErrorCode.INVALID_REQUEST, "The protected slot cannot be invalidated")
-            wave_id, release_id = meta
+            if (meta[1] is None) != (self.alpha_ledger is None):
+                raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Statistical ledger configuration changed")
         if self.alpha_ledger is not None:
-            if binding.tier == d.InferentialTier.CONFIRMATORY_WAVE:
-                if wave_id is None:
-                    raise ValueError("Missing statistical wave")
-                self.alpha_ledger.retract_slot(wave_id, binding.slot_id)
-            else:
-                if release_id is None:
-                    raise ValueError("Missing statistical release")
-                self.alpha_ledger.invalidate_unburned_or_burned_lockbox(release_id, binding.slot_id)
+            with self._transaction() as db:
+                self._sync_score(db, binding)
 
     def _require_owner(self, actor: d.AccessContext, action: str, binding: d.ProtectedBinding) -> None:
         if (actor.namespace_id != binding.namespace_id or actor.role != "owner" or not actor.session_id
@@ -523,17 +588,28 @@ class ProtectedVault:
         self._require_owner(actor, "disclose", binding)
         with self._transaction() as db:
             if self.alpha_ledger is not None:
-                self._sync_score(db, binding)
+                pending = db.execute(
+                    "SELECT binding FROM protected_tickets WHERE scope_key=("
+                    "SELECT scope_key FROM protected_tickets WHERE ticket=? AND binding=?) "
+                    "AND alpha_synced=0 AND state IN ('SCORED','FAILED','OUTCOME_UNKNOWN','INVALIDATED')",
+                    (binding.lockbox_ticket, d.canonical_json(binding)),
+                ).fetchall()
+                for item in pending:
+                    self._sync_score(db, decode_value(d.ProtectedBinding, json.loads(item[0])))
             row = db.execute("""
                 SELECT t.state, t.result, t.wave_id, t.release_id
                 FROM protected_tickets t JOIN protected_releases r ON t.scope_key = r.scope_key
-                WHERE t.ticket = ? AND t.binding = ? AND t.state IN ('SCORED', 'INVALIDATED')
+                WHERE t.ticket = ? AND t.binding = ?
+                AND t.state IN ('SCORED', 'INVALIDATED', 'FAILED', 'OUTCOME_UNKNOWN')
                 AND r.slot_count = (SELECT count(*) FROM protected_tickets s
-                                    WHERE s.scope_key = r.scope_key AND s.state IN ('SCORED', 'INVALIDATED'))
+                                    WHERE s.scope_key = r.scope_key
+                                    AND s.state IN ('SCORED', 'INVALIDATED', 'FAILED', 'OUTCOME_UNKNOWN'))
             """, (binding.lockbox_ticket, d.canonical_json(binding))).fetchone()
         if row is None:
             raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "No protected disclosure is available")
         ticket_state, stored_result, wave_id, release_id = row
+        if (release_id is None) != (self.alpha_ledger is None):
+            raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Statistical ledger configuration changed")
         if self.alpha_ledger is not None:
             view = (
                 self.alpha_ledger.wave_view(wave_id)
@@ -543,6 +619,8 @@ class ProtectedVault:
             slot_view = next((slot for slot in view.slots if slot.arm_id == binding.slot_id), None)
             if view.state != "RELEASED" or slot_view is None:
                 raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Statistical ledger embargo is still active")
+            if slot_view.state != ticket_state:
+                raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Protected ticket and ledger outcomes differ")
             details: Mapping[str, object] = {}
             if ticket_state == "SCORED" and stored_result:
                 details = json.loads(stored_result).get("details", {})
@@ -560,13 +638,12 @@ class ProtectedVault:
             }
             if details:
                 if binding.primary_check_ids:
-                    passed = details.get("overall_pass") is True and slot_view.rejected is True
-                    details = {**details, "overall_pass": passed}
-                    payload["overall_pass"] = passed
+                    details = _disclosed_vector(binding, details, slot_view.rejected is True)
+                    payload["overall_pass"] = details["overall_pass"]
                 payload["details"] = details
             result = d.canonical_json(payload)
         else:
-            result = d.canonical_json({"outcome": "INVALIDATED"}) if ticket_state == "INVALIDATED" else stored_result
+            result = stored_result if ticket_state == "SCORED" else d.canonical_json({"outcome": ticket_state})
         ref = write_artifact(result)
         if ref.sha256 != sha256(result).hexdigest():
             raise ValueError("Disclosed artifact digest differs from the scored result")

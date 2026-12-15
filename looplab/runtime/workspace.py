@@ -6,6 +6,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
+import json
 import os
 import re
 from pathlib import Path, PurePosixPath
@@ -72,15 +73,103 @@ SKILL_TREE_LIMIT = 256 * 1024
 _SKILL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}\Z")
 
 
+def _inside_git(root: Path) -> bool:
+    """A broken Git marker must not silently turn a repository into a plain directory."""
+    root = Path(root).absolute()
+    for parent in (root, *root.parents):
+        try:
+            (parent / ".git").lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+        return True
+    return False
+
+
+def checked_git_provenance(root: Path, *, forbid_dirty_git: bool = False) -> dict:
+    root = Path(root)
+    inside = _inside_git(root)
+    result = git_provenance(root)
+    if inside and forbid_dirty_git and result["git_dirty"] is not False:
+        raise ProtocolError(ErrorCode.ADMISSION_REFUSED, "A verified clean Git workspace is required")
+    if inside:
+        try:
+            index = _git(root, "ls-files", "--stage", "-z", "--", ".", read_only=True, timeout=5)
+        except (OSError, subprocess.SubprocessError) as error:
+            if forbid_dirty_git:
+                raise ProtocolError(
+                    ErrorCode.ADMISSION_REFUSED, "Git index could not be verified",
+                ) from error
+        else:
+            if any(row.startswith(b"160000 ") for row in index.split(b"\0")):
+                raise ProtocolError(
+                    ErrorCode.ADMISSION_REFUSED,
+                    "Git submodules require a separately materialized source snapshot",
+                )
+    return result
+
+
+@contextmanager
+def directory_fd(path: Path) -> Iterator[int]:
+    """Open every directory component without following symbolic links."""
+    path = Path(path)
+    if ".." in path.parts:
+        raise ValueError("Parent traversal is forbidden")
+    path = path.absolute()
+    if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY"):
+        raise OSError("Descriptor-relative directory traversal is unavailable")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    descriptor = os.open(path.anchor, flags)
+    try:
+        for component in path.parts[1:]:
+            child = os.open(component, flags, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = child
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+def _file_identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+@contextmanager
+def secure_regular(path: Path) -> Iterator:
+    """Pin the parent and file descriptors and recheck the pathname on exit."""
+    path = Path(path).absolute()
+    if not path.name or ".." in path.parts:
+        raise ValueError("Expected a regular file path")
+    with directory_fd(path.parent) as parent:
+        before = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError("Expected a regular file without symbolic links")
+        flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+        descriptor = os.open(path.name, flags, dir_fd=parent)
+        with os.fdopen(descriptor, "rb", buffering=0) as stream:
+            opened = os.fstat(stream.fileno())
+            if not stat.S_ISREG(opened.st_mode) or _file_identity(before) != _file_identity(opened):
+                raise ValueError("File changed before opening")
+            yield stream
+            after = os.fstat(stream.fileno())
+            if _file_identity(opened) != _file_identity(after):
+                raise ValueError("File changed while reading")
+            with directory_fd(path.parent) as checked_parent:
+                final = os.stat(path.name, dir_fd=checked_parent, follow_symlinks=False)
+                if _file_identity(after) != _file_identity(final):
+                    raise ValueError("File path changed while reading")
+
+
 def git_provenance(root: Path, *, timeout_s: float = 5.0) -> dict:
     """Capture branch, commit and dirty status in one bounded Git invocation."""
     unknown = {"git_head_sha": None, "git_branch": None, "git_dirty": None}
-    if not (root / ".git").exists():
+    if not _inside_git(root):
         return unknown
     try:
         raw = _git(
             root, "status", "--porcelain=v2", "--branch", "-z",
-            "--untracked-files=normal", "--ignore-submodules=all",
+            "--untracked-files=normal", "--ignore-submodules=none",
             read_only=True, timeout=timeout_s,
         )
     except (OSError, subprocess.SubprocessError):
@@ -98,6 +187,8 @@ def git_provenance(root: Path, *, timeout_s: float = 5.0) -> dict:
                 branch = value
         elif part and not part.startswith(b"# "):
             dirty = True
+    if not raw or b"# branch.oid " not in raw or b"# branch.head " not in raw:
+        return unknown
     return {"git_head_sha": head, "git_branch": branch, "git_dirty": dirty}
 
 
@@ -106,51 +197,88 @@ def _skill_error(reason: str) -> ProtocolError:
 
 
 def project_skill_files(root: Path) -> dict[str, bytes]:
-    """Read only bounded declarative files, without following symbolic links."""
-    root = Path(root)
-    if root.is_symlink() or not root.is_dir():
-        raise _skill_error("Expected a real workspace directory")
-    root = root.resolve(strict=True)
-    skill_root = contained_path(root, ".looplab/skills")
-    if not skill_root.exists():
-        return {}
-    if not skill_root.is_dir():
-        raise _skill_error("The skills root must be a directory")
+    """Read declarative project skills with bounded traversal and descriptor-relative I/O."""
+    root = Path(root).absolute()
     result: dict[str, bytes] = {}
     total = 0
-    for directory in sorted(skill_root.iterdir()):
-        info = directory.lstat()
-        if stat.S_ISLNK(info.st_mode):
-            raise _skill_error("Symbolic links are forbidden in project skills")
-        if not stat.S_ISDIR(info.st_mode) or not _SKILL_ID.fullmatch(directory.name):
-            raise _skill_error("Expected a valid project skill directory")
-        for path, is_dir in tree_entries(directory):
-            relative = path.relative_to(root).as_posix()
-            checked = contained_path(root, relative)
-            if checked.resolve(strict=True) != checked or not checked.is_relative_to(skill_root):
-                raise _skill_error("Project skill escaped the workspace")
-            if is_dir:
-                if path.name.lower() in {".git", ".looplab"}:
-                    raise _skill_error("Nested metadata is forbidden in project skills")
-                continue
-            if path.suffix not in {".md", ".json"}:
-                continue
-            with open_regular(checked) as stream:
-                start = os.fstat(stream.fileno())
-                if not stat.S_ISREG(start.st_mode) or start.st_size > SKILL_FILE_LIMIT:
-                    raise _skill_error("Project skill file exceeds 64 KiB")
-                data = stream.read(SKILL_FILE_LIMIT + 1)
-                end = os.fstat(stream.fileno())
-            if len(data) > SKILL_FILE_LIMIT or len(data) != start.st_size:
-                raise _skill_error("Project skill file exceeded its declared size")
-            def identity(s: os.stat_result) -> tuple[int, int, int, int, int]:
-                return (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
-            if identity(start) != identity(end) or identity(end) != identity(checked.lstat()):
-                raise _skill_error("Project skill changed during snapshot")
-            total += len(data)
-            if total > SKILL_TREE_LIMIT:
-                raise _skill_error("Project skills exceed 256 KiB")
-            result[relative] = data
+    count = 0
+    skill_root = root / ".looplab" / "skills"
+
+    def invalid_constant(value: str) -> None:
+        raise ValueError(f"Invalid JSON constant {value}")
+
+    def unique_object(pairs: list[tuple[str, object]]) -> dict:
+        values = {}
+        for key, value in pairs:
+            if key in values:
+                raise ValueError("Duplicate project skill JSON key")
+            values[key] = value
+        return values
+
+    def scan(directory: Path, depth: int) -> None:
+        nonlocal count, total
+        if depth > 12:
+            raise _skill_error("Project skills exceed the directory depth limit")
+        with directory_fd(directory) as descriptor:
+            start = os.fstat(descriptor)
+            names = []
+            with os.scandir(descriptor) as entries:
+                for entry in entries:
+                    count += 1
+                    if count > 1024:
+                        raise _skill_error("Project skills exceed the entry limit")
+                    names.append(entry.name)
+            for name in sorted(names):
+                info = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+                path = directory / name
+                if stat.S_ISLNK(info.st_mode):
+                    raise _skill_error("Symbolic links are forbidden in project skills")
+                if depth == 0 and (
+                    not stat.S_ISDIR(info.st_mode) or not _SKILL_ID.fullmatch(name)
+                ):
+                    raise _skill_error("Expected a valid project skill directory")
+                if stat.S_ISDIR(info.st_mode):
+                    if name.lower() in {".git", ".looplab"}:
+                        raise _skill_error("Nested metadata is forbidden in project skills")
+                    scan(path, depth + 1)
+                    continue
+                if not stat.S_ISREG(info.st_mode):
+                    raise _skill_error("Project skills require regular files")
+                if path.suffix not in {".md", ".json"}:
+                    continue
+                if info.st_size > SKILL_FILE_LIMIT or total + info.st_size > SKILL_TREE_LIMIT:
+                    raise _skill_error("Project skill byte limit exceeded")
+                with secure_regular(path) as stream:
+                    opened = os.fstat(stream.fileno())
+                    if _file_identity(opened) != _file_identity(info):
+                        raise _skill_error("Project skill changed before reading")
+                    data = stream.read(SKILL_FILE_LIMIT + 1)
+                if len(data) != info.st_size or len(data) > SKILL_FILE_LIMIT:
+                    raise _skill_error("Project skill exceeded its declared size")
+                text = data.decode("utf-8-sig")
+                if "\0" in text:
+                    raise _skill_error("NUL is forbidden in declarative skills")
+                if path.suffix == ".json":
+                    json.loads(text, parse_constant=invalid_constant, object_pairs_hook=unique_object)
+                total += len(data)
+                if total > SKILL_TREE_LIMIT:
+                    raise _skill_error("Project skills exceed 256 KiB")
+                result[path.relative_to(root).as_posix()] = data
+            end = os.fstat(descriptor)
+            if _file_identity(start) != _file_identity(end):
+                raise _skill_error("Project skill directory changed while reading")
+
+    try:
+        with directory_fd(root):
+            pass
+        try:
+            with directory_fd(skill_root):
+                pass
+        except FileNotFoundError:
+            return {}
+        scan(skill_root, 0)
+    except (OSError, ValueError, UnicodeError, RecursionError) as error:
+        raise _skill_error("Invalid, unreadable or unsafe project skill") from error
     return result
 
 
@@ -197,9 +325,7 @@ def snapshot_workspace(
 ) -> WorkspaceSnapshot:
     """Capture working bytes and optional Git provenance without changing the source."""
     source, destination = Path(source), Path(destination)
-    provenance = git_provenance(source)
-    if forbid_dirty_git and provenance["git_dirty"] is True:
-        raise ProtocolError(ErrorCode.ADMISSION_REFUSED, "A clean Git workspace is required")
+    provenance = checked_git_provenance(source, forbid_dirty_git=forbid_dirty_git)
     skills = project_skill_files(source)
     source_root = source.resolve()
     destination_root = destination.resolve()
@@ -217,6 +343,8 @@ def snapshot_workspace(
             else:
                 identity.append(_snapshot_file(path, target, name))
         identity.extend(_copy_skills(destination, skills))
+        if forbid_dirty_git and checked_git_provenance(source, forbid_dirty_git=True) != provenance:
+            raise ProtocolError(ErrorCode.ADMISSION_REFUSED, "Git provenance changed during capture")
         return WorkspaceSnapshot(content_digest(identity), **provenance)
 
 
@@ -318,9 +446,7 @@ def materialize_workspace(
                        read_only=True, allow_no_match=True)
         if not ignored:
             raise ProtocolError(ErrorCode.INVALID_REQUEST, "In-repository workspace path must be ignored")
-    provenance = git_provenance(source)
-    if forbid_dirty_git and provenance["git_dirty"] is True:
-        raise ProtocolError(ErrorCode.ADMISSION_REFUSED, "A clean Git workspace is required")
+    provenance = checked_git_provenance(source, forbid_dirty_git=forbid_dirty_git)
     skills = project_skill_files(source)
     listed = _git(source, "ls-files", "--cached", "--others", "--exclude-standard", "-z", read_only=True)
     destination = managed / name
@@ -337,6 +463,8 @@ def materialize_workspace(
                 executable = bool(os.fstat(stream.fileno()).st_mode & stat.S_IXUSR)
                 atomic_file(target, file_chunks(stream), 0o755 if executable else 0o644)
         _copy_skills(destination, skills)
+        if forbid_dirty_git and checked_git_provenance(source, forbid_dirty_git=True) != provenance:
+            raise ProtocolError(ErrorCode.ADMISSION_REFUSED, "Git provenance changed during capture")
         _git(destination, "init", "--quiet", "--initial-branch=looplab-private")
         tree = _index_tree(destination, destination / ".git" / "index")
         base = _git(destination, "commit-tree", tree, "-m", "LoopLab source snapshot").decode().strip()

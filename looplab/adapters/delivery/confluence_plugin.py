@@ -9,7 +9,7 @@ from email.message import Message
 from hashlib import sha256
 import json
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import quote, unquote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from typing import Any, BinaryIO, Protocol
 
@@ -220,6 +220,18 @@ class ConfluenceDataCenterREST(ConfluenceREST):
         except (KeyError, TypeError, AttributeError, ValueError):
             raise OSError("Incomplete Data Center page response") from None
 
+    def _dc_marker(self, page: Page) -> Page:
+        if page.action_marker is not None or page.version != "1":
+            return page
+        path = "/content/" + quote(page.page_id, safe="") + "/property/looplab-publication"
+        result = self._request("GET", path)
+        if result is None:
+            return page
+        value = result.get("value")
+        if not isinstance(value, str) or not value:
+            raise OSError("Invalid publication property readback")
+        return replace(page, action_marker=value)
+
     def get(self, page_id: str) -> Page | None:
         query = urlencode({"expand": "body.storage,version,space,ancestors"})
         row = self._request("GET", "/content/" + quote(page_id, safe="") + "?" + query)
@@ -228,7 +240,7 @@ class ConfluenceDataCenterREST(ConfluenceREST):
         page = self._dc_page(row)
         if page.page_id != page_id:
             raise OSError("Page identity changed during readback")
-        return page
+        return self._dc_marker(page)
 
     def find(self, space: str, title: str) -> Page | None:
         query = urlencode({
@@ -243,7 +255,7 @@ class ConfluenceDataCenterREST(ConfluenceREST):
         if (not isinstance(links, Mapping) or links.get("next") or len(rows) > 1
             or any((row.space, row.title) != (space, title) for row in rows)):
             raise ProtocolError(ErrorCode.PROTOCOL_REV_CONFLICT, "Ambiguous page lookup")
-        return rows[0] if rows else None
+        return self._dc_marker(rows[0]) if rows else None
 
     def write(self, preview: PublicationPreview, storage: str,
               base_version: str | None, key: ActionKey) -> Page:
@@ -292,7 +304,16 @@ class ConfluenceDataCenterREST(ConfluenceREST):
         with suppress(OSError, TimeoutError):
             response = self._request(method, path, body)
         if preview.page_id is None and isinstance(response, Mapping) and response.get("id"):
-            page = self.get(str(response["id"]))
+            created_id = str(response["id"])
+            page = self.get(created_id)
+            if (page is not None and page.action_marker is None and page.page_id == created_id
+                    and page.version == "1" and page.space == preview.space and page.title == preview.title
+                    and page.digest == digest
+                    and (preview.expected_parent_id is None or page.parent_id == preview.expected_parent_id)):
+                property_path = "/content/" + quote(created_id, safe="") + "/property"
+                with suppress(OSError):
+                    self._request("POST", property_path, {"key": "looplab-publication", "value": marker})
+                page = self.get(created_id)
         else:
             page = read()
         if not matches(page):
@@ -314,9 +335,43 @@ class ConfluenceDataCenterREST(ConfluenceREST):
             raise ProtocolError(ErrorCode.PROTOCOL_REV_CONFLICT, "Ambiguous attachment lookup")
         return rows[0] if rows else None
 
-    def _attachment_digest(self, page_id: str, filename: str, expected_size: int) -> str:
-        path = "/download/attachments/" + quote(page_id, safe="") + "/" + quote(filename, safe="")
-        request = Request(self.site + path, headers={"Authorization": self.authorization}, method="GET")
+    def _download_url(self, row: Mapping, page_id: str, filename: str) -> str:
+        links = row.get("_links")
+        raw = links.get("download") if isinstance(links, Mapping) else None
+        if not isinstance(raw, str) or not raw or raw != raw.strip():
+            raise ValueError("A validated attachment download URL is required")
+        if raw.startswith("//") or "\\" in raw or any(ord(char) < 32 for char in raw):
+            raise ValueError("Unsafe attachment download URL")
+        site = urlsplit(self.site)
+        parsed = urlsplit(raw)
+        if parsed.fragment or parsed.username is not None or parsed.password is not None:
+            raise ValueError("Invalid attachment URL authority")
+        if parsed.scheme or parsed.netloc:
+            if (parsed.scheme.lower(), parsed.hostname, parsed.port or 443) != (
+                site.scheme.lower(), site.hostname, site.port or 443,
+            ):
+                raise ValueError("Cross-origin attachment download refused")
+            path = parsed.path
+        else:
+            path = "/" + parsed.path.lstrip("/")
+            context = site.path.rstrip("/")
+            if context and not path.startswith(context + "/"):
+                path = context + path
+        context = site.path.rstrip("/")
+        decoded = unquote(path, errors="strict")
+        if ("\\" in decoded or any(ord(char) < 32 for char in decoded)
+                or any(part in {".", ".."} for part in decoded.split("/"))):
+            raise ValueError("Unsafe attachment download path")
+        expected = context + "/download/attachments/" + page_id + "/" + filename
+        if decoded != expected:
+            raise ValueError("Attachment URL does not identify the expected page and filename")
+        return site._replace(path=path, query=parsed.query, fragment="").geturl()
+
+    def _attachment_digest(
+        self, page_id: str, filename: str, expected_size: int, row: Mapping,
+    ) -> str | None:
+        url = self._download_url(row, page_id, filename)
+        request = Request(url, headers={"Authorization": self.authorization}, method="GET")
         digest = sha256()
         size = 0
         try:
@@ -324,13 +379,11 @@ class ConfluenceDataCenterREST(ConfluenceREST):
                 while chunk := stream.read(1024 * 1024):
                     size += len(chunk)
                     if size > expected_size:
-                        raise OSError("Attachment size differs")
+                        return None
                     digest.update(chunk)
         except (OSError, URLError, HTTPError):
             raise OSError("Attachment download could not be verified") from None
-        if size != expected_size:
-            raise OSError("Attachment size differs")
-        return digest.hexdigest()
+        return digest.hexdigest() if size == expected_size else None
 
     def _upload(self, path: str, filename: str, data: bytes) -> None:
         from uuid import uuid4
@@ -366,23 +419,30 @@ class ConfluenceDataCenterREST(ConfluenceREST):
             raise ValueError("Invalid attachment")
         digest = sha256(data).hexdigest()
 
-        def verify() -> dict[str, object] | None:
-            row = self._attachment(page_id, filename)
+        def verify(row: Mapping | None) -> dict[str, object] | None:
             if row is None:
                 return None
-            actual = self._attachment_digest(page_id, filename, len(data))
+            if not row.get("id"):
+                raise OSError("Attachment identity is missing")
+            actual = self._attachment_digest(page_id, filename, len(data), row)
             if actual != digest:
-                raise ProtocolError(ErrorCode.PROTOCOL_REV_CONFLICT, "Attachment content differs")
-            return {"id": row.get("id"), "filename": filename, "size_bytes": len(data),
+                return None
+            return {"id": row["id"], "filename": filename, "size_bytes": len(data),
                     "sha256": digest, "verified": True}
 
-        previous = verify()
-        if previous is not None:
-            return previous
+        previous = self._attachment(page_id, filename)
+        verified = verify(previous)
+        if verified is not None:
+            return verified
         path = "/content/" + quote(page_id, safe="") + "/child/attachment"
+        if previous is not None:
+            path += "/" + quote(str(previous["id"]), safe="") + "/data"
         with suppress(OSError):
             self._upload(path, filename, data)
-        result = verify()
+        current = self._attachment(page_id, filename)
+        if previous is not None and current is not None and str(previous["id"]) != str(current.get("id")):
+            raise ProtocolError(ErrorCode.PROTOCOL_REV_CONFLICT, "Attachment identity changed")
+        result = verify(current)
         if result is None:
             raise OSError("Attachment write is unconfirmed. Reconcile before another upload")
         return result

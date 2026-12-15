@@ -267,6 +267,31 @@ def validate_invocation(request: d.AgentInvocation) -> float:
 
 def project_skill_hint(index: object) -> str:
     """Pass only bounded identifiers and digests, never repository instructions."""
+    from collections.abc import Mapping as SkillMapping
+    import re as skill_re
+
+    if index is not None:
+        project_rows = []
+        seen_skill_ids = set()
+        for skill_row in index:
+            if not isinstance(skill_row, SkillMapping):
+                raise ValueError("Invalid project skill record")
+            identifier = skill_row.get("id")
+            digest = skill_row.get("sha256")
+            if not isinstance(identifier, str):
+                raise ValueError("Invalid project skill ID")
+            if skill_re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}", identifier):
+                continue
+            if (not skill_re.fullmatch(r"project/[A-Za-z0-9][A-Za-z0-9_.-]{0,95}", identifier)
+                    or not isinstance(digest, str)
+                    or not skill_re.fullmatch(r"[0-9a-f]{64}", digest)
+                    or identifier in seen_skill_ids):
+                raise ValueError("Invalid or duplicate project skill hint")
+            seen_skill_ids.add(identifier)
+            if len(seen_skill_ids) > 1024:
+                raise ValueError("Project skill index exceeds its entry limit")
+            project_rows.append({"id": identifier, "sha256": digest})
+        index = project_rows
     if index is None:
         return ""
     if not isinstance(index, (tuple, list)) or len(index) > 256:

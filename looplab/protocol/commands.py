@@ -11,7 +11,7 @@ from types import MappingProxyType, UnionType
 from typing import Annotated, Literal, NamedTuple, Union, get_args, get_origin, get_type_hints
 
 from looplab.protocol.dto import (
-    ProtectedAdmission, ProtectedDisclosure,
+    ProtectedAdmission, ProtectedDisclosure, ImplementationAssessment, ScientificAssessment,
     AgentGuidanceDial, ArtifactRef, CardDependencies, Cursor, DirectionAssessment, EvalContract,
     FrozenDTO, ImplementationStatus, InferentialTier, IsolationContour, JSONMap, ProblemState,
     ScientificPolicy, StageSpec, TaskEnvelope, canonical_json,
@@ -45,6 +45,7 @@ class ProtocolSpec(FrozenDTO):
     usd_cap: NonNegative | None = None
     publication_barrier: bool = False
     publishers: tuple[Identifier, ...] = ()
+    experiment_strategy: JSONMap = field(default_factory=dict, metadata={"omit_empty": True})
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,6 +98,9 @@ class ExperimentPayload(FrozenDTO):
     wave_id: Identifier | None = None
     source_ref: ArtifactRef | None = None
     protected_admission: ProtectedAdmission | None = None
+    parent_attempt_ids: tuple[Identifier, ...] = field(default=(), metadata={"omit_empty": True})
+    git_provenance: JSONMap = field(default_factory=dict, metadata={"omit_empty": True})
+    project_skill_index: tuple[JSONMap, ...] = field(default=(), metadata={"omit_empty": True})
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,6 +146,9 @@ class AdoptPayload(FrozenDTO):
     observed_accelerator_count: Annotated[int, ("minimum", 0)] = field(default=0, metadata={"omit_empty": True})
     progress: JSONMap = field(default_factory=dict, metadata={"omit_empty": True})
     update_existing: bool = field(default=False, metadata={"omit_empty": True})
+    parent_attempt_ids: tuple[Identifier, ...] = field(default=(), metadata={"omit_empty": True})
+    control_exp_id: Identifier | None = field(default=None, metadata={"omit_empty": True})
+    card_id: Identifier | None = field(default=None, metadata={"omit_empty": True})
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,20 +172,35 @@ class LessonPayload(FrozenDTO):
 
     def __post_init__(self) -> None:
         FrozenDTO.__post_init__(self)
-        branch = self.applicability_scope.get("looplab_branch")
-        if branch is None:
-            return
-        if not isinstance(branch, Mapping):
-            raise ValueError("Invalid branch metadata")
-        if (
-            branch.get("decision") == "KILL"
-            and branch.get("verdict_scope") == "hypothesis"
-            and (
-                branch.get("impl_status") != "CLEAN"
-                or self.implementation_status != ImplementationStatus.VALID_IMPL
-            )
-        ):
-            raise ValueError("Defective implementation cannot kill a hypothesis")
+        if "looplab_branch" in self.applicability_scope:
+            raise ValueError("Use the authority verdict command for scientific decisions")
+
+
+@dataclass(frozen=True, slots=True)
+class VerdictPayload(FrozenDTO):
+    """Wire arguments for updating an existing attempt, without a new domain record."""
+
+    attempt_id: Identifier
+    scientific_assessment: ScientificAssessment
+    implementation_assessment: ImplementationAssessment
+    summary: Annotated[str, ("minLength", 1), ("maxLength", 4096)]
+    evidence_refs: Annotated[tuple[Identifier, ...], ("minItems", 1)]
+
+    def __post_init__(self) -> None:
+        FrozenDTO.__post_init__(self)
+        if self.scientific_assessment not in {
+            ScientificAssessment.GO, ScientificAssessment.KILL, ScientificAssessment.INCONCLUSIVE,
+        }:
+            raise ValueError("Unsupported scientific decision")
+        if self.implementation_assessment == ImplementationAssessment.NOT_CHECKED:
+            raise ValueError("An explicit implementation assessment is required")
+        if (self.scientific_assessment in {ScientificAssessment.GO, ScientificAssessment.KILL}
+                and self.implementation_assessment != ImplementationAssessment.CLEAN):
+            raise ValueError("GO and hypothesis KILL require a clean implementation")
+        if (not self.summary.strip() or not self.evidence_refs
+                or len(set(self.evidence_refs)) != len(self.evidence_refs)
+                or any(not ref.strip() or ref == self.attempt_id for ref in self.evidence_refs)):
+            raise ValueError("A verdict requires distinct attributed evidence")
 
 
 @dataclass(frozen=True, slots=True)
@@ -238,6 +260,12 @@ class SubmitLesson(_Submit):
 
 
 @dataclass(frozen=True, slots=True)
+class SubmitVerdict(_Submit):
+    payload: VerdictPayload
+    kind: Literal["verdict"] = "verdict"
+
+
+@dataclass(frozen=True, slots=True)
 class SubmitDisclosure(_Submit):
     payload: ProtectedDisclosure
     kind: Literal["protected_disclosure"] = "protected_disclosure"
@@ -245,7 +273,7 @@ class SubmitDisclosure(_Submit):
 
 SubmitCommand = (
     SubmitCard | SubmitArtifact | SubmitExperiment | SubmitEval | SubmitAmend | SubmitAdopt
-    | SubmitProblem | SubmitLesson | SubmitDisclosure
+    | SubmitProblem | SubmitLesson | SubmitVerdict | SubmitDisclosure
 )
 
 

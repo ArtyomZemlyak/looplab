@@ -126,16 +126,18 @@ def graph_projection(snapshot: d.AuthoritySnapshot, meter: Mapping, *, collapse:
     rows = {row.attempt_id: row for row in snapshot.attempts}
     experiments = {row.experiment_id: row for row in snapshot.experiments}
     studies = {row.study_id: row for row in snapshot.studies}
-    controls: dict[str, str] = {}
-    for attempt in sorted(rows.values(), key=lambda row: (row.attempt_no, row.attempt_id)):
-        controls.setdefault(attempt.experiment_id, attempt.attempt_id)
-    parents = {
-        row.attempt_id: {
-            parent for parent in (row.parent_attempt_id, controls.get(getattr(
-                experiments.get(row.experiment_id), "control_exp_id", None,
-            ))) if parent in rows and parent != row.attempt_id
-        } for row in rows.values()
-    }
+    from looplab.runtime.lineage import project_lineage
+
+    lineage = project_lineage(snapshot)
+    projected = {row["id"]: row for row in lineage["nodes"] if row["kind"] == "attempt"}
+    parents = {identity: set() for identity in rows}
+    for edge in lineage["edges"]:
+        if (
+            edge["type"] in {"derived_from", "stack", "compared_to"}
+            and edge["from"] in rows
+            and edge["to"] in rows
+        ):
+            parents[edge["to"]].add(edge["from"])
     inputs = _input_artifacts(snapshot.stages)
     sorter = TopologicalSorter({attempt_id: sorted(sources) for attempt_id, sources in parents.items()})
     depths, ancestry, grouped = {}, {}, {}
@@ -184,11 +186,14 @@ def graph_projection(snapshot: d.AuthoritySnapshot, meter: Mapping, *, collapse:
             "collapsed": collapse and finished and len(members) >= 3
             and not any(member.attempt_id in champion for member in members),
             "attempts": [{"id": row.attempt_id, "study_id": row.study_id, "badges": _badges(row),
+                          "is_anchor": projected.get(row.attempt_id, {}).get("is_anchor", False),
+                          "role": projected.get(row.attempt_id, {}).get("role", "standalone"),
                           "arm": experiments[row.experiment_id].arm_name if row.experiment_id in experiments
                           else row.experiment_id} for row in members],
         })
     return {
         "bands": [{"depth": band, "groups": groups} for band, groups in sorted(bands.items())],
+        "strategy_summary": lineage["strategy_summary"],
         "edges": [{"from": parent, "to": target} for target, sources in parents.items() for parent in sorted(sources)],
     }
 
@@ -284,6 +289,7 @@ def _mount_overview(
             "attempt": row, "experiment": experiment, "badges": _badges(row),
             "stages": stages,
             "parent": row.parent_attempt_id,
+            "parents": row.parent_attempt_ids or ((row.parent_attempt_id,) if row.parent_attempt_id else ()),
             **read_evidence(service, full, row, experiment, stages, actor),
         }
         telemetry = getattr(service.compute, "telemetry", None)
@@ -514,7 +520,7 @@ def _mount_knowledge(app: FastAPI, service: KernelService) -> None:
     import os
 
     try:
-        sampler = GPUTelemetry(ttl_s=float(os.getenv("LOOPLAB_GPU_TELEMETRY_TTL_S", "15")))
+        sampler = GPUTelemetry(ttl_s=float(os.getenv("LOOPLAB_GPU_TELEMETRY_TTL_S", "30")))
     except ValueError:
         sampler = GPUTelemetry()
 
@@ -522,42 +528,28 @@ def _mount_knowledge(app: FastAPI, service: KernelService) -> None:
     def telemetry(request: Request) -> Response:
         actor = _access(request)
         full = _snapshot(service, actor)
-        reserved = full.resource_meter.get("reserved_resource_ids", ())
-        if not isinstance(reserved, (tuple, list)):
-            reserved = ()
-        result = sampler.snapshot(reserved=reserved)
-        # Without an allocation-to-device map, never advertise a free leased GPU.
-        occupied = any(
-            stage.state in {d.StageState.GRANTED, d.StageState.STARTING, d.StageState.RUNNING}
-            and stage.spec is not None and stage.spec.resources.accelerator_count > 0
-            and not stage.termination_confirmed for stage in full.stages
-        )
-        if occupied and not reserved:
-            for row in result["devices"]:
-                row["free"] = False
-                row["free_idle_s"] = 0
+        reserved = set()
+        occupied = set()
+        unknown = False
+        for stage in full.stages:
+            if stage.termination_confirmed and not stage.release_pending:
+                continue
+            if stage.state not in {
+                d.StageState.GRANTED, d.StageState.STARTING, d.StageState.RUNNING,
+                d.StageState.EXITED, d.StageState.UNKNOWN,
+            } and not stage.release_pending:
+                continue
+            if stage.spec is None or not stage.spec.resources.accelerator_count:
+                continue
+            ids = {identity for identity in stage.reserved_resource_ids if not identity.startswith("cpu:")}
+            if not ids:
+                unknown = True
+                continue
+            reserved.update(ids)
+            if stage.state in {d.StageState.RUNNING, d.StageState.UNKNOWN, d.StageState.EXITED}:
+                occupied.update(ids)
+        result = sampler.snapshot(reserved=reserved, occupied=occupied, unknown_occupancy=unknown)
         return http_server.json_response(result)
-
-    def visible_facts(actor, domain) -> tuple[list[dict], list[dict]]:
-        if service.knowledge is None:
-            return [], []
-        records, edges = [], {}
-        cursor = None
-        seen = set()
-        while True:
-            page = service.knowledge.query(d.GraphQuery(
-                actor.namespace_id, type_ids=("Lesson", "Attempt", "Experiment"),
-                domain_ids=(domain,) if domain else (), limit=100, cursor=cursor,
-            ), actor)
-            records.extend(page.entities or page.items)
-            for edge in page.edges:
-                edges[d.content_digest(edge)] = edge
-            cursor = page.next_cursor
-            if cursor is None:
-                return records, list(edges.values())
-            if cursor.seq in seen:
-                raise _refuse("Knowledge cursor did not advance")
-            seen.add(cursor.seq)
 
     @app.get("/api/knowledge", include_in_schema=False)
     def knowledge(request: Request, kind: str = "Problem", domain: str | None = None, after: int = 0,
@@ -570,13 +562,12 @@ def _mount_knowledge(app: FastAPI, service: KernelService) -> None:
         if kind not in {"Problem", "Concept", "Kill-List", "Hypothesis", "Lesson", "Lineage"}:
             raise _refuse("Unsupported knowledge type")
         if kind == "Lineage":
-            records, edges = visible_facts(actor, domain)
             try:
-                graph = project_lineage(full, records, edges, study_id=study_id or None, domain=domain)
+                graph = project_lineage(full, study_id=study_id or None, domain=domain)
                 result = dag_layout(annotate_graph(graph, affected_by or None, defect_stage or None))
             except ValueError as exc:
                 raise _refuse(str(exc)) from None
-            result["knowledge_available"] = service.knowledge is not None
+            result["knowledge_available"] = True
             result["items"] = result["nodes"]
             result["next_cursor"] = None
             return http_server.json_response(result)
@@ -590,19 +581,34 @@ def _mount_knowledge(app: FastAPI, service: KernelService) -> None:
             query = service.knowledge.query
             if kind == "Problem" and proven:
                 query = getattr(service.knowledge, "proven_problems", query)
-            page = query(d.GraphQuery(
-                actor.namespace_id, type_ids=(kind,), domain_ids=(domain,) if domain else (),
-                limit=100, cursor=d.Cursor(after) if after else None,
-            ), actor)
-            rows = page.entities or page.items
-            if kind == "Hypothesis":
-                rows = [row for row in rows if row.get("state", "OPEN") not in {
-                    "CLOSED", "RESOLVED", "RETRACTED", "REFUTED",
-                } and (not isinstance(row.get("payload"), Mapping)
-                       or row["payload"].get("state", "OPEN") not in {
-                           "CLOSED", "RESOLVED", "RETRACTED", "REFUTED",
-                       })]
-            return http_server.json_response({"items": rows, "next_cursor": page.next_cursor})
+            cursor = d.Cursor(after) if after else None
+            rows = []
+            closed = {"CLOSED", "RESOLVED", "RETRACTED", "REFUTED"}
+            while len(rows) < 100:
+                page = query(d.GraphQuery(
+                    actor.namespace_id, type_ids=(kind,), domain_ids=(domain,) if domain else (),
+                    limit=100 - len(rows), cursor=cursor,
+                ), actor)
+                items = page.entities or page.items
+                if kind == "Hypothesis":
+                    for row in items:
+                        payload = row.get("payload")
+                        if row.get("state", "OPEN") in closed:
+                            continue
+                        if isinstance(payload, Mapping) and payload.get("state", "OPEN") in closed:
+                            continue
+                        rows.append(row)
+                else:
+                    rows.extend(items)
+                previous = cursor
+                cursor = page.next_cursor
+                if cursor is None:
+                    break
+                if cursor.seq <= (previous.seq if previous else 0):
+                    raise _refuse("Knowledge cursor did not advance")
+                if kind != "Hypothesis":
+                    break
+            return http_server.json_response({"items": rows, "next_cursor": cursor})
         elif kind == "Problem":
             rows = _problems(full, domain)
             if proven:

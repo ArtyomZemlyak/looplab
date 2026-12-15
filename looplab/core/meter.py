@@ -59,7 +59,7 @@ def _best_measurement(
             if row.experiment_id == control_id and row.measurement_validity == best.measurement_validity
         ]
         if controls:
-            _, control_metric = min(controls, key=lambda row: (row[0].attempt_no, row[0].attempt_id))
+            _, control_metric = max(controls, key=lambda row: (row[0].attempt_no, row[0].attempt_id))
             # Finite operands can still yield an unrepresentable difference.
             with suppress(OverflowError):
                 delta = metric - control_metric
@@ -93,10 +93,18 @@ def _stage_progress(stages: Iterable[StageRun]) -> tuple[list[StageRun], list[_R
     resumable = []
     for attempt_id, candidates in sorted(restart.items()):
         completed = sorted(cached.get(attempt_id, ()))
-        usable = [stage for stage in candidates if stage.checkpoint_ref or completed]
+        usable = [
+            stage for stage in candidates if stage.checkpoint_ref or completed
+            or stage.external_checkpoint.get("latest")
+        ]
         if usable:
-            stage = min(usable, key=lambda row: (row.state != StageState.READY, not row.checkpoint_ref, row.stage_id))
-            resumable.append((attempt_id, completed, stage.stage_id, stage.checkpoint_ref))
+            stage = min(usable, key=lambda row: (
+                row.state != StageState.READY,
+                not (row.checkpoint_ref or row.external_checkpoint.get("latest")), row.stage_id,
+            ))
+            checkpoint = (stage.external_checkpoint.get("ref")
+                          if stage.external_checkpoint.get("latest") else stage.checkpoint_ref)
+            resumable.append((attempt_id, completed, stage.stage_id, checkpoint))
     return occupied, resumable
 
 
@@ -307,7 +315,7 @@ def build_meter(
         "overflow": output.overflow,
     })
     accounting = gpu_accounting(attempts)
-    accounting["gpu_hours"] = resources["gpu_h_spent"]
+    accounting.pop("gpu_hours")
     for key, value in accounting.items():
         output.add_field(resources, key, value)
     output.add_rows(resume_rows, resumable[:1], output.resume_row)
@@ -328,6 +336,10 @@ def build_meter(
         output.add_rows(resume_rows, resumable[1:], output.resume_row)
     output.add_rows(problem_rows, problems, compact)
     output.add_rows(obligation_rows, pending, output.obligation_row)
+    if revision and revision.experiment_strategy:
+        output.add_field(science, "strategy", revision.experiment_strategy.get("mode", "anchor_spoke_stack"))
+    if len(canonical_json(result)) > METER_BYTE_LIMIT:
+        raise ValueError("Compact meter exceeded its serialization budget")
     return result
 
 

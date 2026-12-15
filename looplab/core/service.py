@@ -219,6 +219,15 @@ class KernelService:
             raise ProtocolError(
                 E.INVALID_REQUEST, "Evaluation contracts need unique IDs, closure digests, and valid directions",
             )
+        try:
+            for contract in spec.eval_contracts:
+                d.validate_vector_contract(
+                    contract.inferential_tier, contract.required_check_ids,
+                    contract.primary_check_ids, contract.ordered_arm_sequence,
+                )
+            d.experiment_strategy_defaults(spec.experiment_strategy, ids)
+        except (TypeError, ValueError, RecursionError) as error:
+            raise ProtocolError(E.INVALID_REQUEST, "Invalid vector contract or experiment strategy") from error
         self._rules.policy.validate_isolation_capabilities(spec.required_capabilities)
         if study.mode == "isolated" and spec.isolation_minimum == d.IsolationContour.L0:
             raise ProtocolError(E.ISOLATION_UNENFORCEABLE, "Isolated mode requires an enforceable isolation contour")
@@ -235,6 +244,7 @@ class KernelService:
             spec.scientific_policy, spec.eval_contracts, spec.isolation_minimum, spec.required_capabilities,
             d.Budget(spec.device_hours_cap, spec.usd_cap), prefetch,
             spec.publication_barrier, spec.publishers, access.principal_id, reason, blade_manifests=manifests,
+            experiment_strategy=spec.experiment_strategy,
         )
 
     @staticmethod
@@ -351,6 +361,8 @@ class KernelService:
                 return self._problem(request.payload, snapshot, study, access, time, key)
             if isinstance(request, cmd.SubmitLesson):
                 return self._lesson(request.payload, study, access, time, key)
+            if isinstance(request, cmd.SubmitVerdict):
+                return self._verdict(request.payload, snapshot, study, access, time, key)
             return self._experiment(request, snapshot, study, revision, access, time, key)
 
         return self._write("submit", request, access, request.study_id, apply).receipt
@@ -369,7 +381,7 @@ class KernelService:
         spec = payload.protocol or cmd.ProtocolSpec(
             current.scientific_policy, current.eval_contracts, current.isolation_minimum, current.required_capabilities,
             None if payload.preset else current.prefetch_depth, current.budget.device_hours_cap, current.budget.usd_cap,
-            current.publication_barrier, current.publishers,
+            current.publication_barrier, current.publishers, current.experiment_strategy,
         )
         self._check_release_history(spec, snapshot)
         manifests = None if payload.preset else current.blade_manifests
@@ -397,10 +409,45 @@ class KernelService:
         )
         event = self._event(key, access, time, study, "protocol_amended",
                             {"reason": payload.reason, "measurement_digest": revision.measurement_digest,
-                             "admission_digest": revision.admission_digest, "stale_cards": sorted(affected)})
+                             "admission_digest": revision.admission_digest, "stale_cards": sorted(affected),
+                             "experiment_strategy": revision.experiment_strategy})
         return {"protocol": revision}, (event,), d.AuthorityChanges(
             studies=(study,), revisions=(revision,), cards=cards, obligations=obligations,
         ), ()
+
+    @staticmethod
+    def _parents(
+        snapshot: d.AuthoritySnapshot, study: d.Study, parents: tuple[str, ...],
+        *, singular: str | None = None, child: str | None = None,
+    ) -> tuple[str, ...]:
+        if not parents and singular:
+            parents = (singular,)
+        if (not isinstance(parents, tuple) or len(parents) > 256
+                or any(not isinstance(item, str) or not item.strip() for item in parents)
+                or len(set(parents)) != len(parents)
+                or singular is not None and parents != (singular,)
+                or child is not None and child in parents):
+            raise ProtocolError(E.INVALID_REQUEST, "Invalid, duplicate or cyclic parent references")
+        attempts = {row.attempt_id: row for row in snapshot.attempts if row.study_id == study.study_id}
+        if not set(parents) <= attempts.keys():
+            raise ProtocolError(E.INVALID_REQUEST, "A parent is unavailable in this study")
+        if child is not None:
+            pending = list(parents)
+            visited = set()
+            while pending:
+                identity = pending.pop()
+                if identity == child:
+                    raise ProtocolError(E.INVALID_REQUEST, "Attempt ancestry contains a cycle")
+                if identity in visited:
+                    continue
+                visited.add(identity)
+                parent = attempts.get(identity)
+                if parent is None:
+                    raise ProtocolError(E.INVALID_REQUEST, "An ancestor is unavailable in this study")
+                pending.extend(parent.parent_attempt_ids)
+                if parent.parent_attempt_id:
+                    pending.append(parent.parent_attempt_id)
+        return parents
 
     def _card(
         self, payload: cmd.CardPayload, snapshot: d.AuthoritySnapshot, study: d.Study, revision: d.ProtocolRevision,
@@ -412,13 +459,14 @@ class KernelService:
             dependencies.admission_digest not in (None, revision.admission_digest)
         ):
             raise ProtocolError(E.PROTOCOL_REV_CONFLICT, "Card dependencies differ from the active protocol")
-        if dependencies.parent_attempt_id and not any(
-            row.attempt_id == dependencies.parent_attempt_id and row.study_id == study.study_id
-            for row in snapshot.attempts
-        ):
-            raise ProtocolError(E.INVALID_REQUEST, "Card parent is unavailable in this study")
-        dependencies = replace(dependencies, measurement_digest=revision.measurement_digest,
-                               admission_digest=revision.admission_digest)
+        parents = self._parents(
+            snapshot, study, dependencies.parent_attempt_ids, singular=dependencies.parent_attempt_id,
+        )
+        dependencies = replace(
+            dependencies, measurement_digest=revision.measurement_digest,
+            admission_digest=revision.admission_digest, parent_attempt_ids=parents,
+            parent_attempt_id=parents[0] if len(parents) == 1 else None,
+        )
         if card is None:
             if payload.card_rev is not None:
                 raise ProtocolError(E.PROTOCOL_REV_CONFLICT, "Card has no existing revision")
@@ -515,6 +563,93 @@ class KernelService:
             self._outbox(key, study, "project_knowledge", lesson.lesson_id),
         )
 
+    def _verdict(
+        self, payload: cmd.VerdictPayload, snapshot: d.AuthoritySnapshot, study: d.Study,
+        access: d.AccessContext, time: d.AuthorityTime, key: d.CommandKey,
+    ) -> _WriteResult:
+        attempt = next((
+            row for row in snapshot.attempts
+            if row.study_id == study.study_id and row.attempt_id == payload.attempt_id
+        ), None)
+        if (attempt is None or attempt.state not in {d.AttemptState.SUCCEEDED, d.AttemptState.REUSED}
+                or attempt.measurement_validity not in {
+                    d.MeasurementValidity.VALID_OBSERVED, d.MeasurementValidity.VALID_PROTECTED,
+                } or not attempt.metrics or not attempt.evidence_refs):
+            raise refuse_admission(
+                "verdict_evidence", payload.attempt_id, "A settled and measured attempt is required",
+            )
+        refs = set(payload.evidence_refs)
+        accepted = set(attempt.evidence_refs)
+        scoped = set(snapshot.study_fact_refs.get(study.study_id, ()))
+        if not refs or not refs <= accepted or not refs <= scoped or attempt.attempt_id in refs:
+            raise refuse_admission(
+                "verdict_evidence", payload.attempt_id, "Evidence must belong to this measured attempt",
+            )
+        experiment = next((
+            row for row in snapshot.experiments
+            if row.experiment_id == attempt.experiment_id and row.study_id == study.study_id
+        ), None)
+        if experiment is None:
+            raise ProtocolError(E.EXECUTION_UNKNOWN, "The attempt design is unavailable")
+        verdict = payload.scientific_assessment
+        implementation = payload.implementation_assessment
+        if verdict in {d.ScientificAssessment.GO, d.ScientificAssessment.KILL} and (
+            implementation != d.ImplementationAssessment.CLEAN
+        ):
+            raise ProtocolError(E.INVALID_REQUEST, "A scientific decision requires a clean implementation")
+        if attempt.implementation_assessment not in {
+            d.ImplementationAssessment.NOT_CHECKED, implementation,
+        } or attempt.scientific_assessment not in {
+            d.ScientificAssessment.PENDING, d.ScientificAssessment.EXPLORATORY_ONLY, verdict,
+        }:
+            raise ProtocolError(E.PROTOCOL_REV_CONFLICT, "The existing assessment requires explicit review")
+        if any(
+            ob.study_id == study.study_id and ob.kind == "paired_comparison"
+            and ob.envelope.context.get("attempt_id") == attempt.attempt_id
+            and ob.state != d.ObligationState.SATISFIED
+            for ob in snapshot.obligations
+        ):
+            raise refuse_admission(
+                "paired_comparison", attempt.attempt_id, "The required paired comparison is unresolved",
+            )
+        updated = replace(
+            attempt, scientific_assessment=verdict, implementation_assessment=implementation,
+        )
+        guards = ()
+        if verdict == d.ScientificAssessment.KILL and attempt.scientific_assessment != verdict:
+            if not experiment.fingerprint:
+                raise ProtocolError(E.INVALID_REQUEST, "A scoped design fingerprint is required")
+            guards = (self._rules.policy.KillList.strike(
+                snapshot.guards, study.namespace_id, study.domain_id, experiment.scope_key,
+                experiment.fingerprint, payload.evidence_refs[0],
+            ),)
+        status = {
+            d.ImplementationAssessment.CLEAN: d.ImplementationStatus.VALID_IMPL,
+            d.ImplementationAssessment.INERT_PATH: d.ImplementationStatus.INERT_PATH,
+            d.ImplementationAssessment.DEFECTIVE_IMPL: d.ImplementationStatus.REFUTED_DESIGN_INSTANCE,
+            d.ImplementationAssessment.LEAKAGE_DETECTED: d.ImplementationStatus.LEAKY_IMPL,
+        }[implementation]
+        direction = d.DirectionAssessment.UNTESTED_DUE_TO_IMPL
+        if implementation == d.ImplementationAssessment.CLEAN:
+            direction = {
+                d.ScientificAssessment.GO: d.DirectionAssessment.SUPPORTED,
+                d.ScientificAssessment.KILL: d.DirectionAssessment.REFUTED,
+                d.ScientificAssessment.INCONCLUSIVE: d.DirectionAssessment.INCONCLUSIVE,
+            }[verdict]
+        lesson = cmd.LessonPayload(
+            "assessment-" + d.content_digest((study.study_id, payload)),
+            direction, status,
+            {"attempt_id": attempt.attempt_id, "scope_key": experiment.scope_key, "summary": payload.summary},
+            payload.evidence_refs,
+        )
+        _, lesson_events, _, outbox = self._lesson(lesson, study, access, time, key)
+        event = self._event(
+            key, access, time, study, "attempt.assessed",
+            {"attempt": updated, "summary": payload.summary, "evidence_refs": payload.evidence_refs},
+        )
+        changes = d.AuthorityChanges(attempts=(updated,), guards=guards)
+        return {"attempt": updated, "lesson_id": lesson.lesson_id}, (event, *lesson_events), changes, outbox
+
     @staticmethod
     def _eval_contract(revision: d.ProtocolRevision, contract_id: str) -> d.EvalContract:
         contract = next((row for row in revision.eval_contracts if row.eval_contract_id == contract_id), None)
@@ -555,7 +690,10 @@ class KernelService:
                 or previous.study_id != study.study_id or previous.protocol_rev != study.protocol_rev
                 or previous.experiment_id != experiment.experiment_id or current.eval_contract != contract
                 or previous.source_digest != attempt.source_digest
-                or previous.applied_config_digest != attempt.applied_config_digest):
+                or previous.applied_config_digest != attempt.applied_config_digest
+                or payload.parent_attempt_ids and payload.parent_attempt_ids != previous.parent_attempt_ids
+                or payload.control_exp_id and payload.control_exp_id != current.control_exp_id
+                or payload.card_id and payload.card_id != current.card_id):
                 raise ProtocolError(E.PROTOCOL_REV_CONFLICT, "Cannot replace an unrelated or settled attempt")
             body, events, changes, outbox = self._adopt_experiment(payload, study, current, previous, access, time, key)
             changes, terminal = self._settle_study(snapshot, changes, study, key, access, time)
@@ -566,7 +704,14 @@ class KernelService:
         )
         experiment = replace(experiment, fingerprint=fingerprint)
         if isinstance(request, cmd.SubmitAdopt):
-            return self._adopt_experiment(request.payload, study, experiment, attempt, access, time, key)
+            body, events, changes, outbox = self._adopt_experiment(
+                request.payload, study, experiment, attempt, access, time, key,
+            )
+            if card is not None:
+                admitted = self._rules.state_machine.transition_card(card, d.CardState.ADMITTED)
+                consumed = self._rules.state_machine.transition_card(admitted, d.CardState.CONSUMED)
+                changes = replace(changes, cards=(consumed,))
+            return body, events, changes, outbox
 
         if snapshot.reconciliation_required or snapshot.store_incarnation_id != time.store_incarnation_id:
             raise ProtocolError(E.EXECUTION_UNKNOWN, "The authority must reconcile before admitting new work")
@@ -628,6 +773,9 @@ class KernelService:
             payload.attempt_id, d.content_digest(contract), contract.protected_release_digest,
             d.content_digest(replace(payload, protected_admission=None)), binding.slot_id,
             binding.lockbox_ticket, contract.inferential_tier, binding.prediction_digest,
+            required_check_ids=contract.required_check_ids,
+            primary_check_ids=contract.primary_check_ids,
+            ordered_arm_sequence=contract.ordered_arm_sequence,
         ) or not self._verify_protected(admission)):
             raise refusal
         if (
@@ -644,7 +792,9 @@ class KernelService:
         if isinstance(request, cmd.SubmitEval):
             experiment, _ = self._evaluation_design(request, snapshot, study, contract, access)
         else:
-            assert isinstance(payload, cmd.ExperimentPayload)
+            if not isinstance(payload, cmd.ExperimentPayload):
+                raise refusal
+            self._parents(snapshot, study, payload.parent_attempt_ids, child=payload.attempt_id)
             if payload.inferential_tier != binding.tier or payload.card_id:
                 raise refusal
             experiment = d.Experiment(
@@ -671,6 +821,10 @@ class KernelService:
             raise refusal
         experiment = replace(experiment, inferential_tier=binding.tier, protected_binding=binding)
         body = {"experiment_id": experiment.experiment_id, "binding": binding}
+        if isinstance(payload, cmd.ExperimentPayload) and payload.parent_attempt_ids:
+            body["parent_attempt_ids"] = payload.parent_attempt_ids
+        elif isinstance(payload, cmd.EvalPayload):
+            body["parent_attempt_ids"] = (payload.parent_attempt_id,)
         event = self._event(key, access, time, study, "protected_registered", body)
         study = replace(study, unresolved_disclosures=(*study.unresolved_disclosures, binding.attempt_id))
         return body, (event,), d.AuthorityChanges(studies=(study,), experiments=(experiment,)), ()
@@ -766,7 +920,7 @@ class KernelService:
         attempt = d.Attempt(
             payload.attempt_id, experiment_id, study.study_id, attempt_no, study.protocol_rev,
             parent.source_digest, parent.applied_config_digest, attempt_kind=request.kind,
-            parent_attempt_id=parent.attempt_id, seed=parent.seed,
+            parent_attempt_id=parent.attempt_id, parent_attempt_ids=(parent.attempt_id,), seed=parent.seed,
         )
         return experiment, attempt
 
@@ -779,32 +933,64 @@ class KernelService:
         card = None
         seed = None
         payload = request.payload
-        experiment = d.Experiment(payload.experiment_id, study.study_id, payload.arm_name, contract, study.protocol_rev)
+        experiment = d.Experiment(
+            payload.experiment_id, study.study_id, payload.arm_name, contract, study.protocol_rev,
+            control_exp_id=payload.control_exp_id,
+        )
+        if payload.card_id:
+            card = next((
+                row for row in snapshot.cards if row.card_id == payload.card_id
+                and row.study_id == study.study_id and row.state == d.CardState.PREPARED
+            ), None)
+            if card is None:
+                raise refuse_admission(
+                    "prepared_card", payload.card_id, "Admission requires the referenced prepared card",
+                )
+            experiment = replace(experiment, card_id=card.card_id)
+        parents = payload.parent_attempt_ids
+        if card is not None:
+            inherited = KernelService._parents(
+                snapshot, study, card.depends_on.parent_attempt_ids,
+                singular=card.depends_on.parent_attempt_id, child=payload.attempt_id,
+            )
+            if parents and parents != inherited:
+                raise ProtocolError(E.PROTOCOL_REV_CONFLICT, "Attempt parents differ from the frozen card")
+            parents = inherited
+        parents = KernelService._parents(snapshot, study, parents, child=payload.attempt_id)
+        provenance = {}
+        skills = ()
         if isinstance(request, cmd.SubmitExperiment):
-            payload = request.payload
-            if payload.card_id:
-                card = next((
-                    row for row in snapshot.cards if row.card_id == payload.card_id
-                    and row.study_id == study.study_id and row.state == d.CardState.PREPARED
-                ), None)
-                if card is None:
-                    raise refuse_admission(
-                        "prepared_card", payload.card_id, "Experiment admission requires the referenced prepared card",
-                    )
             if payload.inferential_tier != d.InferentialTier.EXPLORATORY or payload.wave_id is not None:
                 raise refuse_admission(
                     "protected_release", contract.release_id,
                     "Confirmatory work requires the protected release workflow",
                 )
             experiment = replace(
-                experiment, card_id=card.card_id if card else None, control_exp_id=payload.control_exp_id,
-                intervention=payload.intervention, contrast=payload.contrast, scope_key=payload.scope_key,
+                experiment, intervention=payload.intervention, contrast=payload.contrast,
+                scope_key=payload.scope_key,
             )
             seed = payload.seed
+            provenance = payload.git_provenance
+            skills = payload.project_skill_index
+            if (set(provenance) - {"git_head_sha", "git_branch", "git_dirty"}
+                    or len(d.canonical_json(provenance)) > 2048):
+                raise ProtocolError(E.INVALID_REQUEST, "Invalid diagnostic Git provenance")
+            if len(skills) > 1024 or len(d.canonical_json(skills)) > 262144:
+                raise ProtocolError(E.INVALID_REQUEST, "Invalid project skill index size")
+            for item in skills:
+                identifier = item.get("id")
+                digest = item.get("sha256")
+                if (set(item) != {"id", "sha256"} or not isinstance(identifier, str)
+                        or not identifier.startswith("project/") or len(identifier) > 104
+                        or not isinstance(digest, str) or len(digest) != 64
+                        or set(digest) - set("0123456789abcdef")):
+                    raise ProtocolError(E.INVALID_REQUEST, "Invalid project skill index entry")
         attempt = d.Attempt(
             payload.attempt_id, experiment.experiment_id, study.study_id, 1, study.protocol_rev,
             payload.source_digest, payload.applied_config_digest, attempt_kind=request.kind, seed=seed,
             source_ref=payload.source_ref if isinstance(request, cmd.SubmitExperiment) else None,
+            parent_attempt_id=parents[0] if len(parents) == 1 else None, parent_attempt_ids=parents,
+            git_provenance=provenance, project_skill_index=skills,
         )
         return experiment, attempt, card
 
@@ -1004,6 +1190,10 @@ class KernelService:
                                               {"stage_id": stage.stage_id, "blade_id": manifest.blade_id,
                                                "blade_version": manifest.version,
                                                "manifest_digest": manifest.manifest_digest,
+                                               "required_check_ids": manifest.manifest.get(
+                                                   "required_check_ids", (),
+                                               ),
+                                               "project_skill_index": attempt.project_skill_index,
                                                "inferential_tier": attempt.inferential_tier.value,
                                                "source_ref": d.to_wire(attempt.source_ref),
                                                "source_digest": attempt.source_digest,
@@ -1041,6 +1231,16 @@ class KernelService:
                     raise refuse_admission("acceptance_unavailable", ob.envelope.output_schema_ref,
                                            "The obligation has no configured acceptance verifier")
                 receipt = validate(ob, request.payload)
+                if (receipt.accepted and ob.envelope.output_schema_ref == "looplab.gate_receipt/v1"
+                        and ob.acceptance != d.AcceptanceMode.SCHEMA_READBACK):
+                    schema_verifier = self._accept.get(d.AcceptanceMode.SCHEMA_READBACK)
+                    if schema_verifier is None:
+                        raise refuse_admission(
+                            "gate_schema", ob.obligation_id, "A gate schema verifier is required",
+                        )
+                    checked = schema_verifier(ob, request.payload)
+                    if not checked.accepted:
+                        receipt = checked
                 target = self._acceptance_target(receipt)
             elif request.status == "partial":
                 receipt = d.AcceptanceReceipt(False, retryable=True, reason="Partial acknowledgement")
@@ -1100,8 +1300,10 @@ class KernelService:
                           evidence_refs=tuple(dict.fromkeys((*attempt.evidence_refs, ref))))
         guards = ()
         event_type = "comparison_committed"
-        if implementation in {d.ImplementationAssessment.DEFECTIVE_IMPL, d.ImplementationAssessment.INERT_PATH,
-                              d.ImplementationAssessment.LEAKAGE_DETECTED}:
+        if implementation != d.ImplementationAssessment.CLEAN and (
+            implementation != d.ImplementationAssessment.NOT_CHECKED
+            or verdict in {d.ScientificAssessment.GO, d.ScientificAssessment.KILL}
+        ):
             event_type = "REFUTED_DESIGN_INSTANCE"
             updated = replace(updated, scientific_assessment=d.ScientificAssessment.INCONCLUSIVE)
         elif verdict == d.ScientificAssessment.KILL and implementation == d.ImplementationAssessment.CLEAN:
@@ -1159,7 +1361,8 @@ class KernelService:
                 self._require(access, "claim", f"claim:{ob.kind}")
                 if ob.state not in {d.ObligationState.CLAIMED, d.ObligationState.RUNNING}:
                     raise ProtocolError(E.STALE_CLAIM_REV, "Only an active obligation claim can be renewed")
-                assert request.claim_rev is not None
+                if request.claim_rev is None:
+                    raise ProtocolError(E.STALE_CLAIM_REV, "Lease renewal requires a claim revision")
                 token = self._rules.leases.renew_claim(
                     ob, request.claim_rev, access, time, ttl_s=request.lease_ttl_s,
                 )
@@ -1437,6 +1640,7 @@ class KernelService:
             fence = self._rules.leases.issue_execution_fence(health)
             stage = replace(
                 stage, execution_fence=fence, reservation_ref=request.reservation.ref, boundary=request.boundary.ref,
+                reserved_resource_ids=request.reservation.plan.resource_ids,
             )
             stage = self._rules.state_machine.transition_stage(stage, d.StageState.GRANTED)
             if attempt.state == d.AttemptState.READY:
@@ -1686,6 +1890,9 @@ class KernelService:
         obligations = []
         for slot in range(max(0, revision.prefetch_depth - prepared - ongoing)):
             context = {"stage": stage.invocation_key, "slot": slot, "accelerators": 0}
+            producer = next((row for row in attempts if row.attempt_id == stage.attempt_id), None)
+            if producer and producer.project_skill_index:
+                context["project_skill_index"] = producer.project_skill_index
             digest = d.content_digest((study.study_id, revision.protocol_rev, context))
             ob_id = f"prepare:{digest}"
             envelope = d.TaskEnvelope(ob_id, digest, revision.protocol_rev, "looplab.card/v1", context)
@@ -1697,7 +1904,7 @@ class KernelService:
         snapshot: d.AuthoritySnapshot, study: d.Study, settled: d.Attempt,
     ) -> tuple[d.Obligation, ...]:
         def measured(row: d.Attempt) -> bool:
-            return row.state == d.AttemptState.SUCCEEDED and row.measurement_validity in {
+            return row.state in {d.AttemptState.SUCCEEDED, d.AttemptState.REUSED} and row.measurement_validity in {
                 d.MeasurementValidity.VALID_PROTECTED, d.MeasurementValidity.VALID_OBSERVED,
             } and bool(row.evidence_refs)
         if not measured(settled):
@@ -1707,7 +1914,7 @@ class KernelService:
                     and row.attempt_id != settled.attempt_id and measured(row)]
         by_experiment = {}
         for row in sorted(attempts, key=lambda row: (row.attempt_no, row.attempt_id)):
-            by_experiment.setdefault(row.experiment_id, row)
+            by_experiment[row.experiment_id] = row
         design = experiments[settled.experiment_id]
         pairs = []
         if design.control_exp_id in by_experiment:

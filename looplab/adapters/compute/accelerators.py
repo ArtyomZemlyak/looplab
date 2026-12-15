@@ -301,16 +301,25 @@ def accelerator_environment(
 class GPUTelemetry:
     """On-demand sampling with one bounded background refresh and no polling daemon."""
 
-    def __init__(self, *, ttl_s=15.0, clock=None, sampler=None):
+    def __init__(self, *, ttl_s=30.0, clock=None, sampler=None, wait_s=0.30) -> None:
         from math import isfinite
-        from threading import Lock
-        from time import time
+        from threading import Event, Lock
+        from time import monotonic
 
         if not isfinite(ttl_s) or ttl_s <= 0:
             raise ValueError("Telemetry TTL must be positive")
         self.ttl_s = float(ttl_s)
-        self.clock = clock or time
+        if not isfinite(wait_s) or not 0 <= wait_s <= 0.30:
+            raise ValueError("Telemetry wait must be between zero and 300 milliseconds")
+        self.wait_s = wait_s
+        self.clock = clock or monotonic
         self.sampler = sampler or self._read
+        self._finished = Event()
+        self._finished.set()
+        self._last_success = None
+        self._error = None
+        self._reserved = set()
+        self._unknown_occupancy = False
         self._lock = Lock()
         self._samples = {}
         self._idle_since = {}
@@ -318,7 +327,7 @@ class GPUTelemetry:
         self._last_attempt = None
 
     @staticmethod
-    def _read():
+    def _read() -> list[dict]:
         from math import isfinite
 
         devices = {device.binding_id: device for device in NvidiaGPUProvider().devices()}
@@ -340,18 +349,23 @@ class GPUTelemetry:
             if device is None:
                 continue
             try:
-                sm, mem, used, total, power = map(float, fields[1:])
+                sm, mem, used, total = map(float, fields[1:5])
+                raw_power = fields[5].strip()
+                power = None if raw_power in {"[N/A]", "N/A", "[Not Supported]"} else float(raw_power)
             except ValueError:
                 continue
-            if (not all(map(isfinite, (sm, mem, used, total, power)))
+            if (not all(map(isfinite, (sm, mem, used, total)))
                 or not 0 <= sm <= 100 or not 0 <= mem <= 100
-                or not 0 <= used <= total or total <= 0 or power < 0):
+                or not 0 <= used <= total or total <= 0
+                or power is not None and (not isfinite(power) or power < 0)):
                 continue
             result.append({
                 "id": device.resource_id, "sm_util_pct": sm, "mem_util_pct": mem,
                 "vram_used_mib": used, "vram_total_mib": total, "power_w": power,
                 "free": not device.externally_busy,
             })
+        if devices and not result:
+            raise OSError("No valid GPU telemetry rows")
         return result
 
     def record(self, samples, *, sampled_at=None, reserved=()) -> None:
@@ -369,14 +383,23 @@ class GPUTelemetry:
                 key = row["id"]
                 if not isinstance(key, str) or not key or key in next_samples:
                     raise ValueError("Invalid telemetry device ID")
-                required = ("sm_util_pct", "mem_util_pct", "vram_used_mib", "vram_total_mib", "power_w")
+                required = ("sm_util_pct", "mem_util_pct", "vram_used_mib", "vram_total_mib")
                 if any(type(row.get(k)) not in (int, float) or not isfinite(row[k]) for k in required):
                     raise ValueError("Incomplete telemetry sample")
                 if (not 0 <= row["sm_util_pct"] <= 100 or not 0 <= row["mem_util_pct"] <= 100
                     or not 0 <= row["vram_used_mib"] <= row["vram_total_mib"]
-                    or row["vram_total_mib"] <= 0 or row["power_w"] < 0):
+                    or row["vram_total_mib"] <= 0):
                     raise ValueError("Invalid telemetry sample")
-                row["free"] = row.get("free") is True and key not in reserved
+                power = row.get("power_w")
+                if power is not None and (
+                    type(power) not in (int, float) or not isfinite(power) or power < 0
+                ):
+                    raise ValueError("Invalid power reading")
+                row["power_w"] = power
+                row["free"] = (
+                    row.get("free") is True and key not in reserved and key not in self._reserved
+                    and not self._unknown_occupancy
+                )
                 previous = self._samples.get(key)
                 if row["free"] and row["sm_util_pct"] == 0:
                     continuous = previous and 0 <= now - previous["sampled_at"] <= self.ttl_s
@@ -384,38 +407,67 @@ class GPUTelemetry:
                 row["sampled_at"] = now
                 next_samples[key] = row
             self._samples, self._idle_since = next_samples, idle
+            self._last_success = now
+            self._error = None
 
-    def _refresh(self):
+    def _refresh(self) -> None:
         try:
             self.record(self.sampler())
-        except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+        except Exception as error:  # noqa: BLE001 — Driver failures must clear stale availability.
             with self._lock:
                 self._idle_since.clear()
+                self._samples.clear()
+                self._last_success = None
+                self._error = type(error).__name__
         finally:
             with self._lock:
                 self._refreshing = False
+                self._finished.set()
 
-    def snapshot(self, *, refresh=True, reserved=()) -> dict[str, object]:
+    def snapshot(
+        self, *, refresh: bool = True, reserved=(), occupied=(), unknown_occupancy: bool = False,
+    ) -> dict[str, object]:
         from threading import Thread
 
         now = self.clock()
-        reserved = set(reserved)
+        unavailable = set(reserved) | set(occupied)
         launch = False
         with self._lock:
-            if refresh and not self._refreshing and (
-                self._last_attempt is None or now - self._last_attempt >= min(2.0, self.ttl_s / 2)
-            ):
+            self._reserved = unavailable
+            self._unknown_occupancy = bool(unknown_occupancy)
+            if unknown_occupancy:
+                self._idle_since.clear()
+            for identity in unavailable:
+                self._idle_since.pop(identity, None)
+            stale = self._last_success is None or not 0 <= now - self._last_success <= self.ttl_s
+            due = self._last_attempt is None or now - self._last_attempt >= min(2.0, self.ttl_s / 2)
+            if refresh and not self._refreshing and due:
                 self._refreshing = True
                 self._last_attempt = now
+                self._finished.clear()
                 launch = True
+            wait = refresh and stale and self._refreshing
+        if launch:
+            try:
+                Thread(target=self._refresh, name="looplab-gpu-sample", daemon=True).start()
+            except RuntimeError:
+                with self._lock:
+                    self._refreshing = False
+                    self._finished.set()
+                    self._idle_since.clear()
+                    self._error = "ThreadUnavailable"
+        if wait:
+            self._finished.wait(self.wait_s)
+        now = self.clock()
+        with self._lock:
             rows = []
             for key, sample in sorted(self._samples.items()):
                 row = dict(sample)
                 age = now - row["sampled_at"]
-                stale = age < 0 or age > self.ttl_s
+                expired = age < 0 or age > self.ttl_s
                 row["age_s"] = max(0, age)
-                row["status"] = "UNKNOWN" if stale else "OK"
-                if stale or key in reserved:
+                row["status"] = "UNKNOWN" if expired else "OK"
+                if expired or key in unavailable or unknown_occupancy:
                     row["free"] = False
                     self._idle_since.pop(key, None)
                 row["free_idle_s"] = (
@@ -423,13 +475,11 @@ class GPUTelemetry:
                     if key in self._idle_since and row["free"] else 0
                 )
                 rows.append(row)
-        if launch:
-            try:
-                Thread(target=self._refresh, name="looplab-gpu-sample", daemon=True).start()
-            except RuntimeError:
-                with self._lock:
-                    self._refreshing = False
-        return {
-            "status": "OK" if rows and all(row["status"] == "OK" for row in rows) else "UNKNOWN",
-            "devices": rows, "ttl_s": self.ttl_s,
-        }
+            recent = self._last_success is not None and 0 <= now - self._last_success <= self.ttl_s
+            status = "UNKNOWN"
+            if recent:
+                status = "OK" if rows else "NO_GPU"
+            result = {"status": status, "devices": rows, "ttl_s": self.ttl_s}
+            if self._error:
+                result["diagnostic"] = self._error
+            return result

@@ -200,48 +200,10 @@ class ImplementationAssessment(StrEnum):
 class ScientificAssessment(StrEnum):
     PENDING = "PENDING"
     GO = "GO"
-    STACK = "STACK"
-    PIVOT = "PIVOT"
     KILL = "KILL"
     INCONCLUSIVE = "INCONCLUSIVE"
     EXPLORATORY_ONLY = "EXPLORATORY_ONLY"
     RETRACTED = "RETRACTED"
-
-
-class BranchDecision(StrEnum):
-    GO = "GO"
-    STACK = "STACK"
-    PIVOT = "PIVOT"
-    KILL = "KILL"
-
-
-class VerdictScope(StrEnum):
-    IMPLEMENTATION = "implementation"
-    HYPOTHESIS = "hypothesis"
-
-
-@dataclass(frozen=True, slots=True)
-class BranchVerdict(FrozenDTO):
-    attempt_id: str
-    decision: BranchDecision
-    summary: str
-    impl_status: ImplementationAssessment = ImplementationAssessment.CLEAN
-    verdict_scope: VerdictScope = VerdictScope.IMPLEMENTATION
-    parent_attempt_ids: tuple[str, ...] = ()
-    reason: str = ""
-
-    def __post_init__(self) -> None:
-        FrozenDTO.__post_init__(self)
-        if not self.attempt_id or not self.summary.strip():
-            raise ValueError("A verdict requires an attempt and a summary")
-        if self.impl_status == ImplementationAssessment.NOT_CHECKED:
-            raise ValueError("An explicit implementation assessment is required")
-        if (self.decision == BranchDecision.KILL
-            and self.verdict_scope == VerdictScope.HYPOTHESIS
-            and self.impl_status != ImplementationAssessment.CLEAN):
-            object.__setattr__(self, "decision", BranchDecision.PIVOT)
-            object.__setattr__(self, "verdict_scope", VerdictScope.IMPLEMENTATION)
-            object.__setattr__(self, "reason", "Implementation defects cannot refute a hypothesis")
 
 
 class DirectionAssessment(StrEnum):
@@ -486,6 +448,27 @@ class EvalContract(FrozenDTO):
     statistical_family: str = "default"
     inferential_tier: InferentialTier = InferentialTier.EXPLORATORY
     protected_release_digest: str | None = None
+    required_check_ids: tuple[str, ...] = field(default=(), metadata={"omit_empty": True})
+    primary_check_ids: tuple[str, ...] = field(default=(), metadata={"omit_empty": True})
+    ordered_arm_sequence: tuple[str, ...] = field(default=(), metadata={"omit_empty": True})
+
+
+def validate_vector_contract(
+    tier: InferentialTier, required: tuple[str, ...], primary: tuple[str, ...], arms: tuple[str, ...],
+) -> None:
+    for values in (required, primary, arms):
+        if (not isinstance(values, tuple)
+                or any(type(value) is not str or not value.strip() or len(value) > 256 for value in values)
+                or len(values) != len(set(values))):
+            raise ValueError("Expected distinct nonempty check and arm identifiers")
+    if bool(required) != bool(primary) or not set(primary) <= set(required):
+        raise ValueError("Primary checks must form a nonempty subset of required checks")
+    if primary and tier == InferentialTier.EXPLORATORY:
+        raise ValueError("Protected vectors require a protected evaluation tier")
+    if primary and tier == InferentialTier.FINAL_LOCKBOX and not arms:
+        raise ValueError("A final vector requires a frozen arm order")
+    if arms and (not primary or tier != InferentialTier.FINAL_LOCKBOX):
+        raise ValueError("An ordered bundle requires a final vector contract")
 
 
 @dataclass(frozen=True, slots=True)
@@ -506,6 +489,59 @@ class ProtocolRevision(FrozenDTO):
     reason: str = ""
     manifest_blob_ref: str | None = None
     blade_manifests: tuple[FrozenManifest, ...] = ()
+    experiment_strategy: JSONMap = field(default_factory=dict, metadata={"omit_empty": True})
+
+
+def experiment_strategy_defaults(
+    strategy: JSONMap | None = None, contract_ids: set[str] | None = None,
+) -> dict[str, object]:
+    """An advisory preset. It never schedules attempts or changes measurement identity."""
+    if strategy is None:
+        strategy = {}
+    if not isinstance(strategy, Mapping) or len(canonical_json(strategy)) > 8192:
+        raise ValueError("Experiment strategy must be a bounded JSON object")
+    result = {
+        "mode": "anchor_spoke_stack",
+        "fast_contract_id": None,
+        "full_contract_id": None,
+        "target_fanout": 4,
+        "min_clean_wins_to_stack": 2,
+        "require_full_contract_for_base": False,
+        "skill_id": None,
+        "selection_notes": "",
+    }
+    if set(strategy) - set(result) - {"parameters"}:
+        raise ValueError("Unknown experiment strategy field")
+    result.update(strategy)
+    if result["mode"] not in {"anchor_spoke_stack", "freehand", "ablation_sweep", "custom"}:
+        raise ValueError("Unknown experiment strategy mode")
+    for key in ("target_fanout", "min_clean_wins_to_stack"):
+        if type(result[key]) is not int or not 1 <= result[key] <= 10000:
+            raise ValueError("Strategy counts must be positive bounded integers")
+    for key in ("fast_contract_id", "full_contract_id"):
+        value = result[key]
+        if value is not None and (
+            not isinstance(value, str) or not value.strip()
+            or contract_ids is not None and value not in contract_ids
+        ):
+            raise ValueError("Strategy references an unavailable evaluation contract")
+    if result["fast_contract_id"] and result["fast_contract_id"] == result["full_contract_id"]:
+        raise ValueError("Fast and full contracts must be distinct")
+    if type(result["require_full_contract_for_base"]) is not bool:
+        raise ValueError("Invalid base promotion policy")
+    if result["require_full_contract_for_base"] and not result["full_contract_id"]:
+        raise ValueError("Full-contract promotion requires a configured full contract")
+    skill = result["skill_id"]
+    if skill is not None and (
+        not isinstance(skill, str) or not re.fullmatch(r"project/[A-Za-z0-9][A-Za-z0-9_.-]{0,95}", skill)
+    ):
+        raise ValueError("Expected a project skill reference")
+    notes = result["selection_notes"]
+    if not isinstance(notes, str) or len(notes.encode("utf-8")) > 4096 or "\0" in notes:
+        raise ValueError("Selection notes must fit in four KiB")
+    if "parameters" in result and not isinstance(result["parameters"], Mapping):
+        raise ValueError("Strategy parameters must be declarative JSON")
+    return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -624,10 +660,8 @@ class Attempt(FrozenDTO):
     observed_accelerator_count: int = field(default=0, metadata={"omit_empty": True})
     progress: JSONMap = field(default_factory=dict, metadata={"omit_empty": True})
     parent_attempt_ids: tuple[str, ...] = field(default=(), metadata={"omit_empty": True})
-    hypothesis_id: str | None = field(default=None, metadata={"omit_empty": True})
-    compared_to: tuple[str, ...] = field(default=(), metadata={"omit_empty": True})
-    impl_status: ImplementationAssessment | None = field(default=None, metadata={"omit_empty": True})
-    verdict_scope: VerdictScope | None = field(default=None, metadata={"omit_empty": True})
+    git_provenance: JSONMap = field(default_factory=dict, metadata={"omit_empty": True})
+    project_skill_index: tuple[JSONMap, ...] = field(default=(), metadata={"omit_empty": True})
 
 
 @dataclass(frozen=True, slots=True)
@@ -681,6 +715,8 @@ class StageRun(FrozenDTO):
     termination_confirmed: bool = False
     release_pending: bool = False
     observation_rev: int = field(default=0, metadata={"omit_empty": True})
+    external_checkpoint: JSONMap = field(default_factory=dict, metadata={"omit_empty": True})
+    reserved_resource_ids: tuple[str, ...] = field(default=(), metadata={"omit_empty": True})
 
 
 @dataclass(frozen=True, slots=True)

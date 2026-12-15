@@ -11,37 +11,32 @@ from looplab.protocol.dto import AgentGuidanceDial
 
 GUIDE = """# LoopLab FreeHand guide
 
-Use ordinary Bash to inspect files, debug a script, or run a quick probe. Keep
-useful unmanaged evidence with `ll adopt <dir> --study-id <id>`. Put numeric
-metrics in `metrics.json` and artifacts under `artifacts/`. Adopt a live PID
-with 'll adopt PID --run-dir DIR --study-id ID'. Repeat to refresh PROGRESS.json.
-These metrics remain self-reported. Use 'll run --no-wait' for managed jobs.
-Use 'll backup --to DIR' and 'll restore DIR --to NEW_LOCAL_DIR' for journals.
-With the listener stopped, inspect 'll recover-local --list' before '--all'.
+Use ordinary Bash for quick probes and debugging. Preserve unmanaged evidence
+with `ll adopt <dir> --study-id <id>` (metrics in `metrics.json`, outputs under
+`artifacts/`) or adopt a live PID via `ll adopt PID --run-dir DIR --study-id ID`.
+These metrics stay self-reported. Use `ll run --no-wait` for managed jobs,
+`ll backup`/`ll restore` for journals, and `ll recover-local --list` when stopped.
 
-Open a study with `ll start`, register a control, and keep related arms on
-the same evaluation contract. Queue an experiment with
-`ll submit --study-id <id> --cmd "bash train.sh"` or use `--stages-file` for a
-Stage DAG. Use `ll wrap --study-id <id> -- bash train.sh` to capture a shell
-command's logs and outputs under `$LOOPLAB_OUT_DIR` and attach the observation.
-Use the same `LOOPLAB_STATE_DIR` for the CLI and the local control plane.
+Start a study with `ll start`, register a control, and keep comparable arms on
+one evaluation contract. Queue runs with `ll submit --study-id <id> --cmd "bash train.sh"`
+or `--stages-file`, or capture shell logs with `ll wrap --study-id <id> -- bash train.sh`
+under `$LOOPLAB_OUT_DIR`. Share `LOOPLAB_STATE_DIR` across CLI and daemon.
 
 Declare inputs, outputs, and prerequisites for prep, train, eval, and post.
-Use `ll stage begin`, `ll stage checkpoint`, and `ll stage done` inside managed
-scripts. Execute a local DAG with `ll run --detached`. Repeat a local stage with
-`--detached --resume-from eval --resume-of <attempt_id>` to reuse verified prerequisites.
-Use `ll run --isolated` with a configured physical boundary when required.
-Bind protected scorers to the authority's evaluation contract. Stable Parquet
-row IDs let the scorer compare predictions against paired controls.
+Inside scripts call `ll stage begin`, `ll stage checkpoint`, and `ll stage done`. Run a local DAG
+with `ll run --detached`, reuse verified stages with `--resume-from eval
+--resume-of <attempt_id>`, and use `--isolated` when a boundary is configured.
+Bind protected scorers to the evaluation contract using stable Parquet row IDs.
 
-Read `ll status` for budgets, active slots, comparisons, and Kill-List context.
-Use `ll wait <target>` for settlement. Claim work with `ll next` when you can
-act, then acknowledge its frozen envelope with evidence. Request completion
-with `ll finish` and verify the study reaches COMPLETED before reporting it.
+Check `ll status` for budgets, active slots, comparisons, and Kill-List state.
+Use `ll wait <target>` for settlement, `ll next` to claim and acknowledge work,
+and `ll finish` to verify `COMPLETED` before reporting. Pick `--guidance`
+(`freehand`, `advisory`, or `strict`); study policies control enforcement.
 
-Choose `--guidance freehand` for shell-first work, `advisory` for prompts
-around preflight, or `strict` for an obligation checklist. Study policies control
-enforcement for every guidance setting.
+Inspect lineage, comparable controls, and clean wins via `ll lineage --study ID`.
+`experiment_strategy` (`anchor_spoke_stack` default, `freehand`, `ablation_sweep`,
+`custom`) is advisory over the same graph; edit via `ll amend --preview`.
+Project skills are declarative guidance only and never grant capabilities.
 """
 
 _ADVICE = {
@@ -136,7 +131,7 @@ def run_hook(event: str, stdin: TextIO | None = None, stdout: TextIO | None = No
 
 def _frontmatter(content: str) -> dict:
     """A deliberately small metadata grammar. No constructors or interpolation."""
-    lines = content.splitlines()
+    lines = content.removeprefix("\ufeff").splitlines()
     if not lines or lines[0].strip() != "---":
         return {}
     try:
@@ -179,7 +174,7 @@ def discover_skills(workspace: Path, *, role: str | None = None,
     skills = {}
 
     def add(identifier: str, path: str, raw: bytes) -> None:
-        content = raw.decode("utf-8")
+        content = raw.decode("utf-8-sig")
         metadata = _frontmatter(content)
         roles = tuple(dict.fromkeys(metadata.get("roles", ())))
         if role and roles and role not in roles and "*" not in roles:
