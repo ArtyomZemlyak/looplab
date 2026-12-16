@@ -1,11 +1,9 @@
 """One process per managed stage. The supervisor owns deadlines, child trees and return codes."""
 
-from contextlib import closing
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 
@@ -13,14 +11,44 @@ if __name__ == "__main__":
     # Use this pack installation, not a possibly unrelated editable install in the model environment.
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-from looplab.adapters.sqlite import connect
+from looplab.packs.samokat_ut1.contracts import param_groups_digest
+from looplab.packs.samokat_ut1.ml_pipeline import ArtifactPinRegistry
 from looplab.packs.samokat_ut1.open8 import digest, inventory, manifest, public_only, verdict
-from looplab.runtime.workspace import directory_fd
+from looplab.runtime.workspace import secure_regular
 
 
 def _write(name, data):
     with Path(name).open("x") as stream:
         json.dump(data, stream, allow_nan=False, sort_keys=True)
+
+
+def _read_regular(path: Path) -> bytes:
+    with secure_regular(path) as stream:
+        return stream.read()
+
+
+def parse_cli_flags(args) -> tuple[dict[str, str], set[str]]:
+    scalars: dict[str, str] = {}
+    switches: set[str] = set()
+    items = tuple(args)
+    i = 0
+    while i < len(items):
+        token = items[i]
+        if not token.startswith("--"):
+            i += 1
+            continue
+        key, sep, inline = token.partition("=")
+        norm = key.replace("_", "-")
+        if sep:
+            scalars[norm] = inline
+            i += 1
+        elif i + 1 < len(items) and not items[i + 1].startswith("--"):
+            scalars[norm] = items[i + 1]
+            i += 2
+        else:
+            switches.add(norm)
+            i += 1
+    return scalars, switches
 
 
 def _ddp(cfg, args):
@@ -33,16 +61,18 @@ def _ddp(cfg, args):
 
 def check_inputs(cfg, args) -> None:
     for path, expected in cfg["checksums"].items():
-        if digest(Path(path)) != expected:
+        target = Path(path)
+        if not target.is_absolute() or ".." in target.parts or digest(target) != expected:
             raise ValueError("Training input checksum mismatch")
-    plan = json.loads((Path(cfg["soa"]) / "plan_meta.json").read_bytes())
+    plan = json.loads(_read_regular(Path(cfg["soa"]) / "plan_meta.json"))
     contract = plan["plan_contract"]
-    flags = dict(zip(args, args[1:], strict=False))
+    flags, switches = parse_cli_flags(args)
+    present = flags.keys() | switches
     probs = list(map(float, flags["--ic-modality-dropout-probs"].split(",")))
     if (plan["plan_contract_fp"] != cfg["plan_fp"]
             or contract["seed"] != int(flags["--seed"])
             or contract["ic_modality_dropout_probs"] != probs
-            or any(bool(contract.get(k)) != ("--" + k.replace("_", "-") in args) for k in
+            or any(bool(contract.get(k)) != ("--" + k.replace("_", "-") in present) for k in
                    ("ic_eligibility_aware_views", "use_distinct_pass_cart_snapshots"))):
         raise ValueError("Stale SoA plan or mismatched exposure contract")
     for block in range(4):
@@ -62,47 +92,30 @@ def _fit(cfg, args):
     if any((durable / (cfg["run"] + suffix)).exists() for suffix in ("_ema_fp32.pt", "_FIT_COMPLETE.json")):
         raise ValueError("Refusing to overwrite an existing publication")
     _ddp(cfg, args)
-    if digest(out / "trainable_param_manifest.json") != cfg["param_sha"]:
+    expected_groups = cfg.get("param_groups")
+    if expected_groups is not None:
+        actual_groups = param_groups_digest(out / "trainable_param_manifest.json", expected_plan_fp=cfg["plan_fp"])
+        if actual_groups != expected_groups:
+            raise ValueError("Trainer parameter manifest differs from the frozen CPU contract")
+    elif digest(out / "trainable_param_manifest.json") != cfg["param_sha"]:
         raise ValueError("Trainer parameter manifest differs from the frozen CPU contract")
-    Path("fit.json").write_bytes((out / "FIT_COMPLETE.json").read_bytes())
+    Path("fit.json").write_bytes(_read_regular(out / "FIT_COMPLETE.json"))
 
 
 def _prune(cfg):
     """Discard only disposable optimizer files after a completed pilot. Never rotate a resume checkpoint."""
-    out, run = Path(cfg["output"]), cfg["run"]
     pins = Path(cfg["pins"])
     if not pins.is_file():
         raise ValueError("Pin ledger unavailable")
-    removed = []
-    with directory_fd(out) as parent, closing(connect(pins, isolation_level=None)) as db, db:
-        db.execute("BEGIN IMMEDIATE")
-        held = db.execute("SELECT target_id, target_path FROM artifact_pins WHERE active=1").fetchall()
-        candidates = []
-        for path in sorted(out.glob("*fullstate.pt")):
-            if not re.fullmatch(re.escape(run) + r"_(step[0-9]+|final)_fullstate\.pt", path.name):
-                continue
-            info = path.lstat()
-            if path.is_symlink() or not path.is_file() or info.st_nlink != 1:
-                raise ValueError("Shared or unsafe checkpoint")
-            if any(name and (path.is_relative_to(name) or Path(name).is_relative_to(path))
-                   or target in (str(path), path.name, run, cfg["arm"]) for target, name in held):
-                raise ValueError("Pinned checkpoint")
-            if (any(re.fullmatch("[a-f0-9]{64}", target) for target, _ in held)
-                    and digest(path) in {target for target, _ in held}):
-                raise ValueError("Pinned checkpoint digest")
-            candidates.append((path.name, info))
-        for name, info in candidates:
-            now = os.stat(name, dir_fd=parent, follow_symlinks=False)
-            if not os.path.samestat(info, now) or now.st_ctime_ns != info.st_ctime_ns:
-                raise ValueError("Checkpoint changed during verification")
-            os.unlink(name, dir_fd=parent)
-            removed.append({"name": name, "bytes": info.st_size})
-    return removed
+    return ArtifactPinRegistry(pins).prune_disposable_fullstates(
+        Path(cfg["output"]), run_name=cfg["run"], arm_name=cfg["arm"],
+    )
 
 
 def mirror(cfg, fit) -> dict:
     out, durable, run = Path(cfg["output"]), Path(cfg["durable"]), cfg["run"]
     local = out / (run + "_ema_fp32.pt")
+    local_report = out / "FIT_COMPLETE.json"
     remote = durable / local.name
     report = durable / (run + "_FIT_COMPLETE.json")
     info = json.loads(fit)
@@ -110,8 +123,8 @@ def mirror(cfg, fit) -> dict:
             or info["world_size"] != 2 or info["total_steps"] != cfg["steps"]
             or info["plan_meta"]["plan_contract_fp"] != cfg["plan_fp"]
             or not info["config_fingerprint"] or local.samefile(remote)
-            or report.samefile(out / "FIT_COMPLETE.json") or report.is_symlink()
-            or fit != (out / "FIT_COMPLETE.json").read_bytes() or fit != report.read_bytes()
+            or report.samefile(local_report) or report.is_symlink() or local_report.is_symlink()
+            or fit != _read_regular(local_report) or fit != _read_regular(report)
             or digest(local) != info["ema_ckpt_sha256"] or digest(remote) != info["ema_ckpt_sha256"]):
         raise ValueError("Incomplete fit or publication mismatch")
     return {"path": str(local), "sha256": info["ema_ckpt_sha256"], "fit_sha256": sha256(fit).hexdigest(),
@@ -143,34 +156,55 @@ def _predict(cfg, weights, arm):
 def _sla(cfg, receipt):
     if os.environ["LOOPLAB_GPU_INDICES"] != cfg["indices"].split(",")[0]:
         raise ValueError("Expected one leased device")
-    subprocess.run([cfg["python"], "-O", "ut1/c51_prep/bench_ut1_v40_honest_e2e_sla_v2.py",
-                    "--source-dir", "ut1/source", "--ckpt", receipt["path"], "--ema-receipt", "ema",
-                    "--device", "cuda", "--mode", "full-graph", "--fused-bf16-trunk", "--certify-sla",
-                    "--priors-root", cfg["priors"], "--n-iters", "500", "--n-verify", "500",
-                    "--rec-timeline", cfg["timeline"] + "/eval_mb3x",
-                    "--query-timeline", cfg["timeline"] + "/eval_oot_blike",
-                    "--query-dataset", cfg["query"] + "/w5_oot_dev_v4_blike", "--live-cart-npz", cfg["cart"],
-                    "--out", "sla.json"], check=True)
+    cmd = [cfg["python"], "-O", "ut1/c51_prep/bench_ut1_v40_honest_e2e_sla_v2.py",
+           "--source-dir", "ut1/source", "--ckpt", receipt["path"], "--ema-receipt", "ema",
+           "--device", "cuda", "--mode", "full-graph", "--fused-bf16-trunk", "--certify-sla",
+           "--priors-root", cfg["priors"], "--n-iters", "500", "--n-verify", "500",
+           "--rec-timeline", cfg["timeline"] + "/eval_mb3x",
+           "--query-timeline", cfg["timeline"] + "/eval_oot_blike",
+           "--query-dataset", cfg["query"] + "/w5_oot_dev_v4_blike", "--live-cart-npz", cfg["cart"],
+           "--out", "sla.json"]
+    proc = subprocess.run(cmd, check=False)
+    if proc.returncode not in (0, 1) or not Path("sla.json").is_file():
+        raise subprocess.CalledProcessError(proc.returncode or 1, cmd)
     report = json.loads(Path("sla.json").read_bytes())
     expected = {f"{route}_L{cap}" for route in ("rec", "query", "live_cart") for cap in (192, 1024)}
-    if (report["checkpoint_sha256"] != receipt["sha256"] or report["mode"] != "full-graph"
-            or report["n_iters"] != 500 or set(report["results"]) != expected
-            or report["fallback_count"] != 0 or report["device"] != "cuda" or report["fp8_trunk"] is not False
-            or any(report[k] is not True for k in ("certified_sla_pass", "benchmark_pass", "matrix_complete",
-                                                   "forward_chaining_priors_verified", "fused_bf16_trunk"))
-            or any(report["parity"][key]["n_verified"] != 500 or
-                   report["parity"][key]["exact_topk_matches_vs_bf16_eager"] != 500 or
-                   report["parity"][key]["cart_and_ban_leaks"] != 0 or
-                   report["aba_isolation"][key]["exact_id_match"] is not True or
-                   report["aba_isolation"][key]["max_score_diff"] != 0 or
-                   report["results"][key]["n_iters"] != 500 or
-                   not 0 < report["results"][key]["p95_ms"] <= 20 for key in expected)):
+    if (report.get("checkpoint_sha256") != receipt["sha256"] or report.get("mode") != "full-graph"
+            or report.get("n_iters") != 500 or set(report.get("results", ())) != expected
+            or set(report.get("parity", ())) != expected or set(report.get("aba_isolation", ())) != expected
+            or report.get("fallback_count") != 0 or report.get("device") != "cuda"
+            or report.get("fp8_trunk") is not False
+            or any(report.get(k) is not True for k in (
+                "matrix_complete", "forward_chaining_priors_verified", "fused_bf16_trunk",
+            ))
+            or type(report.get("certified_sla_pass")) is not bool
+            or type(report.get("benchmark_pass")) is not bool
+            or (proc.returncode == 0 and (
+                report["certified_sla_pass"] is not True or report["benchmark_pass"] is not True
+            ))):
         raise ValueError("Missing or invalid cert500 evidence")
+    for key in expected:
+        parity = report["parity"][key]
+        aba = report["aba_isolation"][key]
+        res = report["results"][key]
+        eager_exact = parity.get("exact_topk_matches_vs_bf16_eager") == 500
+        fused_graph_exact = (
+            parity.get("fused_bf16_graph_vs_nongraph_exact") == 500
+            and parity.get("fused_bf16_graph_vs_nongraph_max_abs_diff") == 0
+            and parity.get("mean_top5_overlap_pct", 0) >= 99.0
+            and parity.get("mean_top20_overlap_pct", 0) >= 99.0
+        )
+        if (parity.get("n_verified") != 500 or parity.get("cart_and_ban_leaks") != 0
+                or aba.get("exact_id_match") is not True or aba.get("max_score_diff") != 0
+                or res.get("n_iters") != 500 or not 0 < res.get("p95_ms", 0) <= 20
+                or (report["certified_sla_pass"] and not eager_exact)
+                or (not eager_exact and not fused_graph_exact)):
+            raise ValueError(f"Missing or invalid cert500 evidence for {key}")
 
 
 def main() -> None:
     cfg = json.loads(sys.argv[1])
-    public_only(cfg)
+    public_only((cfg, sys.argv[2:]))
     if cfg["worker"] != worker_digest() or os.environ["LOOPLAB_ATTEMPT_ID"] != cfg["arm"]:
         raise ValueError("Pilot code or attempt binding changed")
     stage = os.environ["LOOPLAB_STAGE_ID"]

@@ -12,38 +12,64 @@ from looplab.protocol.errors import ErrorCode
 from looplab.runtime.workspace import checked_git_provenance
 
 from . import pilot_worker
-from .ml_pipeline import ArtifactPinRegistry, LAUNCH_PROFILES, UT1MLRunner, _override_flags, h200, load_param_contract
-from .open8 import public_only
+from .ml_pipeline import (
+    ArtifactPinRegistry, LAUNCH_PROFILES, UT1MLRunner, _override_flags, h200, load_param_contract, param_groups_digest,
+)
+from .open8 import IDENTIFIER, digest, inventory, public_only
 
 
 def _identifier(name):
-    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", name) or name == "sla":
+    if not isinstance(name, str) or not IDENTIFIER.fullmatch(name) or name == "sla":
         raise ValueError("Invalid pilot name")
     return name
 
 
+def _abs_path(value, label: str) -> str:
+    if not isinstance(value, str) or not Path(value).is_absolute() or ".." in Path(value).parts:
+        raise ValueError(f"{label} must be absolute")
+    return value
+
+
 def _arm(common, arm, indices, pins):
     name, run = _identifier(arm["arm"]), _identifier(arm["run"])
+    _abs_path(common["root"], "root")
+    _abs_path(arm["workspace"], "workspace")
+    _abs_path(arm["param_manifest"], "param_manifest")
+    profile_name = common.get("profile", "pilot_2gpu")
+    if profile_name not in LAUNCH_PROFILES or LAUNCH_PROFILES[profile_name].count != 2:
+        raise ValueError("Unsupported 2-GPU pilot profile")
+    profile = LAUNCH_PROFILES[profile_name]
     root = Path(common["root"])
     controls = arm.get("controls", {})
+    checksums = arm.get("checksums", {})
+    if not isinstance(controls, dict) or not isinstance(checksums, dict):
+        raise ValueError("Controls and checksums must be mappings")
+    for path, expected in checksums.items():
+        _abs_path(path, "checksum path")
+        if not isinstance(expected, str) or not re.fullmatch("[a-f0-9]{64}", expected):
+            raise ValueError("Invalid input checksum")
     cfg = {key: common[key] for key in ("python", "torchrun", "durable", "timeline", "query", "priors",
-                                       "cart", "anchor", "anchor_path", "anchor_sha")}
+                                        "cart", "anchor", "anchor_path", "anchor_sha")}
     cfg.update(arm=name, run=run, output=str(root / name), predictions=str(root / "scores" / "preds"),
                pins=str(pins), steps=arm.get("steps", 11494), soa=arm["soa"], plan_fp=arm["plan_fp"],
                controls=controls, full=arm.get("full", False), discard=arm.get("discard", False),
-               checksums=arm.get("checksums", {}), indices=",".join(map(str, indices)),
+               checksums=checksums, indices=",".join(map(str, indices)),
                worker=pilot_worker.worker_digest(), param_sha=arm["param_sha"])
-    for key in ("output", "soa", "python", "torchrun", "durable", "timeline", "query", "priors", "cart",
+    for key in ("output", "predictions", "soa", "python", "torchrun", "durable", "timeline", "query", "priors", "cart",
                 "anchor_path", "pins"):
-        if not Path(cfg[key]).is_absolute() or ".." in Path(cfg[key]).parts:
-            raise ValueError(f"{key} must be absolute")
+        _abs_path(cfg[key], key)
     if (type(cfg["discard"]) is not bool or type(cfg["full"]) is not bool
-            or not re.fullmatch("[a-f0-9]{64}", cfg["anchor_sha"])
-            or type(cfg["steps"]) is not int or cfg["steps"] < 1 or not cfg["plan_fp"]):
+            or not isinstance(cfg["anchor_sha"], str) or not re.fullmatch("[a-f0-9]{64}", cfg["anchor_sha"])
+            or not isinstance(cfg["param_sha"], str) or not re.fullmatch("[a-f0-9]{64}", cfg["param_sha"])
+            or type(cfg["steps"]) is not int or cfg["steps"] < 1
+            or not isinstance(cfg["plan_fp"], str) or not cfg["plan_fp"].strip()):
         raise ValueError("Invalid pilot policy")
+    if Path(arm["param_manifest"]).is_file():
+        cfg["param_groups"] = param_groups_digest(Path(arm["param_manifest"]))
     for tag, control in controls.items():
         _identifier(tag)
-        if set(control) != {"anchor", "full"} or any(type(v) is not bool for v in control.values()):
+        if (not isinstance(control, dict) or set(control) != {"anchor", "full"}
+                or any(type(v) is not bool for v in control.values())):
             raise ValueError("Cross-controls select anchor weights and full contract independently")
     cmd = (sys.executable, "-I", str(Path(pilot_worker.__file__).resolve()), d.canonical_json(cfg).decode())
     overrides = {**arm.get("overrides", {}), "--soa-plan-cache-dir": cfg["soa"],
@@ -56,19 +82,25 @@ def _arm(common, arm, indices, pins):
         "--master-addr", "--rdzv-endpoint", "--manifest-json", "--prebuild-soa-plan-only",
     }:
         raise ValueError("Duplicate or reserved pilot option")
-    if any(opt in arm.get("overrides", {}) for opt in ("--soa-plan-cache-dir", "--run-name", "--durable-dir",
-                                                      "--output-dir")):
+    if any(opt.replace("_", "-") in {"--soa-plan-cache-dir", "--run-name", "--durable-dir", "--output-dir"}
+           for opt in arm.get("overrides", {})):
         raise ValueError("Use the explicit pilot output and plan fields")
-    if not {"--seed", "--ic-modality-dropout-probs"} <= set(args):
+    parsed_flags, parsed_switches = pilot_worker.parse_cli_flags(args[1:])
+    if not {"--seed", "--ic-modality-dropout-probs"} <= parsed_flags.keys():
         raise ValueError("Provide explicit seed and IC exposure probabilities")
-    if "--replenishment-cycle-npz" in args and args[args.index("--replenishment-cycle-npz")+1] not in cfg["checksums"]:
+    if ("--replenishment-cycle-npz" in parsed_switches
+            or ("--replenishment-cycle-npz" in parsed_flags
+                and parsed_flags["--replenishment-cycle-npz"] not in cfg["checksums"])):
         raise ValueError("Pin the replenishment table checksum")
+    if ("--live-cart-max-skus" in parsed_switches
+            or ("--live-cart-max-skus" in parsed_flags
+                and int(parsed_flags["--live-cart-max-skus"]) not in (32, 64))):
+        raise ValueError("Unsupported Live-Cart SKU window")
     env = {"OMP_NUM_THREADS": "4", "MKL_NUM_THREADS": "4", "TOKENIZERS_PARALLELISM": "false",
            "PYTHONDONTWRITEBYTECODE": "1", "UT1_COMPILE_MLP": "1",
            **common.get("env", {}), **arm.get("env", {}),
            "TORCHINDUCTOR_CACHE_DIR": str(root / ("inductor_" + name))}
     resources = h200(2, gpu_indices=indices)
-    profile = LAUNCH_PROFILES["pilot_2gpu"]
     stages = [
         d.StageSpec("fit", "fit", (*cmd, *args), argv_overrides=flags, env=env, resources=resources,
                     timeout_s=profile.fit_timeout_s, outputs={"fit": "fit.json"}),
@@ -101,6 +133,10 @@ def _arm(common, arm, indices, pins):
 
 def plan_pair(recipe) -> dict:
     public_only(recipe)
+    if (not isinstance(recipe, dict) or not isinstance(recipe.get("common"), dict)
+            or not isinstance(recipe.get("arms"), list) or len(recipe["arms"]) != 2
+            or not all(isinstance(x, dict) for x in recipe["arms"])):
+        raise ValueError("Expected a pilot pair recipe with common settings and two arms")
     a, b = recipe["arms"]
     common = recipe["common"]
     tags = [_identifier(common["anchor"]), a["arm"], b["arm"], *a.get("controls", {}), *b.get("controls", {})]
@@ -112,11 +148,25 @@ def plan_pair(recipe) -> dict:
             for arm, indices in ((a, (0, 1)), (b, (2, 3)))}
 
 
-def _check_arm_inputs(arm, stages):
+def _check_common_inputs(common: dict, *, verify_anchor_digest: bool = False) -> None:
+    for key in ("cart", "anchor_path"):
+        target = Path(common[key])
+        if target.is_symlink() or not target.is_file() or not target.stat().st_size:
+            raise ValueError(f"Missing or empty shared input: {key}")
+    if verify_anchor_digest and digest(Path(common["anchor_path"])) != common["anchor_sha"]:
+        raise ValueError("Anchor checkpoint digest mismatch")
+    anchor_preds = Path(common["root"]) / "scores" / "preds" / common["anchor"]
+    inventory(anchor_preds, common["anchor_sha"])
+
+
+def _check_arm_inputs(arm, stages, *, profile_id: str = "pilot_2gpu"):
     argv = stages[0].argv
-    pilot_worker.check_inputs(json.loads(argv[3]), argv[4:])
-    contract = load_param_contract(Path(arm["param_manifest"]), profile_id="pilot_2gpu")
-    if contract.manifest_sha256 != arm["param_sha"]:
+    cfg = json.loads(argv[3])
+    pilot_worker.check_inputs(cfg, argv[4:])
+    contract = load_param_contract(Path(arm["param_manifest"]), profile_id=profile_id)
+    if contract.manifest_sha256 != arm["param_sha"] or cfg.get("param_groups") != param_groups_digest(
+        Path(arm["param_manifest"]),
+    ):
         raise ValueError("Pilot parameter contract changed")
     return contract
 
@@ -166,22 +216,24 @@ def submit_pair(recipe, *, client=None, evidence=None, parked=False) -> dict:
     if not (pack / "pins.sqlite").is_file():
         raise ValueError("Local UT1 pack state does not match the client")
     runner = UT1MLRunner(pack, ArtifactPinRegistry(pack / "pins.sqlite"))
+    _check_common_inputs(recipe["common"], verify_anchor_digest=True)
+    profile_id = recipe["common"].get("profile", "pilot_2gpu")
     prepared = []
     for arm in recipe["arms"]:
-        contract = _check_arm_inputs(arm, plans[arm["arm"]])
+        contract = _check_arm_inputs(arm, plans[arm["arm"]], profile_id=profile_id)
         ref, git, _ = _source_reference(Path(arm["workspace"]).resolve(), snapshot["namespace_id"],
                                         forbid_dirty_git=True)
         _verify_source(arm, git)
         name = arm["arm"]
         argv = plans[name][0].argv
-        cap = int(argv[argv.index("--live-cart-max-skus")+1]) if "--live-cart-max-skus" in argv else 32
+        parsed_flags, _ = pilot_worker.parse_cli_flags(argv[4:])
+        cap = int(parsed_flags.get("--live-cart-max-skus", 32))
         policy = {"param_contract": contract, "cart_cap": cap, "require_packing_invariance":
                   arm.get("packing", False) or any("bidir" in opt or "prefix-lm" in opt for opt in argv[4:])}
         stages = runner.bind_policy(plans[name], policy)
         payload = c.ExperimentPayload(
             name, name, name, recipe.get("eval_contract_id", "open"), ref.sha256, d.content_digest(stages),
-            stages, start_parked=True, source_ref=ref, git_provenance=git, seed=int(
-                stages[0].argv[stages[0].argv.index("--seed") + 1]),
+            stages, start_parked=True, source_ref=ref, git_provenance=git, seed=int(parsed_flags["--seed"]),
             estimated_device_hours=sum(s.resources.accelerator_count * s.timeout_s for s in stages) / 3600,
             intervention=arm["intervention"], scope_key=arm.get("scope_key", "default"),
             parent_attempt_ids=tuple(arm.get("parents", ())), control_exp_id=arm.get("control_exp_id"),
@@ -230,6 +282,7 @@ def pair_status(recipe, *, client=None) -> dict:
     from looplab.adapters.artifacts.local_cas import LocalCASArtifactStore
     from looplab.runtime.bash_reconcile import read_output_receipt
 
+    public_only(recipe)
     snapshot, _, _ = _study_context(client or client_from_environment(), recipe["study_id"])
     access = d.AccessContext("local-runtime", snapshot["namespace_id"], role="owner")
     store = LocalCASArtifactStore(_state_dir() / "artifacts")
@@ -247,7 +300,9 @@ def pair_status(recipe, *, client=None) -> dict:
                       config=row["applied_config_digest"], git=row.get("git_provenance"))
         if row["state"] != "SUCCEEDED":
             continue
-        stage = stages["bootstrap"]
+        stage = stages.get("bootstrap")
+        if not stage or not stage.get("output_manifest_ref"):
+            raise ValueError("Unverified bootstrap")
         ref = d.ArtifactRef(stage["output_manifest_ref"])
         if (stage["state"] != "SUCCEEDED" or d.to_wire(ref) not in row["artifact_refs"]
                 or row["git_provenance"]["git_head_sha"] != spec["source_sha"]):
@@ -280,14 +335,22 @@ def main() -> int:
         return 0 if status["complete"] else 1
     if not options.submit:
         plans = plan_pair(recipe)
+        _check_common_inputs(recipe["common"])
+        profile_id = recipe["common"].get("profile", "pilot_2gpu")
         for arm in recipe["arms"]:
-            _check_arm_inputs(arm, plans[arm["arm"]])
+            _check_arm_inputs(arm, plans[arm["arm"]], profile_id=profile_id)
             _verify_source(arm, checked_git_provenance(Path(arm["workspace"]), forbid_dirty_git=True))
         print(json.dumps(d.to_wire(plans), indent=2))
         return 0
 
     def evidence(envelope) -> dict:
-        return json.loads((options.evidence_dir / (envelope["input_digest"] + ".json")).read_bytes())
+        path = options.evidence_dir / (envelope["input_digest"] + ".json")
+        if not path.is_file():
+            ctx = envelope.get("context", {})
+            raise FileNotFoundError(
+                f"Missing evidence for {ctx.get('attempt_id')} ({ctx.get('blade_id')}): {path}"
+            )
+        return json.loads(path.read_bytes())
 
     result = submit_pair(recipe, evidence=evidence if options.evidence_dir else None, parked=options.parked)
     print(json.dumps(result))

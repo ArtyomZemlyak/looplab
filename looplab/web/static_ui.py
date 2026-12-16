@@ -186,7 +186,8 @@ async function detail(id, polling = false) {
       s.exit_code == null ? '' : 'rc=' + s.exit_code,
       s.spec?.resources?.gpu_indices?.join(',')].filter(Boolean).join(' · ')).join(' → ');
     if (polling && body.querySelectorAll('details').length) {
-      body.querySelector('[data-steps]').textContent = steps;
+      const stepLine = body.querySelector('[data-steps]');
+      if (stepLine) stepLine.textContent = steps;
       const sections = body.querySelectorAll('details');
       [data.attempt.progress, data.telemetry, data.attempt.metrics, data.stages].forEach((value, i) => {
         const pre = sections[i]?.querySelector('pre');

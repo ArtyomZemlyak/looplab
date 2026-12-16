@@ -2,6 +2,7 @@
 
 from hashlib import file_digest
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -9,6 +10,7 @@ import subprocess
 from looplab.packs.trust.stats import paired_bootstrap
 from looplab.runtime.workspace import secure_regular
 
+IDENTIFIER = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,99}\Z")
 QUERIES = {
     "eval_992k": "test_b_half_992k_v4inp",
     "eval_575k": "test_zero_prefix_575k_v4inp",
@@ -25,15 +27,16 @@ def public_only(value) -> None:
 
 
 def digest(path) -> str:
-    with secure_regular(path) as stream:
-        if not path.stat().st_size:
-            raise ValueError(f"Empty input: {path.name}")
+    target = Path(path)
+    with secure_regular(target) as stream:
+        if not os.fstat(stream.fileno()).st_size:
+            raise ValueError(f"Empty input: {target.name}")
         return file_digest(stream, "sha256").hexdigest()
 
 
 def manifest(cfg, arm, full, *, cross=False) -> dict:
     public_only((cfg, arm))
-    if type(full) is not bool or not re.fullmatch(r"[a-zA-Z0-9_-]+", arm):
+    if type(full) is not bool or not isinstance(arm, str) or not IDENTIFIER.fullmatch(arm) or arm == "sla":
         raise ValueError("Invalid arm or Live-Cart contract")
     timeline = Path(cfg["timeline"])
     root = Path(cfg["predictions"]) / arm
@@ -63,7 +66,8 @@ def inventory(root, sha, *, cross=False, full=None) -> dict:
     result = {}
 
     def record(meta, data, **expected) -> None:
-        row = json.loads(meta.read_bytes())
+        with secure_regular(meta) as stream:
+            row = json.loads(stream.read())
         if row.get("ckpt_sha256") != sha or any(row.get(k) != v for k, v in expected.items()):
             raise ValueError(f"Score provenance mismatch: {meta}")
         for path in (meta, *data):
@@ -92,8 +96,10 @@ def inventory(root, sha, *, cross=False, full=None) -> dict:
 
 
 def only(root, pattern) -> Path:
-    path, = root.glob(pattern)
-    return path
+    matches = sorted(Path(root).glob(pattern))
+    if len(matches) != 1:
+        raise ValueError(f"Expected one {pattern} in {root}, found {len(matches)}")
+    return matches[0]
 
 
 def cart_bootstrap(left, right, *, seed=42, replicates=2500) -> dict:
@@ -112,10 +118,10 @@ def cart_bootstrap(left, right, *, seed=42, replicates=2500) -> dict:
                    ("row_id", "client_id", "anchor_ts_ms", "ord_ts_ms", "cart_len", "scored_mask"))):
         raise ValueError("Live-Cart keys, clocks or eligibility differ")
     eligible = a["scored_mask"]
-    if (eligible.dtype != np.bool_ or not eligible.any()
+    length = a["cart_len"]
+    if (eligible.dtype != np.bool_ or not eligible.any() or np.any(length[eligible] < 1)
             or any(np.any(row[k][eligible] != 0) for row in (a, b) for k in ("leak20", "leak200"))):
         raise ValueError("Invalid Live-Cart mask or leak")
-    length = a["cart_len"]
     cuts = {"all": eligible, "le32": length <= 32, "gt32": length > 32,
             "b_1_2": length <= 2, "b_3_16": (length > 2) & (length <= 16),
             "b_17_32": (length > 16) & (length <= 32), "b_33_64": (length > 32) & (length <= 64),
@@ -142,6 +148,9 @@ def cart_bootstrap(left, right, *, seed=42, replicates=2500) -> dict:
 def verdict(cfg, scores, sla) -> dict:
     root, arm = Path(cfg["predictions"]), cfg["arm"]
     base = cfg["anchor"]
+    if (not isinstance(arm, str) or not IDENTIFIER.fullmatch(arm) or arm == "sla"
+            or not isinstance(base, str) or not IDENTIFIER.fullmatch(base) or base == "sla"):
+        raise ValueError("Invalid comparison arm")
     for tag, receipt in scores.items():
         if inventory(root / tag, receipt["sha256"], cross=tag != arm, full=receipt["full"]) != receipt["files"]:
             raise ValueError("Predictions changed since scoring")

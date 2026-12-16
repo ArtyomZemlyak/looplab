@@ -252,7 +252,7 @@ def build_runtime(
             try:
                 public_only((experiment.eval_contract.eval_contract_id, experiment.eval_contract.release_id))
                 for stage in stages:
-                    public_only((stage.argv, stage.env, stage.inputs, stage.cwd))
+                    public_only((stage.argv, stage.argv_overrides, stage.env, stage.inputs, stage.outputs, stage.cwd))
                     if any(arg.partition("=")[0].replace("_", "-") == "--manifest-json" for arg in stage.argv):
                         raise ValueError("Use the generated Open-8 manifest for public evaluation")
             except ValueError as exc:

@@ -20,6 +20,7 @@ from looplab.adapters.compute.accelerators import AcceleratorVendor, SimulatedAc
 from looplab.protocol import commands as c, dto as d
 from looplab.protocol.commands import EvalPayload
 from looplab.protocol.errors import ErrorCode, ProtocolError
+from looplab.runtime.workspace import directory_fd
 
 from .checkpoints import (
     HybridContinuationPassport, VerifiedCheckpointReceipt, can_prune_local_checkpoint, file_identity,
@@ -30,6 +31,7 @@ from .checkpoints import (
 from .contracts import (
     train_eval_contract_parity, ModelParamContract, load_param_contract as load_param_contract, matches_contract,
     open_loop_capacity_gate as open_loop_capacity_gate, packing_invariance,
+    param_groups_digest as param_groups_digest,
 )
 
 if TYPE_CHECKING:
@@ -174,7 +176,7 @@ def run_cpu_preflight(
     argv: Sequence[str], *, cwd: Path, input_digest: str, timeout_s: float,
     expected_source_digest: str, frozen_sources: Mapping[str, Path],
     param_contract: ModelParamContract | None = None, require_packing_invariance: bool = False,
-    minimum_packing_units: int = 1, snapshot_digest: str | None = None,
+    minimum_packing_units: int = 1, snapshot_digest: str | None = None, cart_cap: int = 32,
 ) -> tuple[d.AcceptanceReceipt, Mapping]:
     """Run the pinned ML checkout's CPU guard driver and require a bound evidence file."""
     if (not argv or not isfinite(timeout_s) or timeout_s <= 0 or not _is_sha256(input_digest)
@@ -200,7 +202,7 @@ def run_cpu_preflight(
         raise ValueError("CPU evidence did not bind the frozen source and stage inputs")
     return cpu_guards(bundle, param_contract=param_contract,
                       require_packing_invariance=require_packing_invariance,
-                      minimum_packing_units=minimum_packing_units), bundle
+                      minimum_packing_units=minimum_packing_units, cart_cap=cart_cap), bundle
 
 
 @dataclass(frozen=True, slots=True)
@@ -723,6 +725,48 @@ class ArtifactPinRegistry:
     def cleanup_target(self, target_id: str, path: Path) -> bool:
         return self._cleanup(target_id, path, None)
 
+    def prune_disposable_fullstates(
+        self, output_dir: Path, *, run_name: str, arm_name: str,
+    ) -> list[dict[str, int | str]]:
+        """Discard only unpinned, single-link optimizer snapshots of a completed pilot."""
+        from .open8 import digest
+
+        out = Path(output_dir)
+        removed: list[dict[str, int | str]] = []
+        pattern = re.compile(re.escape(run_name) + r"_(step[0-9]+|final)_fullstate\.pt\Z")
+        with directory_fd(out) as parent, closing(connect_journal(self.path, isolation_level=None)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            held = db.execute("SELECT target_id, target_path FROM artifact_pins WHERE active=1").fetchall()
+            pinned_digests = {target for target, _ in held if _is_sha256(target)}
+            candidates = []
+            for path in sorted(out.glob("*fullstate.pt")):
+                if not pattern.fullmatch(path.name):
+                    continue
+                info = path.lstat()
+                if path.is_symlink() or not path.is_file() or info.st_nlink != 1:
+                    raise ValueError("Shared or unsafe checkpoint")
+                resolved = path.resolve()
+                for target, name in held:
+                    pinned_path = Path(name).resolve() if name else None
+                    if (
+                        (pinned_path and (
+                            resolved.is_relative_to(pinned_path) or pinned_path.is_relative_to(resolved)
+                            or path.is_relative_to(name) or Path(name).is_relative_to(path)
+                        ))
+                        or target in (str(path), str(resolved), path.name, run_name, arm_name)
+                    ):
+                        raise ValueError("Pinned checkpoint")
+                if pinned_digests and digest(path) in pinned_digests:
+                    raise ValueError("Pinned checkpoint digest")
+                candidates.append((path.name, info))
+            for name, info in candidates:
+                now = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                if not os.path.samestat(info, now) or now.st_ctime_ns != info.st_ctime_ns:
+                    raise ValueError("Checkpoint changed during verification")
+                os.unlink(name, dir_fd=parent)
+                removed.append({"name": name, "bytes": info.st_size})
+        return removed
+
     def _cleanup(self, target_id: str, path: Path, rotation_pin: str | None) -> bool:
         if path.is_symlink():
             raise ValueError("Refusing to clean a symlink")
@@ -861,6 +905,7 @@ class UT1MLRunner:
                         param_contract=ModelParamContract(**binding) if binding else None,
                         require_packing_invariance=policy.get("require_packing_invariance", False),
                         minimum_packing_units=policy.get("minimum_packing_units", 1),
+                        cart_cap=policy.get("cart_cap", 32),
                     )
             elif builder is not None:
                 bundle = builder(target)

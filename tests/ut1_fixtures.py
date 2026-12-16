@@ -36,7 +36,9 @@ if '--run-name' in sys.argv:
     (out/'other_final_fullstate.pt').write_bytes(b'other')
     r = dict(ema_ckpt=str(weights),ema_ckpt_sha256=digest(weights),config_fingerprint='model',plan_meta=plan,
              world_size=2,total_steps=11494,status=run.upper()+'_FIT_COMPLETE')
-    (out/'trainable_param_manifest.json').write_bytes((out.parent/'params.json').read_bytes())
+    write(out/'trainable_param_manifest.json',dict(
+        arch='unified_qwen05b_ut1_v12',serves_tasks=['IC','NB','QUERY'],plan_meta=plan,
+        manifest=json.loads((out.parent/'params.json').read_text())))
     write(out/'FIT_COMPLETE.json',r)
     write(durable/(run+'_FIT_COMPLETE.json'),r)
 elif '--manifest-json' in sys.argv:
@@ -107,6 +109,7 @@ def recipe(tmp_path):
             (tmp_path / f"prior_{table}_blk{i}.npz").write_bytes(b"fixture")
     anchor = tmp_path / "anchor.pt"
     anchor.write_bytes(b"anchor")
+    (tmp_path / "cart.npz").write_bytes(b"fixture")
     common = {"python": sys.executable, "torchrun": str(launcher), "root": str(tmp_path),
               "durable": str(tmp_path / "mirror"), "timeline": str(tmp_path), "query": str(tmp_path),
               "priors": str(tmp_path), "cart": str(tmp_path / "cart.npz"), "anchor": "anchor_ema",

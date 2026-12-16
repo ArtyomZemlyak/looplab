@@ -2225,10 +2225,185 @@ def test_preserve_exact_anchor_stop(tmp_path):
     check(sha256(dest.read_bytes()).hexdigest() == receipt.sha256)
 
 
-def test_pilot_expanded_cart_guard():
+def test_pilot_expanded_cart_guard(tmp_path):
+    import sys
+
     evidence = pack._selftest_context()
     evidence["cart_cases"][0].update(before_size=65, after_size=64)
     check(not ml.cpu_guards(evidence).accepted)
     check(ml.cpu_guards(evidence, cart_cap=64).accepted)
+    src = tmp_path / "driver.py"
+    src.write_text(
+        "import json, os\n"
+        "from pathlib import Path\n"
+        f"ev = {json.dumps(evidence)!r}\n"
+        "data = json.loads(ev)\n"
+        "data['input_digest'] = os.environ['LOOPLAB_INPUT_DIGEST']\n"
+        "data['source_digest'] = os.environ['LOOPLAB_SOURCE_DIGEST']\n"
+        "Path(os.environ['LOOPLAB_PREFLIGHT_EVIDENCE']).write_text(json.dumps(data))\n"
+    )
+    frozen = {"driver.py": src}
+    src_digest = d.content_digest(ml.sha256_manifest(frozen))
+    denied, _ = ml.run_cpu_preflight(
+        (sys.executable, str(src)), cwd=tmp_path, input_digest="a" * 64, timeout_s=10,
+        expected_source_digest=src_digest, frozen_sources=frozen, cart_cap=32,
+    )
+    accepted, _ = ml.run_cpu_preflight(
+        (sys.executable, str(src)), cwd=tmp_path, input_digest="a" * 64, timeout_s=10,
+        expected_source_digest=src_digest, frozen_sources=frozen, cart_cap=64,
+    )
+    check(not denied.accepted and accepted.accepted)
     evidence["cart_cases"][0]["future_hits"] = 1
     check(not ml.cpu_guards(evidence, cart_cap=64).accepted)
+
+
+def test_param_groups_digest_across_soa_plans_and_group_moves(tmp_path):
+    base_manifest = {
+        "FROZEN_ALL": ["item_bias", "query_bias", "qwen.embed_tokens.weight"],
+        "SHARED": ["trunk.w1", "trunk.w2"], "REC_SHARED": ["rec.w"],
+        "IC_HEAD": ["ic.w"], "NB_HEAD": ["nb.w"], "QUERY_HEAD": ["q.w"],
+    }
+    flat = tmp_path / "flat.json"
+    anchor = tmp_path / "anchor_manifest.json"
+    w33b = tmp_path / "w33b_manifest.json"
+    moved = tmp_path / "moved_manifest.json"
+    flat.write_text(json.dumps(base_manifest))
+    anchor.write_text(json.dumps({"plan_meta": {"plan_contract_fp": "fp_a"}, "manifest": base_manifest}))
+    w33b.write_text(json.dumps({
+        "plan_meta": {"plan_contract_fp": "fp_b", "X_total_ro_planned": 23540506},
+        "task_lr_shares": {"p_ic": 0.41}, "manifest": base_manifest,
+    }))
+    moved.write_text(json.dumps({
+        "plan_meta": {"plan_contract_fp": "fp_b"},
+        "manifest": {**base_manifest, "SHARED": ["trunk.w1"], "IC_HEAD": ["ic.w", "trunk.w2"]},
+    }))
+    expected = ml.param_groups_digest(flat)
+    check(ml.param_groups_digest(anchor, expected_plan_fp="fp_a") == expected)
+    check(ml.param_groups_digest(w33b, expected_plan_fp="fp_b") == expected)
+    check(ml.param_groups_digest(moved, expected_plan_fp="fp_b") != expected)
+    with pytest.raises(ValueError, match="different SoA plan"):
+        ml.param_groups_digest(w33b, expected_plan_fp="fp_a")
+
+
+def test_sla_fused_bf16_hold_verdict_and_strict_gates(tmp_path, monkeypatch):
+    import sys
+    from looplab.packs.samokat_ut1 import open8, pilot_worker
+
+    ckpt = tmp_path / "cand.pt"
+    ckpt.write_bytes(b"weights")
+    sha = sha256(b"weights").hexdigest()
+    receipt = {"path": str(ckpt), "sha256": sha}
+    keys = [f"{r}_L{cap}" for r in ("rec", "query", "live_cart") for cap in (192, 1024)]
+    base_sla = {
+        "checkpoint_sha256": sha, "mode": "full-graph", "n_iters": 500, "device": "cuda",
+        "fp8_trunk": False, "fused_bf16_trunk": True, "fallback_count": 0,
+        "matrix_complete": True, "forward_chaining_priors_verified": True,
+        "benchmark_pass": False, "certified_sla_pass": False,
+        "aba_isolation": {k: {"exact_id_match": True, "max_score_diff": 0} for k in keys},
+        "results": {k: {"p95_ms": 11.25, "n_iters": 500} for k in keys},
+        "parity": {
+            k: {
+                "n_verified": 500, "cart_and_ban_leaks": 0, "exact_topk_matches_vs_bf16_eager": 2,
+                "fused_bf16_graph_vs_nongraph_exact": 500, "fused_bf16_graph_vs_nongraph_max_abs_diff": 0,
+                "mean_top5_overlap_pct": 99.6, "mean_top20_overlap_pct": 99.8,
+            }
+            for k in keys
+        },
+    }
+    work = tmp_path / "work"
+    bench = work / "ut1/c51_prep/bench_ut1_v40_honest_e2e_sla_v2.py"
+    bench.parent.mkdir(parents=True)
+    payload_file = tmp_path / "sla_payload.json"
+    rc_file = tmp_path / "sla_rc.txt"
+    bench.write_text(
+        "import sys\nfrom pathlib import Path\n"
+        f"Path('sla.json').write_bytes(Path({str(payload_file)!r}).read_bytes())\n"
+        f"sys.exit(int(Path({str(rc_file)!r}).read_text()))\n"
+    )
+    cfg = {"python": sys.executable, "indices": "0,1", "priors": str(tmp_path), "timeline": str(tmp_path),
+           "query": str(tmp_path), "cart": str(tmp_path / "cart.npz")}
+    monkeypatch.chdir(work)
+    monkeypatch.setenv("LOOPLAB_GPU_INDICES", "0")
+
+    payload_file.write_text(json.dumps(base_sla))
+    rc_file.write_text("1")
+    pilot_worker._sla(cfg, receipt)
+    check(json.loads((work / "sla.json").read_text())["certified_sla_pass"] is False)
+
+    # Zero exit without certified_sla_pass=True is contradictory and rejected.
+    rc_file.write_text("0")
+    with pytest.raises(ValueError, match="cert500"):
+        pilot_worker._sla(cfg, receipt)
+
+    rc_file.write_text("1")
+    for bad in (
+        {**base_sla, "results": {**base_sla["results"], "query_L1024": {"p95_ms": 20.5, "n_iters": 500}}},
+        {**base_sla, "parity": {**base_sla["parity"], "rec_L192": {
+            **base_sla["parity"]["rec_L192"], "fused_bf16_graph_vs_nongraph_exact": 499}}},
+        {**base_sla, "parity": {**base_sla["parity"], "rec_L192": {
+            **base_sla["parity"]["rec_L192"], "mean_top20_overlap_pct": 98.9}}},
+        {**base_sla, "forward_chaining_priors_verified": False},
+    ):
+        payload_file.write_text(json.dumps(bad))
+        with pytest.raises(ValueError, match="cert500"):
+            pilot_worker._sla(cfg, receipt)
+
+    # Verify open8.verdict emits HOLD_SLA when certified_sla_pass is False.
+    verdict_dir = tmp_path / "verdict_case"
+    verdict_dir.mkdir()
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    data = recipe(verdict_dir)
+    v_common = data["common"]
+    preds = Path(v_common["root"]) / "scores/preds"
+    for arm_name, arm_path in ((v_common["anchor"], v_common["anchor_path"]), ("cand_ema", str(ckpt))):
+        batch = tmp_path / f"{arm_name}.json"
+        batch.write_text(json.dumps(manifest({**v_common, "predictions": str(preds)}, arm_name, False)))
+        import subprocess
+        subprocess.run([v_common["torchrun"], "--manifest-json", str(batch), "--ckpt-path", arm_path], check=True)
+    monkeypatch.chdir(Path(data["arms"][0]["workspace"]))
+    v_cfg = {**v_common, "predictions": str(preds), "arm": "cand_ema", "controls": {}}
+    scores = {"cand_ema": {"sha256": sha, "full": False,
+                           "files": open8.inventory(preds / "cand_ema", sha, full=False)}}
+    out_verdict = open8.verdict(v_cfg, scores, base_sla)
+    check(out_verdict["decision"] == "HOLD_SLA")
+
+
+def test_pilot_argument_injection_inline_flags_and_pin_aliases(tmp_path):
+    from looplab.packs.samokat_ut1 import open8
+
+    data = recipe(tmp_path)
+    a, b = data["arms"]
+    common = data["common"]
+    for bad_name in ("-arm", "--allow-banned-leak", "--allow-cart-leak", "sla"):
+        with pytest.raises(ValueError):
+            plan_pair({**data, "arms": [{**a, "arm": bad_name}, b]})
+        with pytest.raises(ValueError):
+            manifest({**common, "predictions": str(tmp_path)}, bad_name, False)
+        with pytest.raises(ValueError):
+            open8.verdict({**common, "predictions": str(tmp_path), "arm": bad_name, "controls": {}}, {}, {})
+
+    for inline_flag in ("--replenishment-cycle-npz=/tmp/x.npz", "--replenishment_cycle_npz=/tmp/x.npz"):
+        with pytest.raises(ValueError, match="replenishment"):
+            plan_pair({**data, "arms": [a, {**b, "switches": [*b["switches"], inline_flag]}]})
+
+    with pytest.raises(ValueError, match="checksum"):
+        plan_pair({**data, "arms": [a, {**b, "checksums": {"relative/path.npz": "a" * 64}}]})
+
+    full_plans = plan_pair({
+        **data, "common": {**common, "profile": "full_05b_2gpu"},
+        "arms": [{**a, "switches": [*a["switches"], "--live-cart-max-skus=64"]}, b],
+    })
+    check(full_plans[a["arm"]][0].timeout_s == 72000)
+
+    # Pin via symlinked directory alias must still block disposable fullstate pruning.
+    real_out = tmp_path / "real_out"
+    real_out.mkdir()
+    alias_out = tmp_path / "alias_out"
+    alias_out.symlink_to(real_out, target_is_directory=True)
+    ckpt = real_out / "run_step8000_fullstate.pt"
+    ckpt.write_bytes(b"pinned_state")
+    pins = ml.ArtifactPinRegistry(tmp_path / "alias_pins.sqlite")
+    pins.pin("custom_pin", holder="branch", reason="keep", target_path=alias_out / ckpt.name)
+    with pytest.raises(ValueError, match="Pinned"):
+        pins.prune_disposable_fullstates(real_out, run_name="run", arm_name="arm")
+    check(ckpt.exists())

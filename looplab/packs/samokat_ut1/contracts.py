@@ -19,7 +19,12 @@ class ModelParamContract(d.FrozenDTO):
     expected_trainable_names: tuple[str, ...] = ()
 
 
-def load_param_contract(manifest_path: Path, *, profile_id: str | None = None) -> ModelParamContract:
+ALL_PARAM_GROUPS = ("FROZEN_ALL", "SHARED", "REC_SHARED", "IC_HEAD", "NB_HEAD", "QUERY_HEAD")
+
+
+def _read_param_groups(
+    manifest_path: Path, *, expected_plan_fp: str | None = None,
+) -> tuple[dict[str, tuple[str, ...]], str]:
     digest = sha256()
     data = bytearray()
     with manifest_path.open("rb") as stream:
@@ -31,10 +36,13 @@ def load_param_contract(manifest_path: Path, *, profile_id: str | None = None) -
     payload = json.loads(data)
     if not isinstance(payload, Mapping):
         raise ValueError("Parameter manifest must be a JSON object")
-    all_groups = ("FROZEN_ALL", "SHARED", "REC_SHARED", "IC_HEAD", "NB_HEAD", "QUERY_HEAD")
     if "manifest" in payload:
-        if not isinstance(payload["manifest"], Mapping) or any(group in payload for group in all_groups):
+        if not isinstance(payload["manifest"], Mapping) or any(group in payload for group in ALL_PARAM_GROUPS):
             raise ValueError("Invalid nested parameter manifest")
+        if expected_plan_fp is not None and "plan_meta" in payload:
+            plan_meta = payload["plan_meta"]
+            if not isinstance(plan_meta, Mapping) or plan_meta.get("plan_contract_fp") != expected_plan_fp:
+                raise ValueError("Trainer parameter manifest binds a different SoA plan")
         manifest = payload["manifest"]
     else:
         manifest = payload
@@ -49,14 +57,26 @@ def load_param_contract(manifest_path: Path, *, profile_id: str | None = None) -
             raise ValueError("Invalid parameter group")
         return tuple(item.get("name") if isinstance(item, dict) else item for item in items)
 
-    frozen = names("FROZEN_ALL")
-    trainable = tuple(name for group in ("SHARED", "REC_SHARED", "IC_HEAD", "NB_HEAD", "QUERY_HEAD")
-                      for name in names(group))
+    groups = {group: names(group) for group in ALL_PARAM_GROUPS}
+    frozen = groups["FROZEN_ALL"]
+    trainable = tuple(name for group in ALL_PARAM_GROUPS[1:] for name in groups[group])
     all_names = frozen + trainable
     if (not frozen or not trainable or not all(isinstance(n, str) and n for n in all_names)
         or len(set(all_names)) != len(all_names)):
         raise ValueError("Parameter groups must contain distinct, nonempty tensor names")
-    return ModelParamContract(profile_id or manifest_path.stem, frozen, len(trainable), digest.hexdigest(), trainable)
+    return groups, digest.hexdigest()
+
+
+def param_groups_digest(manifest_path: Path, *, expected_plan_fp: str | None = None) -> str:
+    groups, _ = _read_param_groups(manifest_path, expected_plan_fp=expected_plan_fp)
+    return d.content_digest({group: sorted(items) for group, items in groups.items()})
+
+
+def load_param_contract(manifest_path: Path, *, profile_id: str | None = None) -> ModelParamContract:
+    groups, raw_sha256 = _read_param_groups(manifest_path)
+    frozen = groups["FROZEN_ALL"]
+    trainable = tuple(name for group in ALL_PARAM_GROUPS[1:] for name in groups[group])
+    return ModelParamContract(profile_id or manifest_path.stem, frozen, len(trainable), raw_sha256, trainable)
 
 
 def matches_contract(evidence: Mapping, contract: ModelParamContract | None, names: set, trainable: set) -> bool:
