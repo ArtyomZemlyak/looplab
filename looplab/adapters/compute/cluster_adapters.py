@@ -119,6 +119,8 @@ class _SchedulerBackend(ABC):
     def _leased_vendor(
         self, grant: ExecutionGrant, requested: AcceleratorVendor | None, count: int,
     ) -> AcceleratorVendor | None:
+        if grant.stage.resources.gpu_indices:
+            raise _unsupported("A remote scheduler cannot enforce local physical GPU indices")
         if self._allocator is None or not count:
             return requested
         devices = self._allocator.leased_devices(grant.reservation)

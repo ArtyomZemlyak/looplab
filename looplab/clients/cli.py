@@ -217,9 +217,13 @@ def _parser() -> argparse.ArgumentParser:
     verify.add_argument("--state-dir", type=Path, default=_state_dir())
     amend = verbs.add_parser("amend", help="Preview or submit a protocol amendment")
     amend.add_argument("--study", "--study-id", dest="study_id", required=True)
-    amend.add_argument("--protocol-file", type=Path, required=True)
+    changes = amend.add_mutually_exclusive_group(required=True)
+    changes.add_argument("--protocol-file", type=Path)
+    changes.add_argument("--plan", type=json_object, metavar="JSON",
+                         help="Patch strategy, cards, attempts or runtime_gate")
+    amend.add_argument("--expected-rev", type=int)
     amend.add_argument("--preview", action="store_true")
-    amend.add_argument("--reason", default="Protocol file amendment")
+    amend.add_argument("--reason")
     amend.add_argument("--idempotency-key")
     lineage = verbs.add_parser("lineage", help="Read attempt dependencies and defect impact")
     lineage.add_argument("--study", "--study-id", dest="study_id")
@@ -510,6 +514,21 @@ def _amend_protocol(options: argparse.Namespace, client: LoopLabClient) -> Reply
     from looplab.clients import http_server
 
     limit = getattr(http_server, "MAX_COMMAND_BYTES", 1024 * 1024)
+    if options.expected_rev is not None and options.expected_rev != study["protocol_rev"]:
+        raise ValueError("The study has changed since review")
+    if options.plan is not None:
+        if not options.plan or not (options.reason or "").strip():
+            raise ValueError("Plan changes require a nonempty --plan and --reason")
+        request = {
+            "kind": "amend", "study_id": options.study_id, **_fences(study),
+            "payload": {"reason": options.reason, "plan": options.plan},
+        }
+        request["idempotency_key"] = options.idempotency_key or "amend-" + content_digest(request)
+        if len(canonical_json(request)) > limit:
+            raise ValueError("Amendment exceeds the command byte limit")
+        if options.preview:
+            return Reply(200, {"preview": True, **request})
+        return client.invoke("submit", request)
     with secure_regular(options.protocol_file) as stream:
         raw = stream.read(limit + 1)
     if len(raw) > limit:
@@ -532,7 +551,7 @@ def _amend_protocol(options: argparse.Namespace, client: LoopLabClient) -> Reply
     ]
     request = {
         "kind": "amend", "study_id": options.study_id, **_fences(study),
-        "payload": {"reason": options.reason, "protocol": new},
+        "payload": {"reason": options.reason or "Protocol file amendment", "protocol": new},
     }
     request["idempotency_key"] = options.idempotency_key or "amend-" + content_digest(request)
     if len(canonical_json(request)) > limit:
@@ -696,11 +715,17 @@ def _print_reply(verb: str, reply: Reply, *, as_json: bool, out: TextIO) -> int:
     elif verb == "lineage" and "nodes" in result:
         for summary in result.get("strategy_summaries", {}).values():
             print(
-                summary["study_id"], summary["mode"], "anchor", summary["anchor_attempt_id"] or "—",
+                summary["study_id"], "rev", summary.get("protocol_rev"), summary["mode"],
+                "anchor", summary["anchor_attempt_id"] or "—",
                 "spokes", summary["fanout"], "clean wins", summary["clean_wins_since_anchor"],
                 "/", summary["min_clean_wins_to_stack"],
                 "READY TO STACK" if summary["ready_for_stack"] else "", file=out,
             )
+            gate = summary.get("runtime_gate", {})
+            print(summary.get("reason", ""), "runtime", gate.get("git_head_sha", "—"),
+                  "fidelity", gate.get("status", "UNBOUND"), gate.get("attempt_id", ""), file=out)
+            for card in summary.get("planned_cards", []):
+                print("card", card["id"], card["status"], card["priority"], card["reason"], file=out)
         for row in result["nodes"]:
             if row["kind"] != "attempt":
                 continue
@@ -709,7 +734,8 @@ def _print_reply(verb: str, reply: Reply, *, as_json: bool, out: TextIO) -> int:
             print(
                 "⚓" if row.get("is_anchor") else " ", row["id"], row["role"],
                 row.get("eval_contract_id") or "—", row["verdict"], row["implementation_assessment"],
-                "Δ", difference, row.get("review") or "", file=out,
+                "Δ", difference, row.get("review") or "", row.get("plan_status"), "priority", row.get("priority"),
+                row.get("git_head_sha") or "—", row.get("fidelity"), row.get("plan", {}).get("reason", ""), file=out,
             )
     elif verb == "pipeline" and "shelves" in result:
         from looplab.blades.pipeline_view import format_pipeline

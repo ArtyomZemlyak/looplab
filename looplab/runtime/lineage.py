@@ -162,6 +162,10 @@ def project_lineage(
         )
         for key, row in studies.items()
     }
+    for key, strategy in strategies.items():
+        # A planning reference never changes the verified source base in upstream.
+        if identity := strategy.get("anchor_attempt_id"):
+            anchors[key] = SimpleNamespace(attempt_id=identity, protocol_rev=studies[key]["protocol_rev"])
     controls = {}
     for row in sorted(attempts.values(), key=lambda item: (item.get("attempt_no", 1), item["attempt_id"])):
         if _measured(row):
@@ -238,6 +242,14 @@ def project_lineage(
         nodes[identity] = {
             "id": identity, "kind": "attempt", "label": design.get("arm_name") or identity,
             "study_id": study, "state": row.get("state"), "role": role,
+            "plan": row.get("plan", {}), "priority": row.get("plan", {}).get("priority", 0),
+            "plan_status": "PARKED" if row.get("plan", {}).get("parked") and row.get("state") == "READY"
+            else row.get("state"),
+            "git_head_sha": _mapping(row.get("git_provenance")).get("git_head_sha"),
+            "git_dirty": _mapping(row.get("git_provenance")).get("git_dirty"),
+            "runtime_gate": row.get("runtime_gate", {}),
+            "fidelity": row.get("runtime_gate", {}).get("status", "UNBOUND"),
+            "launch_overrides": row.get("launch_overrides", {}), "protocol_rev": row.get("protocol_rev"),
             "is_anchor": is_anchor, "anchor_rev": anchor.protocol_rev if is_anchor else None,
             "hypothesis_id": card.get("hypothesis_id"), "parent_attempt_ids": parents,
             "control_attempt_id": control_id, "verdict": verdict,
@@ -279,6 +291,19 @@ def project_lineage(
         anchor = anchors[key]
         summary = _summary(
             strategies[key], anchor.attempt_id if anchor else None, nodes, attempts, experiments, key,
+        )
+        rev = studies[key].get("protocol_rev", 1)
+        active = revisions.get((key, rev), {})
+        summary.update(
+            protocol_rev=rev, reason=active.get("reason", ""), runtime_gate=active.get("runtime_gate", {}),
+            anchor_source="strategy" if strategies[key].get("anchor_attempt_id") else "managed_base",
+            planned_cards=[
+                {"id": card["card_id"], **card["plan"],
+                 "status": "PARKED" if card["plan"].get("parked") else card["state"]}
+                for card in cards.values() if card.get("study_id") == key and card.get("plan")
+            ],
+            revisions=[{"revision": number, "reason": row.get("reason", "")}
+                       for (sid, number), row in sorted(revisions.items()) if sid == key],
         )
         summaries[key] = summary
         for identity in summary["clean_wins"]:

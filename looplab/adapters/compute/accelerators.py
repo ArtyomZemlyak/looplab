@@ -46,6 +46,7 @@ class AcceleratorDevice:
     slurm_partition: str | None = None
     externally_busy: bool = False
     external_pids: tuple[int, ...] = ()
+    gpu_index: int | None = None
 
     @property
     def spec(self) -> ResourceSpec:
@@ -160,6 +161,7 @@ class NvidiaGPUProvider:
 
         devices = [
             AcceleratorDevice(f"nvidia:{uid}", AcceleratorVendor.NVIDIA_GPU, model, uid, memory,
+                              gpu_index=int(_index) if _index.isdecimal() else None,
                               externally_busy=uid in busy, external_pids=tuple(sorted(busy.get(uid, ()))))
             for _index, uid, model, memory in selected
         ]
@@ -226,7 +228,7 @@ class LocalInventoryProvider:
              "model": device.model, "binding_id": device.binding_id, "memory_mib": device.memory_mib,
              "node": device.node, "group": device.group, "tpu_slice": device.tpu_slice,
              "slurm_partition": device.slurm_partition, "externally_busy": device.externally_busy,
-             "external_pids": device.external_pids}
+             "external_pids": device.external_pids, "gpu_index": device.gpu_index}
             for provider in self.accelerators for device in provider.devices()
         ))
 
@@ -265,6 +267,7 @@ class SimulatedAcceleratorProvider(LocalInventoryProvider):
                     f"{prefix}:sim-{index:04d}", vendor, model or default_model,
                     "" if cpu_only_bindings else str(index),
                     default_memory if memory_mib is None else memory_mib, group=f"group-{group}",
+                    gpu_index=index if vendor == AcceleratorVendor.NVIDIA_GPU else None,
                     tpu_slice=tpu_slice if is_tpu else None, slurm_partition=slurm_partition,
                 ))
         self._devices = tuple(devices)

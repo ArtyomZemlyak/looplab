@@ -232,6 +232,7 @@ def _queue(
 ) -> dict[str, object]:
     """Summarize card preparation and its outstanding obligations."""
     cards = [row for row in snapshot.cards if row.study_id == study.study_id]
+    cards = [row for row in cards if not row.plan.get("parked")]
     preparing = sum(row.state == CardState.PREPARING for row in cards)
     prepared = sum(row.state == CardState.PREPARED for row in cards)
     prefetch = sum(row.kind == "prepare_card" for row in pending)
@@ -338,6 +339,15 @@ def build_meter(
     output.add_rows(obligation_rows, pending, output.obligation_row)
     if revision and revision.experiment_strategy:
         output.add_field(science, "strategy", revision.experiment_strategy.get("mode", "anchor_spoke_stack"))
+    parked = sum(row.plan.get("parked", False) and row.state == AttemptState.READY for row in attempts)
+    parked += sum(row.plan.get("parked", False) for row in snapshot.cards if row.study_id == study.study_id)
+    if parked:
+        output.add_field(result["queue"], "parked", parked)
+    if revision and revision.protocol_rev > 1:
+        output.add_field(science, "reason", revision.reason)
+    if revision and revision.runtime_gate:
+        output.add_field(science, "fidelity", revision.runtime_gate["status"])
+        output.add_field(science, "git_head_sha", revision.runtime_gate["git_head_sha"])
     if len(canonical_json(result)) > METER_BYTE_LIMIT:
         raise ValueError("Compact meter exceeded its serialization budget")
     return result

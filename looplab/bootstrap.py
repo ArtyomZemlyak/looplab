@@ -274,6 +274,7 @@ def build_local_runtime(
             allocator=allocator, isolation=isolation, agent=agent, waves=waves, event_sink=event_sink,
             publisher=publisher, blades=blades, accept=verifiers, wait_for_change=wait_for_change,
             validate_execution=stage_files.validate, validate_admission=validate_admission,
+            verify_fidelity=stage_files.verify_fidelity,
             resolve_blades=resolve_blades, verify_protected=verify_protected,
         )
         supervisor = RuntimeSupervisor(

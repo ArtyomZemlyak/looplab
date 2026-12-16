@@ -36,6 +36,10 @@ and `ll finish` to verify `COMPLETED` before reporting. Pick `--guidance`
 Inspect lineage, comparable controls, and clean wins via `ll lineage --study ID`.
 `experiment_strategy` (`anchor_spoke_stack` default, `freehand`, `ablation_sweep`,
 `custom`) is advisory over the same graph; edit via `ll amend --preview`.
+Use ll amend --study ID --reason "Optimize first" --plan
+'{"attempts":{"next":{"action":"park"}}}' (resume, reprioritize or supersede).
+Use --preview and --expected-rev N for a reviewed change. See ll lineage for
+plan revisions, priorities, Git snapshots and runtime fidelity.
 Project skills are declarative guidance only and never grant capabilities.
 """
 

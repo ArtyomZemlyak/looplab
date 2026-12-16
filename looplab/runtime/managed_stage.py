@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 from collections.abc import Callable, Mapping
 import errno
+import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -14,17 +15,25 @@ from looplab.protocol.errors import ErrorCode, ProtocolError
 from looplab.runtime.stage_dag import (
     OutputTree, _capture, _capture_outputs, _project, _put_json, _read_manifest, _verify_tree,
 )
-from looplab.runtime.workspace import contained_path, relative_path, snapshot_tree
+from looplab.runtime.workspace import contained_path, relative_path, snapshot_workspace
 
 
 def capture_source(
     source: Path, store: ArtifactStore, access: d.AccessContext, *, excluded: set[Path],
 ) -> d.ArtifactRef:
-    """Freeze bytes first, then store a verifiable manifest of the frozen files."""
+    return capture_source_with_git(source, store, access, excluded=excluded)[0]
+
+
+def capture_source_with_git(
+    source: Path, store: ArtifactStore, access: d.AccessContext, *, excluded: set[Path],
+) -> tuple[d.ArtifactRef, dict]:
+    """Freeze bytes and return the Git diagnostics collected during that same snapshot."""
     with TemporaryDirectory(prefix="looplab-source-") as directory:
         tree = Path(directory) / "source"
-        snapshot_tree(source, tree, excluded=frozenset(excluded))
-        return _put_json(store, access, {"source": _capture(tree, store, access)})
+        snapshot = snapshot_workspace(source, tree, excluded=frozenset(excluded))
+        ref = _put_json(store, access, {"source": _capture(tree, store, access)})
+        return ref, {"git_head_sha": snapshot.git_head_sha, "git_branch": snapshot.git_branch,
+                     "git_dirty": snapshot.git_dirty}
 
 
 class ManagedStageFiles:
@@ -50,6 +59,42 @@ class ManagedStageFiles:
         if not tree.is_directory or any(".git" in relative_path(entry.path).parts for entry in tree.entries):
             raise ProtocolError(ErrorCode.INVALID_REQUEST, "Invalid source-tree boundary")
         return tree
+
+    def verify_fidelity(self, attempt: d.Attempt, stage: d.StageRun, access: d.AccessContext) -> d.JSONMap:
+        """Check exact parity of two declared files in a settled, managed preflight."""
+        sha = attempt.git_provenance.get("git_head_sha")
+        if (attempt.attempt_kind != "experiment" or attempt.state != d.AttemptState.SUCCEEDED
+                or not attempt.source_ref or attempt.source_ref.sha256 != attempt.source_digest
+                or attempt.git_provenance.get("git_dirty") is not False
+                or not isinstance(sha, str) or not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", sha)
+                or stage.role != "preflight" or stage.state != d.StageState.SUCCEEDED
+                or not stage.execution_fence or not stage.output_manifest_ref or not stage.spec
+                or not {"reference", "candidate"} <= stage.spec.outputs.keys()
+                or Path(stage.spec.outputs["reference"]) == Path(stage.spec.outputs["candidate"])):
+            raise ProtocolError(ErrorCode.ADMISSION_REFUSED, "Expected a settled preflight on a clean Git snapshot")
+        ref = d.ArtifactRef(stage.output_manifest_ref)
+        try:
+            if ref not in attempt.artifact_refs or not self.store.verify(ref, access).verified:
+                raise ValueError("Unverified output manifest")
+            manifest = _read_manifest(self.store, access, ref)
+            if (manifest["attempt_id"], manifest["stage_id"], manifest["invocation"]) != (
+                attempt.attempt_id, stage.stage_id, stage.invocation_key,
+            ):
+                raise ValueError("Unrelated output manifest")
+            reference, candidate = (
+                OutputTree.from_wire(manifest["outputs"][name]) for name in ("reference", "candidate")
+            )
+            if reference.is_directory or reference != candidate:
+                raise ValueError("Preflight files differ")
+            _verify_tree(reference, self.store, access)
+            digest = reference.entries[0].sha256
+            with self.store.open(d.ArtifactRef(digest), None, access) as stream:
+                if not stream.read(1):
+                    raise ValueError("Empty comparison")
+        except (OSError, KeyError, TypeError, ValueError) as error:
+            raise ProtocolError(ErrorCode.ADMISSION_REFUSED, "Missing or unequal fidelity outputs") from error
+        return {"attempt_id": attempt.attempt_id, "git_head_sha": sha, "source_digest": attempt.source_digest,
+                "manifest": ref.sha256, "output_digest": digest, "status": "EXACT_MATCH"}
 
     def validate(self, attempt: d.Attempt, stages: tuple[d.StageSpec, ...], access: d.AccessContext) -> None:
         # The default local process backend has no separate scorer principal.

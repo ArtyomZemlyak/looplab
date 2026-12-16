@@ -1922,3 +1922,63 @@ def test_pack_upgrade_keeps_frozen_registrations_until_amend(tmp_path, monkeypat
                 assert row.version == version
                 selection = d.BladeSelection(row.blade_id, version)
                 assert lab.blades.resolve(selection).manifest_digest == row.manifest_digest
+
+
+def test_preflight_actual_files_and_ut1_launch(tmp_path):
+    from looplab.runtime.managed_stage import capture_source_with_git
+    from .test_flex_plan import amend, flex_runtime, submit, wait_for
+    from .test_v21_upgrade import git
+
+    work = tmp_path / "model"
+    work.mkdir()
+    git(work, "init")
+    (work / "model.py").write_text("print(1)")
+    git(work, "add", ".")
+    git(work, "-c", "user.name=Tester", "-c", "user.email=t@example.org", "commit", "-m", "fast")
+    with flex_runtime(tmp_path) as lab:
+        source, info = capture_source_with_git(work, lab.artifacts, lab.owner, excluded=set())
+        for name, value in (("bad", "2"), ("good", "1")):
+            stage = d.StageSpec("check", "preflight", ("sh", "-c", f"echo 1 > old; echo {value} > new"),
+                                outputs={"reference": "old", "candidate": "new"})
+            assert not submit(lab, name, stage=stage, source=source, git_info=info).error
+        wait_for(lab, good="SUCCEEDED", bad="SUCCEEDED")
+        assert amend(lab, 1, runtime_gate="bad").error
+        assert not amend(lab, 1, runtime_gate="good", strategy={"anchor_attempt_id": "good"}).error
+        assert submit(lab, "wrong-code").error
+        assert submit(lab, "dirty", source=source, git_info={**info, "git_dirty": True}).error
+        assert submit(lab, "wrong-git", source=source, git_info={**info, "git_head_sha": "0"*40}).error
+        runner = ml.UT1MLRunner(tmp_path / "pack", ml.ArtifactPinRegistry(tmp_path / "pins.sqlite"))
+        runner.attach(lab)
+        args = {"experiment_id": "next", "attempt_id": "next", "arm_name": "next", "workspace": work,
+                "commands": {"fit": ["train", "--cat-id-dropout=0.1"], "predict": ["predict"]},
+                "parent_attempt_ids": ("good",), "gpu_indices": (2, 3), "fit_overrides": {"--cat-id-dropout": 0.0},
+                "predict_overrides": {"--lc_full_contract": 1}}
+        assert runner.submit_experiment("ml", eval_contract_id="missing", **args).error
+        receipt = runner.submit_experiment("ml", eval_contract_id="live", **args)
+        assert not receipt.error, receipt.error
+        row = receipt.response["attempt"]
+        assert row.runtime_gate["attempt_id"] == "good" and row.runtime_gate["status"] == "EXACT_MATCH"
+        assert row.git_provenance["git_head_sha"] == git(work, "rev-parse", "HEAD")
+        assert row.launch_overrides == {"fit": {"--cat-id-dropout": "0.0"}, "predict": {"--lc_full_contract": "1"}}
+        events = lab.authority.events(None, 100, lab.owner).items
+        event = [x for x in events if x.event_type == "attempt.snapshot_frozen"][-1]
+        assert event.payload["attempt"] == row and event.payload["eval_contract_id"] == "live"
+        assert amend(lab, 2, runtime_gate=None).error
+
+
+def test_override_validation_and_config_identity():
+    commands = {"fit": ("train", "--cat-id-dropout", "0.1"), "predict": ("predict",)}
+    base = ml.stage_plan(commands)
+    changed = ml.stage_plan(commands, fit_overrides={"--cat-id-dropout": 0.0, "--live-cart-lambda": 0.025})
+    assert changed[0].argv == ("train", "--cat-id-dropout", "0.0", "--live-cart-lambda", "0.025")
+    assert base[0].argv == commands["fit"] and base[1] == changed[1]
+    assert d.content_digest(base) != d.content_digest(changed)
+    for flags in ({"--bad flag": 1}, {"--foo": float("nan")}, {"--foo": True},
+                  {"--foo": "--next"}, {"--resume-fullstate": "file"}):
+        with pytest.raises(ValueError):
+            ml.stage_plan(commands, fit_overrides=flags)
+    with pytest.raises(ValueError, match="Duplicate"):
+        ml.stage_plan({**commands, "fit": ("train", "--x=1", "--x=2")}, fit_overrides={"--x": 1})
+    for indices in ((1, 1), (0,), (-1, 2), (True, 1)):
+        with pytest.raises(ValueError):
+            replace(ml.h200(2), gpu_indices=indices)

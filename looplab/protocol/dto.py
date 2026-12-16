@@ -490,6 +490,7 @@ class ProtocolRevision(FrozenDTO):
     manifest_blob_ref: str | None = None
     blade_manifests: tuple[FrozenManifest, ...] = ()
     experiment_strategy: JSONMap = field(default_factory=dict, metadata={"omit_empty": True})
+    runtime_gate: JSONMap = field(default_factory=dict, metadata={"omit_empty": True})
 
 
 def experiment_strategy_defaults(
@@ -509,6 +510,7 @@ def experiment_strategy_defaults(
         "require_full_contract_for_base": False,
         "skill_id": None,
         "selection_notes": "",
+        "anchor_attempt_id": None,
     }
     if set(strategy) - set(result) - {"parameters"}:
         raise ValueError("Unknown experiment strategy field")
@@ -536,6 +538,9 @@ def experiment_strategy_defaults(
         not isinstance(skill, str) or not re.fullmatch(r"project/[A-Za-z0-9][A-Za-z0-9_.-]{0,95}", skill)
     ):
         raise ValueError("Expected a project skill reference")
+    anchor = result["anchor_attempt_id"]
+    if anchor is not None and (not isinstance(anchor, str) or not anchor.strip() or len(anchor) > 256):
+        raise ValueError("Invalid planning anchor")
     notes = result["selection_notes"]
     if not isinstance(notes, str) or len(notes.encode("utf-8")) > 4096 or "\0" in notes:
         raise ValueError("Selection notes must fit in four KiB")
@@ -591,6 +596,7 @@ class Card(FrozenDTO):
     depends_on: CardDependencies = field(default_factory=CardDependencies)
     workspace_ref: str | None = None
     payload_blob_ref: str | None = None
+    plan: JSONMap = field(default_factory=dict, metadata={"omit_empty": True})
 
 
 @dataclass(frozen=True, slots=True)
@@ -662,6 +668,9 @@ class Attempt(FrozenDTO):
     parent_attempt_ids: tuple[str, ...] = field(default=(), metadata={"omit_empty": True})
     git_provenance: JSONMap = field(default_factory=dict, metadata={"omit_empty": True})
     project_skill_index: tuple[JSONMap, ...] = field(default=(), metadata={"omit_empty": True})
+    plan: JSONMap = field(default_factory=dict, metadata={"omit_empty": True})
+    launch_overrides: JSONMap = field(default_factory=dict, metadata={"omit_empty": True})
+    runtime_gate: JSONMap = field(default_factory=dict, metadata={"omit_empty": True})
 
 
 @dataclass(frozen=True, slots=True)
@@ -679,6 +688,7 @@ class StageSpec(FrozenDTO):
     checkpoint: JSONMap = field(default_factory=dict)
     evaluator_ref: str | None = None
     env: Mapping[str, str] = field(default_factory=dict, metadata={"omit_empty": True})
+    argv_overrides: Mapping[str, str] = field(default_factory=dict, metadata={"omit_empty": True})
 
     def valid_environment(self) -> bool:
         """Only the runner may set resource bindings or configure the trusted evaluator."""
@@ -717,6 +727,7 @@ class StageRun(FrozenDTO):
     observation_rev: int = field(default=0, metadata={"omit_empty": True})
     external_checkpoint: JSONMap = field(default_factory=dict, metadata={"omit_empty": True})
     reserved_resource_ids: tuple[str, ...] = field(default=(), metadata={"omit_empty": True})
+    placement_rev: int = field(default=0, metadata={"omit_empty": True})
 
 
 @dataclass(frozen=True, slots=True)
@@ -1034,11 +1045,19 @@ class ResourceSpec(FrozenDTO):
     slurm_partition: str | None = None
     exclusive: bool = False
     reserve_node: bool = field(default=False, metadata={"omit_empty": True})
+    gpu_indices: tuple[int, ...] = field(default=(), metadata={"omit_empty": True})
 
     def __post_init__(self) -> None:
         FrozenDTO.__post_init__(self)
         if type(self.accelerator_count) is int and self.accelerator_count == 0:
             object.__setattr__(self, "accelerator_count", sum(self.gpu_groups))
+
+        if self.gpu_indices and (
+            not isinstance(self.gpu_indices, tuple) or len(self.gpu_indices) != self.accelerator_count
+            or any(type(index) is not int or index < 0 for index in self.gpu_indices)
+            or len(set(self.gpu_indices)) != len(self.gpu_indices)
+        ):
+            raise ValueError("GPU indices must be distinct nonnegative integers matching accelerator_count")
 
     @property
     def gpu_groups(self) -> tuple[int, ...]:
@@ -1395,6 +1414,7 @@ class StagePlacement(FrozenDTO):
     attestation: IsolationAttestation
     store_incarnation_id: str
     idempotency_key: str
+    placement_rev: int = field(default=0, metadata={"omit_empty": True})
 
 
 @dataclass(frozen=True, slots=True)

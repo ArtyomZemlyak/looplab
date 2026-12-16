@@ -186,6 +186,9 @@ def graph_projection(snapshot: d.AuthoritySnapshot, meter: Mapping, *, collapse:
             "collapsed": collapse and finished and len(members) >= 3
             and not any(member.attempt_id in champion for member in members),
             "attempts": [{"id": row.attempt_id, "study_id": row.study_id, "badges": _badges(row),
+                          "plan_status": projected[row.attempt_id]["plan_status"],
+                          "plan": row.plan, "runtime_gate": row.runtime_gate,
+                          "git_head_sha": row.git_provenance.get("git_head_sha"),
                           "is_anchor": projected.get(row.attempt_id, {}).get("is_anchor", False),
                           "role": projected.get(row.attempt_id, {}).get("role", "standalone"),
                           "arm": experiments[row.experiment_id].arm_name if row.experiment_id in experiments

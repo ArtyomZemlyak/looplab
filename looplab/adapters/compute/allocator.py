@@ -70,6 +70,8 @@ def _requirements(request: ResourceSpec) -> _Requirements:
     if any(type(value) is not int or value < 0 for value in counts):
         raise ValueError("Resource quantities must be nonnegative integers")
     vendor = normalize_vendor(request.accelerator_vendor)
+    if request.gpu_indices and vendor not in (None, AcceleratorVendor.NVIDIA_GPU):
+        raise ValueError("Physical GPU indices require a local NVIDIA inventory")
     topology = (request.topology or "").lower().strip()
     if topology.endswith(" ddp"):
         topology = topology[:-4].strip()
@@ -205,6 +207,10 @@ def _placement(
             anchors[node] = row
         else:
             vendor = row["vendor"]
+            if request.gpu_indices and (
+                vendor != AcceleratorVendor.NVIDIA_GPU or row.get("gpu_index") not in request.gpu_indices
+            ):
+                continue
             if requirements.vendor and vendor != requirements.vendor:
                 continue
             if requirements.gpu_only and vendor == AcceleratorVendor.GOOGLE_TPU:
@@ -233,13 +239,18 @@ def _placement(
             base = cpus[node][:request.cpu_cores] or [anchors[node]]
         gangs = _device_sets(devices, requirements, node) if requirements.count else iter(((),))
         for gang in gangs:
+            if request.gpu_indices and (
+                len({row["node"] for row in gang}) != 1
+                or {row["gpu_index"] for row in gang} != set(request.gpu_indices)
+            ):
+                continue
             ids = tuple(sorted(str(row["id"]) for row in (*base, *gang)))
             return AllocationPlan(inventory.pool, inventory.inventory_rev, ids, request)
     return NoPlacement("No available resources match the requested topology")
 
 
 def _static_inventory_digest(rows: Sequence[JSONMap]) -> str:
-    dynamic = {"externally_busy", "external_pids", "busy", "node_busy", "free_ram_mib"}
+    dynamic = {"gpu_index", "externally_busy", "external_pids", "busy", "node_busy", "free_ram_mib"}
     return content_digest([{k: v for k, v in row.items() if k not in dynamic} for row in rows])
 
 
@@ -250,6 +261,8 @@ class GangResourceAllocator:
     Synchronous plan/reserve callers also respect the aged queue. The reservation's
     authoritative execution fence is bound separately when the launch grant arrives.
     """
+
+    supports_priority = True
 
     def __init__(
         self, provider: InventoryProvider | None = None, *,
@@ -270,6 +283,10 @@ class GangResourceAllocator:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys=ON")
             db.executescript(_SCHEMA)
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                if "priority" not in {row["name"] for row in db.execute("PRAGMA table_info(queue)")}:
+                    db.execute("ALTER TABLE queue ADD COLUMN priority INTEGER NOT NULL DEFAULT 0")
         except sqlite3.Error:
             db.close()
             raise
@@ -344,7 +361,9 @@ class GangResourceAllocator:
 
     @staticmethod
     def _queue(db: sqlite3.Connection, pool: PoolRef) -> list[sqlite3.Row]:
-        return db.execute("SELECT * FROM queue WHERE pool=? ORDER BY sequence", (pool.pool_id,)).fetchall()
+        return db.execute(
+            "SELECT * FROM queue WHERE pool=? ORDER BY priority DESC, sequence", (pool.pool_id,),
+        ).fetchall()
 
     @staticmethod
     def _save(db: sqlite3.Connection, plan: AllocationPlan, key: ActionKey) -> ReservationReceipt:
@@ -412,7 +431,9 @@ class GangResourceAllocator:
                 )
             return self._save(db, plan, key)
 
-    def enqueue(self, request: ResourceSpec, pool: PoolRef, key: ActionKey) -> None:
+    def enqueue(self, request: ResourceSpec, pool: PoolRef, key: ActionKey, *, priority: int = 0) -> None:
+        if type(priority) is not int or not -10000 <= priority <= 10000:
+            raise ProtocolError(ErrorCode.INVALID_REQUEST, "Invalid placement priority")
         try:
             _requirements(request)
         except ValueError as exc:
@@ -426,10 +447,12 @@ class GangResourceAllocator:
                 plan = _plan_from_json(prior["plan"])
                 matches = (plan.pool, plan.request) == (pool, request)
             elif queued is not None:
-                matches = (queued["pool"], queued["request"]) == (pool.pool_id, canonical_json(request))
+                matches = (queued["pool"], queued["request"], queued["priority"]) == (
+                    pool.pool_id, canonical_json(request), priority,
+                )
             else:
-                db.execute("INSERT INTO queue(id, pool, request, queued_at) VALUES (?, ?, ?, ?)",
-                           (key.action_id, pool.pool_id, canonical_json(request), self._clock()))
+                db.execute("INSERT INTO queue(id, pool, request, queued_at, priority) VALUES (?, ?, ?, ?, ?)",
+                           (key.action_id, pool.pool_id, canonical_json(request), self._clock(), priority))
                 return
             if not matches:
                 raise ProtocolError(ErrorCode.IDEMPOTENCY_PAYLOAD_MISMATCH, "Queued request changed")
@@ -598,6 +621,10 @@ class GangResourceAllocator:
         selected = [row for row in rows if row["id"] in plan.resource_ids]
         if len(selected) != len(plan.resource_ids) or _static_inventory_digest(rows) != plan.inventory_rev:
             raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Physical inventory changed after reservation")
+        if plan.request.gpu_indices and {
+            row.get("gpu_index") for row in selected if row["kind"] == "accelerator"
+        } != set(plan.request.gpu_indices):
+            raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Physical GPU indices changed after reservation")
         if any(row.get("externally_busy") for row in selected):
             raise ProtocolError(ErrorCode.RESOURCE_BUSY, "Reserved device now in use", retryable=True)
         return tuple(selected)

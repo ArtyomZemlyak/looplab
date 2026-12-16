@@ -8,6 +8,7 @@ from hashlib import file_digest, sha256
 import json
 from math import isfinite
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -44,13 +45,13 @@ def _is_sha256(value: object) -> bool:
     return isinstance(value, str) and len(value) == 64 and not (set(value) - set("0123456789abcdef"))
 
 
-def h200(count: int, *, paired: bool = False) -> d.ResourceSpec:
+def h200(count: int, *, paired: bool = False, gpu_indices: tuple[int, ...] = ()) -> d.ResourceSpec:
     if type(count) is not int or count not in {2, 4} or paired and count != 4:
         raise ValueError("Request a pair, one four-rank gang, or two atomic pairs")
     return d.ResourceSpec(
         cpu_cores=8 if count == 2 else 16, ram_mib=32768 * count, accelerator_vendor="nvidia",
         accelerator_model="H200", accelerator_count=count, accelerator_memory_mib=100 * 1024,
-        gang=2 if paired else count, topology="2+2" if paired else None, exclusive=count == 4,
+        gpu_indices=gpu_indices, gang=2 if paired else count, topology="2+2" if paired else None, exclusive=count == 4,
     )
 
 
@@ -307,6 +308,40 @@ def default_ut1_protocol_spec(
     return c.ProtocolSpec(eval_contracts=(d.EvalContract("open", closure_sha256, "val_explore", endpoint), *protected))
 
 
+def _override_flags(argv: Sequence[str], changes: Mapping | None) -> tuple[tuple[str, ...], dict[str, str]]:
+    """Replace scalar options without evaluating shell syntax or guessing boolean flag arity."""
+    if changes is None:
+        return tuple(argv), {}
+    if (not isinstance(changes, Mapping) or len(changes) > 64 or "--" in argv
+            or any(not isinstance(arg, str) for arg in argv)):
+        raise ValueError("Expected bounded scalar flags before any argument separator")
+    result = list(argv)
+    applied = {}
+    for flag, value in changes.items():
+        if (not isinstance(flag, str) or not re.fullmatch(r"--[a-zA-Z][a-zA-Z0-9_-]{0,95}", flag)
+                or flag.replace("_", "-") in {"--resume-fullstate", "--next-update", "--ignore-config-fingerprint",
+                                             "--eval-contract-id", "--gpu-indices", "--cuda-visible-devices"}
+                or type(value) not in {str, int, float} or type(value) is float and not isfinite(value)
+                or not str(value).strip() or str(value).startswith("--") or len(str(value)) > 512
+                or any(ord(char) < 32 for char in str(value))):
+            raise ValueError("Expected a non-reserved long option and a finite scalar value")
+        positions = [i for i, arg in enumerate(result) if arg.partition("=")[0] == flag]
+        if len(positions) > 1:
+            raise ValueError("Duplicate option in template")
+        if positions:
+            i = positions[0]
+            width = 1 if "=" in result[i] else 2
+            if i == 0 or width == 2 and (i+1 == len(result) or result[i+1].startswith("--")):
+                raise ValueError("Cannot replace a switch without a scalar value")
+            result[i:i+width] = [flag, str(value)]
+        else:
+            result.extend((flag, str(value)))
+        applied[flag] = str(value)
+    if len(d.canonical_json(applied)) > 8192:
+        raise ValueError("Overrides exceed eight KiB")
+    return tuple(result), applied
+
+
 def stage_plan(
     commands: Mapping[str, Sequence[str]], *, count: int | None = None, timeout_s: float | None = None,
     paired: bool = False, profile: str | None = None,
@@ -314,6 +349,7 @@ def stage_plan(
     fit_outputs: Mapping[str, str] | None = None, predict_outputs: Mapping[str, str] | None = None,
     fit_env: Mapping[str, str] | None = None, predict_env: Mapping[str, str] | None = None,
     fit_cwd: str = ".", predict_cwd: str = ".", plan_contract_fp: str | None = None,
+    gpu_indices: tuple[int, ...] = (), fit_overrides: Mapping | None = None, predict_overrides: Mapping | None = None,
 ) -> tuple[d.StageSpec, ...]:
     """Bind launch settings, including the actual producer-to-consumer artifact edge."""
     if profile is not None and profile not in LAUNCH_PROFILES:
@@ -321,7 +357,7 @@ def stage_plan(
     launch = LAUNCH_PROFILES[profile or "pilot_2gpu"]
     if profile and (count not in {None, launch.count} or paired):
         raise ValueError("Profile conflicts with the requested topology")
-    resources = h200(launch.count if count is None else count, paired=paired)
+    resources = h200(launch.count if count is None else count, paired=paired, gpu_indices=gpu_indices)
     if profile == "full_4b_4gpu":
         # Open L0 allocation needs a whole node, without claiming physical isolation.
         resources = replace(resources, reserve_node=True, exclusive=False)
@@ -343,11 +379,14 @@ def stage_plan(
     if full and (not RECEIPT_OUTPUTS.keys() <= fit_outputs.keys() or "model" in fit_outputs):
         raise ValueError("Full fit requires receipt outputs")
     inputs = {name: "stage:fit/" + name for name in (("model",) if "model" in fit_outputs else fit_outputs)}
+    fit_argv, fit_flags = _override_flags(commands["fit"], fit_overrides)
+    predict_argv, predict_flags = _override_flags(commands["predict"], predict_overrides)
     stages = (
-        d.StageSpec("fit", role="fit", argv=tuple(commands["fit"]), resources=resources,
+        d.StageSpec("fit", role="fit", argv=fit_argv, argv_overrides=fit_flags, resources=resources,
                     cwd=fit_cwd, env=fit_env or {}, timeout_s=fit, outputs=fit_outputs,
                     checkpoint=checkpoint),
-        d.StageSpec("predict", needs=("fit",), role="predict", argv=tuple(commands["predict"]), resources=resources,
+        d.StageSpec("predict", needs=("fit",), role="predict", argv=predict_argv, argv_overrides=predict_flags,
+                    resources=resources,
                     cwd=predict_cwd, env=predict_env or {}, timeout_s=predict, inputs=inputs,
                     outputs=predict_outputs if predict_outputs is not None else {"predictions": "predictions"}),
     )
@@ -517,6 +556,8 @@ def resume_plan(
     if sum(stage.role == "fit" for stage in stages) != 1 or not resume_argv:
         raise ValueError("A continuation needs one fit stage and explicit restore argv")
     fit = next(stage for stage in stages if stage.role == "fit")
+    if fit.argv_overrides:
+        raise ValueError("Continuation requires explicit verified resume_argv without fit overrides")
     if fit.resources.accelerator_count != previous["world_size"]:
         raise ValueError("Restore world size does not match the execution plan")
     checkpoint = {"next_update": next_update, "manifest": d.content_digest(previous["files"])}
@@ -814,17 +855,15 @@ class UT1MLRunner:
         control_exp_id: str | None = None, scope_key: str = "default", intervention: str = "",
         timeout_s: float | None = None, idempotency_key: str | None = None,
         profile: str | None = None, param_contract: ModelParamContract | None = None,
-        require_packing_invariance: bool = False, resume: Mapping | None = None, **launch_options,
+        require_packing_invariance: bool = False, resume: Mapping | None = None,
+        parent_attempt_ids: tuple[str, ...] = (), card_id: str | None = None, **launch_options,
     ) -> d.CommandReceipt:
         """Freeze workspace source, build H200 fit->predict stages, and submit to authority."""
-        from looplab.runtime.managed_stage import capture_source
+        from looplab.runtime.managed_stage import capture_source_with_git
 
         if preset_scale not in PRESETS:
             raise ValueError(f"Unknown UT1 preset scale {preset_scale!r}")
         runtime = self._require_runtime()
-        source_ref = capture_source(
-            workspace.resolve(), runtime.artifacts, runtime.owner, excluded={runtime.state_dir},
-        )
         stages = stage_plan(commands, count=accelerator_count, timeout_s=timeout_s, paired=paired_topology,
                             profile=profile, **launch_options)
         if profile:
@@ -844,7 +883,11 @@ class UT1MLRunner:
             with closing(connect_journal(self._db_path)) as db, db:
                 db.execute("INSERT OR IGNORE INTO guard_contracts VALUES (?,?)",
                            (d.content_digest(stages), d.canonical_json(policy)))
+        source_ref, provenance = capture_source_with_git(
+            workspace.resolve(), runtime.artifacts, runtime.owner, excluded={runtime.state_dir},
+        )
         payload = c.ExperimentPayload(
+            parent_attempt_ids=parent_attempt_ids, git_provenance=provenance, card_id=card_id,
             experiment_id=experiment_id,
             attempt_id=attempt_id,
             arm_name=arm_name,

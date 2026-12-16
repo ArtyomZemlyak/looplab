@@ -56,6 +56,7 @@ class KernelService:
         wait_for_change: Callable[[d.Cursor, float, d.AccessContext], None] | None = None,
         validate_execution: Callable[[d.Attempt, tuple[d.StageSpec, ...], d.AccessContext], None] | None = None,
         validate_admission: Callable[[d.Study, d.Experiment, tuple[d.StageSpec, ...]], None] | None = None,
+        verify_fidelity: Callable[[d.Attempt, d.StageRun, d.AccessContext], d.JSONMap] | None = None,
         verify_protected: Callable[[d.ProtectedAdmission | d.ProtectedDisclosure], bool] | None = None,
         resolve_blades: Callable[[d.Study], tuple[d.FrozenManifest, ...]] | None = None,
     ) -> None:
@@ -80,6 +81,7 @@ class KernelService:
         self._validate_admission = validate_admission
         self._resolve_blades = resolve_blades
         self._verify_protected = verify_protected
+        self._verify_fidelity = verify_fidelity
         self._condition = Condition()
         self._latest: dict[str, int] = {}
 
@@ -292,6 +294,8 @@ class KernelService:
                 spec = request.protocol or cmd.ProtocolSpec()
                 self._check_release_history(spec, snapshot)
                 revisions = (self._revision(study, spec, access, "study created"),)
+                if spec.experiment_strategy.get("anchor_attempt_id"):
+                    raise ProtocolError(E.INVALID_REQUEST, "An empty study cannot have an anchor")
                 self._probe_isolation(study, revisions[0], d.ResourceSpec())
             else:
                 study = self._study(snapshot, study_id)
@@ -343,6 +347,8 @@ class KernelService:
             if isinstance(request, cmd.SubmitDisclosure):
                 return self._disclose(request.payload, snapshot, study, access, time, key)
             if isinstance(request, cmd.SubmitAmend):
+                if request.payload.plan and request.protocol_rev is None:
+                    raise ProtocolError(E.PROTOCOL_REV_CONFLICT, "Plan changes require the current protocol_rev")
                 return self._amend(request.payload, snapshot, study, revision, access, time, key)
             self._rules.leases.require_driver(study, self._driver(snapshot, study), access, time, request.driver_term)
             closing_observation = (
@@ -383,6 +389,13 @@ class KernelService:
             None if payload.preset else current.prefetch_depth, current.budget.device_hours_cap, current.budget.usd_cap,
             current.publication_barrier, current.publishers, current.experiment_strategy,
         )
+        plan = payload.plan
+        if plan:
+            if (not isinstance(plan, Mapping) or set(plan) - {"attempts", "cards", "runtime_gate", "strategy"}
+                    or not payload.reason.strip() or len(payload.reason) > 256 or len(d.canonical_json(plan)) > 32768
+                    or study.state != d.StudyState.OPEN or not isinstance(plan.get("strategy", {}), Mapping)):
+                raise ProtocolError(E.INVALID_REQUEST, "Invalid plan update or reason")
+            spec = replace(spec, experiment_strategy={**spec.experiment_strategy, **plan.get("strategy", {})})
         self._check_release_history(spec, snapshot)
         manifests = None if payload.preset else current.blade_manifests
         if payload.blade_enforcement:
@@ -399,8 +412,23 @@ class KernelService:
             manifests = tuple(pinned.values())
         revision = self._revision(study, spec, access, payload.reason, manifests)
         self._probe_isolation(study, revision, d.ResourceSpec())
+        anchor = revision.experiment_strategy.get("anchor_attempt_id")
+        if anchor and not any(
+            row.attempt_id == anchor and row.study_id == study.study_id
+            and row.state in {d.AttemptState.SUCCEEDED, d.AttemptState.REUSED}
+            for row in snapshot.attempts
+        ):
+            raise ProtocolError(E.INVALID_REQUEST, "Planning anchor must be successful and in this study")
+        gate = current.runtime_gate
+        if "runtime_gate" in plan:
+            gate = self._runtime_gate(snapshot, study, plan["runtime_gate"], access)
+        revision = replace(revision, runtime_gate=gate)
         cards = self._rules.state_machine.stale_cards(snapshot.cards, revision)
-        affected = {card.card_id for card in cards}
+        changed_cards, attempts, stages, outbox = self._revise_queue(
+            snapshot, study, revision, cards, plan, key,
+        )
+        affected = {card.card_id for card in (*cards, *changed_cards)
+                    if card.state in {d.CardState.STALE, d.CardState.SUPERSEDED}}
         obligations = tuple(
             self._rules.state_machine.transition_obligation(ob, d.ObligationState.SUPERSEDED)
             for ob in snapshot.obligations if ob.study_id == study.study_id
@@ -410,10 +438,105 @@ class KernelService:
         event = self._event(key, access, time, study, "protocol_amended",
                             {"reason": payload.reason, "measurement_digest": revision.measurement_digest,
                              "admission_digest": revision.admission_digest, "stale_cards": sorted(affected),
-                             "experiment_strategy": revision.experiment_strategy})
+                             "experiment_strategy": revision.experiment_strategy,
+                             "plan": plan, "runtime_gate": gate, "previous_revision": current.protocol_rev})
         return {"protocol": revision}, (event,), d.AuthorityChanges(
-            studies=(study,), revisions=(revision,), cards=cards, obligations=obligations,
-        ), ()
+            studies=(study,), revisions=(revision,), cards=(*cards, *changed_cards), obligations=obligations,
+            attempts=attempts, stages=stages,
+        ), outbox
+
+    def _runtime_gate(
+        self, snapshot: d.AuthoritySnapshot, study: d.Study, identity: object, access: d.AccessContext,
+    ) -> d.JSONMap:
+        if identity is None:
+            return {}
+        attempt = next((row for row in snapshot.attempts
+                        if row.study_id == study.study_id and row.attempt_id == identity), None)
+        stages = [row for row in snapshot.stages if row.attempt_id == identity and row.role == "preflight"]
+        if not attempt or len(stages) != 1 or not self._verify_fidelity or snapshot.reconciliation_required:
+            raise ProtocolError(E.ADMISSION_REFUSED, "A verifiable preflight in this study is required")
+        return self._verify_fidelity(attempt, stages[0], access)
+
+    @staticmethod
+    def _plan_change(row: d.Card | d.Attempt, change: d.JSONMap, revision: d.ProtocolRevision) -> dict:
+        if not isinstance(change, Mapping) or set(change) - {"action", "priority", "replacement"}:
+            raise ProtocolError(E.INVALID_REQUEST, "Expected a branch action and optional priority or replacement")
+        action = change.get("action")
+        priority = change.get("priority", row.plan.get("priority", 0))
+        parked = row.plan.get("parked", False)
+        if (action not in ("park", "resume", "reprioritize", "supersede")
+                or type(priority) is not int or not -10000 <= priority <= 10000
+                or action == "reprioritize" and "priority" not in change
+                or action == "resume" and not parked or action == "park" and parked
+                or "replacement" in change and action != "supersede"):
+            raise ProtocolError(E.INVALID_REQUEST, "Invalid action for this branch or priority outside ±10000")
+        return {**change, "priority": priority, "revision": revision.protocol_rev, "reason": revision.reason,
+                "parked": action == "park" or action == "reprioritize" and parked}
+
+    def _revise_queue(
+        self, snapshot: d.AuthoritySnapshot, study: d.Study, revision: d.ProtocolRevision,
+        stale: tuple[d.Card, ...], plan: d.JSONMap, key: d.CommandKey,
+    ) -> tuple[tuple[d.Card, ...], tuple[d.Attempt, ...], tuple[d.StageRun, ...], tuple[d.OutboxItem, ...]]:
+        """Change only unstarted work. Old placement messages become cleanup-only."""
+        machine = self._rules.state_machine
+        cards, attempts, stages, outbox = [], [], [], []
+        for kind, rows, field in (("cards", snapshot.cards, "card_id"), ("attempts", snapshot.attempts, "attempt_id")):
+            changes = plan.get(kind, {})
+            if not isinstance(changes, Mapping):
+                raise ProtocolError(E.INVALID_REQUEST, "Expected branch changes by ID")
+            if not changes:
+                continue
+            available = {getattr(row, field): row for row in rows if row.study_id == study.study_id}
+            for identity, change in changes.items():
+                row = available.get(identity)
+                if not row:
+                    raise ProtocolError(E.INVALID_REQUEST, "Branch unavailable in this study")
+                update = self._plan_change(row, change, revision)
+                supersede = update["action"] == "supersede"
+                if "replacement" in update:
+                    target = update["replacement"]
+                    if (not isinstance(target, str) or target == identity or target not in available
+                            or available[target].state.value == "SUPERSEDED"
+                            or not isinstance(changes.get(target, {}), Mapping)
+                            or changes.get(target, {}).get("action") == "supersede"):
+                        raise ProtocolError(E.INVALID_REQUEST, "Replacement requires a distinct live branch")
+                if isinstance(row, d.Card):
+                    if (row.state not in {d.CardState.PREPARING, d.CardState.PREPARED, d.CardState.STALE}
+                            or any(card.card_id == identity for card in stale)):
+                        raise ProtocolError(E.INVALID_REQUEST, "Only pending cards with stable dependencies may change")
+                    card = (machine.transition_card(row, d.CardState.SUPERSEDED) if supersede
+                            else replace(row, card_rev=row.card_rev + 1))
+                    cards.append(replace(card, plan=update))
+                    continue
+                if row.state != d.AttemptState.READY:
+                    raise ProtocolError(E.PROTOCOL_REV_CONFLICT, "Only unstarted attempts may change")
+                if supersede:
+                    row = machine.transition_attempt(row, d.AttemptState.SUPERSEDED)
+                attempts.append(replace(row, plan=update))
+                for stage in snapshot.stages:
+                    if stage.attempt_id != identity:
+                        continue
+                    if stage.execution_fence or stage.state not in {d.StageState.READY, d.StageState.WAITING}:
+                        raise ProtocolError(E.PROTOCOL_REV_CONFLICT, "Stage already has physical custody")
+                    if supersede:
+                        stages.append(machine.transition_stage(stage, d.StageState.SUPERSEDED))
+                    elif stage.state == d.StageState.READY:
+                        stages.append(replace(stage, placement_rev=revision.protocol_rev))
+                        if not update["parked"]:
+                            outbox.append(self._outbox(
+                                key, study, "place_stage", stage.invocation_key, attempt_id=identity,
+                                stage_id=stage.stage_id, protocol_rev=row.protocol_rev,
+                                placement_rev=revision.protocol_rev,
+                            ))
+        if "runtime_gate" in plan or attempts:
+            updated = {row.attempt_id: row for row in attempts}
+            for original in snapshot.attempts:
+                row = updated.get(original.attempt_id, original)
+                if (row.study_id == study.study_id and row.state == d.AttemptState.READY
+                        and row.attempt_kind == "experiment" and not row.plan.get("parked")
+                        and row.runtime_gate != revision.runtime_gate):
+                    raise ProtocolError(E.ADMISSION_REFUSED, "Park or supersede work pinned to another runtime")
+        return tuple(cards), tuple(attempts), tuple(stages), tuple(outbox)
 
     @staticmethod
     def _parents(
@@ -475,6 +598,8 @@ class KernelService:
             payload.card_rev != card.card_rev
         ):
             raise ProtocolError(E.PROTOCOL_REV_CONFLICT, "Card identity or revision has changed")
+        if card.plan.get("parked"):
+            raise ProtocolError(E.PROTOCOL_REV_CONFLICT, "Resume this card before preparing it")
         if card.state in {d.CardState.DRAFT, d.CardState.STALE}:
             card = self._rules.state_machine.transition_card(card, d.CardState.PREPARING)
         if card.state != d.CardState.PREPARING:
@@ -687,7 +812,11 @@ class KernelService:
             if (not current or previous.attempt_kind != "adopted" or not previous.observed_process
                 or previous.provenance_level != d.ExecutionProvenance.UNMANAGED_ADOPTED
                 or previous.state not in {d.AttemptState.RUNNING, d.AttemptState.UNKNOWN}
-                or previous.study_id != study.study_id or previous.protocol_rev != study.protocol_rev
+                or previous.study_id != study.study_id or not any(
+                    r.study_id == study.study_id and r.protocol_rev == previous.protocol_rev
+                    and r.measurement_digest == revision.measurement_digest
+                    and r.admission_digest == revision.admission_digest for r in snapshot.revisions
+                )
                 or previous.experiment_id != experiment.experiment_id or current.eval_contract != contract
                 or previous.source_digest != attempt.source_digest
                 or previous.applied_config_digest != attempt.applied_config_digest
@@ -695,7 +824,10 @@ class KernelService:
                 or payload.control_exp_id and payload.control_exp_id != current.control_exp_id
                 or payload.card_id and payload.card_id != current.card_id):
                 raise ProtocolError(E.PROTOCOL_REV_CONFLICT, "Cannot replace an unrelated or settled attempt")
-            body, events, changes, outbox = self._adopt_experiment(payload, study, current, previous, access, time, key)
+            pinned = replace(study, protocol_rev=previous.protocol_rev)
+            body, events, changes, outbox = self._adopt_experiment(
+                payload, pinned, current, previous, access, time, key,
+            )
             changes, terminal = self._settle_study(snapshot, changes, study, key, access, time)
             return body, (*events, *terminal), changes, outbox
         self._validate_experiment_identity(snapshot, experiment, attempt)
@@ -725,6 +857,17 @@ class KernelService:
             )
         payload = request.payload
         order = self._validate_pipeline(payload.stages, study, revision, contract)
+        overrides = {s.stage_id: s.argv_overrides for s in payload.stages if s.argv_overrides}
+        if overrides:
+            attempt = replace(attempt, launch_overrides=overrides)
+        if revision.runtime_gate and isinstance(request, cmd.SubmitExperiment):
+            gate = revision.runtime_gate
+            if (not attempt.source_ref or attempt.source_digest != gate["source_digest"]
+                    or attempt.source_ref.sha256 != attempt.source_digest
+                    or attempt.git_provenance.get("git_head_sha") != gate["git_head_sha"]
+                    or attempt.git_provenance.get("git_dirty") is not False):
+                raise refuse_admission("runtime_gate", gate["attempt_id"], "Runtime differs from verified preflight")
+            attempt = replace(attempt, runtime_gate=gate)
         if self._validate_admission is not None:
             self._validate_admission(study, experiment, payload.stages)
         if self._validate_execution is not None:
@@ -781,7 +924,7 @@ class KernelService:
         if (
             len(payload.stages) != 1
             or payload.stages[0].role != "score"
-            or payload.stages[0].argv or payload.stages[0].needs
+            or payload.stages[0].argv or payload.stages[0].needs or payload.stages[0].argv_overrides
             or payload.stages[0].evaluator_ref != f"contract:{contract.eval_contract_id}"
             or payload.stages[0].inputs.get("predictions") != f"artifact:{binding.prediction_digest}"
             or len(binding.prediction_digest) != 64 or set(binding.prediction_digest) - set("0123456789abcdef")
@@ -942,7 +1085,7 @@ class KernelService:
                 row for row in snapshot.cards if row.card_id == payload.card_id
                 and row.study_id == study.study_id and row.state == d.CardState.PREPARED
             ), None)
-            if card is None:
+            if card is None or card.plan.get("parked"):
                 raise refuse_admission(
                     "prepared_card", payload.card_id, "Admission requires the referenced prepared card",
                 )
@@ -990,7 +1133,7 @@ class KernelService:
             payload.source_digest, payload.applied_config_digest, attempt_kind=request.kind, seed=seed,
             source_ref=payload.source_ref if isinstance(request, cmd.SubmitExperiment) else None,
             parent_attempt_id=parents[0] if len(parents) == 1 else None, parent_attempt_ids=parents,
-            git_provenance=provenance, project_skill_index=skills,
+            git_provenance=provenance, project_skill_index=skills, plan=card.plan if card else {},
         )
         return experiment, attempt, card
 
@@ -1069,6 +1212,15 @@ class KernelService:
         """Validate stage order, protected scoring, and enforceable resource requests."""
         order = self._rules.state_machine.stage_order(stages)
         for stage in stages:
+            if stage.argv_overrides:
+                if (stage.role == "score" or not isinstance(stage.argv_overrides, Mapping)
+                        or len(d.canonical_json(stage.argv_overrides)) > 8192):
+                    raise ProtocolError(E.INVALID_REQUEST, "Invalid stage overrides")
+                for flag, value in stage.argv_overrides.items():
+                    matches = [i for i, arg in enumerate(stage.argv) if arg.partition("=")[0] == flag]
+                    if (not flag.startswith("--") or len(matches) != 1
+                            or stage.argv[matches[0]:matches[0]+2] != (flag, value)):
+                        raise ProtocolError(E.INVALID_REQUEST, "Override must match the frozen argument vector")
             if not stage.valid_environment():
                 raise ProtocolError(E.INVALID_REQUEST, "Invalid or reserved stage environment")
             resource = stage.resources
@@ -1138,7 +1290,8 @@ class KernelService:
         admitted = (self._rules.state_machine.transition_card(card, d.CardState.ADMITTED),) if card else ()
         event = self._event(
             key, access, time, study, "attempt.snapshot_frozen",
-            {"attempt": attempt, "experiment": experiment.experiment_id, "stage_order": order},
+            {"attempt": attempt, "experiment": experiment.experiment_id, "stage_order": order,
+             "eval_contract_id": experiment.eval_contract.eval_contract_id},
         )
         outbox = tuple(
             self._outbox(
@@ -1494,6 +1647,9 @@ class KernelService:
                 raise ProtocolError(E.FORBIDDEN_CAPABILITY, "Only the owner can record a force reason")
             revision = self._protocol(snapshot, study)
             abort = request.intent == "abort"
+            if not abort and any(row.state == d.AttemptState.READY and row.plan.get("parked")
+                                 for row in snapshot.attempts):
+                raise ProtocolError(E.INVALID_REQUEST, "Resume or supersede parked attempts before draining")
             target = d.StudyState.ABORTING if abort else d.StudyState.DRAINING
             begin = study.state != target
             events = ()
@@ -1621,6 +1777,8 @@ class KernelService:
                 request.store_incarnation_id != time.store_incarnation_id
             ):
                 raise ProtocolError(E.EXECUTION_UNKNOWN, "Placement belongs to a prior store incarnation")
+            if attempt.plan.get("parked") or request.placement_rev != stage.placement_rev:
+                raise ProtocolError(E.PROTOCOL_REV_CONFLICT, "Placement invalidated by a plan revision")
             if stage.state != d.StageState.READY or stage.spec is None:
                 raise ProtocolError(E.EXECUTION_UNKNOWN, "The invocation cannot receive a second launch grant")
             if request.reservation.plan.request != stage.spec.resources:
@@ -1637,7 +1795,9 @@ class KernelService:
             health = d.StoreHealth(
                 time.store_incarnation_id, reconciliation_required=snapshot.reconciliation_required,
             )
-            fence = self._rules.leases.issue_execution_fence(health)
+            previous = (d.ExecutionFence(health.store_incarnation_id, stage.placement_rev)
+                        if stage.placement_rev else None)
+            fence = self._rules.leases.issue_execution_fence(health, previous)
             stage = replace(
                 stage, execution_fence=fence, reservation_ref=request.reservation.ref, boundary=request.boundary.ref,
                 reserved_resource_ids=request.reservation.plan.resource_ids,

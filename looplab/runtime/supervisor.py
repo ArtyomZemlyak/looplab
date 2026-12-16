@@ -583,7 +583,19 @@ class RuntimeSupervisor:
         items = self.authority.pending_outbox(self.access, expected_incarnation=incarnation, limit=self._outbox_limit)
         priority = {kind: i for i, kind in enumerate((*_STAGE_EFFECTS, "publish", "deliver_publication"))}
         acknowledged = 0
-        for item in sorted(items, key=lambda row: priority.get(row.kind, len(priority))):
+        planned = {row.attempt_id: row.plan.get("priority", 0) for row in snapshot.attempts if row.plan}
+        stages = {row.invocation_key: row for row in snapshot.stages}
+
+        def ordering(item: d.OutboxItem) -> tuple[int, int]:
+            rank = priority.get(item.kind, len(priority))
+            stage = stages.get(item.subject_id)
+            if item.kind != "place_stage" or not stage:
+                return rank, 0
+            if stage.state in TERMINAL_STAGES or stage.placement_rev != item.payload.get("placement_rev", 0):
+                return rank, -10001  # Withdraw obsolete allocator entries before competing for devices.
+            return rank, -planned.get(stage.attempt_id, 0)
+
+        for item in sorted(items, key=ordering):
             try:
                 if not self._consume(item, incarnation, snapshot, watermark):
                     continue
@@ -713,14 +725,16 @@ class RuntimeSupervisor:
 
     def _place(self, item: d.OutboxItem, snapshot: d.AuthoritySnapshot, stage: d.StageRun, incarnation: str) -> bool:
         """Recover an interrupted placement or commit a new execution grant."""
-        if stage.execution_fence is not None:
+        generation = item.payload.get("placement_rev", 0)
+        obsolete = generation != stage.placement_rev
+        if stage.execution_fence is not None and not obsolete:
             return True  # A previous pass committed the grant before acknowledging placement.
         study = next((row for row in snapshot.studies if row.study_id == item.study_id), None)
         if study is None:
             raise _unknown("Placement requires a committed study")
         key = item.key.action_id
         saved = self._journal.get("placement", key)
-        terminal = stage.state in TERMINAL_STAGES
+        terminal = obsolete or stage.state in TERMINAL_STAGES
         if terminal and saved is None:
             withdraw = getattr(self.service.allocator, "withdraw", None)
             if callable(withdraw):
@@ -734,19 +748,28 @@ class RuntimeSupervisor:
         isolation = self.service.isolation
         if allocator is None or isolation is None or stage.spec is None:
             raise _unknown("Placement requires an allocator, isolation provider, and frozen stage")
-        fence = leases.issue_execution_fence(d.StoreHealth(incarnation))
+        previous = d.ExecutionFence(incarnation, generation) if generation else None
+        fence = leases.issue_execution_fence(d.StoreHealth(incarnation), previous)
         boundary_plan = self._boundary_plan(snapshot, stage, fence)
         if not terminal:
             self._compute_for(snapshot, boundary_plan)
             if saved is None and isinstance(isolation, ProfileIsolationProvider):
                 isolation.require_launch(boundary_plan.request)
-        reservation = self._reserve_placement(allocator, stage.spec.resources, item.key, saved)
+        attempt = next(row for row in snapshot.attempts if row.attempt_id == stage.attempt_id)
+        reservation = self._reserve_placement(
+            allocator, stage.spec.resources, item.key, saved, priority=attempt.plan.get("priority", 0),
+        )
         if reservation is None:
+            if terminal and callable(withdraw := getattr(allocator, "withdraw", None)):
+                withdraw(item.key)
             return terminal
 
         known_boundary = self._journal.get("placement_boundary", key)
         if terminal:
-            proof = self._no_spawn_proof(stage, fence, "placement_cancelled")
+            # A revoked reservation never owned the invocation. Keep that identity
+            # available for a fresh placement after resume, even after a crash.
+            unstarted = replace(stage, invocation_key="placement:" + key) if obsolete else stage
+            proof = self._no_spawn_proof(unstarted, fence, "placement_cancelled")
             boundary_ref = (
                 d.BoundaryRef(known_boundary) if known_boundary is not None
                 else self._prepare_placement_boundary(isolation, boundary_plan, key, known_boundary).ref
@@ -755,20 +778,32 @@ class RuntimeSupervisor:
         boundary = self._prepare_placement_boundary(isolation, boundary_plan, key, known_boundary)
         attestation = isolation.attest(boundary.ref, boundary.nonce)
         command_key = "supervisor:grant:" + d.content_digest((item.key, reservation, boundary, attestation))
-        _require_receipt(self.service.grant_stage(d.StagePlacement(
-            stage.invocation_key, reservation, boundary, attestation, incarnation, command_key,
-        ), self.access))
+        receipt = self.service.grant_stage(d.StagePlacement(
+            stage.invocation_key, reservation, boundary, attestation, incarnation, command_key, generation,
+        ), self.access)
+        if receipt.error:
+            # The owner may have changed the plan between reservation and grant.
+            current = self._snapshot(item.study_id)
+            fresh = next((row for row in current.stages if row.invocation_key == stage.invocation_key), None)
+            if (fresh and current.store_incarnation_id == incarnation and not current.reconciliation_required
+                    and (fresh.placement_rev != generation or fresh.state == d.StageState.SUPERSEDED)):
+                return self._place(item, current, fresh, incarnation)
+        _require_receipt(receipt)
         return True
 
     def _reserve_placement(
         self, allocator: ResourceAllocator, resources: d.ResourceSpec, action: d.ActionKey, saved: str | None,
+        *, priority: int = 0,
     ) -> d.ReservationReceipt | None:
         """Persist the allocation plan before asking the allocator for custody."""
         key = action.action_id
         if saved is None:
             enqueue = getattr(allocator, "enqueue", None)
             if callable(enqueue):
-                enqueue(resources, self.pool, action)
+                if priority and getattr(allocator, "supports_priority", False):
+                    enqueue(resources, self.pool, action, priority=priority)
+                else:
+                    enqueue(resources, self.pool, action)
             plan = allocator.plan(resources, allocator.inventory(self.pool))
             if isinstance(plan, d.NoPlacement):
                 if not plan.retryable:

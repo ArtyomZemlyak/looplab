@@ -238,6 +238,7 @@ function cohortTable(rows) {
 }
 function graph(data) {
   const section = panel('Experiment graph');
+  if (data.strategy_summary) section.append(planSummary(data.strategy_summary));
   if (!data.bands.length) section.append(node('p', 'No attempts in this view.', 'empty'));
   const predecessors = new Map();
   for (const edge of data.edges) {
@@ -262,6 +263,11 @@ function graph(data) {
           const title = (attempt.is_anchor ? '⚓ ANCHOR · ' : '') + attempt.id;
           card.append(button(title, () => detail(attempt.id)),
             node('small', attempt.arm + ' · ' + attempt.study_id, 'muted'), paintBadges(attempt.badges));
+          if (attempt.plan?.action || attempt.git_head_sha) {
+            card.append(node('small', [attempt.plan_status, 'Priority ' + (attempt.plan?.priority || 0),
+              attempt.plan?.reason, String(attempt.git_head_sha || '').slice(0, 12), attempt.runtime_gate?.status]
+              .filter(Boolean).join(' · ')));
+          }
           const ids = predecessors.get(attempt.id) || [];
           if (ids.length) {
             const links = node('div', 'Parents ', 'links');
@@ -442,6 +448,13 @@ function approvals(data) {
   }
   return inbox;
 }
+function planSummary(plan) {
+  const gate = plan.runtime_gate || {};
+  return node('p', [plan.study_id, 'rev ' + plan.protocol_rev, plan.mode,
+    'Anchor ' + (plan.anchor_attempt_id || '—') + ' (' + plan.anchor_source + ')', plan.reason,
+    'Runtime ' + (gate.git_head_sha || '—'), 'Fidelity ' + (gate.status || 'UNBOUND'),
+    gate.attempt_id].filter(Boolean).join(' · '));
+}
 function lineageView(data) {
   const box = node('div', undefined, 'lineage-view');
   const svgNode = (tag, attrs = {}, text) => {
@@ -457,6 +470,16 @@ function lineageView(data) {
     refX:7, refY:4, orient:'auto'});
   marker.append(svgNode('path', {d:'M0 0 L7 4 L0 8 Z', fill:'#62758a'}));
   defs.append(marker); svg.append(defs);
+  for (const plan of Object.values(data.strategy_summaries || {})) {
+    box.append(planSummary(plan));
+    for (const card of plan.planned_cards) {
+      box.append(node('p', [card.id, card.status, 'Priority ' + card.priority, card.reason].join(' · ')));
+    }
+    const history = node('details');
+    history.append(node('summary', 'Plan revisions'));
+    for (const change of plan.revisions) history.append(node('p', change.revision + ' · ' + change.reason));
+    box.append(history);
+  }
   const summary = data.strategy_summary;
   if (summary) {
     const status = [
@@ -490,7 +513,8 @@ function lineageView(data) {
       row.is_anchor ? '#dce9ff' : row.kind === 'artifact' ? '#edf7ef' : '#edf4ff';
     group.append(svgNode('rect', {width:240, height:96, rx:8, stroke:'#8ca7c5', fill}));
     group.append(svgNode('title', {}, [
-      row.label, row.id, row.eval_contract_id, row.verdict, row.implementation_assessment, row.action
+      row.label, row.id, row.eval_contract_id, row.verdict, row.implementation_assessment, row.action,
+      row.plan_status, row.plan?.reason, row.git_head_sha, row.fidelity
     ].filter(Boolean).join(' · ')));
     const delta = Number.isFinite(row.metric_delta) ? row.metric_delta.toPrecision(4) : '—';
     const hours = Number.isFinite(row.gpu_hours) ? row.gpu_hours.toFixed(2) : '—';
@@ -498,7 +522,8 @@ function lineageView(data) {
       String(row.label || row.id).slice(0, 29),
       [row.is_anchor ? '⚓ ANCHOR' : row.role, row.verdict || row.kind].filter(Boolean).join(' · '),
       `${row.eval_contract_id || '—'} · Δ ${delta} · GPU h ${hours}`,
-      row.review || (row.ready_to_stack ? 'READY TO STACK' : row.implementation_assessment) || ''
+      row.plan_status === 'PARKED' || row.plan_status === 'SUPERSEDED' ? row.plan_status :
+        row.review || (row.ready_to_stack ? 'READY TO STACK' : row.implementation_assessment) || ''
     ];
     lines.forEach((value, i) => group.append(svgNode('text', {x:9, y:18 + i * 19}, value)));
     if (row.kind === 'attempt') {
@@ -518,14 +543,16 @@ function lineageView(data) {
   const fallback = node('details');
   fallback.append(node('summary', 'Accessible experiment table'));
   const table = node('table'), head = table.createTHead().insertRow();
-  for (const label of ['Attempt', 'Role', 'Contract', 'Parents', 'Decision', 'Implementation', 'Delta']) {
+  for (const label of ['Attempt', 'Role', 'Contract', 'Parents', 'Decision', 'Implementation', 'Delta',
+    'State', 'Priority', 'Git', 'Fidelity', 'Reason']) {
     const cell = node('th', label); cell.scope = 'col'; head.append(cell);
   }
   const body = table.createTBody();
   for (const item of data.nodes.filter(row => row.kind === 'attempt')) {
     const line = body.insertRow();
     const values = [item.id, item.role, item.eval_contract_id, item.parent_attempt_ids.join(', '),
-      item.verdict, item.implementation_assessment, item.metric_delta];
+      item.verdict, item.implementation_assessment, item.metric_delta, item.plan_status, item.priority,
+      item.git_head_sha, item.fidelity, item.plan?.reason];
     for (const value of values) line.insertCell().textContent = value ?? '—';
   }
   fallback.append(table); box.append(fallback);

@@ -123,6 +123,7 @@ class AmendPayload(FrozenDTO):
     preset: Identifier | None = None
     guidance: AgentGuidanceDial | None = None
     blade_enforcement: Mapping[str, Literal["off", "async", "advisory", "blocking"]] = field(default_factory=dict)
+    plan: JSONMap = field(default_factory=dict, metadata={"omit_empty": True})
 
 
 @dataclass(frozen=True, slots=True)
