@@ -194,7 +194,11 @@ async function detail(id, polling = false) {
     body.replaceChildren(node('h3', id), paintBadges(data.badges));
     for (const [title, value] of Object.entries({
         'Progress':data.attempt.progress, 'Telemetry':data.telemetry,
-        'Metrics':data.attempt.metrics, 'Stages':data.stages, 'Artifacts':data.attempt.artifact_refs,
+        'Metrics':data.attempt.metrics, 'Stages':data.stages,
+        'Plan & runtime':{eval_contract_id:data.experiment?.eval_contract?.eval_contract_id,
+          plan:data.attempt.plan, launch_overrides:data.attempt.launch_overrides,
+          runtime_gate:data.attempt.runtime_gate, git_provenance:data.attempt.git_provenance},
+        'Artifacts':data.attempt.artifact_refs,
         'Diff':data.diff, 'Logs':data.logs, 'Parquet cohorts':data.cohorts})) {
       const section = node('details'); section.append(node('summary', title));
       const present = value != null && (typeof value !== 'object' || Object.keys(value).length > 0);
@@ -238,7 +242,8 @@ function cohortTable(rows) {
 }
 function graph(data) {
   const section = panel('Experiment graph');
-  if (data.strategy_summary) section.append(planSummary(data.strategy_summary));
+  const plans = Object.values(data.strategy_summaries || (data.strategy_summary ? {0:data.strategy_summary} : {}));
+  for (const plan of plans) section.append(planSummary(plan));
   if (!data.bands.length) section.append(node('p', 'No attempts in this view.', 'empty'));
   const predecessors = new Map();
   for (const edge of data.edges) {
@@ -263,10 +268,14 @@ function graph(data) {
           const title = (attempt.is_anchor ? '⚓ ANCHOR · ' : '') + attempt.id;
           card.append(button(title, () => detail(attempt.id)),
             node('small', attempt.arm + ' · ' + attempt.study_id, 'muted'), paintBadges(attempt.badges));
-          if (attempt.plan?.action || attempt.git_head_sha) {
-            card.append(node('small', [attempt.plan_status, 'Priority ' + (attempt.plan?.priority || 0),
-              attempt.plan?.reason, String(attempt.git_head_sha || '').slice(0, 12), attempt.runtime_gate?.status]
-              .filter(Boolean).join(' · ')));
+          if (attempt.plan?.action || attempt.git_head_sha || attempt.eval_contract_id ||
+              Object.keys(attempt.launch_overrides || {}).length) {
+            const overrides = Object.keys(attempt.launch_overrides || {}).length
+              ? JSON.stringify(attempt.launch_overrides) : '';
+            card.append(node('small', [attempt.eval_contract_id, attempt.plan_status,
+              'Priority ' + (attempt.plan?.priority || 0),
+              attempt.plan?.reason, String(attempt.git_head_sha || '').slice(0, 12),
+              attempt.runtime_gate?.status, overrides].filter(Boolean).join(' · ')));
           }
           const ids = predecessors.get(attempt.id) || [];
           if (ids.length) {
@@ -514,7 +523,8 @@ function lineageView(data) {
     group.append(svgNode('rect', {width:240, height:96, rx:8, stroke:'#8ca7c5', fill}));
     group.append(svgNode('title', {}, [
       row.label, row.id, row.eval_contract_id, row.verdict, row.implementation_assessment, row.action,
-      row.plan_status, row.plan?.reason, row.git_head_sha, row.fidelity
+      row.plan_status, row.plan?.reason, row.git_head_sha, row.fidelity,
+      Object.keys(row.launch_overrides || {}).length ? JSON.stringify(row.launch_overrides) : ''
     ].filter(Boolean).join(' · ')));
     const delta = Number.isFinite(row.metric_delta) ? row.metric_delta.toPrecision(4) : '—';
     const hours = Number.isFinite(row.gpu_hours) ? row.gpu_hours.toFixed(2) : '—';
@@ -544,15 +554,17 @@ function lineageView(data) {
   fallback.append(node('summary', 'Accessible experiment table'));
   const table = node('table'), head = table.createTHead().insertRow();
   for (const label of ['Attempt', 'Role', 'Contract', 'Parents', 'Decision', 'Implementation', 'Delta',
-    'State', 'Priority', 'Git', 'Fidelity', 'Reason']) {
+    'State', 'Priority', 'Git', 'Fidelity', 'Overrides', 'Reason']) {
     const cell = node('th', label); cell.scope = 'col'; head.append(cell);
   }
   const body = table.createTBody();
   for (const item of data.nodes.filter(row => row.kind === 'attempt')) {
     const line = body.insertRow();
+    const overrides = Object.keys(item.launch_overrides || {}).length
+      ? JSON.stringify(item.launch_overrides) : null;
     const values = [item.id, item.role, item.eval_contract_id, item.parent_attempt_ids.join(', '),
       item.verdict, item.implementation_assessment, item.metric_delta, item.plan_status, item.priority,
-      item.git_head_sha, item.fidelity, item.plan?.reason];
+      item.git_head_sha, item.fidelity, overrides, item.plan?.reason];
     for (const value of values) line.insertCell().textContent = value ?? '—';
   }
   fallback.append(table); box.append(fallback);

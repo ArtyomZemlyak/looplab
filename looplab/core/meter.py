@@ -340,7 +340,12 @@ def build_meter(
     if revision and revision.experiment_strategy:
         output.add_field(science, "strategy", revision.experiment_strategy.get("mode", "anchor_spoke_stack"))
     parked = sum(row.plan.get("parked", False) and row.state == AttemptState.READY for row in attempts)
-    parked += sum(row.plan.get("parked", False) for row in snapshot.cards if row.study_id == study.study_id)
+    parked += sum(
+        row.plan.get("parked", False) and row.state in {
+            CardState.DRAFT, CardState.PREPARING, CardState.PREPARED, CardState.STALE,
+        }
+        for row in snapshot.cards if row.study_id == study.study_id
+    )
     if parked:
         output.add_field(result["queue"], "parked", parked)
     if revision and revision.protocol_rev > 1:

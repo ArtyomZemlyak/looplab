@@ -76,6 +76,7 @@ class ManagedStageFiles:
         try:
             if ref not in attempt.artifact_refs or not self.store.verify(ref, access).verified:
                 raise ValueError("Unverified output manifest")
+            _verify_tree(self._tree(attempt.source_ref, access), self.store, access)
             manifest = _read_manifest(self.store, access, ref)
             if (manifest["attempt_id"], manifest["stage_id"], manifest["invocation"]) != (
                 attempt.attempt_id, stage.stage_id, stage.invocation_key,
@@ -84,14 +85,16 @@ class ManagedStageFiles:
             reference, candidate = (
                 OutputTree.from_wire(manifest["outputs"][name]) for name in ("reference", "candidate")
             )
-            if reference.is_directory or reference != candidate:
+            if reference.is_directory or len(reference.entries) != 1 or reference != candidate:
                 raise ValueError("Preflight files differ")
             _verify_tree(reference, self.store, access)
             digest = reference.entries[0].sha256
+            if not digest:
+                raise ValueError("Missing file digest")
             with self.store.open(d.ArtifactRef(digest), None, access) as stream:
                 if not stream.read(1):
                     raise ValueError("Empty comparison")
-        except (OSError, KeyError, TypeError, ValueError) as error:
+        except (OSError, KeyError, TypeError, ValueError, ProtocolError) as error:
             raise ProtocolError(ErrorCode.ADMISSION_REFUSED, "Missing or unequal fidelity outputs") from error
         return {"attempt_id": attempt.attempt_id, "git_head_sha": sha, "source_digest": attempt.source_digest,
                 "manifest": ref.sha256, "output_digest": digest, "status": "EXACT_MATCH"}

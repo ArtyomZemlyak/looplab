@@ -427,7 +427,8 @@ class KernelService:
         changed_cards, attempts, stages, outbox = self._revise_queue(
             snapshot, study, revision, cards, plan, key,
         )
-        affected = {card.card_id for card in (*cards, *changed_cards)
+        merged_cards = tuple({card.card_id: card for card in (*cards, *changed_cards)}.values())
+        affected = {card.card_id for card in merged_cards
                     if card.state in {d.CardState.STALE, d.CardState.SUPERSEDED}}
         obligations = tuple(
             self._rules.state_machine.transition_obligation(ob, d.ObligationState.SUPERSEDED)
@@ -441,7 +442,7 @@ class KernelService:
                              "experiment_strategy": revision.experiment_strategy,
                              "plan": plan, "runtime_gate": gate, "previous_revision": current.protocol_rev})
         return {"protocol": revision}, (event,), d.AuthorityChanges(
-            studies=(study,), revisions=(revision,), cards=(*cards, *changed_cards), obligations=obligations,
+            studies=(study,), revisions=(revision,), cards=merged_cards, obligations=obligations,
             attempts=attempts, stages=stages,
         ), outbox
 
@@ -479,6 +480,8 @@ class KernelService:
     ) -> tuple[tuple[d.Card, ...], tuple[d.Attempt, ...], tuple[d.StageRun, ...], tuple[d.OutboxItem, ...]]:
         """Change only unstarted work. Old placement messages become cleanup-only."""
         machine = self._rules.state_machine
+        stale_by_id = {card.card_id: card for card in stale}
+        dead_states = {"SUPERSEDED", "CANCELLED", "FAILED", "CRASHED", "SKIPPED"}
         cards, attempts, stages, outbox = [], [], [], []
         for kind, rows, field in (("cards", snapshot.cards, "card_id"), ("attempts", snapshot.attempts, "attempt_id")):
             changes = plan.get(kind, {})
@@ -486,7 +489,10 @@ class KernelService:
                 raise ProtocolError(E.INVALID_REQUEST, "Expected branch changes by ID")
             if not changes:
                 continue
-            available = {getattr(row, field): row for row in rows if row.study_id == study.study_id}
+            available = {
+                getattr(row, field): stale_by_id.get(row.card_id, row) if isinstance(row, d.Card) else row
+                for row in rows if row.study_id == study.study_id
+            }
             for identity, change in changes.items():
                 row = available.get(identity)
                 if not row:
@@ -496,14 +502,13 @@ class KernelService:
                 if "replacement" in update:
                     target = update["replacement"]
                     if (not isinstance(target, str) or target == identity or target not in available
-                            or available[target].state.value == "SUPERSEDED"
+                            or available[target].state.value in dead_states
                             or not isinstance(changes.get(target, {}), Mapping)
                             or changes.get(target, {}).get("action") == "supersede"):
                         raise ProtocolError(E.INVALID_REQUEST, "Replacement requires a distinct live branch")
                 if isinstance(row, d.Card):
-                    if (row.state not in {d.CardState.PREPARING, d.CardState.PREPARED, d.CardState.STALE}
-                            or any(card.card_id == identity for card in stale)):
-                        raise ProtocolError(E.INVALID_REQUEST, "Only pending cards with stable dependencies may change")
+                    if row.state not in {d.CardState.PREPARING, d.CardState.PREPARED, d.CardState.STALE}:
+                        raise ProtocolError(E.INVALID_REQUEST, "Only pending cards may change")
                     card = (machine.transition_card(row, d.CardState.SUPERSEDED) if supersede
                             else replace(row, card_rev=row.card_rev + 1))
                     cards.append(replace(card, plan=update))
@@ -530,11 +535,16 @@ class KernelService:
                             ))
         if "runtime_gate" in plan or attempts:
             updated = {row.attempt_id: row for row in attempts}
+            stages_by_attempt: dict[str, list[d.StageRun]] = {}
+            for stage in snapshot.stages:
+                stages_by_attempt.setdefault(stage.attempt_id, []).append(stage)
             for original in snapshot.attempts:
                 row = updated.get(original.attempt_id, original)
+                own_stages = stages_by_attempt.get(row.attempt_id, ())
+                preflight_only = bool(own_stages) and all(stage.role == "preflight" for stage in own_stages)
                 if (row.study_id == study.study_id and row.state == d.AttemptState.READY
-                        and row.attempt_kind == "experiment" and not row.plan.get("parked")
-                        and row.runtime_gate != revision.runtime_gate):
+                        and row.attempt_kind == "experiment" and not preflight_only
+                        and not row.plan.get("parked") and row.runtime_gate != revision.runtime_gate):
                     raise ProtocolError(E.ADMISSION_REFUSED, "Park or supersede work pinned to another runtime")
         return tuple(cards), tuple(attempts), tuple(stages), tuple(outbox)
 
@@ -860,7 +870,8 @@ class KernelService:
         overrides = {s.stage_id: s.argv_overrides for s in payload.stages if s.argv_overrides}
         if overrides:
             attempt = replace(attempt, launch_overrides=overrides)
-        if revision.runtime_gate and isinstance(request, cmd.SubmitExperiment):
+        is_preflight = bool(payload.stages) and all(stage.role == "preflight" for stage in payload.stages)
+        if revision.runtime_gate and isinstance(request, cmd.SubmitExperiment) and not is_preflight:
             gate = revision.runtime_gate
             if (not attempt.source_ref or attempt.source_digest != gate["source_digest"]
                     or attempt.source_ref.sha256 != attempt.source_digest
@@ -1647,8 +1658,8 @@ class KernelService:
                 raise ProtocolError(E.FORBIDDEN_CAPABILITY, "Only the owner can record a force reason")
             revision = self._protocol(snapshot, study)
             abort = request.intent == "abort"
-            if not abort and any(row.state == d.AttemptState.READY and row.plan.get("parked")
-                                 for row in snapshot.attempts):
+            if not abort and any(row.study_id == study.study_id and row.state == d.AttemptState.READY
+                                 and row.plan.get("parked") for row in snapshot.attempts):
                 raise ProtocolError(E.INVALID_REQUEST, "Resume or supersede parked attempts before draining")
             target = d.StudyState.ABORTING if abort else d.StudyState.DRAINING
             begin = study.state != target
@@ -2040,8 +2051,11 @@ class KernelService:
             ),
         )):
             return ()
-        prepared = sum(row.study_id == study.study_id and row.state in {d.CardState.PREPARING, d.CardState.PREPARED}
-                       for row in snapshot.cards)
+        prepared = sum(
+            row.study_id == study.study_id and not row.plan.get("parked")
+            and row.state in {d.CardState.PREPARING, d.CardState.PREPARED}
+            for row in snapshot.cards
+        )
         ongoing = sum(
             row.study_id == study.study_id and row.kind == "prepare_card"
             and row.state not in self._rules.state_machine.TERMINAL_OBLIGATIONS

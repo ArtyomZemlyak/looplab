@@ -189,6 +189,8 @@ def graph_projection(snapshot: d.AuthoritySnapshot, meter: Mapping, *, collapse:
                           "plan_status": projected[row.attempt_id]["plan_status"],
                           "plan": row.plan, "runtime_gate": row.runtime_gate,
                           "git_head_sha": row.git_provenance.get("git_head_sha"),
+                          "eval_contract_id": projected[row.attempt_id].get("eval_contract_id"),
+                          "launch_overrides": row.launch_overrides,
                           "is_anchor": projected.get(row.attempt_id, {}).get("is_anchor", False),
                           "role": projected.get(row.attempt_id, {}).get("role", "standalone"),
                           "arm": experiments[row.experiment_id].arm_name if row.experiment_id in experiments
@@ -197,6 +199,7 @@ def graph_projection(snapshot: d.AuthoritySnapshot, meter: Mapping, *, collapse:
     return {
         "bands": [{"depth": band, "groups": groups} for band, groups in sorted(bands.items())],
         "strategy_summary": lineage["strategy_summary"],
+        "strategy_summaries": lineage["strategy_summaries"],
         "edges": [{"from": parent, "to": target} for target, sources in parents.items() for parent in sorted(sources)],
     }
 

@@ -355,6 +355,22 @@ class GangResourceAllocator:
     def plan(self, request: ResourceSpec, inventory: InventorySnapshot) -> AllocationPlan | NoPlacement:
         return _placement(request, inventory)
 
+    def plan_for(self, request: ResourceSpec, pool: PoolRef, key: ActionKey) -> AllocationPlan | NoPlacement:
+        """Plan placement while respecting any aged reservation ahead of key in the queue."""
+        rows = self._rows(pool)
+        with self._transaction() as db:
+            active = tuple(
+                _plan_from_json(record["plan"])
+                for record in db.execute("SELECT plan FROM reservations WHERE state != 'RELEASED'")
+            )
+            inventory = self._project_inventory(pool, rows, active)
+            aged = self._aged(self._queue(db, pool), inventory)
+            protected, ram = (
+                self._protection(aged[1], inventory, active)
+                if aged and aged[0]["id"] != key.action_id else (None, None)
+            )
+            return _placement(request, inventory, protected=protected, protected_ram=ram)
+
     @staticmethod
     def _prior(db: sqlite3.Connection, key: ActionKey) -> sqlite3.Row | None:
         return db.execute("SELECT * FROM reservations WHERE id=?", (key.action_id,)).fetchone()
@@ -379,20 +395,31 @@ class GangResourceAllocator:
         self, queue: Sequence[sqlite3.Row], inventory: InventorySnapshot,
     ) -> tuple[sqlite3.Row, AllocationPlan] | None:
         now = self._clock()
+        ordered = sorted(
+            inventory.resources,
+            key=lambda row: (
+                not bool(row.get("busy")) if row["kind"] == "cpu" else bool(row.get("busy")),
+                str(row["id"]),
+            ),
+        )
         static = InventorySnapshot(inventory.pool, inventory.inventory_rev, tuple({
             **row, "busy": False, "node_busy": False, "free_ram_mib": row.get("ram_mib", 0),
-        } for row in inventory.resources))
+        } for row in ordered))
         for row in queue:
             if 0 <= now - row["queued_at"] < self.aging_s:
                 continue
-            candidate = _placement(ResourceSpec(**json.loads(row["request"])), static)
+            request = ResourceSpec(**json.loads(row["request"]))
+            live = _placement(request, inventory)
+            if isinstance(live, AllocationPlan):
+                return row, live
+            candidate = _placement(request, static)
             if isinstance(candidate, AllocationPlan):
                 return row, candidate
         return None
 
     @staticmethod
     def _protection(
-        plan: AllocationPlan, inventory: InventorySnapshot,
+        plan: AllocationPlan, inventory: InventorySnapshot, active: Sequence[AllocationPlan] = (),
     ) -> tuple[set[str], tuple[str, int] | None]:
         ids = set(plan.resource_ids)
         selected = [row for row in inventory.resources if row["id"] in ids]
@@ -401,7 +428,17 @@ class GangResourceAllocator:
         if plan.request.node_exclusive:
             protected.update(str(row["id"]) for row in inventory.resources if row["node"] in nodes)
         anchor = next((str(row["node"]) for row in selected if row["kind"] in {"cpu", "ram"}), None)
-        return protected, (anchor, plan.request.ram_mib) if anchor and plan.request.ram_mib else None
+        if not anchor or not plan.request.ram_mib:
+            return protected, None
+        by_id = {str(row["id"]): row for row in inventory.resources}
+        reclaimed = sum(
+            held.request.ram_mib for held in active
+            if held.request.ram_mib and any(
+                by_id.get(item, {}).get("node") == anchor for item in held.resource_ids
+            ) and (plan.request.node_exclusive or not ids.isdisjoint(held.resource_ids))
+        )
+        needed = max(0, plan.request.ram_mib - reclaimed)
+        return protected, (anchor, needed) if needed else None
 
     def reserve(self, plan: AllocationPlan, key: ActionKey) -> ReservationReceipt:
         if not key.action_id:
@@ -413,7 +450,11 @@ class GangResourceAllocator:
                 if previous["plan"] != canonical_json(plan):
                     raise ProtocolError(ErrorCode.IDEMPOTENCY_PAYLOAD_MISMATCH, "Reservation plan changed")
                 return ReservationReceipt(ReservationRef(key.action_id), plan)
-            inventory = self._inventory(db, plan.pool, rows)
+            active = tuple(
+                _plan_from_json(record["plan"])
+                for record in db.execute("SELECT plan FROM reservations WHERE state != 'RELEASED'")
+            )
+            inventory = self._project_inventory(plan.pool, rows, active)
             queued = db.execute("SELECT * FROM queue WHERE id=?", (key.action_id,)).fetchone()
             if queued is not None and (queued["pool"], queued["request"]) != (
                 plan.pool.pool_id, canonical_json(plan.request)
@@ -421,7 +462,8 @@ class GangResourceAllocator:
                 raise ProtocolError(ErrorCode.IDEMPOTENCY_PAYLOAD_MISMATCH, "Queued request changed")
             aged = self._aged(self._queue(db, plan.pool), inventory)
             protected, ram = (
-                self._protection(aged[1], inventory) if aged and aged[0]["id"] != key.action_id else (None, None)
+                self._protection(aged[1], inventory, active)
+                if aged and aged[0]["id"] != key.action_id else (None, None)
             )
             current = _placement(plan.request, inventory, allowed=set(plan.resource_ids),
                                  protected=protected, protected_ram=ram)
@@ -464,7 +506,11 @@ class GangResourceAllocator:
     def dispatch(self, pool: PoolRef) -> ReservationReceipt | None:
         rows = self._rows(pool)
         with self._transaction() as db:
-            inventory = self._inventory(db, pool, rows)
+            active = tuple(
+                _plan_from_json(record["plan"])
+                for record in db.execute("SELECT plan FROM reservations WHERE state != 'RELEASED'")
+            )
+            inventory = self._project_inventory(pool, rows, active)
             queue = self._queue(db, pool)
             aged = self._aged(queue, inventory)
             protected, ram = None, None
@@ -473,7 +519,7 @@ class GangResourceAllocator:
                 plan = _placement(hold.request, inventory)
                 if isinstance(plan, AllocationPlan):
                     return self._save(db, plan, ActionKey(row["id"]))
-                protected, ram = self._protection(hold, inventory)
+                protected, ram = self._protection(hold, inventory, active)
             for row in queue:
                 request = ResourceSpec(**json.loads(row["request"]))
                 plan = _placement(request, inventory, protected=protected, protected_ram=ram)
@@ -511,13 +557,17 @@ class GangResourceAllocator:
                 (_plan_from_json(row["plan"]), etas.get(row["id"]) if row["state"] == "ACTIVE" else None)
                 for row in db.execute("SELECT id, state, plan FROM reservations WHERE state != 'RELEASED'")
             )
-            current = self._project_inventory(pool, rows, [plan for plan, _ in active])
+            active_plans = [plan for plan, _ in active]
+            current = self._project_inventory(pool, rows, active_plans)
             aged = self._aged(self._queue(db, pool), current)
         windows = sorted({0.0, *(eta for _, eta in active if eta is not None and eta <= horizon)})
         provisioned = {row["id"]: row for row in rows}
         targets = []
         for index, request in enumerate(target_slots):
-            protected, ram = self._protection(aged[1], current) if aged and aged[1].request != request else (None, None)
+            protected, ram = (
+                self._protection(aged[1], current, active_plans)
+                if aged and aged[1].request != request else (None, None)
+            )
             for when in windows:
                 held = [plan for plan, eta in active if eta is None or eta > when]
                 held.extend(target.placement for target in targets)
@@ -621,10 +671,17 @@ class GangResourceAllocator:
         selected = [row for row in rows if row["id"] in plan.resource_ids]
         if len(selected) != len(plan.resource_ids) or _static_inventory_digest(rows) != plan.inventory_rev:
             raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Physical inventory changed after reservation")
-        if plan.request.gpu_indices and {
-            row.get("gpu_index") for row in selected if row["kind"] == "accelerator"
-        } != set(plan.request.gpu_indices):
-            raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Physical GPU indices changed after reservation")
+        if plan.request.gpu_indices:
+            if {
+                row.get("gpu_index") for row in selected if row["kind"] == "accelerator"
+            } != set(plan.request.gpu_indices):
+                raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Physical GPU indices changed after reservation")
+            order = {index: position for position, index in enumerate(plan.request.gpu_indices)}
+            selected.sort(key=lambda row: (
+                row["kind"] == "accelerator",
+                order.get(row.get("gpu_index"), 0),
+                str(row["id"]),
+            ))
         if any(row.get("externally_busy") for row in selected):
             raise ProtocolError(ErrorCode.RESOURCE_BUSY, "Reserved device now in use", retryable=True)
         return tuple(selected)

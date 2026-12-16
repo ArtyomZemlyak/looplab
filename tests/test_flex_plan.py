@@ -264,3 +264,147 @@ def test_priority_survives_queue_reopen_and_remote_refuses_indices(tmp_path):
         second.close()
     with pytest.raises(ProtocolError, match="physical GPU indices"):
         SlurmComputeBackend(tmp_path / "remote", cluster="test").render_launch(grant_for("gang", spec))
+
+
+def test_staggered_2plus2_rotation_and_disjoint_ddp_ports(tmp_path):
+    tight_inventory = SimulatedAcceleratorProvider(
+        cpu_only_bindings=True, cpu_cores=16, ram_mib=128 * 1024,
+    )
+    with build_local_runtime(
+        tmp_path / "staggered", volatile_demo=True, install_packs=False,
+        inventory_provider=tight_inventory, allocator_aging_s=0,
+    ) as runtime:
+        contracts = (d.EvalContract("open", "closure", "open", "rec"),)
+        assert not runtime.service.start(c.StartCommand(
+            create_spec=c.CreateStudySpec("ml", "training"), domain="domain",
+            protocol=c.ProtocolSpec(eval_contracts=contracts),
+        ), runtime.owner).error
+
+        def job_stage(name, pair, gate_file, env_out):
+            script = (
+                'test -z "$CUDA_VISIBLE_DEVICES" || exit 1; '
+                'printf "%s %s %s %s" "$LOOPLAB_GPU_INDICES" "$MASTER_ADDR" '
+                '"$MASTER_PORT" "$LOOPLAB_MASTER_PORT" > "$2"; '
+                'for i in $(seq 1 200); do test -e "$1" && exit 0; sleep 0.05; done; exit 1'
+            )
+            return d.StageSpec(
+                name, "fit", ("sh", "-c", script, "job", str(gate_file), str(env_out)),
+                timeout_s=15, resources=pair_request(pair),
+            )
+
+        g_w1_01, g_w1_23, g_next_23 = tmp_path / "g1", tmp_path / "g2", tmp_path / "g3"
+        e_w1_01, e_w1_23, e_sla_01, e_next_23 = (
+            tmp_path / "e1", tmp_path / "e2", tmp_path / "e3", tmp_path / "e4",
+        )
+        try:
+            assert not submit(runtime, "w1_01", stage=job_stage("fit", (0, 1), g_w1_01, e_w1_01)).error
+            assert not submit(runtime, "w1_23", stage=job_stage("fit", (2, 3), g_w1_23, e_w1_23)).error
+            wait_for(runtime, w1_01="RUNNING", w1_23="RUNNING")
+
+            # Queue next_23 while both pairs are busy so it enters and ages in allocator.queue.
+            assert not submit(runtime, "next_23", stage=job_stage("fit", (2, 3), g_next_23, e_next_23)).error
+            assert not runtime.tick().errors
+            wait_for(runtime, w1_01="RUNNING", w1_23="RUNNING", next_23="READY")
+
+            # Pair (0, 1) finishes early; sla_01 must launch immediately on (0, 1) without livelock.
+            g_w1_01.touch()
+            wait_for(runtime, w1_01="SUCCEEDED", w1_23="RUNNING", next_23="READY")
+            g_sla_01 = tmp_path / "g_sla"
+            g_sla_01.touch()
+            assert not submit(runtime, "sla_01", stage=job_stage("sla", (0, 1), g_sla_01, e_sla_01)).error
+            wait_for(runtime, sla_01="SUCCEEDED", w1_23="RUNNING", next_23="READY")
+
+            idx1, addr1, port1, lport1 = e_w1_01.read_text().split()
+            idx2, addr2, port2, lport2 = e_w1_23.read_text().split()
+            idx3, addr3, port3, _ = e_sla_01.read_text().split()
+            assert (idx1, idx2, idx3) == ("0,1", "2,3", "0,1")
+            assert addr1 == addr2 == addr3 == "127.0.0.1"
+            assert port1 == lport1 and port2 == lport2 and int(port1) != int(port2)
+            assert int(port3) != int(port2)
+        finally:
+            for gate in (g_w1_01, g_w1_23, g_next_23):
+                gate.touch()
+        wait_for(runtime, w1_23="SUCCEEDED", next_23="SUCCEEDED")
+
+
+def test_parked_cards_do_not_stall_prefetch_and_multi_study_graph(tmp_path):
+    from looplab.web.app import graph_projection
+
+    with flex_runtime(tmp_path) as lab:
+        spec = c.ProtocolSpec(
+            eval_contracts=(d.EvalContract("open", "closure", "open", "rec"),),
+            prefetch_depth=1,
+        )
+        assert not lab.service.submit(
+            c.SubmitAmend("ml", c.AmendPayload("Enable prefetch", protocol=spec), protocol_rev=1),
+            lab.owner,
+        ).error
+        assert not lab.service.submit(
+            c.SubmitCard("ml", c.CardPayload("parked-card", "hyp", prepared=True)), lab.owner,
+        ).error
+        # Atomic protocol + card amendment: add a new contract while parking the card.
+        spec2 = c.ProtocolSpec(
+            eval_contracts=(
+                d.EvalContract("open", "closure", "open", "rec"),
+                d.EvalContract("lc_full", "lc-closure", "lc", "cart"),
+            ),
+            prefetch_depth=1,
+        )
+        atomic = lab.service.submit(
+            c.SubmitAmend(
+                "ml",
+                c.AmendPayload("Add contract and park card", protocol=spec2,
+                               plan={"cards": {"parked-card": {"action": "park"}}}),
+                protocol_rev=2,
+            ),
+            lab.owner,
+        )
+        assert not atomic.error, atomic.error
+        cards = [row for row in snapshot(lab).cards if row.card_id == "parked-card"]
+        assert len(cards) == 1 and cards[0].plan["parked"] is True
+
+        gate = tmp_path / "hold"
+        wait_sh = 'for i in $(seq 1 200); do test -e "$1" && exit 0; sleep 0.05; done; exit 1'
+        stage = d.StageSpec(
+            "fit", "fit", ("sh", "-c", wait_sh, "job", str(gate)), timeout_s=15,
+        )
+        try:
+            assert not submit(lab, "active", stage=stage).error
+            wait_for(lab, active="RUNNING")
+            obligations = [
+                ob for ob in snapshot(lab).obligations
+                if ob.study_id == "ml" and ob.kind == "prepare_card"
+                and ob.state == d.ObligationState.PENDING
+            ]
+            assert len(obligations) == 1
+        finally:
+            gate.touch()
+        wait_for(lab, active="SUCCEEDED")
+
+        # Failed branch cannot be a supersession replacement.
+        assert not submit(lab, "failed-branch", stage=d.StageSpec("fit", "fit", ("false",))).error
+        wait_for(lab, **{"failed-branch": "FAILED"})
+        assert not submit(lab, "pending-branch").error
+        assert amend(
+            lab, 3, attempts={"pending-branch": {"action": "supersede", "replacement": "failed-branch"}},
+        ).error
+
+        # Multi-study graph projection retains strategy_summaries for all studies.
+        assert not lab.service.start(c.StartCommand(
+            create_spec=c.CreateStudySpec("ut1-4b", "training"), domain="domain",
+            protocol=c.ProtocolSpec(eval_contracts=(d.EvalContract("open", "closure", "open", "rec"),)),
+        ), lab.owner).error
+        full = lab.service.status(c.StatusCommand(detail="full"), lab.owner)
+        meter = lab.service.status(c.StatusCommand("ml"), lab.owner)
+        projected = graph_projection(full, meter)
+        assert set(projected["strategy_summaries"]) == {"ml", "ut1-4b"}
+        assert projected["strategy_summaries"]["ml"]["reason"] == "Add contract and park card"
+
+    # Leased devices preserve explicit gpu_indices ordering regardless of UUID sort order.
+    alloc = GangResourceAllocator(inventory_provider(), aging_s=0)
+    try:
+        reversed_pair = pair_request((3, 2))
+        lease = alloc.reserve(alloc.plan(reversed_pair, alloc.inventory(d.PoolRef("local"))), d.ActionKey("rev"))
+        assert [row["gpu_index"] for row in alloc.leased_devices(lease.ref)] == [3, 2]
+    finally:
+        alloc.close()

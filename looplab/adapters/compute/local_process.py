@@ -7,6 +7,7 @@ import fcntl
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -103,6 +104,17 @@ def _read(path: Path) -> dict | None:
         return None
 
 
+def _port_free(port: int) -> bool:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", port))
+            return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
 class _Custody:
     """Store adapter-owned records outside the working directory."""
 
@@ -117,6 +129,45 @@ class _Custody:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
             yield stem.with_suffix(".json")
+        finally:
+            os.close(fd)
+
+    def write_preparing(
+        self, path: Path, record: dict[str, object], *, allocate_port: bool,
+    ) -> dict[str, object]:
+        if not allocate_port:
+            _write(path, record)
+            return record
+        fd = os.open(self.path / ".ports.lock", os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            held: set[int] = set()
+            for entry in self.path.glob("*.json"):
+                if entry == path:
+                    continue
+                with suppress(OSError, ValueError, TypeError):
+                    active = _read(entry)
+                    if (
+                        isinstance(active, dict)
+                        and not active.get("settled")
+                        and type(active.get("master_port")) is int
+                    ):
+                        held.add(active["master_port"])
+            port = next(
+                (candidate for candidate in range(29500, 29756)
+                 if candidate not in held and _port_free(candidate)),
+                None,
+            )
+            if port is None:
+                try:
+                    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                        probe.bind(("127.0.0.1", 0))
+                        port = int(probe.getsockname()[1])
+                except OSError:
+                    port = next(candidate for candidate in range(29756, 32768) if candidate not in held)
+            updated = {**record, "master_port": port}
+            _write(path, updated)
+            return updated
         finally:
             os.close(fd)
 
@@ -483,10 +534,13 @@ class LocalProcessBackend:
             ):
                 raise ProtocolError(ErrorCode.ISOLATION_UNENFORCEABLE, "This host cannot bind the reserved devices")
 
-            record = {"invocation_key": grant.invocation_key, "grant_digest": digest, "fence": grant.fence,
-                      "reservation": grant.reservation, "resources": grant.stage.resources, "boot_id": self._boot,
-                      "cooperative_cancel": True, "phase": "PREPARING"}
-            _write(path, record)
+            record = self._custody.write_preparing(
+                path,
+                {"invocation_key": grant.invocation_key, "grant_digest": digest, "fence": grant.fence,
+                 "reservation": grant.reservation, "resources": grant.stage.resources, "boot_id": self._boot,
+                 "cooperative_cancel": True, "phase": "PREPARING"},
+                allocate_port=bool(devices) and rank_environment is None,
+            )
             if self._allocator is not None:
                 try:
                     self._allocator.bind_execution(grant.reservation, grant.invocation_key, grant.fence,
@@ -494,6 +548,17 @@ class LocalProcessBackend:
                 except ProtocolError:
                     path.unlink()
                     raise
+            slot_env: dict[str, str] = {}
+            indices = [str(row["gpu_index"]) for row in devices if type(row.get("gpu_index")) is int]
+            if indices:
+                slot_env["LOOPLAB_GPU_INDICES"] = ",".join(indices)
+            if type(record.get("master_port")) is int:
+                port_text = str(record["master_port"])
+                slot_env["LOOPLAB_MASTER_PORT"] = port_text
+                if "MASTER_ADDR" not in grant.stage.env:
+                    slot_env["MASTER_ADDR"] = "127.0.0.1"
+                if "MASTER_PORT" not in grant.stage.env:
+                    slot_env["MASTER_PORT"] = port_text
             try:
                 self._validate_fence(grant.invocation_key, grant.fence)
                 with path.with_suffix(".log").open("ab") as log:
@@ -505,7 +570,7 @@ class LocalProcessBackend:
                             **{k: v for k, v in os.environ.items()
                                if k in {"PATH", "LANG", "LC_ALL", "TZ", "HOME", "TMPDIR"}},
                             **grant.stage.env,
-                        }), **(rank_environment or {}), **(prepared[1] if prepared else {})},
+                        }), **slot_env, **(rank_environment or {}), **(prepared[1] if prepared else {})},
                     )
                     native = self._open_launch_gate(
                         runner, path, record, grant, cwd=prepared[0] if prepared else None, evaluator=evaluator,

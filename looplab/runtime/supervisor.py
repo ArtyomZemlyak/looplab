@@ -804,7 +804,11 @@ class RuntimeSupervisor:
                     enqueue(resources, self.pool, action, priority=priority)
                 else:
                     enqueue(resources, self.pool, action)
-            plan = allocator.plan(resources, allocator.inventory(self.pool))
+            plan_for = getattr(allocator, "plan_for", None)
+            plan = (
+                plan_for(resources, self.pool, action)
+                if callable(plan_for) else allocator.plan(resources, allocator.inventory(self.pool))
+            )
             if isinstance(plan, d.NoPlacement):
                 if not plan.retryable:
                     raise ValueError(plan.reason)

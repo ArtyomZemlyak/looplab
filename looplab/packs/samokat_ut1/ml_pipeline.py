@@ -315,7 +315,13 @@ def _override_flags(argv: Sequence[str], changes: Mapping | None) -> tuple[tuple
     if (not isinstance(changes, Mapping) or len(changes) > 64 or "--" in argv
             or any(not isinstance(arg, str) for arg in argv)):
         raise ValueError("Expected bounded scalar flags before any argument separator")
+    if not changes:
+        return tuple(argv), {}
     result = list(argv)
+    if result and Path(result[0]).name in {"sh", "bash", "dash", "zsh", "ksh"} and any(
+        arg.startswith("-") and not arg.startswith("--") and "c" in arg[1:] for arg in result[1:]
+    ):
+        raise ValueError("Cannot apply argv overrides to an inline shell -c command")
     applied = {}
     for flag, value in changes.items():
         if (not isinstance(flag, str) or not re.fullmatch(r"--[a-zA-Z][a-zA-Z0-9_-]{0,95}", flag)
@@ -325,6 +331,12 @@ def _override_flags(argv: Sequence[str], changes: Mapping | None) -> tuple[tuple
                 or not str(value).strip() or str(value).startswith("--") or len(str(value)) > 512
                 or any(ord(char) < 32 for char in str(value))):
             raise ValueError("Expected a non-reserved long option and a finite scalar value")
+        normalized = flag.replace("_", "-")
+        if any(
+            arg.partition("=")[0].replace("_", "-") == normalized and arg.partition("=")[0] != flag
+            for arg in result
+        ):
+            raise ValueError("Option spelling conflicts with an underscore or hyphen variant in template")
         positions = [i for i, arg in enumerate(result) if arg.partition("=")[0] == flag]
         if len(positions) > 1:
             raise ValueError("Duplicate option in template")

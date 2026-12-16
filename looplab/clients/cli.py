@@ -731,11 +731,13 @@ def _print_reply(verb: str, reply: Reply, *, as_json: bool, out: TextIO) -> int:
                 continue
             delta = row.get("metric_delta")
             difference = "—" if delta is None else f"{delta:+.5g}"
+            overrides = canonical_json(row["launch_overrides"]).decode() if row.get("launch_overrides") else ""
             print(
                 "⚓" if row.get("is_anchor") else " ", row["id"], row["role"],
                 row.get("eval_contract_id") or "—", row["verdict"], row["implementation_assessment"],
                 "Δ", difference, row.get("review") or "", row.get("plan_status"), "priority", row.get("priority"),
-                row.get("git_head_sha") or "—", row.get("fidelity"), row.get("plan", {}).get("reason", ""), file=out,
+                row.get("git_head_sha") or "—", row.get("fidelity"), row.get("plan", {}).get("reason", ""),
+                overrides, file=out,
             )
     elif verb == "pipeline" and "shelves" in result:
         from looplab.blades.pipeline_view import format_pipeline

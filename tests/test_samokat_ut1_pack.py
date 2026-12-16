@@ -1965,6 +1965,34 @@ def test_preflight_actual_files_and_ut1_launch(tmp_path):
         assert event.payload["attempt"] == row and event.payload["eval_contract_id"] == "live"
         assert amend(lab, 2, runtime_gate=None).error
 
+        # Sequential runtime optimization detour (good -> good2) without dropping runtime_gate first.
+        from unittest.mock import Mock
+
+        out = StringIO()
+        client = Mock()
+        client.status.return_value = d.to_wire(lab.service.status(c.StatusCommand("ml", "full"), lab.owner))
+        assert cli.main(["lineage", "--study", "ml"], client=client, stdout=out) == 0
+        assert "--cat-id-dropout" in out.getvalue() and "--lc_full_contract" in out.getvalue()
+
+        assert not amend(lab, 2, attempts={"next": {"action": "park"}}).error
+        (work / "model.py").write_text("print(1 + 0)")
+        git(work, "add", ".")
+        git(work, "-c", "user.name=Tester", "-c", "user.email=t@example.org", "commit", "-m", "faster-v2")
+        source2, info2 = capture_source_with_git(work, lab.artifacts, lab.owner, excluded=set())
+        stage2 = d.StageSpec("check", "preflight", ("sh", "-c", "echo 1 > old; echo 1 > new"),
+                             outputs={"reference": "old", "candidate": "new"})
+        assert not submit(lab, "good2", stage=stage2, source=source2, git_info=info2).error
+        wait_for(lab, good2="SUCCEEDED", next="READY")
+        assert not amend(
+            lab, 3, runtime_gate="good2", attempts={"next": {"action": "supersede"}},
+        ).error
+        receipt2 = runner.submit_experiment(
+            "ml", eval_contract_id="live",
+            **{**args, "experiment_id": "next2", "attempt_id": "next2", "parent_attempt_ids": ("good2",)},
+        )
+        assert not receipt2.error, receipt2.error
+        assert receipt2.response["attempt"].runtime_gate["attempt_id"] == "good2"
+
 
 def test_override_validation_and_config_identity():
     commands = {"fit": ("train", "--cat-id-dropout", "0.1"), "predict": ("predict",)}
@@ -1977,6 +2005,12 @@ def test_override_validation_and_config_identity():
                   {"--foo": "--next"}, {"--resume-fullstate": "file"}):
         with pytest.raises(ValueError):
             ml.stage_plan(commands, fit_overrides=flags)
+    with pytest.raises(ValueError, match="inline shell"):
+        ml.stage_plan({"fit": ("bash", "-lc", "python train.py"), "predict": ("predict",)},
+                      fit_overrides={"--cat-id-dropout": 0.0})
+    with pytest.raises(ValueError, match="conflicts"):
+        ml.stage_plan({"fit": ("train", "--cat_id_dropout", "0.1"), "predict": ("predict",)},
+                      fit_overrides={"--cat-id-dropout": 0.0})
     with pytest.raises(ValueError, match="Duplicate"):
         ml.stage_plan({**commands, "fit": ("train", "--x=1", "--x=2")}, fit_overrides={"--x": 1})
     for indices in ((1, 1), (0,), (-1, 2), (True, 1)):
