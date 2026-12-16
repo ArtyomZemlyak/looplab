@@ -72,7 +72,7 @@ def guard_verifier(
         return ml_pipeline.cpu_guards(
             evidence, param_contract=contract,
             require_packing_invariance=bool(policy.get("require_packing_invariance", False)),
-            minimum_packing_units=policy.get("minimum_packing_units", 1),
+            minimum_packing_units=policy.get("minimum_packing_units", 1), cart_cap=policy.get("cart_cap", 32),
         )
     return verify
 
@@ -144,7 +144,7 @@ def register(
         blocking = blade_id == BLADE_GUARD
         passing, failing = {"selftest": "positive"}, {"selftest": "negative"}
         manifest = parse_manifest(d.canonical_json({
-            "api_version": "looplab.blade/v1", "id": blade_id, "version": "2.0.2",
+            "api_version": "looplab.blade/v1", "id": blade_id, "version": "2.1.0",
             "authority_tier": "authority" if blocking else "non_authority",
             "pack": f"pack:{PACK}", "kind": kind, "implementation": {"adapter": "python-pure", "entry": blade_id},
             "on": triggers, "blocks": ["accelerator_lease_grant"] if blocking else [],

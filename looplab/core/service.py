@@ -879,6 +879,8 @@ class KernelService:
                     or attempt.git_provenance.get("git_dirty") is not False):
                 raise refuse_admission("runtime_gate", gate["attempt_id"], "Runtime differs from verified preflight")
             attempt = replace(attempt, runtime_gate=gate)
+        if isinstance(request, cmd.SubmitExperiment) and payload.start_parked:
+            attempt = replace(attempt, plan=self._plan_change(attempt, {"action": "park"}, revision))
         if self._validate_admission is not None:
             self._validate_admission(study, experiment, payload.stages)
         if self._validate_execution is not None:
@@ -1309,7 +1311,7 @@ class KernelService:
                 key, study, "place_stage", stage.invocation_key, attempt_id=attempt.attempt_id,
                 stage_id=stage.stage_id, protocol_rev=attempt.protocol_rev,
             )
-            for stage in stages if stage.state == d.StageState.READY
+            for stage in stages if stage.state == d.StageState.READY and not attempt.plan.get("parked")
         )
         return {"attempt": attempt, "stages": stages}, (event,), d.AuthorityChanges(
             cards=admitted, experiments=(experiment,) if attempt.attempt_no == 1 else (),
@@ -1869,6 +1871,7 @@ class KernelService:
                     raise ProtocolError(E.EXECUTION_UNKNOWN, "Successful execution requires a confirmed zero exit")
                 stage = replace(
                     stage, termination_confirmed=True,
+                    exit_code=observed.exit_code if observed.exit_code is not None else stage.exit_code,
                     release_pending=stage.release_pending or first_exit and stage.reservation_ref is not None
                     and self.authority.capabilities().get("physical_release_confirmation", False),
                 )

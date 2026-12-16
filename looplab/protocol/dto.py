@@ -48,7 +48,8 @@ def to_wire(value: object) -> object:
         return value.isoformat()
     if is_dataclass(value):
         return {item.name: to_wire(getattr(value, item.name)) for item in fields(value)
-                if not item.metadata.get("omit_empty") or getattr(value, item.name)}
+                if (not item.metadata.get("omit_empty") or getattr(value, item.name))
+                and (not item.metadata.get("omit_none") or getattr(value, item.name) is not None)}
     if isinstance(value, Mapping):
         return {key: to_wire(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
@@ -683,7 +684,7 @@ class StageSpec(FrozenDTO):
     inputs: JSONMap = field(default_factory=dict)
     outputs: JSONMap = field(default_factory=dict)
     resources: ResourceSpec = field(default_factory=lambda: ResourceSpec())
-    timeout_s: float | None = None
+    timeout_s: int | float | None = None
     cache: str = "disabled"
     checkpoint: JSONMap = field(default_factory=dict)
     evaluator_ref: str | None = None
@@ -696,6 +697,9 @@ class StageSpec(FrozenDTO):
             self.role != "score" and not self.evaluator_ref and all(
                 re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*", name)
                 and not name.startswith("LOOPLAB_")
+                and not (self.resources.accelerator_count and name in {
+                    "MASTER_PORT", "MASTER_ADDR", "PET_MASTER_PORT", "PET_MASTER_ADDR", "PET_RDZV_ENDPOINT",
+                })
                 and not name.endswith(("_VISIBLE_DEVICES", "_VISIBLE_CHIPS", "_DEVICE_ORDINAL"))
                 and isinstance(value, str) and "\0" not in value
                 for name, value in self.env.items()
@@ -728,6 +732,7 @@ class StageRun(FrozenDTO):
     external_checkpoint: JSONMap = field(default_factory=dict, metadata={"omit_empty": True})
     reserved_resource_ids: tuple[str, ...] = field(default=(), metadata={"omit_empty": True})
     placement_rev: int = field(default=0, metadata={"omit_empty": True})
+    exit_code: int | None = field(default=None, metadata={"omit_none": True})
 
 
 @dataclass(frozen=True, slots=True)

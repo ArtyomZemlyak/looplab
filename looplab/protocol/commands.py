@@ -101,6 +101,7 @@ class ExperimentPayload(FrozenDTO):
     parent_attempt_ids: tuple[Identifier, ...] = field(default=(), metadata={"omit_empty": True})
     git_provenance: JSONMap = field(default_factory=dict, metadata={"omit_empty": True})
     project_skill_index: tuple[JSONMap, ...] = field(default=(), metadata={"omit_empty": True})
+    start_parked: bool = field(default=False, metadata={"omit_empty": True})
 
 
 @dataclass(frozen=True, slots=True)

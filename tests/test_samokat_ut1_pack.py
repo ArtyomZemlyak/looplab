@@ -9,8 +9,10 @@ import json
 from pathlib import Path
 import sqlite3
 from threading import Event
-from time import monotonic
+from time import monotonic, sleep
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from looplab.adapters.compute import GangResourceAllocator, LocalInventoryProvider, NvidiaGPUProvider, accelerators
@@ -23,7 +25,15 @@ from looplab.clients import cli, http_server
 from looplab.clients.sdk import OWNER_HEADER, WORKER_HEADER, LoopLabClient, Reply
 from looplab.packs import samokat_ut1 as pack
 from looplab.packs.samokat_ut1 import ml_pipeline as ml, reporting_governance as reporting, research_redteam as research
+from looplab.packs.samokat_ut1.composition import build_runtime
+from looplab.packs.samokat_ut1.open8 import cart_bootstrap, manifest
+from looplab.packs.samokat_ut1.pilot_worker import mirror as mirror_pilot
+from looplab.packs.samokat_ut1.pilots import pair_status, plan_pair, submit_pair
 from looplab.protocol import commands as c, dto as d
+from looplab.runtime.managed_stage import capture_source_with_git
+
+from .test_flex_plan import amend, snapshot, submit
+from .ut1_fixtures import recipe
 from looplab.protocol.errors import ErrorCode, ProtocolError
 
 from .test_clients_and_delivery import TestClient, _Confluence
@@ -1894,7 +1904,7 @@ def test_pack_upgrade_keeps_frozen_registrations_until_amend(tmp_path, monkeypat
 
     def legacy(raw, *, code_digest):
         doc = json.loads(raw)
-        doc["version"] = "2.0.1"
+        doc["version"] = "2.0.2"
         return parse(d.canonical_json(doc), code_digest=d.content_digest(("legacy", code_digest)))
 
     options = {"studies": frozenset({"ml"}), "volatile_demo": True}
@@ -1915,7 +1925,7 @@ def test_pack_upgrade_keeps_frozen_registrations_until_amend(tmp_path, monkeypat
         assert result.error is None, result.error
         previous, current = lab.authority.snapshot(query, lab.owner).revisions
         assert previous == old
-        for rev, version in ((old, "2.0.1"), (current, "2.0.2")):
+        for rev, version in ((old, "2.0.2"), (current, "2.1.0")):
             rows = [r for r in rev.blade_manifests if r.blade_id.startswith("ut1-")]
             assert len(rows) == 4
             for row in rows:
@@ -2016,3 +2026,209 @@ def test_override_validation_and_config_identity():
     for indices in ((1, 1), (0,), (-1, 2), (True, 1)):
         with pytest.raises(ValueError):
             replace(ml.h200(2), gpu_indices=indices)
+
+
+def evidence(envelope, param_sha):
+    ctx = envelope["context"]
+    if ctx["blade_id"] == "ut1-cpu-guards":
+        names = ["item_bias", "query_bias", "qwen.embed_tokens.weight"]
+        return {**pack._selftest_context(), "input_digest": envelope["input_digest"],
+                "param_manifest": {"manifest_sha256": param_sha}, "frozen_tensor_names": names,
+                "frozen_steps": [dict.fromkeys(names, "a"*64)] * 4,
+                "source_digest": ctx["source_digest"]}
+    return _builtin_inputs(SimpleNamespace(envelope=SimpleNamespace(**envelope)))
+
+
+def check(test, detail="Failed pilot acceptance"):
+    if not test:
+        pytest.fail(str(detail))
+
+
+def wait(lab, ready):
+    deadline = monotonic() + 60
+    while monotonic() < deadline:
+        tick = lab.tick()
+        check(not tick.errors, tick.errors)
+        if ready():
+            return
+        sleep(.025)
+    pytest.fail(str([(s.stage_id, s.state, s.exit_code) for s in snapshot(lab).stages]))
+
+
+def test_wave33_native(tmp_path, monkeypatch):
+    import subprocess
+
+    data = recipe(tmp_path)
+    state = tmp_path / "engine"
+    monkeypatch.setenv("LOOPLAB_STATE_DIR", str(state))
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    common = data["common"]
+    arm_a, arm_b = [a["arm"] for a in data["arms"]]
+    preds = tmp_path / "scores/preds"
+    anchor = manifest({**common, "predictions": str(preds)}, common["anchor"], False)
+    batch = tmp_path / "anchor.json"
+    batch.write_text(json.dumps(anchor))
+    subprocess.run([common["torchrun"], "--manifest-json", str(batch), "--ckpt-path", common["anchor_path"]],
+                   check=True)
+    with build_runtime(state, studies=frozenset({"ml"}), volatile_demo=True,
+                       inventory_provider=ml.simulated_h200_inventory()) as lab:
+        client = LoopLabClient(lab.service, lab.owner)
+        check(not lab.service.start(c.StartCommand(
+            create_spec=c.CreateStudySpec("ml", "training"), domain="domain", preset="heavy-gpu-ddp",
+            protocol=c.ProtocolSpec(eval_contracts=(d.EvalContract("open", "c1", "val_explore", "rec"),),
+                                    device_hours_cap=50)), lab.owner).error)
+        blocked = submit(lab, "bad", stage=d.StageSpec("predict", "predict", ("read", "/eval_NEw_19/data")))
+        check(blocked.error and blocked.error.guard_id == "protected_release")
+        check(not submit(lab, "old33", stage=d.StageSpec("post", "post", ("false",))).error)
+        check(not amend(lab, 1, attempts={"old33": {"action": "park"}}).error)
+        source, info = capture_source_with_git(Path(data["arms"][0]["workspace"]), lab.artifacts, lab.owner,
+                                               excluded=set())
+        speed = d.StageSpec("speed", "preflight", ("sh", "-c", "echo 42 > ref && echo 42 > fast"),
+                            outputs={"reference": "ref", "candidate": "fast"})
+        receipt = submit(lab, "speedup", stage=speed, source=source, git_info=info)
+        check(not receipt.error, receipt.error)
+        wait(lab, lambda: any(a.attempt_id == "speedup" and a.state == "SUCCEEDED" for a in snapshot(lab).attempts))
+        check(not amend(lab, 2, runtime_gate="speedup", attempts={"old33": {"action": "supersede"}}).error)
+        for arm in data["arms"]:
+            arm["parents"] = ["speedup"]
+        check(set(submit_pair(data, client=client)["held"]) == {arm_a, arm_b})
+        result = submit_pair(data, client=client, parked=True,
+                             evidence=lambda env: evidence(env, data["arms"][0]["param_sha"]))
+        check(result["parked"] == [arm_a, arm_b])
+        check(not pair_status(data, client=client)["complete"])
+        check(not lab.tick().errors and not (tmp_path / arm_a).exists())
+        check(submit_pair(data, client=client)["released"] == [arm_a, arm_b])
+        try:
+            wait(lab, lambda: all((tmp_path / tag / "started").exists() for tag in (arm_a, arm_b)))
+            a, b = [json.loads((tmp_path / tag / "started").read_text()) for tag in (arm_a, arm_b)]
+            check(a[0] == "0,1" and b[0] == "2,3" and a[1] != b[1] and (a[2], b[2]) == ("a", "b"))
+            check(a[3][a[3].index("--cat-id-dropout") + 1] == "0.0")
+            check(b[3].count("--live-cart-lambda") == 1 and "0.02505165" in b[3])
+        finally:
+            (tmp_path / "release").touch()
+        wait(lab, lambda: all(a.state in {"SUCCEEDED", "FAILED", "SUPERSEDED"} for a in snapshot(lab).attempts))
+        snap = snapshot(lab)
+        for tag in (arm_a, arm_b):
+            rows = {s.stage_id: s for s in snap.stages if s.attempt_id == tag}
+            check(all(s.state == "SUCCEEDED" and s.exit_code == 0 for s in rows.values()),
+                  [(s.stage_id, s.state, s.exit_code) for s in rows.values()])
+            attempt = next(a for a in snap.attempts if a.attempt_id == tag)
+            check(attempt.runtime_gate["attempt_id"] == "speedup" and attempt.estimated_device_hours > 12)
+            check(rows["sla"].spec.resources.accelerator_count == 1)
+            check(not list((tmp_path / tag).glob("*step8000_fullstate.pt")))
+            check((tmp_path / tag / "other_final_fullstate.pt").exists())
+            with lab.artifacts.open(d.ArtifactRef(rows["bootstrap"].output_manifest_ref), None, lab.owner) as src:
+                entry = json.load(src)["outputs"]["verdict"]["entries"][0]
+            with lab.artifacts.open(d.ArtifactRef(entry["sha256"]), None, lab.owner) as src:
+                result = json.load(src)
+            check(len(result["rec"]) == 6 and len(result["query"]) == 4)
+            check(len(result["live_cart"]) == (8 if tag == arm_a else 2))
+            check(result["decision"] == "REVIEW")
+        check(pair_status(data, client=client)["complete"])
+
+
+def test_pilot_open8_constraints_and_overrides(tmp_path):
+    data = recipe(tmp_path)
+    a, b = data["arms"]
+    common = {**data["common"], "predictions": str(tmp_path)}
+    jobs = manifest(common, a["arm"], True)["jobs"]
+    check([job["task"] for job in jobs] == ["rec"] * 2 + ["query"] * 4 + ["live_cart"] * 2)
+    check(all(job["strict_strip_lag1h"] and job["l_cap"] == 1024 for job in jobs[:6]))
+    check(all(job["top_k"] == 400 and job["eval_view"] == "all" for job in jobs[:2]))
+    check(all(job["live_cart_full_ic_contract"] and job["top_k"] == 200 for job in jobs[-2:]))
+    with pytest.raises(ValueError, match="Protected"):
+        manifest({**common, "cart": "/eval_new-19/x"}, a["arm"], False)
+    with pytest.raises(ValueError, match="Colliding"):
+        plan_pair({**data, "arms": [a, {**b, "soa": a["soa"]}]})
+    for key in ("MASTER_PORT", "PET_MASTER_PORT", "CUDA_VISIBLE_DEVICES"):
+        with pytest.raises(ValueError):
+            plan_pair({**data, "arms": [a, {**b, "env": {key: "1"}}]})
+    with pytest.raises(ValueError):
+        plan_pair({**data, "arms": [a, {**b, "switches": ["--live-cart-lambda"]}]})
+
+
+def test_pilot_receipt_before_discard(tmp_path):
+    pins = ml.ArtifactPinRegistry(tmp_path / "pins.sqlite")
+    local, durable = tmp_path / "local", tmp_path / "durable"
+    local.mkdir()
+    durable.mkdir()
+    cfg = {"output": str(local), "durable": str(durable), "steps": 11494, "plan_fp": "fp", "run": "run",
+           "arm": "a", "pins": str(pins.path), "discard": True}
+    weight = local / "run_ema_fp32.pt"
+    weight.write_bytes(b"weights")
+    remote = durable / weight.name
+    remote.write_bytes(b"damaged")
+    receipt = d.canonical_json({"status": "RUN_FIT_COMPLETE", "ema_ckpt": str(weight), "world_size": 2,
+                                "total_steps": 11494, "plan_meta": {"plan_contract_fp": "fp"},
+                                "config_fingerprint": "cfg", "ema_ckpt_sha256": sha256(b"weights").hexdigest()})
+    (local / "FIT_COMPLETE.json").write_bytes(receipt)
+    report = durable / "run_FIT_COMPLETE.json"
+    report.write_bytes(receipt)
+    target = local / "run_final_fullstate.pt"
+    target.write_bytes(b"must survive")
+    with pytest.raises(ValueError):
+        mirror_pilot(cfg, receipt)
+    remote.write_bytes(weight.read_bytes())
+    report.write_bytes(b"{}")
+    with pytest.raises(ValueError):
+        mirror_pilot(cfg, receipt)
+    report.write_bytes(receipt)
+    pin = pins.pin("anchor", target_path=target, holder="resume", reason="pending")
+    with pytest.raises(ValueError, match="Pinned"):
+        mirror_pilot(cfg, receipt)
+    check(pins.unpin(pin))
+    alias = local / "preserved.pt"
+    alias.hardlink_to(target)
+    with pytest.raises(ValueError, match="unsafe"):
+        mirror_pilot(cfg, receipt)
+    alias.unlink()
+    check(not mirror_pilot({**cfg, "discard": False}, receipt)["discarded"] and target.exists())
+    check(mirror_pilot(cfg, receipt)["remote_commit"] == "unknown" and not target.exists())
+
+
+def test_cart_clusters_and_mismatched_clocks(tmp_path):
+    rows = np.arange(6)
+    zeros = np.zeros(6)
+    left, right = tmp_path / "before", tmp_path / "after"
+    for folder in (left, right):
+        folder.mkdir()
+    data = {"row_id": rows, "client_id": [1, 1, 1, 1, 2, 3], "anchor_ts_ms": rows, "ord_ts_ms": rows + 1,
+            "cart_len": rows + 1, "scored_mask": rows >= 0, "pr20": zeros, "pr200": zeros, "hit20": zeros,
+            "hit200": zeros, "leak20": zeros, "leak200": zeros}
+    np.savez(left / "a_scores.npz", **data)
+    np.savez(right / "b_scores.npz", **{**data, "pr20": zeros + .125})
+    result = cart_bootstrap(left, right)
+    check(result["all"]["n_clients"] == 3 and result["all"]["metrics"]["PR@20"]["delta_pp"] == 12.5)
+    check(result["b_1_2"]["reason"] == "insufficient_clients")
+    for option in ({"ord_ts_ms": rows + 2}, {"leak20": zeros + 1}, {"scored_mask": rows > 0}):
+        np.savez(right / "b_scores.npz", **{**data, **option})
+        with pytest.raises(ValueError):
+            cart_bootstrap(left, right)
+
+
+def test_preserve_exact_anchor_stop(tmp_path):
+    receipt = _checkpoint(tmp_path, 8000)
+    pins = ml.ArtifactPinRegistry(tmp_path / "pins.sqlite")
+    dest = tmp_path / "anchor_step8000_preserved.pt"
+    (tmp_path / "STOPPED_AFTER_STEP.json").write_text(json.dumps({
+        "stopped_at_step": 8000, "fullstate_ckpt": receipt.path, "config_fingerprint": "config",
+        "plan_contract_fp": "plan",
+    }))
+    with pytest.raises(ValueError):
+        pins.preserve_stop(receipt, step=4000, destination=dest, holder="prefix")
+    pin = pins.preserve_stop(receipt, step=8000, destination=dest, holder="prefix")
+    check(dest.samefile(receipt.path) and len(pins.active_pins(receipt.sha256)) == 1)
+    check(pins.preserve_stop(receipt, step=8000, destination=dest, holder="prefix") == pin)
+    with pytest.raises(ProtocolError):
+        pins.cleanup_target("other", dest)
+    Path(receipt.path).unlink()
+    check(sha256(dest.read_bytes()).hexdigest() == receipt.sha256)
+
+
+def test_pilot_expanded_cart_guard():
+    evidence = pack._selftest_context()
+    evidence["cart_cases"][0].update(before_size=65, after_size=64)
+    check(not ml.cpu_guards(evidence).accepted)
+    check(ml.cpu_guards(evidence, cart_cap=64).accepted)
+    evidence["cart_cases"][0]["future_hits"] = 1
+    check(not ml.cpu_guards(evidence, cart_cap=64).accepted)

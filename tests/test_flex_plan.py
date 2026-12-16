@@ -408,3 +408,15 @@ def test_parked_cards_do_not_stall_prefetch_and_multi_study_graph(tmp_path):
         assert [row["gpu_index"] for row in alloc.leased_devices(lease.ref)] == [3, 2]
     finally:
         alloc.close()
+
+
+def test_first_slot_failure_is_not_masked_by_second_exit(lab):
+    for name, pair, code in (("slot-a", (0, 1), 17), ("slot-b", (2, 3), 0)):
+        stage = d.StageSpec("predict", "predict", ("sh", "-c", f"exit {code}"),
+                            resources=pair_request(pair), timeout_s=10)
+        receipt = submit(lab, name, stage=stage)
+        if receipt.error:
+            pytest.fail(str(receipt.error))
+    wait_for(lab, **{"slot-a": "FAILED", "slot-b": "SUCCEEDED"})
+    if {s.attempt_id: s.exit_code for s in snapshot(lab).stages} != {"slot-a": 17, "slot-b": 0}:
+        pytest.fail("The ledger did not retain both return codes")

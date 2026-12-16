@@ -19,6 +19,7 @@ from looplab.protocol import dto as d
 from looplab.protocol.errors import ErrorCode, ProtocolError, refuse_admission
 
 from . import BLADE_GUARD, Services, guard_verifier, register
+from .open8 import public_only
 from .ml_pipeline import ArtifactPinRegistry, UT1MLRunner, simulated_h200_inventory, validate_fit_outputs
 from .reporting_governance import (
     PublicationBundleCoordinator, RegistryJournal, ReportInput, ReportRunner,
@@ -247,6 +248,15 @@ def build_runtime(
 
     def validate_admission(study: d.Study, experiment: d.Experiment, stages: tuple[d.StageSpec, ...]) -> None:
         journal = resolved_registries.get(study.study_id)
+        if study.study_id in studies:
+            try:
+                public_only((experiment.eval_contract.eval_contract_id, experiment.eval_contract.release_id))
+                for stage in stages:
+                    public_only((stage.argv, stage.env, stage.inputs, stage.cwd))
+                    if any(arg.partition("=")[0].replace("_", "-") == "--manifest-json" for arg in stage.argv):
+                        raise ValueError("Use the generated Open-8 manifest for public evaluation")
+            except ValueError as exc:
+                raise refuse_admission("protected_release", experiment.eval_contract.release_id, str(exc)) from exc
         if journal is not None and any(stage.resources.accelerator_count for stage in stages):
             _, projected = journal.snapshot()
             for entry in projected["kill_list_registry"].values():

@@ -46,10 +46,10 @@ def _is_sha256(value: object) -> bool:
 
 
 def h200(count: int, *, paired: bool = False, gpu_indices: tuple[int, ...] = ()) -> d.ResourceSpec:
-    if type(count) is not int or count not in {2, 4} or paired and count != 4:
-        raise ValueError("Request a pair, one four-rank gang, or two atomic pairs")
+    if type(count) is not int or count not in {1, 2, 4} or paired and count != 4:
+        raise ValueError("Request one device, a pair, one four-rank gang, or two atomic pairs")
     return d.ResourceSpec(
-        cpu_cores=8 if count == 2 else 16, ram_mib=32768 * count, accelerator_vendor="nvidia",
+        cpu_cores=4 * count, ram_mib=32768 * count, accelerator_vendor="nvidia",
         accelerator_model="H200", accelerator_count=count, accelerator_memory_mib=100 * 1024,
         gpu_indices=gpu_indices, gang=2 if paired else count, topology="2+2" if paired else None, exclusive=count == 4,
     )
@@ -117,7 +117,7 @@ def _optimizer_mutated(trainable: set[str], steps: object) -> bool:
 
 def cpu_guards(
     evidence: Mapping, *, param_contract: ModelParamContract | None = None,
-    require_packing_invariance: bool = False, minimum_packing_units: int = 1,
+    require_packing_invariance: bool = False, minimum_packing_units: int = 1, cart_cap: int = 32,
 ) -> d.AcceptanceReceipt:
     """Evaluate the bound CPU run's measured traces. Missing coverage holds admission."""
     try:
@@ -136,8 +136,9 @@ def cpu_guards(
                         and set(ranks[0]["samples"]).isdisjoint(ranks[1]["samples"])
                         and _is_sha256(ranks[0]["gradient_digest"]) and _is_sha256(ranks[0]["weights_digest"])
                         and all(ranks[0][key] == ranks[1][key] for key in ("gradient_digest", "weights_digest")),
-            "zero_leak": bool(carts) and all(row["before_size"] > 32 and row["after_size"] <= 32
-                                           and row["future_hits"] == row["truncated_hits"] == 0 for row in carts)
+            "zero_leak": cart_cap in (32, 64) and bool(carts) and all(
+                row["before_size"] > cart_cap and 0 < row["after_size"] <= cart_cap
+                and row["future_hits"] == row["truncated_hits"] == 0 for row in carts)
                          and bool(bans) and all(row["eligible"] > 0 and not set(row["top5"]) & set(row["banned"])
                                                 and len(set(row["top5"])) == len(row["top5"])
                                                 == min(5, row["eligible"]) for row in bans),
@@ -211,7 +212,7 @@ class UT1LaunchProfile(d.FrozenDTO):
 
 
 LAUNCH_PROFILES = {
-    "pilot_2gpu": UT1LaunchProfile(700_000, 2, 7200, 1800),
+    "pilot_2gpu": UT1LaunchProfile(700_000, 2, 21600, 3600),
     "full_05b_2gpu": UT1LaunchProfile(7_000_000, 2, 72000, 3600),
     "full_4b_4gpu": UT1LaunchProfile(7_000_000, 4, 216000, 7200),
 }
@@ -666,6 +667,26 @@ class ArtifactPinRegistry:
         return self.pin(local.sha256, holder="rotation", reason="awaiting verified mirror",
                         target_path=Path(local.path))
 
+    def preserve_stop(
+        self, receipt: VerifiedCheckpointReceipt, *, step: int, destination: Path, holder: str,
+    ) -> str:
+        """Keep a stopped training state independent of later trainer rotation. Never replace a link."""
+        path = Path(receipt.path)
+        stop = json.loads((path.parent / "STOPPED_AFTER_STEP.json").read_bytes())
+        if (receipt.global_step != step or stop.get("stopped_at_step") != step
+                or stop.get("fullstate_ckpt") != str(path) or not path.is_absolute()
+                or stop.get("config_fingerprint") != receipt.config_fingerprint
+                or stop.get("plan_contract_fp") != receipt.plan_contract_fp
+                or not verify_checkpoint(path, receipt)):
+            raise ValueError("Unverified stop checkpoint")
+        if not holder or destination.is_symlink() or destination.absolute() == path:
+            raise ValueError("Choose a separate preservation path and holder")
+        if not destination.exists():
+            os.link(path, destination, follow_symlinks=False)
+        if not destination.samefile(path) or destination.is_symlink():
+            raise ValueError("Preservation path belongs to another checkpoint")
+        return self.pin(receipt.sha256, target_path=destination, holder=holder, reason=f"resume step {step}")
+
     def mirror_checkpoint(
         self, local: VerifiedCheckpointReceipt,
         publish: Callable[[VerifiedCheckpointReceipt], VerifiedCheckpointReceipt],
@@ -749,6 +770,14 @@ class UT1MLRunner:
         with closing(connect_journal(self._db_path)) as db:
             row = db.execute("SELECT policy FROM guard_contracts WHERE config=?", (config,)).fetchone()
         return json.loads(row[0]) if row else {}
+
+    def bind_policy(self, stages: tuple[d.StageSpec, ...], policy: Mapping) -> tuple[d.StageSpec, ...]:
+        token = d.content_digest(policy)
+        stages = tuple(replace(stage, checkpoint={**stage.checkpoint, "policy_digest": token}) for stage in stages)
+        with closing(connect_journal(self._db_path)) as db, db:
+            db.execute("INSERT OR IGNORE INTO guard_contracts VALUES (?,?)",
+                       (d.content_digest(stages), d.canonical_json(policy)))
+        return stages
 
     def attach(self, runtime: LocalRuntime) -> None:
         self._runtime = runtime
@@ -889,12 +918,7 @@ class UT1MLRunner:
         if param_contract is not None or require_packing_invariance:
             policy = {"param_contract": param_contract, "require_packing_invariance": require_packing_invariance,
                       "minimum_packing_units": 1536 if profile == "full_4b_4gpu" else 1}
-            policy_digest = d.content_digest(policy)
-            stages = tuple(replace(stage, checkpoint={**stage.checkpoint, "policy_digest": policy_digest})
-                           for stage in stages)
-            with closing(connect_journal(self._db_path)) as db, db:
-                db.execute("INSERT OR IGNORE INTO guard_contracts VALUES (?,?)",
-                           (d.content_digest(stages), d.canonical_json(policy)))
+            stages = self.bind_policy(stages, policy)
         source_ref, provenance = capture_source_with_git(
             workspace.resolve(), runtime.artifacts, runtime.owner, excluded={runtime.state_dir},
         )

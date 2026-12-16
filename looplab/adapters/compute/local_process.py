@@ -109,8 +109,6 @@ def _port_free(port: int) -> bool:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
             probe.bind(("127.0.0.1", port))
             return True
-    except PermissionError:
-        return True
     except OSError:
         return False
 
@@ -153,18 +151,10 @@ class _Custody:
                         and type(active.get("master_port")) is int
                     ):
                         held.add(active["master_port"])
-            port = next(
-                (candidate for candidate in range(29500, 29756)
-                 if candidate not in held and _port_free(candidate)),
-                None,
-            )
+            port = next((candidate for candidate in range(29500, 32768)
+                         if candidate not in held and _port_free(candidate)), None)
             if port is None:
-                try:
-                    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-                        probe.bind(("127.0.0.1", 0))
-                        port = int(probe.getsockname()[1])
-                except OSError:
-                    port = next(candidate for candidate in range(29756, 32768) if candidate not in held)
+                raise ProtocolError(ErrorCode.RESOURCE_BUSY, "No free local rendezvous port", retryable=True)
             updated = {**record, "master_port": port}
             _write(path, updated)
             return updated
@@ -555,10 +545,8 @@ class LocalProcessBackend:
             if type(record.get("master_port")) is int:
                 port_text = str(record["master_port"])
                 slot_env["LOOPLAB_MASTER_PORT"] = port_text
-                if "MASTER_ADDR" not in grant.stage.env:
-                    slot_env["MASTER_ADDR"] = "127.0.0.1"
-                if "MASTER_PORT" not in grant.stage.env:
-                    slot_env["MASTER_PORT"] = port_text
+                slot_env.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=port_text,
+                                PET_MASTER_ADDR="127.0.0.1", PET_MASTER_PORT=port_text)
             try:
                 self._validate_fence(grant.invocation_key, grant.fence)
                 with path.with_suffix(".log").open("ab") as log:

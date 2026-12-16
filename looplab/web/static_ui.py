@@ -182,16 +182,22 @@ async function detail(id, polling = false) {
   try {
     const data = await api('/api/attempts/' + encodeURIComponent(id));
     if (requestId !== detailId || !drawer.open) return;
+    const steps = data.stages.map(s => [s.stage_id, s.state,
+      s.exit_code == null ? '' : 'rc=' + s.exit_code,
+      s.spec?.resources?.gpu_indices?.join(',')].filter(Boolean).join(' · ')).join(' → ');
     if (polling && body.querySelectorAll('details').length) {
+      body.querySelector('[data-steps]').textContent = steps;
       const sections = body.querySelectorAll('details');
-      [data.attempt.progress, data.telemetry].forEach((value, i) => {
+      [data.attempt.progress, data.telemetry, data.attempt.metrics, data.stages].forEach((value, i) => {
         const pre = sections[i]?.querySelector('pre');
         const present = value != null && (typeof value !== 'object' || Object.keys(value).length > 0);
         if (pre) pre.textContent = present ? JSON.stringify(value, null, 2) : 'No evidence available.';
       });
       return;
     }
-    body.replaceChildren(node('h3', id), paintBadges(data.badges));
+    const line = node('p', steps);
+    line.dataset.steps = '';
+    body.replaceChildren(node('h3', id), paintBadges(data.badges), line);
     for (const [title, value] of Object.entries({
         'Progress':data.attempt.progress, 'Telemetry':data.telemetry,
         'Metrics':data.attempt.metrics, 'Stages':data.stages,
