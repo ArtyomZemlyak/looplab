@@ -39,8 +39,8 @@ if TYPE_CHECKING:
 
 PRESETS = {"pilot": 700_000, "full": 7_000_000}
 OPEN_CUTS = ("MB3X:a0", "MB3X:b1", "MB3X:full", "Dated-5k", "Live-Cart:10021",
-             "Live-Cart:5060", "Query-OOT", "val_explore")
-PROTECTED_CUTS = {"val_confirm": ("val_confirm",), "NEW19": ("NEW19", "query-992k", "zero-prefix-575k")}
+             "Live-Cart:5060", "Query-992k", "Zero-Prefix-575k", "Query-OOT", "val_explore")
+PROTECTED_CUTS = {"val_confirm": ("val_confirm",), "NEW19": ("NEW19",)}
 
 
 def _is_sha256(value: object) -> bool:

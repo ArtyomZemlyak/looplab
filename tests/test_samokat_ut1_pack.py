@@ -2330,7 +2330,33 @@ def test_sla_fused_bf16_hold_verdict_and_strict_gates(tmp_path, monkeypatch):
     pilot_worker._sla(cfg, receipt)
     check(json.loads((work / "sla.json").read_text())["certified_sla_pass"] is False)
 
+    # Certified fused-BF16 PASS (500/500 graph exact + >=99.5% overlap + stress length >=1020) succeeds on rc=0.
+    fused_pass = {
+        **base_sla,
+        "benchmark_pass": True,
+        "certified_sla_pass": True,
+        "stress_query_oot_pass": True,
+        "qwen_layer_count": 24,
+        "results": {
+            **base_sla["results"],
+            "query_L1024": {"p95_ms": 18.55, "n_iters": 500, "mean_eff_len_unrounded": 1024.0},
+        },
+        "parity": {
+            **base_sla["parity"],
+            "rec_L192": {
+                **base_sla["parity"]["rec_L192"],
+                "top5_overlap_ic": 99.6, "top5_overlap_nb": 99.7,
+                "top20_overlap_ic": 99.5, "top20_overlap_nb": 99.8,
+            },
+        },
+    }
+    payload_file.write_text(json.dumps(fused_pass))
+    rc_file.write_text("0")
+    pilot_worker._sla(cfg, receipt)
+    check(json.loads((work / "sla.json").read_text())["certified_sla_pass"] is True)
+
     # Zero exit without certified_sla_pass=True is contradictory and rejected.
+    payload_file.write_text(json.dumps(base_sla))
     rc_file.write_text("0")
     with pytest.raises(ValueError, match="cert500"):
         pilot_worker._sla(cfg, receipt)
@@ -2338,15 +2364,29 @@ def test_sla_fused_bf16_hold_verdict_and_strict_gates(tmp_path, monkeypatch):
     rc_file.write_text("1")
     for bad in (
         {**base_sla, "results": {**base_sla["results"], "query_L1024": {"p95_ms": 20.5, "n_iters": 500}}},
+        {**fused_pass, "results": {**fused_pass["results"], "query_L1024": {
+            "p95_ms": 12.0, "n_iters": 500, "mean_eff_len_unrounded": 448.6}}},
+        {**fused_pass, "stress_query_oot_pass": False},
+        {**fused_pass, "qwen_layer_count": 12},
         {**base_sla, "parity": {**base_sla["parity"], "rec_L192": {
             **base_sla["parity"]["rec_L192"], "fused_bf16_graph_vs_nongraph_exact": 499}}},
         {**base_sla, "parity": {**base_sla["parity"], "rec_L192": {
-            **base_sla["parity"]["rec_L192"], "mean_top20_overlap_pct": 98.9}}},
+            **base_sla["parity"]["rec_L192"], "mean_top20_overlap_pct": 99.4}}},
+        {**fused_pass, "parity": {**fused_pass["parity"], "rec_L192": {
+            **fused_pass["parity"]["rec_L192"], "top20_overlap_nb": 99.2}}},
         {**base_sla, "forward_chaining_priors_verified": False},
     ):
         payload_file.write_text(json.dumps(bad))
         with pytest.raises(ValueError, match="cert500"):
             pilot_worker._sla(cfg, receipt)
+
+    # Symlink to protected NEW19 path is rejected by open8.public_only.
+    secret_dir = tmp_path / "eval_new19_hidden"
+    secret_dir.mkdir()
+    innocent_link = tmp_path / "public_alias"
+    innocent_link.symlink_to(secret_dir)
+    with pytest.raises(ValueError, match="Protected releases"):
+        open8.public_only({"timeline": str(innocent_link)})
 
     # Verify open8.verdict emits HOLD_SLA when certified_sla_pass is False.
     verdict_dir = tmp_path / "verdict_case"

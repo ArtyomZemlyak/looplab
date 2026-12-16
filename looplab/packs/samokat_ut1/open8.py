@@ -22,6 +22,27 @@ VIEWS = ("full", "a0", "b1")
 
 
 def public_only(value) -> None:
+    if isinstance(value, (str, Path)):
+        text = str(value)
+        if re.search(r"new[\W_]*19|val[\W_]*confirm", text, re.I):
+            raise ValueError("Protected releases require the trusted scorer and a registered window")
+        if ("/" in text or isinstance(value, Path)) and len(text) < 4096:
+            try:
+                resolved = str(Path(text).resolve(strict=False))
+            except OSError:
+                resolved = ""
+            if resolved and re.search(r"new[\W_]*19|val[\W_]*confirm", resolved, re.I):
+                raise ValueError("Protected releases require the trusted scorer and a registered window")
+        return
+    if isinstance(value, dict):
+        for k, v in value.items():
+            public_only(k)
+            public_only(v)
+        return
+    if isinstance(value, (list, tuple, set)):
+        for item in value:
+            public_only(item)
+        return
     if re.search(r"new[\W_]*19|val[\W_]*confirm", str(value), re.I):
         raise ValueError("Protected releases require the trusted scorer and a registered window")
 

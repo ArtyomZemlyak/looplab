@@ -97,7 +97,10 @@ def _arm(common, arm, indices, pins):
                 and int(parsed_flags["--live-cart-max-skus"]) not in (32, 64))):
         raise ValueError("Unsupported Live-Cart SKU window")
     env = {"OMP_NUM_THREADS": "4", "MKL_NUM_THREADS": "4", "TOKENIZERS_PARALLELISM": "false",
-           "PYTHONDONTWRITEBYTECODE": "1", "UT1_COMPILE_MLP": "1",
+           "PYTHONDONTWRITEBYTECODE": "1", "PYTORCH_ALLOC_CONF": "expandable_segments:True",
+           "UT1_COMPILE_MLP": "1", "UT1_EXACT_NORM": "1", "UT1_EXACT_ROPE": "1",
+           "UT1_FUSE_HEADS": "1", "UT1_HEAD_TILE_ROWS": "256", "UT1_HEAD_REPLAY": "none",
+           "UT1_REDUCE_SYNC": "1", "UT1_FAST_ALLREDUCE": "1",
            **common.get("env", {}), **arm.get("env", {}),
            "TORCHINDUCTOR_CACHE_DIR": str(root / ("inductor_" + name))}
     resources = h200(2, gpu_indices=indices)
