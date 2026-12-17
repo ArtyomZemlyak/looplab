@@ -134,7 +134,7 @@ def test_builtin_update_installs_without_rewriting_the_previous_pin(tmp_path: Pa
         next_policy = replace(POLICY, revision=replace(POLICY.revision, protocol_rev=2))
         updated = install_builtin_packs(adapter, policy=next_policy, actor=OWNER)
         current = next(manifest for manifest in updated if manifest.blade_id == installed.blade_id)
-        assert current.version == "1.0.2"
+        assert current.version.startswith("1.0.2-")
         assert current.code_digest != installed.code_digest
         assert adapter.resolve(previous) == installed
         historical, = adapter.active(OWNER.access.namespace_id, POLICY)

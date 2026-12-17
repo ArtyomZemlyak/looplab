@@ -66,12 +66,14 @@ elif '--manifest-json' in sys.argv:
                      leak20=v,leak200=v)
 elif '--certify-sla' in sys.argv:
     if (',' in os.environ['LOOPLAB_GPU_INDICES'] or arg('--mode')!='full-graph' or '--fused-bf16-trunk' not in sys.argv
-        or '--stress-query-oot' not in sys.argv
+        or '--stress-query-oot' not in sys.argv or '--query-l1024-sla-ms' not in sys.argv
         or arg('--n-iters')!='500' or arg('--n-verify')!='500' or not Path(arg('--priors-root')).is_dir()):
         raise RuntimeError('Invalid SLA job')
+    q_sla = float(arg('--query-l1024-sla-ms'))
     keys = [f'{t}_L{cap}' for t in ('rec','query','live_cart') for cap in (192,1024)]
     write(Path(arg('--out')),dict(checkpoint_sha256=digest(Path(arg('--ckpt'))),mode='full-graph',n_iters=500,
           device='cuda',fp8_trunk=False,fallback_count=0,qwen_layer_count=24,stress_query_oot_pass=True,
+          query_l1024_sla_ms=q_sla,
           aba_isolation={k:dict(exact_id_match=True,max_score_diff=0) for k in keys},
           results={k:dict(p95_ms=10,n_iters=500,
                           **({'mean_eff_len_unrounded':1024.0} if k=='query_L1024' else {})) for k in keys},

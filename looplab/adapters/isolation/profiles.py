@@ -237,7 +237,8 @@ class ProfileIsolationProvider:
             if record is not None and record.busy:
                 raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "The boundary already has an active execution")
             self.attest(boundary, nonce)
-            assert record is not None
+            if record is None:
+                raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "The boundary record is unavailable")
             record.busy = True
         try:
             yield record

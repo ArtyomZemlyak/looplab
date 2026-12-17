@@ -24,6 +24,7 @@ ACTIONS = {
     "report": "REPORT_ONLY",
 }
 _VALID = {"VALID_OBSERVED", "VALID_PROTECTED"}
+_REPORTED = _VALID | {"UNVERIFIED_SELF_REPORTED"}
 _SUCCESS = {"SUCCEEDED", "REUSED"}
 
 
@@ -44,6 +45,10 @@ def _digest(value: object) -> str | None:
 
 def _measured(row: Mapping) -> bool:
     return row.get("state") in _SUCCESS and row.get("measurement_validity") in _VALID
+
+
+def _comparable(row: Mapping) -> bool:
+    return row.get("state") in _SUCCESS and row.get("measurement_validity") in _REPORTED
 
 
 def _number(value: object) -> bool:
@@ -168,7 +173,7 @@ def project_lineage(
             anchors[key] = SimpleNamespace(attempt_id=identity, protocol_rev=studies[key]["protocol_rev"])
     controls = {}
     for row in sorted(attempts.values(), key=lambda item: (item.get("attempt_no", 1), item["attempt_id"])):
-        if _measured(row):
+        if _comparable(row):
             controls[(row["study_id"], row["experiment_id"], row["measurement_validity"])] = row
     nodes = {}
     edges = set()
@@ -201,7 +206,7 @@ def project_lineage(
             if parent not in unresolved:
                 edge(parent, identity, "stack" if len(parents) > 1 else "derived_from")
         baseline = controls.get((study, design.get("control_exp_id"), row.get("measurement_validity")))
-        if baseline is None and design.get("control_exp_id") and not _measured(row):
+        if baseline is None and design.get("control_exp_id") and not _comparable(row):
             possible = [
                 candidate for (sid, eid, _), candidate in controls.items()
                 if sid == study and eid == design["control_exp_id"]
@@ -219,7 +224,7 @@ def project_lineage(
                 endpoint = contract.get("endpoint")
                 a = _mapping(row.get("metrics")).get(endpoint)
                 b = _mapping(baseline.get("metrics")).get(endpoint)
-                if (_measured(row) and row.get("measurement_validity") == baseline.get("measurement_validity")
+                if (_comparable(row) and row.get("measurement_validity") == baseline.get("measurement_validity")
                         and _number(a) and _number(b)):
                     with suppress(OverflowError):
                         value = a - b
@@ -228,8 +233,10 @@ def project_lineage(
                             delta = -value if contract.get("direction") == "min" else value
         verdict = row.get("scientific_assessment", "PENDING")
         implementation = row.get("implementation_assessment", "NOT_CHECKED")
+        tier = contract.get("inferential_tier", row.get("inferential_tier", "EXPLORATORY"))
+        evidenced = _measured(row) if tier != "EXPLORATORY" else row.get("state") in _SUCCESS
         conflict = verdict in {"GO", "KILL"} and (
-            implementation != "CLEAN" or not _measured(row) or not row.get("evidence_refs")
+            implementation != "CLEAN" or not evidenced or not row.get("evidence_refs")
         )
         if conflict:
             verdict = "REVIEW_REQUIRED"
@@ -242,6 +249,7 @@ def project_lineage(
         nodes[identity] = {
             "id": identity, "kind": "attempt", "label": design.get("arm_name") or identity,
             "study_id": study, "state": row.get("state"), "role": role,
+            "measurement_validity": row.get("measurement_validity", "NOT_MEASURED"),
             "plan": row.get("plan", {}), "priority": row.get("plan", {}).get("priority", 0),
             "plan_status": "PARKED" if row.get("plan", {}).get("parked") and row.get("state") == "READY"
             else row.get("state"),

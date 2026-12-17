@@ -391,7 +391,7 @@ class KernelService:
         )
         plan = payload.plan
         if plan:
-            if (not isinstance(plan, Mapping) or set(plan) - {"attempts", "cards", "runtime_gate", "strategy"}
+            if (not isinstance(plan, Mapping) or set(plan) - {"attempts", "cards", "stages", "runtime_gate", "strategy"}
                     or not payload.reason.strip() or len(payload.reason) > 256 or len(d.canonical_json(plan)) > 32768
                     or study.state != d.StudyState.OPEN or not isinstance(plan.get("strategy", {}), Mapping)):
                 raise ProtocolError(E.INVALID_REQUEST, "Invalid plan update or reason")
@@ -460,29 +460,38 @@ class KernelService:
 
     @staticmethod
     def _plan_change(row: d.Card | d.Attempt, change: d.JSONMap, revision: d.ProtocolRevision) -> dict:
-        if not isinstance(change, Mapping) or set(change) - {"action", "priority", "replacement"}:
+        if (
+            not isinstance(change, Mapping)
+            or set(change) - {"action", "priority", "replacement", "reason"}
+            or not isinstance(change.get("reason", ""), str)
+        ):
             raise ProtocolError(E.INVALID_REQUEST, "Expected a branch action and optional priority or replacement")
         action = change.get("action")
         priority = change.get("priority", row.plan.get("priority", 0))
         parked = row.plan.get("parked", False)
-        if (action not in ("park", "resume", "reprioritize", "supersede")
+        if (action not in ("park", "resume", "reprioritize", "supersede", "cancel")
                 or type(priority) is not int or not -10000 <= priority <= 10000
                 or action == "reprioritize" and "priority" not in change
+                or action == "cancel" and ("priority" in change or "replacement" in change)
                 or action == "resume" and not parked or action == "park" and parked
                 or "replacement" in change and action != "supersede"):
             raise ProtocolError(E.INVALID_REQUEST, "Invalid action for this branch or priority outside ±10000")
-        return {**change, "priority": priority, "revision": revision.protocol_rev, "reason": revision.reason,
+        reason = change.get("reason") or revision.reason
+        return {**change, "priority": priority, "revision": revision.protocol_rev, "reason": reason,
                 "parked": action == "park" or action == "reprioritize" and parked}
 
     def _revise_queue(
         self, snapshot: d.AuthoritySnapshot, study: d.Study, revision: d.ProtocolRevision,
         stale: tuple[d.Card, ...], plan: d.JSONMap, key: d.CommandKey,
     ) -> tuple[tuple[d.Card, ...], tuple[d.Attempt, ...], tuple[d.StageRun, ...], tuple[d.OutboxItem, ...]]:
-        """Change only unstarted work. Old placement messages become cleanup-only."""
+        """Revise queued branches or request live cancellation. Old placement messages become cleanup-only."""
         machine = self._rules.state_machine
         stale_by_id = {card.card_id: card for card in stale}
         dead_states = {"SUPERSEDED", "CANCELLED", "FAILED", "CRASHED", "SKIPPED"}
         cards, attempts, stages, outbox = [], [], [], []
+        stage_changes = plan.get("stages", {})
+        if not isinstance(stage_changes, Mapping):
+            raise ProtocolError(E.INVALID_REQUEST, "Expected stage changes by invocation key")
         for kind, rows, field in (("cards", snapshot.cards, "card_id"), ("attempts", snapshot.attempts, "attempt_id")):
             changes = plan.get(kind, {})
             if not isinstance(changes, Mapping):
@@ -499,19 +508,51 @@ class KernelService:
                     raise ProtocolError(E.INVALID_REQUEST, "Branch unavailable in this study")
                 update = self._plan_change(row, change, revision)
                 supersede = update["action"] == "supersede"
+                cancel = update["action"] == "cancel"
                 if "replacement" in update:
                     target = update["replacement"]
                     if (not isinstance(target, str) or target == identity or target not in available
                             or available[target].state.value in dead_states
                             or not isinstance(changes.get(target, {}), Mapping)
-                            or changes.get(target, {}).get("action") == "supersede"):
+                            or changes.get(target, {}).get("action") in {"supersede", "cancel"}):
                         raise ProtocolError(E.INVALID_REQUEST, "Replacement requires a distinct live branch")
                 if isinstance(row, d.Card):
-                    if row.state not in {d.CardState.PREPARING, d.CardState.PREPARED, d.CardState.STALE}:
+                    if cancel or row.state not in {d.CardState.PREPARING, d.CardState.PREPARED, d.CardState.STALE}:
                         raise ProtocolError(E.INVALID_REQUEST, "Only pending cards may change")
                     card = (machine.transition_card(row, d.CardState.SUPERSEDED) if supersede
                             else replace(row, card_rev=row.card_rev + 1))
                     cards.append(replace(card, plan=update))
+                    continue
+                if cancel:
+                    if row.state in machine.TERMINAL_ATTEMPTS or row.attempt_kind == "adopted":
+                        raise ProtocolError(E.PROTOCOL_REV_CONFLICT, "Attempt is settled or unmanaged")
+                    own_stages = [stage for stage in snapshot.stages if stage.attempt_id == identity]
+                    occupied = False
+                    for stage in own_stages:
+                        if stage.state in machine.TERMINAL_STAGES:
+                            continue
+                        if stage.execution_fence is not None or stage.state in self._rules.leases.OCCUPIED_STAGES:
+                            occupied = True
+                            stages.append(replace(stage, cancel_requested=True))
+                            outbox.append(self._outbox(key, study, "cancel_stage", stage.invocation_key))
+                        else:
+                            stages.append(machine.transition_stage(stage, d.StageState.CANCELLED))
+                    if not occupied:
+                        settled_row = (
+                            machine.transition_attempt(row, d.AttemptState.EXITED)
+                            if row.state in {d.AttemptState.STARTING, d.AttemptState.RUNNING, d.AttemptState.UNKNOWN}
+                            else row
+                        )
+                        attempts.append(replace(
+                            machine.transition_attempt(settled_row, d.AttemptState.CANCELLED), plan=update,
+                        ))
+                        design = next((e for e in snapshot.experiments if e.experiment_id == row.experiment_id), None)
+                        if design and design.card_id:
+                            for ad in snapshot.cards:
+                                if ad.card_id == design.card_id and ad.state == d.CardState.ADMITTED:
+                                    cards.append(machine.transition_card(ad, d.CardState.CONSUMED))
+                    else:
+                        attempts.append(replace(row, plan=update))
                     continue
                 if row.state != d.AttemptState.READY:
                     raise ProtocolError(E.PROTOCOL_REV_CONFLICT, "Only unstarted attempts may change")
@@ -533,6 +574,61 @@ class KernelService:
                                 stage_id=stage.stage_id, protocol_rev=row.protocol_rev,
                                 placement_rev=revision.protocol_rev,
                             ))
+        if stage_changes:
+            attempts_by_id = {row.attempt_id: row for row in snapshot.attempts if row.study_id == study.study_id}
+            already_attempts = {row.attempt_id for row in attempts}
+            stages_by_key = {
+                stage.invocation_key: stage for stage in snapshot.stages if stage.attempt_id in attempts_by_id
+            }
+            for invocation_key, change in stage_changes.items():
+                stage = stages_by_key.get(invocation_key)
+                valid_cancel = (
+                    isinstance(change, Mapping)
+                    and set(change) <= {"action", "reason"}
+                    and change.get("action") == "cancel"
+                    and isinstance(change.get("reason", ""), str)
+                )
+                if stage is None or not valid_cancel:
+                    raise ProtocolError(
+                        E.INVALID_REQUEST, "Stage cancellation requires a live invocation in this study",
+                    )
+                owner_attempt = attempts_by_id[stage.attempt_id]
+                if stage.attempt_id in already_attempts or stage.state in machine.TERMINAL_STAGES:
+                    raise ProtocolError(E.PROTOCOL_REV_CONFLICT, "Stage is already settled or modified in this plan")
+                cancel_spec: dict[str, object] = {"action": "cancel"}
+                if change.get("reason"):
+                    cancel_spec["reason"] = change["reason"]
+                update = self._plan_change(owner_attempt, cancel_spec, revision)
+                if stage.execution_fence is not None or stage.state in self._rules.leases.OCCUPIED_STAGES:
+                    stages.append(replace(stage, cancel_requested=True))
+                    outbox.append(self._outbox(key, study, "cancel_stage", stage.invocation_key))
+                    attempts.append(replace(owner_attempt, plan=update))
+                    already_attempts.add(stage.attempt_id)
+                else:
+                    cancelled_stage = machine.transition_stage(stage, d.StageState.CANCELLED)
+                    sibling_map = {s.stage_id: s for s in snapshot.stages if s.attempt_id == stage.attempt_id}
+                    sibling_map[stage.stage_id] = cancelled_stage
+                    stages.append(cancelled_stage)
+                    for other in sibling_map.values():
+                        if other.stage_id != stage.stage_id and other.state not in machine.TERMINAL_STAGES and (
+                            other.execution_fence is None and other.state not in self._rules.leases.OCCUPIED_STAGES
+                        ):
+                            cancelled_other = machine.transition_stage(other, d.StageState.CANCELLED)
+                            sibling_map[other.stage_id] = cancelled_other
+                            stages.append(cancelled_other)
+                    if all(s.state in machine.TERMINAL_STAGES for s in sibling_map.values()):
+                        settled_row = (
+                            machine.transition_attempt(owner_attempt, d.AttemptState.EXITED)
+                            if owner_attempt.state in {
+                                d.AttemptState.STARTING, d.AttemptState.RUNNING, d.AttemptState.UNKNOWN,
+                            } else owner_attempt
+                        )
+                        attempts.append(replace(
+                            machine.transition_attempt(settled_row, d.AttemptState.CANCELLED), plan=update,
+                        ))
+                    else:
+                        attempts.append(replace(owner_attempt, plan=update))
+                    already_attempts.add(stage.attempt_id)
         if "runtime_gate" in plan or attempts:
             updated = {row.attempt_id: row for row in attempts}
             stages_by_attempt: dict[str, list[d.StageRun]] = {}
@@ -706,10 +802,32 @@ class KernelService:
             row for row in snapshot.attempts
             if row.study_id == study.study_id and row.attempt_id == payload.attempt_id
         ), None)
+        revision = next((
+            row for row in snapshot.revisions
+            if (row.study_id, row.protocol_rev) == (study.study_id, study.protocol_rev)
+        ), None)
+        exploratory = (
+            attempt is not None
+            and attempt.inferential_tier == d.InferentialTier.EXPLORATORY
+            and (revision is None or revision.scientific_policy == d.ScientificPolicy.EXPLORATORY)
+        )
+        valid_measured = (
+            attempt is not None
+            and attempt.measurement_validity in {
+                d.MeasurementValidity.VALID_OBSERVED, d.MeasurementValidity.VALID_PROTECTED,
+            }
+            and bool(attempt.metrics)
+        )
+        exploratory_evidenced = (
+            exploratory
+            and (
+                attempt.measurement_validity == d.MeasurementValidity.UNVERIFIED_SELF_REPORTED
+                or bool(attempt.evidence_refs)
+            )
+        )
         if (attempt is None or attempt.state not in {d.AttemptState.SUCCEEDED, d.AttemptState.REUSED}
-                or attempt.measurement_validity not in {
-                    d.MeasurementValidity.VALID_OBSERVED, d.MeasurementValidity.VALID_PROTECTED,
-                } or not attempt.metrics or not attempt.evidence_refs):
+                or not attempt.evidence_refs
+                or not (valid_measured or exploratory_evidenced)):
             raise refuse_admission(
                 "verdict_evidence", payload.attempt_id, "A settled and measured attempt is required",
             )
@@ -1214,7 +1332,17 @@ class KernelService:
             body = {"observation_id": attempt.attempt_id, "observe_only": True, "attempt": attempt}
             event = self._event(key, access, time, study, "attempt_adoption_observed", body)
             return body, (event,), d.AuthorityChanges(experiments=(experiment,), attempts=(attempt,)), ()
-        event = self._event(key, access, time, study, "attempt_adopted", {"attempt": attempt})
+        fact_ref = (
+            payload.artifacts[-1].sha256
+            if (attempt.state == d.AttemptState.SUCCEEDED and payload.artifacts)
+            else None
+        )
+        if fact_ref:
+            attempt = replace(attempt, evidence_refs=tuple(dict.fromkeys((*attempt.evidence_refs, fact_ref))))
+        event_body: dict[str, object] = {"attempt": attempt}
+        if fact_ref:
+            event_body["fact_ref"] = fact_ref
+        event = self._event(key, access, time, study, "attempt_adopted", event_body)
         return {"attempt": attempt}, (event,), d.AuthorityChanges(experiments=(experiment,), attempts=(attempt,)), (
             self._outbox(key, study, "project_knowledge", attempt.attempt_id),
         )
@@ -1882,6 +2010,20 @@ class KernelService:
             evidence = request.evidence
             self._validate_stage_evidence(evidence, stage, access)
             changes, outbox = self._advance_attempt(snapshot, study, revision, attempt, stage, evidence, key)
+            settled_attempt = changes.attempts[0]
+            fact_ref = evidence.evidence_ref
+            if (settled_attempt.state == d.AttemptState.SUCCEEDED
+                    and not settled_attempt.evidence_refs
+                    and settled_attempt.inferential_tier == d.InferentialTier.EXPLORATORY):
+                fallback_fact = (
+                    stage.output_manifest_ref
+                    or (settled_attempt.artifact_refs[-1].sha256 if settled_attempt.artifact_refs else None)
+                    or (settled_attempt.source_ref.sha256 if settled_attempt.source_ref else None)
+                )
+                if fallback_fact:
+                    settled_attempt = replace(settled_attempt, evidence_refs=(fallback_fact,))
+                    changes = replace(changes, attempts=(settled_attempt,))
+                    fact_ref = fact_ref or fallback_fact
             if collecting:
                 exit_record = d.to_wire(replace(observed, state=d.StageState.SUCCEEDED))
                 outbox += (self._outbox(key, study, "collect_outputs", stage.invocation_key, exit=exit_record),)
@@ -1889,17 +2031,17 @@ class KernelService:
                 outbox += (self._outbox(key, study, "release_stage", stage.invocation_key,
                                         reservation=stage.reservation_ref, proof=observed.release_proof),)
             event = self._event(key, access, time, study, "stage_observed",
-                                {"stage": stage, "attempt": changes.attempts[0], "fact_ref": evidence.evidence_ref})
+                                {"stage": stage, "attempt": settled_attempt, "fact_ref": fact_ref})
             events = (event,)
-            if changes.attempts[0].state in self._rules.state_machine.TERMINAL_ATTEMPTS:
-                events += (self._event(key, access, time, study, "attempt.settled", {"attempt": changes.attempts[0]}),)
+            if settled_attempt.state in self._rules.state_machine.TERMINAL_ATTEMPTS:
+                events += (self._event(key, access, time, study, "attempt.settled", {"attempt": settled_attempt}),)
             scoped_facts = snapshot.study_fact_refs.get(study.study_id, ())
-            facts = scoped_facts if not evidence.evidence_ref else (*scoped_facts, evidence.evidence_ref)
+            facts = scoped_facts if not fact_ref else (*scoped_facts, fact_ref)
             changes, terminal = self._settle_study(
                 replace(snapshot, study_fact_refs={**snapshot.study_fact_refs, study.study_id: facts}),
                 changes, study, key, access, time,
             )
-            return {"attempt": changes.attempts[0], "stage": stage}, events + terminal, changes, outbox
+            return {"attempt": settled_attempt, "stage": stage}, events + terminal, changes, outbox
 
         return self._write("observe_stage", request, access, observed.invocation_key, apply).receipt
 
@@ -1943,7 +2085,9 @@ class KernelService:
             raise ProtocolError(E.INVALID_REQUEST, "Stage results require settled execution")
         if evidence.metrics or evidence.measurement_validity != d.MeasurementValidity.NOT_MEASURED:
             observed = evidence.measurement_validity in {
-                d.MeasurementValidity.VALID_OBSERVED, d.MeasurementValidity.VALID_PROTECTED,
+                d.MeasurementValidity.VALID_OBSERVED,
+                d.MeasurementValidity.VALID_PROTECTED,
+                d.MeasurementValidity.UNVERIFIED_SELF_REPORTED,
             }
             if (
                 stage.state != d.StageState.SUCCEEDED
@@ -2015,8 +2159,13 @@ class KernelService:
                 attempt = self._rules.state_machine.transition_attempt(attempt, d.AttemptState.CRASHED)
             else:
                 attempt = self._rules.state_machine.transition_attempt(attempt, d.AttemptState.EXITED)
+                cancelled = (
+                    study.state == d.StudyState.ABORTING
+                    or d.StageState.CANCELLED in states
+                    or attempt.plan.get("action") == "cancel"
+                )
                 target = d.AttemptState.SUCCEEDED if states <= success else (
-                    d.AttemptState.CANCELLED if study.state == d.StudyState.ABORTING else d.AttemptState.FAILED
+                    d.AttemptState.CANCELLED if cancelled else d.AttemptState.FAILED
                 )
                 attempt = self._rules.state_machine.transition_attempt(attempt, target)
             experiment = next(row for row in snapshot.experiments if row.experiment_id == attempt.experiment_id)

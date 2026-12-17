@@ -804,6 +804,11 @@ class SQLiteBladeRegistry:
                 raise ProtocolError(ErrorCode.PROTOCOL_REV_CONFLICT, "Blade runner is already bound")
             self._runners[revision.selection] = runner
 
+    def has_runner(self, selection: BladeSelection) -> bool:
+        """Return whether an executable runner is bound to this installed revision."""
+        with self._lock:
+            return selection in self._runners
+
     @staticmethod
     def _verify_revision(row: sqlite3.Row, revision: BladeRevision) -> None:
         if (row["manifest_digest"], row["code_digest"]) != (revision.manifest_digest, revision.code_digest):
@@ -822,7 +827,12 @@ class SQLiteBladeRegistry:
             pinned = self.resolve(selection)
             runner = self._runners.get(selection)
             if runner is None or pinned.manifest_digest != manifest.manifest_digest:
-                return AcceptanceReceipt(False, retryable=True, reason="Blade adapter unavailable")
+                reason = (
+                    f"Blade adapter unavailable for pinned {manifest.blade_id}@{manifest.version}; "
+                    "run ll amend to upgrade the study protocol"
+                    if runner is None else "Blade adapter unavailable"
+                )
+                return AcceptanceReceipt(False, retryable=True, reason=reason)
             timeout = pinned.manifest["timeout_s"]
             if timeout_s is not None:
                 timeout = min(timeout, timeout_s)

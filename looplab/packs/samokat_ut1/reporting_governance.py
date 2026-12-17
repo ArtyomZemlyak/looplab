@@ -26,6 +26,10 @@ from looplab.protocol.errors import ErrorCode, ProtocolError
 
 REDTEAM_PARENT = "4576592951"
 PASSPORT_PARENT = "4575802152"
+STAGE7_PARENT = "4588515774"
+DEFAULT_REPORT_ROUTES = {
+    "redteam": REDTEAM_PARENT, "passport": PASSPORT_PARENT, "slot": STAGE7_PARENT, "wave": STAGE7_PARENT,
+}
 REGISTRY_PAGES = {
     "bugs": "4575802846", "problems": "4576213065", "master_plan": "4576186901", "s3": "4550111060",
 }
@@ -216,11 +220,11 @@ def publication_draft(
     """Tie the measurement's comparison anchor and Confluence's tree parent to separate facts."""
     if not parent_anchor or parent_anchor != approved_anchor:
         raise ValueError("RULE-LOCAL-PARENT-ANCHOR or direct page route differs")
-    if routes is None and kind in REGISTRY_PAGES:
+    if kind in REGISTRY_PAGES and (routes is None or kind not in routes):
         if page_id != REGISTRY_PAGES[kind] or not expected_parent_id or expected_parent_id == page_id:
             raise ValueError("Canonical registry page ID or direct page route differs")
     else:
-        configured = {"redteam": REDTEAM_PARENT, "passport": PASSPORT_PARENT} if routes is None else routes
+        configured = DEFAULT_REPORT_ROUTES if routes is None else {**DEFAULT_REPORT_ROUTES, **routes}
         if kind not in configured or expected_parent_id != configured[kind]:
             raise ValueError("RULE-LOCAL-PARENT-ANCHOR or direct page route differs")
     if sha256(content).hexdigest() != artifact.sha256:

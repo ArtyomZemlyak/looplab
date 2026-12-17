@@ -166,52 +166,251 @@ def cart_bootstrap(left, right, *, seed=42, replicates=2500) -> dict:
     return result
 
 
-def verdict(cfg, scores, sla) -> dict:
-    root, arm = Path(cfg["predictions"]), cfg["arm"]
-    base = cfg["anchor"]
-    if (not isinstance(arm, str) or not IDENTIFIER.fullmatch(arm) or arm == "sla"
-            or not isinstance(base, str) or not IDENTIFIER.fullmatch(base) or base == "sla"):
-        raise ValueError("Invalid comparison arm")
-    for tag, receipt in scores.items():
-        if inventory(root / tag, receipt["sha256"], cross=tag != arm, full=receipt["full"]) != receipt["files"]:
-            raise ValueError("Predictions changed since scoring")
-    reference = inventory(root / base, cfg["anchor_sha"])
-    results = {"arm": arm, "control": base, "tier": "exploratory", "sla": sla,
-               "reference": reference, "scores": scores, "rec": {}, "query": {}, "live_cart": {}}
+def normalize_compare_to(cfg: dict, arm_override: dict | None = None) -> list[dict[str, str]]:
+    """Normalize legacy single-anchor fields or an explicit compare_to reference stack."""
+    raw = None
+    if isinstance(arm_override, dict) and "compare_to" in arm_override:
+        raw = arm_override["compare_to"]
+    elif "compare_to" in cfg:
+        raw = cfg["compare_to"]
+    if raw is None:
+        anchor = cfg.get("anchor")
+        anchor_sha = cfg.get("anchor_sha")
+        if not isinstance(anchor, str) or not isinstance(anchor_sha, str):
+            raise ValueError("Provide compare_to or anchor and anchor_sha")
+        raw = [{"arm": anchor, "sha256": anchor_sha}]
+    if not isinstance(raw, (list, tuple)) or not raw:
+        raise ValueError("compare_to must be a non-empty list of reference arms")
+    refs: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            raise ValueError("Each compare_to item must be a mapping with arm and sha256")
+        ref_arm = item.get("arm")
+        ref_sha = item.get("sha256", item.get("sha"))
+        if (
+            not isinstance(ref_arm, str)
+            or not IDENTIFIER.fullmatch(ref_arm)
+            or ref_arm == "sla"
+            or ref_arm in seen
+        ):
+            raise ValueError("Invalid or duplicate compare_to arm")
+        if not isinstance(ref_sha, str) or not re.fullmatch("[a-f0-9]{64}", ref_sha):
+            raise ValueError(f"Invalid compare_to sha256 for {ref_arm}")
+        seen.add(ref_arm)
+        refs.append({"arm": ref_arm, "sha256": ref_sha})
+    return refs
 
-    def evaluate(kind, name, script, *args) -> None:
-        path = Path(name + ".json")
-        subprocess.run([cfg["python"], "-O", "ut1/source/" + script, *map(str, args),
-                        "--label-a", base, "--label-b", arm, "--n-boot", "2500", "--seed", "42",
-                        "--out-json", str(path)], check=True)
+
+def _count_ci_signals(node, wins_losses: list[int]) -> None:
+    if isinstance(node, dict):
+        lo, hi = node.get("ci95_lo"), node.get("ci95_hi")
+        if (
+            isinstance(lo, (int, float))
+            and isinstance(hi, (int, float))
+            and not isinstance(lo, bool)
+            and not isinstance(hi, bool)
+        ):
+            if lo > 0:
+                wins_losses[0] += 1
+            elif hi < 0:
+                wins_losses[1] += 1
+            return
+        for value in node.values():
+            _count_ci_signals(value, wins_losses)
+    elif isinstance(node, list):
+        for item in node:
+            _count_ci_signals(item, wins_losses)
+
+
+def _summarize_comparison(arm: str, base: str, comp: dict) -> dict[str, int]:
+    counts = [0, 0]
+    for panel in comp["rec"].values():
+        _count_ci_signals(panel.get("tasks", {}), counts)
+    for panel in comp["query"].values():
+        _count_ci_signals(panel, counts)
+    for key, panel in comp["live_cart"].items():
+        if key.endswith(f"_{arm}_vs_{base}"):
+            _count_ci_signals(panel.get("all", {}).get("metrics", {}), counts)
+    panels = [*comp["rec"].values(), *comp["query"].values()]
+    go_panels = sum(1 for row in panels if row.get("experiment_go") is True)
+    return {
+        "sig_wins": counts[0],
+        "sig_losses": counts[1],
+        "go_panels": go_panels,
+        "total_panels": len(panels),
+    }
+
+
+def compare_arms(
+    predictions_root,
+    arm: str,
+    arm_sha: str,
+    base: str,
+    base_sha: str,
+    *,
+    python_exe: str,
+    scores: dict | None = None,
+    controls: dict | None = None,
+    out_dir: Path | None = None,
+) -> dict:
+    """Run paired Open-8 bootstrap comparison of candidate `arm` against reference `base` on CPU."""
+    root = Path(predictions_root)
+    if (
+        not isinstance(arm, str)
+        or not IDENTIFIER.fullmatch(arm)
+        or arm == "sla"
+        or not isinstance(base, str)
+        or not IDENTIFIER.fullmatch(base)
+        or base == "sla"
+        or arm == base
+    ):
+        raise ValueError("Invalid comparison arm")
+    active_scores = scores if scores is not None else {arm: {"sha256": arm_sha, "full": None}}
+    active_controls = controls or {}
+    reference = inventory(root / base, base_sha)
+    comp: dict = {
+        "control": base,
+        "control_sha256": base_sha,
+        "reference": reference,
+        "rec": {},
+        "query": {},
+        "live_cart": {},
+    }
+    scratch = Path(out_dir) if out_dir is not None else Path(".")
+    scratch.mkdir(parents=True, exist_ok=True)
+
+    def evaluate(kind: str, name: str, script: str, *args) -> None:
+        path = scratch / f"{base}__{name}.json"
+        subprocess.run(
+            [
+                python_exe,
+                "-O",
+                "ut1/source/" + script,
+                *map(str, args),
+                "--label-a",
+                base,
+                "--label-b",
+                arm,
+                "--n-boot",
+                "2500",
+                "--seed",
+                "42",
+                "--out-json",
+                str(path),
+            ],
+            check=True,
+        )
         row = json.loads(path.read_bytes())
         if type(row.get("experiment_go")) is not bool:
             raise ValueError("Missing paired verdict")
-        if kind == "rec" and (set(row["tasks"]) != {"IC", "NB"} or row["strict_strip_lag1h"] is not True
-                              or (row["ckpt_sha256_a"], row["ckpt_sha256_b"]) !=
-                              (cfg["anchor_sha"], scores[arm]["sha256"])):
+        if kind == "rec" and (
+            set(row["tasks"]) != {"IC", "NB"}
+            or row["strict_strip_lag1h"] is not True
+            or (row["ckpt_sha256_a"], row["ckpt_sha256_b"]) != (base_sha, arm_sha)
+        ):
             raise ValueError("Unbound REC comparison")
-        if kind == "query" and (row["banned_in_top5_a"] or row["banned_in_top5_b"]
-                                or row["n_clusters_client_id"] <= 0):
+        if kind == "query" and (
+            row["banned_in_top5_a"] or row["banned_in_top5_b"] or row["n_clusters_client_id"] <= 0
+        ):
             raise ValueError("Invalid query comparison")
-        results[kind][name] = row
+        comp[kind][name] = row
 
     for split in SPLITS:
         for view in VIEWS:
             suffix = Path("eval_" + split) / ("view_" + view)
-            evaluate("rec", f"{split}_{view}", "eval_rec_mb3x_dated5k_v71.py", "--split",
-                     "mb3x" if split == "mb3x" else "dated5k_in10k",
-                     "--score-a", root / base / suffix, "--score-b", root / arm / suffix)
-        pairs = [(base, tag) for tag in scores]
-        for tag, cross in cfg["controls"].items():
-            if cross["anchor"]:
+            evaluate(
+                "rec",
+                f"{split}_{view}",
+                "eval_rec_mb3x_dated5k_v71.py",
+                "--split",
+                "mb3x" if split == "mb3x" else "dated5k_in10k",
+                "--score-a",
+                root / base / suffix,
+                "--score-b",
+                root / arm / suffix,
+            )
+        pairs = [(base, tag) for tag in active_scores]
+        for tag, cross in active_controls.items():
+            if cross["anchor"] and base == active_controls.get("_anchor_arm", base):
                 pairs.append((tag, arm))
-        for a, b in pairs:
+        for left, right in dict.fromkeys(pairs):
             cart = f"live_cart_{split}"
-            results["live_cart"][f"{split}_{b}_vs_{a}"] = cart_bootstrap(root / a / cart, root / b / cart)
+            comp["live_cart"][f"{split}_{right}_vs_{left}"] = cart_bootstrap(
+                root / left / cart, root / right / cart
+            )
     for name in QUERIES:
-        evaluate("query", name, "eval_query_cluster_bootstrap_v71.py",
-                 "--preds-a", only(root / base / name, "*_preds_top5.npz"),
-                 "--preds-b", only(root / arm / name, "*_preds_top5.npz"))
-    results["decision"] = "REVIEW" if sla["certified_sla_pass"] else "HOLD_SLA"
-    return results
+        evaluate(
+            "query",
+            name,
+            "eval_query_cluster_bootstrap_v71.py",
+            "--preds-a",
+            only(root / base / name, "*_preds_top5.npz"),
+            "--preds-b",
+            only(root / arm / name, "*_preds_top5.npz"),
+        )
+    comp["summary"] = _summarize_comparison(arm, base, comp)
+    return comp
+
+
+def verdict(cfg, scores, sla) -> dict:
+    root, arm = Path(cfg["predictions"]), cfg["arm"]
+    if not isinstance(arm, str) or not IDENTIFIER.fullmatch(arm) or arm == "sla":
+        raise ValueError("Invalid comparison arm")
+    refs = normalize_compare_to(cfg)
+    if any(ref["arm"] == arm for ref in refs):
+        raise ValueError("Invalid comparison arm")
+    for tag, receipt in scores.items():
+        if inventory(root / tag, receipt["sha256"], cross=tag != arm, full=receipt["full"]) != receipt["files"]:
+            raise ValueError("Predictions changed since scoring")
+    primary = refs[0]
+    base = primary["arm"]
+    comparisons: dict[str, dict] = {}
+    quality_summary: dict[str, dict[str, int]] = {}
+    anchor_arm = cfg.get("anchor", base)
+    for index, ref in enumerate(refs):
+        controls = cfg.get("controls", {}) if ref["arm"] == anchor_arm and index == 0 else {}
+        comp = compare_arms(
+            root,
+            arm,
+            scores[arm]["sha256"],
+            ref["arm"],
+            ref["sha256"],
+            python_exe=cfg["python"],
+            scores=scores if index == 0 else {arm: scores[arm]},
+            controls=controls,
+        )
+        comparisons[ref["arm"]] = comp
+        quality_summary[ref["arm"]] = comp["summary"]
+    primary_comp = comparisons[base]
+    sla_pass = bool(sla["certified_sla_pass"])
+    policy = cfg.get("decision_policy")
+    if not sla_pass:
+        decision = "HOLD_SLA"
+    elif isinstance(policy, dict):
+        min_wins = int(policy.get("min_sig_wins", 1))
+        max_losses = int(policy.get("max_sig_losses", 0))
+        if any(summary["sig_losses"] > max_losses for summary in quality_summary.values()):
+            decision = "REJECT_REGRESSION"
+        elif all(summary["sig_wins"] >= min_wins for summary in quality_summary.values()):
+            decision = "PROMOTE_CANDIDATE"
+        else:
+            decision = "REVIEW"
+    else:
+        decision = "REVIEW"
+    return {
+        "arm": arm,
+        "control": base,
+        "compare_to": refs,
+        "tier": "exploratory",
+        "sla": sla,
+        "sla_pass": sla_pass,
+        "reference": primary_comp["reference"],
+        "scores": scores,
+        "rec": primary_comp["rec"],
+        "query": primary_comp["query"],
+        "live_cart": primary_comp["live_cart"],
+        "comparisons": comparisons,
+        "quality_summary": quality_summary,
+        "decision": decision,
+    }

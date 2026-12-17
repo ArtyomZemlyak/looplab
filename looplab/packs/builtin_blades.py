@@ -450,7 +450,11 @@ def _pack_manifests(pack: str, source: str, digest: str) -> Iterator[d.FrozenMan
     expected_pack = pack if pack == "publish" else f"pack:{pack}"
     for number, document in enumerate(documents, 1):
         try:
-            manifest = parse_manifest(document, code_digest=digest)
+            parsed = parse_manifest(document, code_digest=digest)
+            manifest = parse_manifest(
+                d.canonical_json({**parsed.manifest, "version": f"{parsed.version}-{digest[:12]}"}),
+                code_digest=digest,
+            )
             if manifest.manifest.get("pack") != expected_pack:
                 raise invalid(f"Manifest pack must be {expected_pack}")
             overrides = manifest.manifest.get("preset_enforcement", {})

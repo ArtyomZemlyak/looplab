@@ -869,7 +869,8 @@ class UT1MLRunner:
         actor = runtime.owner
         settled: list[d.Obligation] = []
         snapshot = runtime.service.status(c.StatusCommand(study_id, "full"), actor)
-        assert isinstance(snapshot, d.AuthoritySnapshot)
+        if not isinstance(snapshot, d.AuthoritySnapshot):
+            raise TypeError("Expected a full AuthoritySnapshot")
         pending = [
             ob for ob in snapshot.obligations
             if ob.study_id == study_id and ob.kind == "blade_verdict"
@@ -943,7 +944,8 @@ class UT1MLRunner:
         timeout_s: float | None = None, idempotency_key: str | None = None,
         profile: str | None = None, param_contract: ModelParamContract | None = None,
         require_packing_invariance: bool = False, resume: Mapping | None = None,
-        parent_attempt_ids: tuple[str, ...] = (), card_id: str | None = None, **launch_options,
+        parent_attempt_ids: tuple[str, ...] = (), card_id: str | None = None,
+        estimated_device_hours: float | None = None, **launch_options,
     ) -> d.CommandReceipt:
         """Freeze workspace source, build H200 fit->predict stages, and submit to authority."""
         from looplab.runtime.managed_stage import capture_source_with_git
@@ -968,6 +970,10 @@ class UT1MLRunner:
         source_ref, provenance = capture_source_with_git(
             workspace.resolve(), runtime.artifacts, runtime.owner, excluded={runtime.state_dir},
         )
+        computed_hours = (
+            estimated_device_hours if estimated_device_hours is not None
+            else sum(stage.resources.accelerator_count * (stage.timeout_s or 0) for stage in stages) / 3600
+        )
         payload = c.ExperimentPayload(
             parent_attempt_ids=parent_attempt_ids, git_provenance=provenance, card_id=card_id,
             experiment_id=experiment_id,
@@ -980,6 +986,7 @@ class UT1MLRunner:
             control_exp_id=control_exp_id,
             intervention=intervention or f"ut1:{preset_scale}:{PRESETS[preset_scale]}",
             scope_key=scope_key,
+            estimated_device_hours=computed_hours,
             source_ref=source_ref,
         )
         return runtime.service.submit(
@@ -995,7 +1002,8 @@ class UT1MLRunner:
         """Pin the settled parent prediction manifest and submit a zero-fit score-only evaluation."""
         runtime = self._require_runtime()
         snapshot = runtime.service.status(c.StatusCommand(study_id, "full"), runtime.owner)
-        assert isinstance(snapshot, d.AuthoritySnapshot)
+        if not isinstance(snapshot, d.AuthoritySnapshot):
+            raise TypeError("Expected a full AuthoritySnapshot")
         predict_stage = next(
             (row for row in snapshot.stages
              if row.attempt_id == parent_attempt_id and row.role == "predict" and row.output_manifest_ref),

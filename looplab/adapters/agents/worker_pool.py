@@ -148,7 +148,8 @@ class WorkerPool:
                 )
 
     def _connect(self) -> sqlite3.Connection:
-        assert self._state_path is not None
+        if self._state_path is None:
+            raise RuntimeError("WorkerPool persistence path is not configured")
         db = connect_journal(self._state_path)
         db.execute("PRAGMA synchronous=FULL")
         return db
@@ -592,7 +593,8 @@ def main() -> None:
     parser.add_argument("--registry", type=Path, action="append", default=[])
     options = parser.parse_args()
     order = decode_value(d.WaveOrder, json.load(sys.stdin.buffer))
-    assert isinstance(order, d.WaveOrder)
+    if not isinstance(order, d.WaveOrder):
+        raise TypeError("Expected a decoded WaveOrder")
     pool = WorkerPool(ExecBackend(BackendRegistry.from_yaml(options.registry)))
     key = d.ActionKey("wave-cli:" + d.content_digest(order))
     wave = pool.dispatch(order, key)

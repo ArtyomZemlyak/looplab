@@ -144,7 +144,11 @@ def _collect(
     metrics: dict[str, int | float] = {}
     refs: dict[str, ArtifactRef] = {}
     try:
-        name = metrics_file or ("metrics.json" if (root / "metrics.json").exists() else "PROGRESS.json")
+        name = metrics_file or (
+            "metrics.json" if (root / "metrics.json").exists()
+            else "PROGRESS.json" if (root / "PROGRESS.json").exists()
+            else "FIT_COMPLETE.json"
+        )
         metrics_path = contained_path(root, name)
         raw_ref = ingest_file(metrics_path, store, access, max_bytes=_JSON_LIMIT)
         with store.open(raw_ref, None, access) as source:

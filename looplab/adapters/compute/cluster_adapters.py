@@ -1059,7 +1059,8 @@ class SSHComputeBackend(_SSHNode):
     def _gang_observation(self, lookup: ExecutionLookup, *, cancel: bool = False) -> ExecutionObservation:
         key, fence = lookup.invocation_key, lookup.fence
         self._fence(key, fence)
-        assert self._gang_custody is not None
+        if self._gang_custody is None:
+            raise _unknown("SSH gang custody is unavailable")
         with self._gang_custody.locked(key) as path:
             record = _read(path)
             if record is None:

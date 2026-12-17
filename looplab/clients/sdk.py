@@ -317,6 +317,35 @@ class LoopLabClient:
     def renew_driver(self, study_id: str) -> dict[str, Any]:
         return self.call("start", study_id=study_id, takeover=False)
 
+    def cancel(
+        self,
+        study_id: str,
+        target_id: str,
+        *,
+        kind: str = "attempt",
+        reason: str = "Operator requested cancellation",
+        protocol_rev: int | None = None,
+        driver_term: int | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Cancel a queued, parked, or live attempt or stage via a revision-fenced plan amendment."""
+        if kind not in {"attempt", "stage"} or not target_id.strip() or not reason.strip():
+            raise ValueError("cancel requires study_id, target_id, kind in {'attempt','stage'}, and reason")
+        bucket = "stages" if kind == "stage" else "attempts"
+        plan = {bucket: {target_id: {"action": "cancel"}}}
+        arguments: dict[str, Any] = {
+            "study_id": study_id,
+            "kind": "amend",
+            "payload": {"reason": reason, "plan": plan},
+        }
+        if protocol_rev is not None:
+            arguments["protocol_rev"] = protocol_rev
+        if driver_term is not None:
+            arguments["driver_term"] = driver_term
+        if idempotency_key is not None:
+            arguments["idempotency_key"] = idempotency_key
+        return self.call("submit", **arguments)
+
     def call(self, verb: str, **arguments: Any) -> dict[str, Any]:
         reply = self.invoke(verb, arguments)
         if error := reply.error():

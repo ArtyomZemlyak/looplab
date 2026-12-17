@@ -22,16 +22,20 @@ def pipeline_view(
     """Group effective activations and their 30-day utility for both clients."""
     now = now or datetime.now(timezone.utc)
     shelves: dict[str, list[dict[str, Any]]] = {name: [] for name in SHELVES}
+    warnings: list[str] = []
     for manifest in registry.active(namespace_id, policy, include_off=True):
         selection = BladeSelection(manifest.blade_id, manifest.version)
         summary = telemetry_30d(registry, selection, now)
+        has_runner = getattr(registry, "has_runner", None)
+        bound = bool(has_runner(selection)) if callable(has_runner) else True
         shelf = SHELVES[0] if manifest.blocks and can_block(manifest.enforcement) else (
             SHELVES[1] if manifest.enforcement == "advisory" else SHELVES[2]
         )
-        shelves[shelf].append({
+        entry: dict[str, Any] = {
             "id": manifest.blade_id,
             "version": manifest.version,
             "id@version": f"{manifest.blade_id}@{manifest.version}",
+            "adapter_bound": bound,
             "on": to_wire(manifest.manifest["on"]),
             "blocks": list(manifest.blocks),
             "enforcement": manifest.enforcement,
@@ -42,12 +46,23 @@ def pipeline_view(
                 "choices": list(_TOGGLE_MODES),
                 "command": f"ll pipeline set {quote(manifest.blade_id)}",
             },
-        })
-    return {
+        }
+        if not bound and manifest.enforcement != "off":
+            note = (
+                f"Study {policy.revision.study_id} is pinned to {manifest.blade_id}@{manifest.version} "
+                f"with no active runner; run ll amend --study {quote(policy.revision.study_id)}"
+            )
+            entry["warning"] = note
+            warnings.append(note)
+        shelves[shelf].append(entry)
+    result: dict[str, Any] = {
         "study_id": policy.revision.study_id,
         "protocol_rev": policy.revision.protocol_rev,
         "shelves": [{"name": name, "blades": rows} for name, rows in shelves.items()],
     }
+    if warnings:
+        result["warnings"] = warnings
+    return result
 
 
 def _cell(value: object) -> str:
@@ -80,6 +95,8 @@ def format_pipeline(payload: dict[str, Any]) -> str:
         if len(rows) == 1:
             lines = ["(empty)"]
         sections.append("\n".join((shelf["name"], *lines)))
+    if payload.get("warnings"):
+        sections.append("\n".join(("Warnings", *(f"! {item}" for item in payload["warnings"]))))
     return "\n\n".join(sections)
 
 

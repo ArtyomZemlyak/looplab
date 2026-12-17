@@ -1132,7 +1132,8 @@ def _reconcile_namespace(
         if stage.execution_fence is None:
             raise ProtocolError(E.EXECUTION_UNKNOWN, "A restored invocation has no historical execution fence")
         leases.require_release_proof(stage, proof, stage.execution_fence.store_incarnation_id)
-        assert proof is not None  # The release validator rejects absent proofs.
+        if proof is None:
+            raise ProtocolError(E.EXECUTION_UNKNOWN, "Missing release proof for restored invocation")
         if proof.never_spawned:
             if stage.invocation_key in executed or costs.get(stage.invocation_key):
                 raise ProtocolError(E.INVALID_REQUEST, "Contradictory execution evidence")

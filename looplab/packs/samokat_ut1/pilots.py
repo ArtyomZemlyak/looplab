@@ -1,6 +1,7 @@
-"""Plan or submit two independent pilot DAGs through the existing local LoopLab client."""
+"""Plan or submit 1..N independent UT1 pilot DAGs through the existing local LoopLab client."""
 
 import argparse
+from dataclasses import replace
 import json
 from pathlib import Path
 import re
@@ -15,7 +16,7 @@ from . import pilot_worker
 from .ml_pipeline import (
     ArtifactPinRegistry, LAUNCH_PROFILES, UT1MLRunner, _override_flags, h200, load_param_contract, param_groups_digest,
 )
-from .open8 import IDENTIFIER, digest, inventory, public_only
+from .open8 import IDENTIFIER, compare_arms, digest, inventory, normalize_compare_to, public_only
 
 
 def _identifier(name):
@@ -30,15 +31,34 @@ def _abs_path(value, label: str) -> str:
     return value
 
 
-def _arm(common, arm, indices, pins):
+def _parse_gpu_indices(raw, *, count: int) -> tuple[int, ...]:
+    if raw is None or raw == () or raw == [] or raw == "":
+        return ()
+    if isinstance(raw, str):
+        parts = [part.strip() for part in raw.split(",") if part.strip() != ""]
+        if not parts or not all(part.isdigit() for part in parts):
+            raise ValueError("Invalid GPU index list")
+        indices = tuple(int(part) for part in parts)
+    elif isinstance(raw, (list, tuple)) and all(type(x) is int and x >= 0 for x in raw):
+        indices = tuple(raw)
+    else:
+        raise ValueError("Invalid GPU index list")
+    if len(indices) != count or len(set(indices)) != count:
+        raise ValueError(f"Expected {count} distinct GPU indices")
+    return indices
+
+
+def _arm(common, arm, pins):
     name, run = _identifier(arm["arm"]), _identifier(arm["run"])
     _abs_path(common["root"], "root")
     _abs_path(arm["workspace"], "workspace")
     _abs_path(arm["param_manifest"], "param_manifest")
-    profile_name = common.get("profile", "pilot_2gpu")
-    if profile_name not in LAUNCH_PROFILES or LAUNCH_PROFILES[profile_name].count != 2:
-        raise ValueError("Unsupported 2-GPU pilot profile")
+    profile_name = arm.get("profile", common.get("profile", "pilot_2gpu"))
+    if profile_name not in LAUNCH_PROFILES or LAUNCH_PROFILES[profile_name].count not in (2, 4):
+        raise ValueError("Unsupported UT1 pilot profile")
     profile = LAUNCH_PROFILES[profile_name]
+    world_size = profile.count
+    indices = _parse_gpu_indices(arm.get("gpus", arm.get("gpu_indices")), count=world_size)
     root = Path(common["root"])
     controls = arm.get("controls", {})
     checksums = arm.get("checksums", {})
@@ -48,19 +68,43 @@ def _arm(common, arm, indices, pins):
         _abs_path(path, "checksum path")
         if not isinstance(expected, str) or not re.fullmatch("[a-f0-9]{64}", expected):
             raise ValueError("Invalid input checksum")
-    cfg = {key: common[key] for key in ("python", "torchrun", "durable", "timeline", "query", "priors",
-                                        "cart", "anchor", "anchor_path", "anchor_sha")}
+    refs = normalize_compare_to(common, arm)
+    primary = refs[0]
+    anchor_arm = _identifier(common.get("anchor", primary["arm"]))
+    anchor_sha = common.get("anchor_sha", primary["sha256"])
+    anchor_path = common.get("anchor_path", "")
+    needs_anchor_weights = any(isinstance(ctrl, dict) and ctrl.get("anchor") is True for ctrl in controls.values())
+    if needs_anchor_weights and not anchor_path:
+        raise ValueError("anchor_path is required when cross-controls use anchor weights")
+    if anchor_path:
+        _abs_path(anchor_path, "anchor_path")
+    cfg = {key: common[key] for key in ("python", "torchrun", "durable", "timeline", "query", "priors", "cart")}
     q_sla_max = float(arm.get("query_l1024_p95_max_ms", common.get("query_l1024_p95_max_ms", 20.0)))
     if not 0.0 < q_sla_max <= 20.0:
         raise ValueError("Invalid query_l1024_p95_max_ms")
+    sla_mode = arm.get("sla_mode", common.get("sla_mode", "fail_closed"))
+    if sla_mode not in ("fail_closed", "hold"):
+        raise ValueError("Invalid sla_mode")
+    sla_quiet_host = arm.get("sla_quiet_host", common.get("sla_quiet_host", False))
+    if type(sla_quiet_host) is not bool:
+        raise ValueError("sla_quiet_host must be boolean")
+    decision_policy = arm.get("decision_policy", common.get("decision_policy"))
+    if decision_policy is not None and (
+        not isinstance(decision_policy, dict)
+        or any(type(decision_policy.get(k, 0)) is not int for k in ("min_sig_wins", "max_sig_losses"))
+    ):
+        raise ValueError("Invalid decision_policy")
     cfg.update(arm=name, run=run, output=str(root / name), predictions=str(root / "scores" / "preds"),
                pins=str(pins), steps=arm.get("steps", 11494), soa=arm["soa"], plan_fp=arm["plan_fp"],
                controls=controls, full=arm.get("full", False), discard=arm.get("discard", False),
-               checksums=checksums, indices=",".join(map(str, indices)),
-               query_l1024_p95_max_ms=q_sla_max,
+               checksums=checksums, indices=",".join(map(str, indices)), world_size=world_size,
+               anchor=anchor_arm, anchor_path=anchor_path, anchor_sha=anchor_sha, compare_to=refs,
+               query_l1024_p95_max_ms=q_sla_max, sla_mode=sla_mode,
                worker=pilot_worker.worker_digest(), param_sha=arm["param_sha"])
+    if decision_policy is not None:
+        cfg["decision_policy"] = decision_policy
     for key in ("output", "predictions", "soa", "python", "torchrun", "durable", "timeline", "query", "priors", "cart",
-                "anchor_path", "pins"):
+                "pins"):
         _abs_path(cfg[key], key)
     if (type(cfg["discard"]) is not bool or type(cfg["full"]) is not bool
             or not isinstance(cfg["anchor_sha"], str) or not re.fullmatch("[a-f0-9]{64}", cfg["anchor_sha"])
@@ -107,7 +151,8 @@ def _arm(common, arm, indices, pins):
            "UT1_REDUCE_SYNC": "1", "UT1_FAST_ALLREDUCE": "1",
            **common.get("env", {}), **arm.get("env", {}),
            "TORCHINDUCTOR_CACHE_DIR": str(root / ("inductor_" + name))}
-    resources = h200(2, gpu_indices=indices)
+    resources = h200(world_size, gpu_indices=indices)
+    sla_resources = replace(h200(1, gpu_indices=indices[:1]), reserve_node=sla_quiet_host)
     stages = [
         d.StageSpec("fit", "fit", (*cmd, *args), argv_overrides=flags, env=env, resources=resources,
                     timeout_s=profile.fit_timeout_s, outputs={"fit": "fit.json"}),
@@ -127,7 +172,7 @@ def _arm(common, arm, indices, pins):
         outputs[tag] = f"stage:{stage}/predictions"
     stages.append(d.StageSpec("sla", "benchmark", cmd, needs=("mirror", stages[-1].stage_id),
                               inputs={"ema": "stage:mirror/ema"}, outputs={"sla": "sla.json"}, env=env,
-                              resources=h200(1, gpu_indices=indices[:1]), timeout_s=1800))
+                              resources=sla_resources, timeout_s=1800))
     stages.append(d.StageSpec("bootstrap", "post", cmd, needs=tuple(s.stage_id for s in stages[2:]),
                               inputs={**outputs, "sla": "stage:sla/sla"}, outputs={"verdict": "verdict.json"},
                               resources=d.ResourceSpec(cpu_cores=4, ram_mib=32768), timeout_s=7200,
@@ -141,36 +186,79 @@ def _arm(common, arm, indices, pins):
 def plan_pair(recipe) -> dict:
     public_only(recipe)
     if (not isinstance(recipe, dict) or not isinstance(recipe.get("common"), dict)
-            or not isinstance(recipe.get("arms"), list) or len(recipe["arms"]) != 2
+            or not isinstance(recipe.get("arms"), list) or not (1 <= len(recipe["arms"]) <= 8)
             or not all(isinstance(x, dict) for x in recipe["arms"])):
-        raise ValueError("Expected a pilot pair recipe with common settings and two arms")
-    a, b = recipe["arms"]
+        raise ValueError("Expected a pilot recipe with common settings and 1..8 arms")
+    arms = recipe["arms"]
     common = recipe["common"]
-    tags = [_identifier(common["anchor"]), a["arm"], b["arm"], *a.get("controls", {}), *b.get("controls", {})]
-    if (len(set(tags)) != len(tags) or a["run"] == b["run"] or
-            (Path(a["soa"]) == Path(b["soa"]) and a["plan_fp"] != b["plan_fp"])):
+    output_tags = []
+    ref_tags = {ref["arm"] for ref in normalize_compare_to(common)}
+    if "anchor" in common:
+        ref_tags.add(_identifier(common["anchor"]))
+    for arm in arms:
+        output_tags.append(_identifier(arm["arm"]))
+        controls = arm.get("controls", {})
+        if not isinstance(controls, dict):
+            raise ValueError("Controls and checksums must be mappings")
+        output_tags.extend(_identifier(tag) for tag in controls)
+        for ref in normalize_compare_to(common, arm):
+            ref_tags.add(ref["arm"])
+    runs = [_identifier(arm["run"]) for arm in arms]
+    soa_conflict = any(
+        Path(arms[i]["soa"]) == Path(arms[j]["soa"]) and arms[i]["plan_fp"] != arms[j]["plan_fp"]
+        for i in range(len(arms))
+        for j in range(i + 1, len(arms))
+    )
+    if (
+        len(set(output_tags)) != len(output_tags)
+        or (ref_tags & set(output_tags))
+        or len(set(runs)) != len(runs)
+        or soa_conflict
+    ):
         raise ValueError("Colliding predictions, publications or incompatible SoA plans")
     pins = _state_dir().resolve() / "ut1_pack" / "pins.sqlite"
-    return {arm["arm"]: _arm(common, arm, indices, pins)
-            for arm, indices in ((a, (0, 1)), (b, (2, 3)))}
+    return {arm["arm"]: _arm(common, arm, pins) for arm in arms}
 
 
-def _check_common_inputs(common: dict, *, verify_anchor_digest: bool = False) -> None:
-    for key in ("cart", "anchor_path"):
-        target = Path(common[key])
-        if target.is_symlink() or not target.is_file() or not target.stat().st_size:
+plan_arms = plan_pair
+
+
+def _check_common_inputs(common: dict, *, arms: list[dict] | None = None, verify_anchor_digest: bool = False) -> None:
+    require_anchor_file = any(
+        isinstance(ctrl, dict) and ctrl.get("anchor") is True
+        for arm in (arms or ())
+        for ctrl in arm.get("controls", {}).values()
+    )
+    required_files = ["cart"]
+    if common.get("anchor_path") or require_anchor_file:
+        required_files.append("anchor_path")
+    for key in required_files:
+        target = Path(common.get(key, ""))
+        if not common.get(key) or target.is_symlink() or not target.is_file() or not target.stat().st_size:
             raise ValueError(f"Missing or empty shared input: {key}")
-    if verify_anchor_digest and digest(Path(common["anchor_path"])) != common["anchor_sha"]:
-        raise ValueError("Anchor checkpoint digest mismatch")
-    anchor_preds = Path(common["root"]) / "scores" / "preds" / common["anchor"]
-    inventory(anchor_preds, common["anchor_sha"])
+    refs_to_check: dict[str, str] = {}
+    for ref in normalize_compare_to(common):
+        refs_to_check[ref["arm"]] = ref["sha256"]
+    for arm in arms or ():
+        for ref in normalize_compare_to(common, arm):
+            if ref["arm"] in refs_to_check and refs_to_check[ref["arm"]] != ref["sha256"]:
+                raise ValueError(f"Conflicting sha256 for compare_to arm {ref['arm']}")
+            refs_to_check[ref["arm"]] = ref["sha256"]
+    if verify_anchor_digest and "anchor_path" in required_files:
+        expected_anchor_sha = common.get("anchor_sha", normalize_compare_to(common)[0]["sha256"])
+        if digest(Path(common["anchor_path"])) != expected_anchor_sha:
+            raise ValueError("Anchor checkpoint digest mismatch")
+    for ref_arm, ref_sha in refs_to_check.items():
+        anchor_preds = Path(common["root"]) / "scores" / "preds" / ref_arm
+        inventory(anchor_preds, ref_sha)
 
 
 def _check_arm_inputs(arm, stages, *, profile_id: str = "pilot_2gpu"):
     argv = stages[0].argv
     cfg = json.loads(argv[3])
     pilot_worker.check_inputs(cfg, argv[4:])
-    contract = load_param_contract(Path(arm["param_manifest"]), profile_id=profile_id)
+    effective_profile = arm.get("profile", profile_id)
+    contract = load_param_contract(Path(arm["param_manifest"]), profile_id=effective_profile)
     if contract.manifest_sha256 != arm["param_sha"] or cfg.get("param_groups") != param_groups_digest(
         Path(arm["param_manifest"]),
     ):
@@ -211,19 +299,19 @@ def _satisfy(client, study, payload, evidence, runner):
 
 
 def submit_pair(recipe, *, client=None, evidence=None, parked=False) -> dict:
-    """Submit parked arms, then release both with one revision-fenced amendment."""
+    """Submit parked arms, then release them with one revision-fenced amendment."""
     plans = plan_pair(recipe)
     study = recipe["study_id"]
     client = client or client_from_environment()
     snapshot, current, rev = _study_context(client, study)
-    if not any(row["blade_id"] == "ut1-cpu-guards" and row["version"] == "2.1.0"
+    if not any(row["blade_id"] == "ut1-cpu-guards" and str(row["version"]).startswith("2.1.")
                for row in rev["blade_manifests"]):
         raise ValueError("Activate the UT1 2.1 pack first")
     pack = _state_dir() / "ut1_pack"
     if not (pack / "pins.sqlite").is_file():
         raise ValueError("Local UT1 pack state does not match the client")
     runner = UT1MLRunner(pack, ArtifactPinRegistry(pack / "pins.sqlite"))
-    _check_common_inputs(recipe["common"], verify_anchor_digest=True)
+    _check_common_inputs(recipe["common"], arms=recipe["arms"], verify_anchor_digest=True)
     profile_id = recipe["common"].get("profile", "pilot_2gpu")
     prepared = []
     for arm in recipe["arms"]:
@@ -279,13 +367,16 @@ def submit_pair(recipe, *, client=None, evidence=None, parked=False) -> dict:
     if parked:
         return {"parked": list(plans), "released": []}
     plan = {"attempts": {name: {"action": "resume"} for name in plans}}
-    result = client.submit(c.SubmitAmend(study, c.AmendPayload("Release verified pilot pair", plan=plan),
+    result = client.submit(c.SubmitAmend(study, c.AmendPayload("Release verified pilot arms", plan=plan),
                                          **_fences(current)))
     return {"released": list(plans), "committed_seq": result["committed_seq"]}
 
 
+submit_arms = submit_pair
+
+
 def pair_status(recipe, *, client=None) -> dict:
-    """Collect both return-code vectors and only the verdicts bound to successful managed stages."""
+    """Collect return-code vectors and only the verdicts bound to successful managed stages."""
     from looplab.adapters.artifacts.local_cas import LocalCASArtifactStore
     from looplab.runtime.bash_reconcile import read_output_receipt
 
@@ -296,6 +387,7 @@ def pair_status(recipe, *, client=None) -> dict:
     arms = {}
     for spec in recipe["arms"]:
         name = spec["arm"]
+        expected_control = normalize_compare_to(recipe["common"], spec)[0]["arm"]
         row = next((a for a in snapshot["attempts"] if a["attempt_id"] == name), None)
         stages = {s["stage_id"]: s for s in snapshot["stages"] if s["attempt_id"] == name}
         result = {"state": row["state"] if row else "NOT_ADMITTED",
@@ -320,29 +412,81 @@ def pair_status(recipe, *, client=None) -> dict:
             raise ValueError("Unrelated verdict manifest")
         entry, = output["outputs"]["verdict"]["entries"]
         verdict = read_output_receipt(d.ArtifactRef(entry["sha256"]), store, access)
-        if verdict["arm"] != name or verdict["control"] != recipe["common"]["anchor"]:
+        if verdict["arm"] != name or verdict["control"] != expected_control:
             raise ValueError("Unrelated comparison")
         result.update(verdict=verdict, verdict_sha256=entry["sha256"])
-    return {"arms": arms, "complete": len(arms) == 2 and all("verdict" in r for r in arms.values())}
+    expected_count = len(recipe["arms"])
+    return {
+        "arms": arms,
+        "complete": bool(arms) and len(arms) == expected_count and all("verdict" in r for r in arms.values()),
+    }
+
+
+arms_status = pair_status
+
+
+def _resolve_scored_ckpt_sha(preds_root: Path, arm: str) -> str:
+    meta_path = preds_root / arm / "live_cart_mb3x.json"
+    if not meta_path.is_file():
+        raise ValueError(f"Scored predictions not found for {arm}: {meta_path}")
+    sha = json.loads(meta_path.read_bytes()).get("ckpt_sha256")
+    if not isinstance(sha, str) or not re.fullmatch("[a-f0-9]{64}", sha):
+        raise ValueError(f"Invalid ckpt_sha256 in {meta_path}")
+    return sha
 
 
 def main() -> int:
+    import tempfile
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("recipe", type=Path)
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--submit", action="store_true")
     action.add_argument("--status", action="store_true")
+    action.add_argument(
+        "--head-to-head",
+        nargs=2,
+        metavar=("CANDIDATE", "REFERENCE"),
+        help="Run CPU Open-8 paired bootstrap between two scored arms in root/scores/preds",
+    )
     parser.add_argument("--parked", action="store_true")
     parser.add_argument("--evidence-dir", type=Path)
     options = parser.parse_args()
     recipe = json.loads(options.recipe.read_bytes())
+    if options.head_to_head:
+        public_only(recipe)
+        cand, base = options.head_to_head
+        common = recipe["common"]
+        preds_root = Path(common["root"]) / "scores" / "preds"
+        cand_sha = _resolve_scored_ckpt_sha(preds_root, cand)
+        base_sha = _resolve_scored_ckpt_sha(preds_root, base)
+        workspace = Path(recipe["arms"][0]["workspace"])
+        with tempfile.TemporaryDirectory(prefix="ut1_h2h_") as scratch:
+            prev_cwd = Path.cwd()
+            try:
+                import os
+
+                os.chdir(workspace)
+                comp = compare_arms(
+                    preds_root,
+                    cand,
+                    cand_sha,
+                    base,
+                    base_sha,
+                    python_exe=common["python"],
+                    out_dir=Path(scratch),
+                )
+            finally:
+                os.chdir(prev_cwd)
+        print(json.dumps({"arm": cand, "control": base, **comp}, allow_nan=False))
+        return 0
     if options.status:
         status = pair_status(recipe)
         print(json.dumps(status, allow_nan=False))
         return 0 if status["complete"] else 1
     if not options.submit:
         plans = plan_pair(recipe)
-        _check_common_inputs(recipe["common"])
+        _check_common_inputs(recipe["common"], arms=recipe["arms"])
         profile_id = recipe["common"].get("profile", "pilot_2gpu")
         for arm in recipe["arms"]:
             _check_arm_inputs(arm, plans[arm["arm"]], profile_id=profile_id)

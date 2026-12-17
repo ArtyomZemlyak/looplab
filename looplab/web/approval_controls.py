@@ -75,5 +75,6 @@ def decide(service: KernelService, actor: d.AccessContext, obligation_id: str, d
     # The canonical next verb selects by priority and kind. It cannot safely claim a
     # specific row when two obligations of that kind are displayed in the inbox.
     service.authority.transact(d.LockScope(actor.namespace_id, ("namespace",)), claim)
-    assert command is not None
+    if command is None:
+        raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Approval claim did not produce an ACK command")
     return service.ack(command, actor)

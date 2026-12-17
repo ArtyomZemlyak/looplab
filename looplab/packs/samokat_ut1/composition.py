@@ -12,13 +12,14 @@ from pathlib import Path
 from looplab.adapters.agents.exec_backend import BackendRegistry
 from looplab.adapters.authority.sqlite_store import check_local_filesystem
 from looplab.adapters.isolation.protected_vault import ProtectedSigner, ProtectedVault
+from looplab.blades.registry import ACCELERATOR_GATE
 from looplab.bootstrap import LocalRuntime, build_local_runtime
 from looplab.packs.builtin_blades import apply_preset
 from looplab.packs.trust.alpha_spending import AlphaSpendingLedger
 from looplab.protocol import dto as d
 from looplab.protocol.errors import ErrorCode, ProtocolError, refuse_admission
 
-from . import BLADE_GUARD, Services, guard_verifier, register
+from . import BLADE_GUARD, GUARD_ENFORCEMENT, Services, guard_verifier, register
 from .open8 import public_only
 from .ml_pipeline import ArtifactPinRegistry, UT1MLRunner, simulated_h200_inventory, validate_fit_outputs
 from .reporting_governance import (
@@ -231,13 +232,23 @@ def build_runtime(
             base = apply_preset(registry, study.preset_id, actor=owner)
             if study.study_id not in studies:
                 return base
-            if study.preset_id != preset:
-                raise ProtocolError(ErrorCode.INVALID_REQUEST, "Selected studies must use the heavy-gpu-ddp preset")
+            if study.preset_id not in {preset, "classic-ml-fast"}:
+                raise ProtocolError(
+                    ErrorCode.INVALID_REQUEST, "Selected studies must use heavy-gpu-ddp or classic-ml-fast",
+                )
             revision = d.ProtocolRevision(study.study_id, study.protocol_rev, "", "")
             if selections is None:
                 raise RuntimeError("Pack registration is incomplete")
             policy = d.PolicySnapshot(revision)
-            return (*base, *(registry.activate(selection, policy, owner) for selection in selections))
+            adjusted_base = tuple(
+                registry.activate(
+                    d.BladeSelection(row.blade_id, row.version), policy, owner, enforcement=GUARD_ENFORCEMENT,
+                )
+                if ACCELERATOR_GATE in row.blocks and row.enforcement == "blocking"
+                else row
+                for row in base
+            )
+            return (*adjusted_base, *(registry.activate(selection, policy, owner) for selection in selections))
         return resolve
 
     extra = dict(runtime_options.pop("accept", {}))
@@ -304,7 +315,15 @@ def build_runtime(
         else:
             configured = services(base_runtime) if callable(services) else services
         verify_pack_guard = guard_verifier(configured, policy_for=ml_runner.guard_policy)
-        selections = register(base_runtime.blades, d.OwnerGrant(base_runtime.owner), services=configured)
+        redteam_cron = bool(
+            runtime_options.get("agent_registry")
+            or review_roles
+            or os.getenv("LOOPLAB_UT1_REDTEAM_CRON", "").strip().lower() in {"1", "true", "yes"}
+        )
+        selections = register(
+            base_runtime.blades, d.OwnerGrant(base_runtime.owner), services=configured,
+            enable_redteam_cron=redteam_cron,
+        )
         for study, journal in resolved_registries.items():
             journal.project(base_runtime.knowledge, base_runtime.owner, study=study)
         review_worker = ReviewWorker(base_runtime, review_queue, roles=review_roles)
@@ -389,6 +408,30 @@ def from_env() -> UT1Runtime:
             raise ValueError("Expected contract names mapped to evaluator argument vectors")
         open_evaluators = {**(open_evaluators or {}), **{name: tuple(args) for name, args in commands.items()}}
     backup = os.getenv("LOOPLAB_BACKUP_DIR")
+    report_routes: dict[str, str] | None = None
+    if raw_routes := os.getenv("LOOPLAB_UT1_REPORT_ROUTES_JSON"):
+        loaded_routes = json.loads(raw_routes)
+        if not isinstance(loaded_routes, dict) or not all(
+            isinstance(k, str) and k and isinstance(v, str) and v for k, v in loaded_routes.items()
+        ):
+            raise ValueError("LOOPLAB_UT1_REPORT_ROUTES_JSON must map report kinds to parent page IDs")
+        report_routes = loaded_routes
+    xhtml_validator: Callable[[bytes], Mapping] | None = None
+    if validator_cmd := os.getenv("LOOPLAB_UT1_XHTML_VALIDATOR"):
+        import subprocess
+        import sys
+        from tempfile import NamedTemporaryFile
+
+        def _external_xhtml_validator(raw: bytes, script: str = validator_cmd) -> Mapping:
+            with NamedTemporaryFile(suffix=".xhtml") as tmp:
+                tmp.write(raw)
+                tmp.flush()
+                proc = subprocess.run(
+                    [sys.executable, script, tmp.name], capture_output=True, text=True, timeout=30, check=False,
+                )
+            return {"errors": 0 if proc.returncode == 0 else 1, "returncode": proc.returncode}
+
+        xhtml_validator = _external_xhtml_validator
     vault_key_hex = os.getenv("LOOPLAB_UT1_VAULT_KEY_HEX")
     signer = ProtectedSigner(bytes.fromhex(vault_key_hex)) if vault_key_hex else None
     alpha_family = os.getenv("LOOPLAB_UT1_ALPHA_FAMILY")
@@ -400,6 +443,8 @@ def from_env() -> UT1Runtime:
         inventory_provider=inventory,
         agent_registry=agent_registry,
         open_evaluators=open_evaluators,
+        report_routes=report_routes,
+        xhtml_validator=xhtml_validator,
         protected_signer=signer,
         alpha_family_id=alpha_family,
         backup_dir=Path(backup) if backup else None,

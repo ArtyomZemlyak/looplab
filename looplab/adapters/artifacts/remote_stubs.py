@@ -58,7 +58,8 @@ class S3ParquetArtifactStore(LocalCASArtifactStore):
                 response.get("Error", {}).get("Code"))
 
     def _write(self, key: str, source: BinaryIO, size: int) -> None:
-        assert self.client is not None
+        if self.client is None:
+            raise RuntimeError("S3 client is not configured")
         try:
             self.client.put_object(Bucket=self.bucket, Key=self._key(key), Body=source,
                                    ContentLength=size, IfNoneMatch="*")
@@ -69,7 +70,8 @@ class S3ParquetArtifactStore(LocalCASArtifactStore):
 
     @contextmanager
     def _read(self, key: str) -> Iterator[BinaryIO]:
-        assert self.client is not None
+        if self.client is None:
+            raise RuntimeError("S3 client is not configured")
         try:
             response = self.client.get_object(Bucket=self.bucket, Key=self._key(key))
         except Exception as exc:  # noqa: BLE001 — preserve all client failures other than missing keys.

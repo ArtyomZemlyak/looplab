@@ -124,7 +124,8 @@ class ManagedStageFiles:
         self, snapshot: d.AuthoritySnapshot, stage: d.StageRun, access: d.AccessContext,
     ) -> tuple[Path, dict[str, str]] | None:
         attempt = next(row for row in snapshot.attempts if row.attempt_id == stage.attempt_id)
-        assert stage.spec is not None
+        if stage.spec is None:
+            raise ProtocolError(ErrorCode.INVALID_REQUEST, "Managed stage preparation requires a frozen StageSpec")
         if stage.role == "score" and stage.spec.evaluator_ref in self.open_evaluators:
             return self._prepare_open_score(snapshot, attempt, stage, access)
         if attempt.source_ref is None:
@@ -161,6 +162,7 @@ class ManagedStageFiles:
             "LOOPLAB_ATTEMPT_ID": stage.attempt_id, "LOOPLAB_CONFIG_DIGEST": attempt.applied_config_digest,
             "LOOPLAB_RUN_DIR": str(root), "LOOPLAB_STAGE_DIR": str(root),
             "LOOPLAB_STAGE_ID": stage.stage_id, "LOOPLAB_OUT_DIR": str(cwd),
+            "LOOPLAB_METRICS_PATH": str(cwd / "metrics.json"),
             "LOOPLAB_STAGE_INPUTS": d.canonical_json(inputs).decode(),
         }
 
@@ -168,7 +170,8 @@ class ManagedStageFiles:
         self, snapshot: d.AuthoritySnapshot, attempt: d.Attempt, stage: d.StageRun, access: d.AccessContext,
     ) -> tuple[Path, dict[str, str]]:
         spec = stage.spec
-        assert spec is not None
+        if spec is None:
+            raise ProtocolError(ErrorCode.INVALID_REQUEST, "Open scoring requires a frozen StageSpec")
         experiment = next(row for row in snapshot.experiments if row.experiment_id == attempt.experiment_id)
         revision = next(row for row in snapshot.revisions
                         if (row.study_id, row.protocol_rev) == (attempt.study_id, attempt.protocol_rev))
@@ -192,6 +195,7 @@ class ManagedStageFiles:
         predictions = root / "inputs" / "predictions"
         _project(OutputTree.from_wire(outputs["predictions"]), predictions, self.store, access)
         return work, {"LOOPLAB_OUT_DIR": str(work), "LOOPLAB_STAGE_ID": stage.stage_id,
+                      "LOOPLAB_METRICS_PATH": str(work / "metrics.json"),
                       "LOOPLAB_STAGE_INPUTS": d.canonical_json({"predictions": str(predictions)}).decode()}
 
     def settle(
@@ -200,7 +204,8 @@ class ManagedStageFiles:
         work = self.root / stage.invocation_key / "work"
         if observed.state != d.StageState.SUCCEEDED:
             return observed, ()
-        assert stage.spec is not None
+        if stage.spec is None:
+            raise ProtocolError(ErrorCode.INVALID_REQUEST, "Managed stage settlement requires a frozen StageSpec")
         if not work.is_dir():
             return (replace(observed, state=d.StageState.FAILED) if stage.spec.outputs else observed), ()
         try:
@@ -221,3 +226,71 @@ class ManagedStageFiles:
             retry = isinstance(error, ProtocolError) and error.detail.retryable
             return replace(observed, state=d.StageState.EXITED if retry else d.StageState.FAILED), ()
         return replace(observed, output_manifest_ref=ref.sha256), (ref,)
+
+    def collect_stage_evidence(
+        self, stage: d.StageRun, observed: d.ExecutionObservation,
+        artifacts: tuple[d.ArtifactRef, ...], access: d.AccessContext,
+    ) -> d.StageEvidence:
+        """Read self-reported JSON metrics from a managed stage when no custom scorer is attached."""
+        from looplab.runtime.bash_reconcile import _JSON_LIMIT, _finite_metric, _parse_json, ingest_file
+
+        if observed.state != d.StageState.SUCCEEDED or stage.spec is None:
+            return d.StageEvidence()
+        if stage.role == "score":
+            return self._collect_open_score_evidence(stage, access)
+        root = self.root / stage.invocation_key
+        work = root / "work"
+        if work.is_dir():
+            try:
+                cwd = contained_path(work, stage.spec.cwd)
+                search_roots = (cwd, root) if cwd != root else (cwd,)
+                for folder in search_roots:
+                    for candidate in ("metrics.json", "PROGRESS.json", "FIT_COMPLETE.json"):
+                        target = contained_path(folder, candidate)
+                        if not target.is_file():
+                            continue
+                        raw_ref = ingest_file(target, self.store, access, max_bytes=_JSON_LIMIT)
+                        with self.store.open(raw_ref, None, access) as source:
+                            row = _parse_json(source.read(_JSON_LIMIT + 1), candidate)
+                        if isinstance(row, Mapping):
+                            metrics = {key: value for key, value in row.items() if _finite_metric(value)}
+                            if metrics:
+                                return d.StageEvidence(
+                                    metrics=metrics,
+                                    measurement_validity=d.MeasurementValidity.UNVERIFIED_SELF_REPORTED,
+                                    evidence_ref=raw_ref.sha256,
+                                    artifact_refs=(raw_ref,),
+                                )
+            except (OSError, ValueError, RecursionError, ProtocolError):
+                pass
+        if artifacts:
+            return d.StageEvidence(evidence_ref=artifacts[0].sha256)
+        return d.StageEvidence()
+
+    def _collect_open_score_evidence(self, stage: d.StageRun, access: d.AccessContext) -> d.StageEvidence:
+        """Read open-evaluator score.json into VALID_OBSERVED metrics when present."""
+        from looplab.runtime.bash_reconcile import _JSON_LIMIT, _finite_metric, _parse_json, ingest_file
+
+        work = self.root / stage.invocation_key / "work"
+        if not work.is_dir():
+            return d.StageEvidence()
+        for candidate in ("score.json", "metrics.json"):
+            try:
+                target = contained_path(work, candidate)
+                if not target.is_file():
+                    continue
+                raw_ref = ingest_file(target, self.store, access, max_bytes=_JSON_LIMIT)
+                with self.store.open(raw_ref, None, access) as source:
+                    row = _parse_json(source.read(_JSON_LIMIT + 1), candidate)
+                if isinstance(row, Mapping):
+                    metrics = {key: value for key, value in row.items() if _finite_metric(value)}
+                    if metrics:
+                        return d.StageEvidence(
+                            metrics=metrics,
+                            measurement_validity=d.MeasurementValidity.VALID_OBSERVED,
+                            evidence_ref=raw_ref.sha256,
+                            artifact_refs=(raw_ref,),
+                        )
+            except (OSError, ValueError, RecursionError, ProtocolError):
+                continue
+        return d.StageEvidence()

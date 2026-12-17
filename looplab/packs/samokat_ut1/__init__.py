@@ -14,6 +14,20 @@ from . import ml_pipeline, reporting_governance, research_redteam
 Runner = Callable[[d.TaskEnvelope], d.AcceptanceReceipt]
 PACK = "samokat-ut1"
 BLADE_GUARD = "ut1-cpu-guards"
+PACK_VERSION_PREFIX = "2.1"
+PACK_BASE_VERSION = "2.1.0"
+_CLIENT_ONLY_FILES = frozenset({"pilots.py", "pilot_worker.py", "open8.py"})
+GUARD_ENFORCEMENT = (
+    'blocking_if("accelerator_count > 0 and (estimated_device_hours <= 0 or estimated_device_hours > 30 '
+    'or is_lockbox == True or inferential_tier != \'EXPLORATORY\')")'
+)
+AGENT_GUIDE = (
+    "Samokat UT1 pack:\n"
+    "  Pilots (1-2 arms)  python -m looplab.packs.samokat_ut1.pilots recipe.json [--submit|--status|--head-to-head]\n"
+    "  Recipe templates   looplab/packs/samokat_ut1/examples/single.json (1 arm), pair.json (2 arms)\n"
+    "  Multi-parent eval  common.compare_to=[{\"arm\":\"s4a_ema\",\"sha256\":\"...\"}] + query_l1024_p95_max_ms=19.2\n"
+    "  Launch profiles    pilot_2gpu (~15 dev-h, unblocked), full_05b_2gpu/4gpu, full_4b_4gpu (>30 dev-h, strict gate)"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,6 +130,20 @@ def _selftest_context() -> d.JSONMap:
     }
 
 
+def code_digest() -> str:
+    """Compute a deterministic digest of server-side pack handlers and prompts."""
+    source = Path(__file__).parent
+    return d.content_digest([
+        (path.relative_to(source).as_posix(), sha256(path.read_bytes()).hexdigest())
+        for path in sorted(source.rglob("*"))
+        if path.is_file() and path.suffix in {".py", ".md"}
+        and path.relative_to(source).as_posix() not in _CLIENT_ONLY_FILES
+    ])
+
+
+PACK_VERSION = f"{PACK_BASE_VERSION}-{code_digest()[:12]}"
+
+
 def install(
     registry: SQLiteBladeRegistry, policy: d.PolicySnapshot, actor: d.OwnerGrant, *, services: Services,
 ) -> tuple[d.FrozenManifest, ...]:
@@ -126,16 +154,17 @@ def install(
 
 def register(
     registry: SQLiteBladeRegistry, actor: d.OwnerGrant, *, services: Services,
+    version: str | None = None, enable_redteam_cron: bool = False,
 ) -> tuple[d.BladeSelection, ...]:
     """Rebind executable adapters on startup before replaying pinned studies."""
-    source = Path(__file__).parent
-    code_digest = d.content_digest([
-        (path.relative_to(source).as_posix(), sha256(path.read_bytes()).hexdigest())
-        for path in sorted(source.rglob("*")) if path.is_file() and path.suffix in {".py", ".md"}
-    ])
+    digest_hex = code_digest()
+    resolved_version = version or f"{PACK_BASE_VERSION}-{digest_hex[:12]}"
+    redteam_triggers: dict[str, object] = (
+        {"cron": research_redteam.CRON, "manual": True} if enable_redteam_cron else {"manual": True}
+    )
     bindings = (
         (BLADE_GUARD, "validator", {"events": ["attempt.snapshot_frozen"]}, _cpu_runner),
-        ("ut1-redteam", "cognition", {"cron": research_redteam.CRON, "manual": True}, services.redteam),
+        ("ut1-redteam", "cognition", redteam_triggers, services.redteam),
         ("ut1-deep-research", "cognition", {"manual": True}, services.literature),
         ("ut1-reporting", "projector", {"manual": True}, services.reporting),
     )
@@ -144,18 +173,18 @@ def register(
         blocking = blade_id == BLADE_GUARD
         passing, failing = {"selftest": "positive"}, {"selftest": "negative"}
         manifest = parse_manifest(d.canonical_json({
-            "api_version": "looplab.blade/v1", "id": blade_id, "version": "2.1.0",
+            "api_version": "looplab.blade/v1", "id": blade_id, "version": resolved_version,
             "authority_tier": "authority" if blocking else "non_authority",
             "pack": f"pack:{PACK}", "kind": kind, "implementation": {"adapter": "python-pure", "entry": blade_id},
             "on": triggers, "blocks": ["accelerator_lease_grant"] if blocking else [],
-            "enforcement": 'blocking_if("accelerator_count > 0")' if blocking else "async",
+            "enforcement": GUARD_ENFORCEMENT if blocking else "async",
             "origin": {"type": "user_request", "ref": "docs/samokat-pipeline.md"},
             "selftest": {"positive": [{"input": failing, "expected": "fail"}],
                          "negative": [{"input": passing, "expected": "pass"}]},
             "timeout_s": 60, "budget_usd": 0.0,
             "fallback": {"action": "hold_transition" if blocking else "skip_recorded",
                          "reason": "Evidence unavailable"},
-        }), code_digest=code_digest)
+        }), code_digest=digest_hex)
         ref = d.ArtifactRef(manifest.manifest_digest)
         revision = registry.install(d.VerifiedBundle(manifest, ref), actor)
         registry.bind_runner(revision, runner, actor)
@@ -165,4 +194,7 @@ def register(
     return tuple(installed)
 
 
-__all__ = ["Services", "guard_verifier", "install", "ml_pipeline", "reporting_governance", "research_redteam"]
+__all__ = [
+    "AGENT_GUIDE", "GUARD_ENFORCEMENT", "PACK_BASE_VERSION", "PACK_VERSION", "PACK_VERSION_PREFIX",
+    "Services", "code_digest", "guard_verifier", "install", "ml_pipeline", "reporting_governance", "research_redteam",
+]

@@ -163,7 +163,8 @@ def role_output_verifier(
         else:
             raise ValueError("Role output must provide machine-readable JSON")
         validate_json_schema(parsed, ROLE_OUTPUT_SCHEMA)
-        assert isinstance(parsed, Mapping)
+        if not isinstance(parsed, Mapping):
+            raise ValueError("Role output must be a JSON object")
         if allowed_evidence_refs is not None:
             for finding in parsed["findings"]:
                 refs = set(finding["evidence_refs"])

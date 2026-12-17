@@ -520,7 +520,8 @@ class RuntimeSupervisor:
     async def _dispatch_events(
         self, events: tuple[d.AuthorityEvent, ...], snapshot: d.AuthoritySnapshot,
     ) -> None:
-        assert self.dispatcher is not None
+        if self.dispatcher is None:
+            return
         studies = {study.study_id: study for study in snapshot.studies}
         revisions = {(row.study_id, row.protocol_rev): row for row in snapshot.revisions}
         try:
@@ -551,7 +552,8 @@ class RuntimeSupervisor:
         return {"domain": study.domain_id, "preset": study.preset_id}
 
     async def _run_timers(self, snapshot: d.AuthoritySnapshot) -> int:
-        assert self.dispatcher is not None
+        if self.dispatcher is None:
+            return 0
         counts = Counter(row.study_id for row in snapshot.attempts if row.state in TERMINAL_ATTEMPTS)
         active = {(row.study_id, row.protocol_rev): row for row in snapshot.revisions}
         total = 0
@@ -1015,8 +1017,14 @@ class RuntimeSupervisor:
                 return stage
         if observed.state in TERMINAL_STAGES and self._evidence is not None:
             evidence = self._evidence(observed)
+        if (observed.state == d.StageState.SUCCEEDED and evidence == d.StageEvidence()
+                and self._stage_files is not None):
+            evidence = self._stage_files.collect_stage_evidence(stage, observed, artifacts, self.access)
         if artifacts:
-            evidence = replace(evidence, artifact_refs=(*evidence.artifact_refs, *artifacts))
+            evidence = replace(
+                evidence,
+                artifact_refs=tuple(dict.fromkeys((*evidence.artifact_refs, *artifacts))),
+            )
         if observed.state in TERMINAL_STAGES and observed.elapsed_s is not None and stage.spec is not None:
             hours = observed.elapsed_s * stage.spec.resources.accelerator_count / 3600
             evidence = replace(evidence, device_hours_spent=max(evidence.device_hours_spent, hours))

@@ -1172,10 +1172,11 @@ def test_k04_k13_ut1_ml_runner_gates_optimizer_proof_pins_and_s3_export(tmp_path
             protocol=c.ProtocolSpec(eval_contracts=(d.EvalContract("open", "c1", "val_explore", "ndcg"),)),
         ), runtime.owner)
 
-        # First submit holds on ut1-cpu-guards
+        # First submit (>30 dev-h budget) holds on ut1-cpu-guards
         held = runtime.ut1_ml.submit_experiment(
             "ut1", experiment_id="exp-1", attempt_id="att-1", arm_name="dual-probe",
-            commands=commands, workspace=workspace, accelerator_count=2, idempotency_key="sub-1",
+            commands=commands, workspace=workspace, accelerator_count=2, estimated_device_hours=36.0,
+            idempotency_key="sub-1",
         )
         assert held.error is not None and held.error.code == ErrorCode.ADMISSION_REFUSED
 
@@ -1191,7 +1192,8 @@ def test_k04_k13_ut1_ml_runner_gates_optimizer_proof_pins_and_s3_export(tmp_path
         # Resubmit with new key admits and settles fit -> predict on simulated 2xH200 with 0% real GPU
         admitted = runtime.ut1_ml.submit_experiment(
             "ut1", experiment_id="exp-1", attempt_id="att-1", arm_name="dual-probe",
-            commands=commands, workspace=workspace, accelerator_count=2, idempotency_key="sub-2",
+            commands=commands, workspace=workspace, accelerator_count=2, estimated_device_hours=36.0,
+            idempotency_key="sub-2",
         )
         assert admitted.error is None, admitted.error
         deadline = monotonic() + 10.0
@@ -1925,7 +1927,7 @@ def test_pack_upgrade_keeps_frozen_registrations_until_amend(tmp_path, monkeypat
         assert result.error is None, result.error
         previous, current = lab.authority.snapshot(query, lab.owner).revisions
         assert previous == old
-        for rev, version in ((old, "2.0.2"), (current, "2.1.0")):
+        for rev, version in ((old, "2.0.2"), (current, pack.PACK_VERSION)):
             rows = [r for r in rev.blade_manifests if r.blade_id.startswith("ut1-")]
             assert len(rows) == 4
             for row in rows:
@@ -2076,7 +2078,7 @@ def test_wave33_native(tmp_path, monkeypatch):
         check(not lab.service.start(c.StartCommand(
             create_spec=c.CreateStudySpec("ml", "training"), domain="domain", preset="heavy-gpu-ddp",
             protocol=c.ProtocolSpec(eval_contracts=(d.EvalContract("open", "c1", "val_explore", "rec"),),
-                                    device_hours_cap=50)), lab.owner).error)
+                                    device_hours_cap=120)), lab.owner).error)
         blocked = submit(lab, "bad", stage=d.StageSpec("predict", "predict", ("read", "/eval_NEw_19/data")))
         check(blocked.error and blocked.error.guard_id == "protected_release")
         check(not submit(lab, "old33", stage=d.StageSpec("post", "post", ("false",))).error)
@@ -2091,9 +2093,15 @@ def test_wave33_native(tmp_path, monkeypatch):
         check(not amend(lab, 2, runtime_gate="speedup", attempts={"old33": {"action": "supersede"}}).error)
         for arm in data["arms"]:
             arm["parents"] = ["speedup"]
-        check(set(submit_pair(data, client=client)["held"]) == {arm_a, arm_b})
-        result = submit_pair(data, client=client, parked=True,
-                             evidence=lambda env: evidence(env, data["arms"][0]["param_sha"]))
+        # Expensive >30 dev-h profile still blocks fail-closed without CPU evidence:
+        full_data = {
+            **data,
+            "common": {**common, "profile": "full_05b_2gpu"},
+            "arms": [{**a, "arm": a["arm"] + "_full", "run": a["run"] + "_full"} for a in data["arms"]],
+        }
+        check(set(submit_pair(full_data, client=client)["held"]) == {arm_a + "_full", arm_b + "_full"})
+        # Cheap <=30 dev-h exploratory pilot admits without blocking on CPU preflight:
+        result = submit_pair(data, client=client, parked=True)
         check(result["parked"] == [arm_a, arm_b])
         check(not pair_status(data, client=client)["complete"])
         check(not lab.tick().errors and not (tmp_path / arm_a).exists())
@@ -2101,7 +2109,7 @@ def test_wave33_native(tmp_path, monkeypatch):
         try:
             wait(lab, lambda: all((tmp_path / tag / "started").exists() for tag in (arm_a, arm_b)))
             a, b = [json.loads((tmp_path / tag / "started").read_text()) for tag in (arm_a, arm_b)]
-            check(a[0] == "0,1" and b[0] == "2,3" and a[1] != b[1] and (a[2], b[2]) == ("a", "b"))
+            check({a[0], b[0]} == {"0,1", "2,3"} and a[1] != b[1] and (a[2], b[2]) == ("a", "b"))
             check(a[3][a[3].index("--cat-id-dropout") + 1] == "0.0")
             check(b[3].count("--live-cart-lambda") == 1 and "0.02505165" in b[3])
         finally:
@@ -2484,3 +2492,301 @@ def test_pilot_argument_injection_inline_flags_and_pin_aliases(tmp_path):
     with pytest.raises(ValueError, match="Pinned"):
         pins.prune_disposable_fullstates(real_out, run_name="run", arm_name="arm")
     check(ckpt.exists())
+
+
+def test_p0_1_blade_code_digest_auto_version_and_probe_digest_repro(tmp_path: Path, monkeypatch) -> None:
+    from looplab.blades.pipeline_view import format_pipeline, pipeline_view
+    from looplab.packs.samokat_ut1 import composition
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    state = tmp_path / "state"
+    inv = ml.simulated_h200_inventory()
+
+    initial_digest = pack.code_digest()
+    expected_ver = f"2.1.0-{initial_digest[:12]}"
+    assert expected_ver == pack.PACK_VERSION
+
+    with composition.build_runtime(state, studies=frozenset({"ml"}), volatile_demo=True, inventory_provider=inv) as lab:
+        started = lab.service.start(
+            c.StartCommand(
+                create_spec=c.CreateStudySpec("ml", "ranking"),
+                domain="recsys",
+                preset="heavy-gpu-ddp",
+                protocol=c.ProtocolSpec(eval_contracts=(d.EvalContract("open", "c1", "val_explore", "rec"),)),
+            ),
+            lab.owner,
+        )
+        assert started.error is None
+        old_rev = lab.service.status(c.StatusCommand("ml", "full"), lab.owner).revisions[0]
+        old_versions = {m.blade_id: m.version for m in old_rev.blade_manifests if m.blade_id.startswith("ut1-")}
+        assert len(old_versions) == 4
+        assert all(v == pack.PACK_VERSION for v in old_versions.values())
+
+    new_digest = sha256(b"modified-pack-handler").hexdigest()
+    new_version = f"2.1.0-{new_digest[:12]}"
+    monkeypatch.setattr(pack, "code_digest", lambda: new_digest)
+    monkeypatch.setattr(pack, "PACK_VERSION", new_version)
+
+    with composition.build_runtime(state, studies=frozenset({"ml"}), volatile_demo=True, inventory_provider=inv) as lab:
+        snap = lab.service.status(c.StatusCommand("ml", "full"), lab.owner)
+        view = pipeline_view(lab.blades, d.PolicySnapshot(snap.revisions[-1]), namespace_id=lab.namespace_id)
+        ut1_items = [
+            item
+            for shelf in view["shelves"]
+            for item in shelf["blades"]
+            if item["id"].startswith("ut1-")
+        ]
+        assert ut1_items and all(item["adapter_bound"] is False for item in ut1_items)
+        assert view["warnings"] and "ll amend" in format_pipeline(view)
+
+        amended = lab.service.submit(
+            c.SubmitAmend("ml", c.AmendPayload("upgrade ut1 blades", preset="heavy-gpu-ddp"), protocol_rev=1),
+            lab.owner,
+        )
+        assert amended.error is None
+        snap2 = lab.service.status(c.StatusCommand("ml", "full"), lab.owner)
+        view2 = pipeline_view(lab.blades, d.PolicySnapshot(snap2.revisions[-1]), namespace_id=lab.namespace_id)
+        ut1_items2 = [
+            item
+            for shelf in view2["shelves"]
+            for item in shelf["blades"]
+            if item["id"].startswith("ut1-")
+        ]
+        assert all(item["version"] == new_version and item["adapter_bound"] is True for item in ut1_items2)
+        assert not view2.get("warnings")
+
+
+def test_p0_2_sla_19p2_propagation_fail_closed_hold_and_overlap_scale(tmp_path: Path, monkeypatch) -> None:
+    import sys
+
+    from looplab.packs.samokat_ut1 import pilot_worker
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    ckpt = tmp_path / "cand.pt"
+    ckpt.write_bytes(b"weights")
+    sha = sha256(b"weights").hexdigest()
+    receipt = {"path": str(ckpt), "sha256": sha}
+    keys = [f"{r}_L{cap}" for r in ("rec", "query", "live_cart") for cap in (192, 1024)]
+
+    work = tmp_path / "work"
+    bench = work / "ut1/c51_prep/bench_ut1_v40_honest_e2e_sla_v2.py"
+    bench.parent.mkdir(parents=True)
+    argv_out = tmp_path / "argv.json"
+    payload_file = tmp_path / "sla_payload.json"
+    rc_file = tmp_path / "sla_rc.txt"
+    bench.write_text(
+        "import json, sys\nfrom pathlib import Path\n"
+        f"Path({str(argv_out)!r}).write_text(json.dumps(sys.argv))\n"
+        f"Path('sla.json').write_bytes(Path({str(payload_file)!r}).read_bytes())\n"
+        f"sys.exit(int(Path({str(rc_file)!r}).read_text()))\n"
+    )
+
+    def make_sla(
+        *, q_p95: float, q_budget: float = 19.2, cert_pass: bool = True, ic_pct: float = 99.7, ic_frac: float = 0.997,
+    ):
+        return {
+            "checkpoint_sha256": sha,
+            "mode": "full-graph",
+            "n_iters": 500,
+            "device": "cuda",
+            "fp8_trunk": False,
+            "fused_bf16_trunk": True,
+            "fallback_count": 0,
+            "matrix_complete": True,
+            "forward_chaining_priors_verified": True,
+            "stress_query_oot_pass": True,
+            "qwen_layer_count": 24,
+            "query_l1024_sla_ms": q_budget,
+            "benchmark_pass": cert_pass,
+            "certified_sla_pass": cert_pass,
+            "aba_isolation": {k: {"exact_id_match": True, "max_score_diff": 0} for k in keys},
+            "results": {
+                k: {
+                    "p95_ms": q_p95 if k == "query_L1024" else 11.2,
+                    "n_iters": 500,
+                    **({"mean_eff_len_unrounded": 1024.0} if k == "query_L1024" else {}),
+                }
+                for k in keys
+            },
+            "parity": {
+                k: {
+                    "n_verified": 500,
+                    "cart_and_ban_leaks": 0,
+                    "exact_topk_matches_vs_bf16_eager": 4,
+                    "fused_bf16_graph_vs_nongraph_exact": 500,
+                    "fused_bf16_graph_vs_nongraph_max_abs_diff": 0,
+                    "mean_top5_overlap_pct": 99.7,
+                    "mean_top20_overlap_pct": 99.8,
+                    **(
+                        {
+                            "mean_top5_overlap_ic_pct": ic_pct,
+                            "mean_top5_overlap_nb_pct": 99.8,
+                            "mean_top20_overlap_ic_pct": 99.7,
+                            "mean_top20_overlap_nb_pct": 99.8,
+                            "top5_overlap_ic": ic_frac,
+                            "top5_overlap_nb": 0.998,
+                            "top20_overlap_ic": 0.997,
+                            "top20_overlap_nb": 0.998,
+                        }
+                        if k.startswith("rec_")
+                        else {}
+                    ),
+                }
+                for k in keys
+            },
+        }
+
+    monkeypatch.chdir(work)
+    monkeypatch.setenv("LOOPLAB_GPU_INDICES", "2")
+    cfg = {
+        "python": sys.executable,
+        "indices": "",
+        "query_l1024_p95_max_ms": 19.2,
+        "priors": str(tmp_path),
+        "timeline": str(tmp_path),
+        "query": str(tmp_path),
+        "cart": str(tmp_path / "cart.npz"),
+    }
+
+    payload_file.write_text(json.dumps(make_sla(q_p95=18.85, q_budget=19.2, cert_pass=True)))
+    rc_file.write_text("0")
+    pilot_worker._sla(cfg, receipt)
+    recorded_argv = json.loads(argv_out.read_text())
+    idx = recorded_argv.index("--query-l1024-sla-ms")
+    assert recorded_argv[idx + 1] == "19.2"
+
+    payload_file.write_text(json.dumps(make_sla(q_p95=18.85, q_budget=20.0, cert_pass=True)))
+    with pytest.raises(ValueError, match="query_l1024_sla_ms mismatch"):
+        pilot_worker._sla(cfg, receipt)
+
+    payload_file.write_text(json.dumps(make_sla(q_p95=19.35, q_budget=19.2, cert_pass=False)))
+    rc_file.write_text("1")
+    with pytest.raises(ValueError, match="cert500"):
+        pilot_worker._sla(cfg, receipt)
+
+    pilot_worker._sla({**cfg, "sla_mode": "hold"}, receipt)
+    payload_file.write_text(json.dumps(make_sla(q_p95=19.35, q_budget=19.2, cert_pass=True)))
+    with pytest.raises(ValueError, match="cert500"):
+        pilot_worker._sla({**cfg, "sla_mode": "hold"}, receipt)
+
+    bad_overlap = make_sla(q_p95=18.5, q_budget=19.2, cert_pass=True, ic_pct=0.996, ic_frac=0.996)
+    payload_file.write_text(json.dumps(bad_overlap))
+    rc_file.write_text("0")
+    with pytest.raises(ValueError, match="cert500"):
+        pilot_worker._sla(cfg, receipt)
+
+
+def test_p0_3_4_single_arm_dynamic_gpus_multi_parent_compare_to_and_h2h(tmp_path: Path, monkeypatch) -> None:
+    import subprocess
+    import sys
+
+    from looplab.packs.samokat_ut1 import composition, open8
+    from looplab.packs.samokat_ut1.pilots import main as pilots_main
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    data = recipe(tmp_path)
+    state = tmp_path / "engine"
+    monkeypatch.setenv("LOOPLAB_STATE_DIR", str(state))
+    common = data["common"]
+    preds = tmp_path / "scores/preds"
+
+    parent_ckpt = tmp_path / "parent_s4a.pt"
+    parent_ckpt.write_bytes(b"parent_s4a_weights")
+    parent_sha = sha256(parent_ckpt.read_bytes()).hexdigest()
+    for ref_arm, ref_ckpt in ((common["anchor"], common["anchor_path"]), ("parent_s4a_ema", str(parent_ckpt))):
+        batch = tmp_path / f"{ref_arm}_manifest.json"
+        batch.write_text(json.dumps(open8.manifest({**common, "predictions": str(preds)}, ref_arm, False)))
+        subprocess.run([common["torchrun"], "--manifest-json", str(batch), "--ckpt-path", ref_ckpt], check=True)
+
+    single_arm = {**data["arms"][1], "arm": "single_cand_ema", "run": "single_cand"}
+    (tmp_path / "single_cand_ema").mkdir()
+    single_common = {
+        k: v for k, v in common.items() if k not in {"anchor", "anchor_path", "anchor_sha"}
+    }
+    single_common.update(
+        query_l1024_p95_max_ms=19.2,
+        sla_quiet_host=True,
+        compare_to=[
+            {"arm": common["anchor"], "sha256": common["anchor_sha"]},
+            {"arm": "parent_s4a_ema", "sha256": parent_sha},
+        ],
+        decision_policy={"min_sig_wins": 0, "max_sig_losses": 0},
+    )
+    single_recipe = {"study_id": "ml", "common": single_common, "arms": [single_arm]}
+    planned = plan_pair(single_recipe)
+    assert list(planned) == ["single_cand_ema"]
+    assert planned["single_cand_ema"][0].resources.gpu_indices == ()
+    assert planned["single_cand_ema"][3].resources.node_exclusive is True
+
+    with composition.build_runtime(
+        state, studies=frozenset({"ml"}), volatile_demo=True, inventory_provider=ml.simulated_h200_inventory(),
+    ) as lab:
+        client = LoopLabClient(lab.service, lab.owner)
+        assert not lab.service.start(
+            c.StartCommand(
+                create_spec=c.CreateStudySpec("ml", "training"),
+                domain="recsys",
+                preset="heavy-gpu-ddp",
+                protocol=c.ProtocolSpec(
+                    eval_contracts=(d.EvalContract("open", "c1", "val_explore", "rec"),),
+                    device_hours_cap=80,
+                ),
+            ),
+            lab.owner,
+        ).error
+
+        blocker_gate = tmp_path / "hold_01"
+        blocker_spec = d.StageSpec(
+            "busy01",
+            "fit",
+            ("sh", "-c", f'while [ ! -e "{blocker_gate}" ]; do sleep 0.02; done'),
+            resources=ml.h200(2, gpu_indices=(0, 1)),
+            timeout_s=60,
+        )
+        assert not lab.service.submit(
+            c.SubmitExperiment(
+                "ml",
+                c.ExperimentPayload(
+                    "blocker", "blocker", "blocker", "open", "src", d.content_digest((blocker_spec,)),
+                    (blocker_spec,), estimated_device_hours=1.0,
+                ),
+            ),
+            lab.owner,
+        ).error
+        wait(
+            lab,
+            lambda: any(
+                a.attempt_id == "blocker" and a.state == d.AttemptState.RUNNING for a in snapshot(lab).attempts
+            ),
+        )
+
+        sub = submit_pair(single_recipe, client=client)
+        assert sub["released"] == ["single_cand_ema"]
+        try:
+            wait(lab, lambda: (tmp_path / "single_cand_ema" / "started").exists())
+            started_info = json.loads((tmp_path / "single_cand_ema" / "started").read_text())
+            assert started_info[0] == "2,3"
+        finally:
+            (tmp_path / "release").touch()
+            blocker_gate.touch()
+
+        wait(lab, lambda: all(a.state == d.AttemptState.SUCCEEDED for a in snapshot(lab).attempts))
+        st = pair_status(single_recipe, client=client)
+        assert st["complete"] is True
+        v = st["arms"]["single_cand_ema"]["verdict"]
+        assert set(v["comparisons"]) == {common["anchor"], "parent_s4a_ema"}
+        assert set(v["quality_summary"]) == {common["anchor"], "parent_s4a_ema"}
+        assert v["sla"]["query_l1024_sla_ms"] == 19.2
+        assert v["decision"] == "PROMOTE_CANDIDATE"
+
+    recipe_path = tmp_path / "single_recipe.json"
+    recipe_path.write_text(json.dumps(single_recipe))
+    monkeypatch.setattr(
+        sys, "argv", ["pilots", str(recipe_path), "--head-to-head", "single_cand_ema", "parent_s4a_ema"],
+    )
+    assert pilots_main() == 0
+
+    examples_dir = Path(pack.__file__).resolve().parent / "examples"
+    for name, expected_len in (("single.json", 1), ("pair.json", 2)):
+        tpl = json.loads((examples_dir / name).read_text(encoding="utf-8"))
+        assert len(plan_pair(tpl)) == expected_len

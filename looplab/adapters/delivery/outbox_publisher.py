@@ -299,7 +299,8 @@ class PublicationOutbox:
 
     def _verify(self, publisher: Publisher, job: PublicationJob) -> PublicationJob:
         receipt = job.receipt
-        assert receipt is not None
+        if receipt is None:
+            raise RuntimeError("Publication verification requires an existing receipt")
         try:
             scoped_readback = getattr(publisher, "readback_approved", None)
             readback = (scoped_readback(receipt.target, job.draft.preview, job.key) if callable(scoped_readback)

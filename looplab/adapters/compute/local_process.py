@@ -573,7 +573,8 @@ class LocalProcessBackend:
     ) -> ExecutionRef:
         """Start reaping and persist supervisor identity before sending the stage."""
         reaping = False
-        assert runner.stdin is not None
+        if runner.stdin is None:
+            raise _unknown("Supervisor stdin pipe is unavailable")
         try:
             with runner.stdin as gate:
                 try:

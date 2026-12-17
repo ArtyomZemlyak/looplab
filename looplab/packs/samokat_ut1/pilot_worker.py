@@ -51,12 +51,50 @@ def parse_cli_flags(args) -> tuple[dict[str, str], set[str]]:
     return scalars, switches
 
 
+def _is_num(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _valid_rec_split_overlap(parity: dict) -> bool:
+    pct_fields = (
+        "mean_top5_overlap_ic_pct",
+        "mean_top5_overlap_nb_pct",
+        "mean_top20_overlap_ic_pct",
+        "mean_top20_overlap_nb_pct",
+    )
+    split_fields = ("top5_overlap_ic", "top5_overlap_nb", "top20_overlap_ic", "top20_overlap_nb")
+    if any(field in parity for field in pct_fields):
+        if not all(_is_num(parity.get(field)) and 99.5 <= parity[field] <= 100.0 for field in pct_fields):
+            return False
+        for pf, sf in zip(pct_fields, split_fields, strict=True):
+            if sf in parity and (
+                not _is_num(parity[sf])
+                or not (0.995 <= parity[sf] <= 1.0)
+                or abs(float(parity[pf]) - float(parity[sf]) * 100.0) > 0.05
+            ):
+                return False
+        return True
+    all_pct = all(_is_num(parity.get(field)) and 99.5 <= parity[field] <= 100.0 for field in split_fields)
+    all_frac = all(_is_num(parity.get(field)) and 0.995 <= parity[field] <= 1.0 for field in split_fields)
+    return all_pct or all_frac
+
+
 def _ddp(cfg, args):
     port = os.environ["LOOPLAB_MASTER_PORT"]
-    if (os.environ["MASTER_PORT"] != port or os.environ["MASTER_ADDR"] != "127.0.0.1"
-            or os.environ["LOOPLAB_GPU_INDICES"] != cfg["indices"]):
+    world_size = int(cfg.get("world_size", 2))
+    raw_indices = os.environ.get("LOOPLAB_GPU_INDICES", "")
+    leased = [part for part in raw_indices.split(",") if part != ""]
+    pinned = cfg.get("indices", "")
+    if (
+        os.environ.get("MASTER_PORT") != port
+        or os.environ.get("MASTER_ADDR") != "127.0.0.1"
+        or len(leased) != world_size
+        or len(set(leased)) != world_size
+        or not all(part.isdigit() for part in leased)
+        or (pinned and raw_indices != pinned)
+    ):
         raise ValueError("Unexpected device or rendezvous binding")
-    subprocess.run([cfg["torchrun"], "--nproc_per_node=2", "--master_port=" + port, *args], check=True)
+    subprocess.run([cfg["torchrun"], f"--nproc_per_node={world_size}", "--master_port=" + port, *args], check=True)
 
 
 def check_inputs(cfg, args) -> None:
@@ -85,7 +123,13 @@ def check_inputs(cfg, args) -> None:
 def _fit(cfg, args):
     check_inputs(cfg, args)
     out = Path(cfg["output"])
-    out.mkdir(parents=True, exist_ok=False)
+    out.mkdir(parents=True, exist_ok=True)
+    if (
+        (out / "FIT_COMPLETE.json").exists()
+        or (out / (cfg["run"] + "_ema_fp32.pt")).exists()
+        or any(out.glob("*fullstate.pt"))
+    ):
+        raise ValueError("Refusing to overwrite an existing fit output directory")
     Path(os.environ["TORCHINDUCTOR_CACHE_DIR"]).mkdir(parents=True, exist_ok=True)
     durable = Path(cfg["durable"])
     durable.mkdir(parents=True, exist_ok=True)
@@ -119,8 +163,9 @@ def mirror(cfg, fit) -> dict:
     remote = durable / local.name
     report = durable / (run + "_FIT_COMPLETE.json")
     info = json.loads(fit)
+    expected_world = int(cfg.get("world_size", 2))
     if (info["status"] != run.upper() + "_FIT_COMPLETE" or info["ema_ckpt"] != str(local)
-            or info["world_size"] != 2 or info["total_steps"] != cfg["steps"]
+            or info["world_size"] != expected_world or info["total_steps"] != cfg["steps"]
             or info["plan_meta"]["plan_contract_fp"] != cfg["plan_fp"]
             or not info["config_fingerprint"] or local.samefile(remote)
             or report.samefile(local_report) or report.is_symlink() or local_report.is_symlink()
@@ -143,7 +188,23 @@ def _predict(cfg, weights, arm):
     batch = manifest(cfg, arm, full, cross=cross)
     _write("manifest.json", batch)
     root = Path(cfg["predictions"]) / arm
-    root.mkdir(parents=True, exist_ok=False)
+    if root.exists():
+        for meta in root.rglob("*.json"):
+            if meta.is_file():
+                meta_row = json.loads(_read_regular(meta))
+                if (
+                    isinstance(meta_row, dict)
+                    and "ckpt_sha256" in meta_row
+                    and meta_row["ckpt_sha256"] != weights["sha256"]
+                ):
+                    raise ValueError("Refusing to overwrite predictions from a different checkpoint")
+        try:
+            existing = inventory(root, weights["sha256"], cross=cross, full=full)
+        except (OSError, ValueError, json.JSONDecodeError):
+            existing = None
+        if existing is not None:
+            return {"arm": arm, "full": full, "sha256": weights["sha256"], "files": existing}
+    root.mkdir(parents=True, exist_ok=True)
     _ddp(cfg, ["ut1/source/score_ut1_v12.py", "--task", "batch_manifest", "--arm", arm,
                "--ckpt-path", weights["path"], "--ckpt-sha256", weights["sha256"],
                "--manifest-json", str(Path.cwd() / "manifest.json"),
@@ -154,12 +215,21 @@ def _predict(cfg, weights, arm):
 
 
 def _sla(cfg, receipt):
-    if os.environ["LOOPLAB_GPU_INDICES"] != cfg["indices"].split(",")[0]:
+    leased = [part for part in os.environ.get("LOOPLAB_GPU_INDICES", "").split(",") if part != ""]
+    pinned = [part for part in cfg.get("indices", "").split(",") if part != ""]
+    if len(leased) != 1 or not leased[0].isdigit() or (pinned and leased[0] != pinned[0]):
         raise ValueError("Expected one leased device")
+    q_p95_limit = float(cfg.get("query_l1024_p95_max_ms", 20.0))
+    if not 0 < q_p95_limit <= 20.0:
+        raise ValueError("Invalid query_l1024_p95_max_ms limit")
+    sla_mode = cfg.get("sla_mode", "fail_closed")
+    if sla_mode not in ("fail_closed", "hold"):
+        raise ValueError("Invalid sla_mode")
     cmd = [cfg["python"], "-O", "ut1/c51_prep/bench_ut1_v40_honest_e2e_sla_v2.py",
            "--source-dir", "ut1/source", "--ckpt", receipt["path"], "--ema-receipt", "ema",
            "--device", "cuda", "--mode", "full-graph", "--fused-bf16-trunk", "--certify-sla",
            "--stress-query-oot",
+           "--query-l1024-sla-ms", f"{q_p95_limit:.6g}",
            "--priors-root", cfg["priors"], "--n-iters", "500", "--n-verify", "500",
            "--rec-timeline", cfg["timeline"] + "/eval_mb3x",
            "--query-timeline", cfg["timeline"] + "/eval_oot_blike",
@@ -169,18 +239,16 @@ def _sla(cfg, receipt):
     if proc.returncode not in (0, 1) or not Path("sla.json").is_file():
         raise subprocess.CalledProcessError(proc.returncode or 1, cmd)
     report = json.loads(Path("sla.json").read_bytes())
+    reported_q_sla = report.get("query_l1024_sla_ms")
+    if reported_q_sla is not None and (
+        not _is_num(reported_q_sla) or abs(float(reported_q_sla) - q_p95_limit) > 1e-6
+    ):
+        raise ValueError("Missing or invalid cert500 evidence: query_l1024_sla_ms mismatch")
     expected = {f"{route}_L{cap}" for route in ("rec", "query", "live_cart") for cap in (192, 1024)}
     q_res = report.get("results", {}).get("query_L1024", {})
     q_len = q_res.get("mean_eff_len_unrounded")
     layers = report.get("qwen_layer_count")
-    q_p95_limit = float(cfg.get("query_l1024_p95_max_ms", 20.0))
-    if not 0 < q_p95_limit <= 20.0:
-        raise ValueError("Invalid query_l1024_p95_max_ms limit")
-    q_len_ok = (
-        isinstance(q_len, (int, float))
-        and not isinstance(q_len, bool)
-        and 1020 <= q_len <= 1024
-    )
+    q_len_ok = _is_num(q_len) and 1020 <= q_len <= 1024
     if (report.get("checkpoint_sha256") != receipt["sha256"] or report.get("mode") != "full-graph"
             or report.get("n_iters") != 500 or set(report.get("results", ())) != expected
             or set(report.get("parity", ())) != expected or set(report.get("aba_isolation", ())) != expected
@@ -198,35 +266,35 @@ def _sla(cfg, receipt):
                 report["certified_sla_pass"] is not True or report["benchmark_pass"] is not True
             ))):
         raise ValueError("Missing or invalid cert500 evidence")
-    split_fields = ("top5_overlap_ic", "top5_overlap_nb", "top20_overlap_ic", "top20_overlap_nb")
     for key in expected:
         parity = report["parity"][key]
         aba = report["aba_isolation"][key]
         res = report["results"][key]
         eager_exact = parity.get("exact_topk_matches_vs_bf16_eager") == 500
-        if key.startswith("rec_"):
-            split_ok = all(
-                isinstance(parity.get(field), (int, float))
-                and not isinstance(parity.get(field), bool)
-                and (parity[field] >= 99.5 if parity[field] > 1.0 else parity[field] >= 0.995)
-                for field in split_fields
-            )
-        else:
-            split_ok = True
+        split_ok = _valid_rec_split_overlap(parity) if key.startswith("rec_") else True
         fused_graph_exact = (
             report.get("stress_query_oot_pass") is True
             and parity.get("fused_bf16_graph_vs_nongraph_exact") == 500
             and parity.get("fused_bf16_graph_vs_nongraph_max_abs_diff") == 0
-            and parity.get("mean_top5_overlap_pct", 0) >= 99.5
-            and parity.get("mean_top20_overlap_pct", 0) >= 99.5
+            and _is_num(parity.get("mean_top5_overlap_pct"))
+            and parity["mean_top5_overlap_pct"] >= 99.5
+            and _is_num(parity.get("mean_top20_overlap_pct"))
+            and parity["mean_top20_overlap_pct"] >= 99.5
             and split_ok
         )
         p95_limit = q_p95_limit if key == "query_L1024" else 20.0
         p95_val = res.get("p95_ms")
-        p95_ok = isinstance(p95_val, (int, float)) and not isinstance(p95_val, bool) and 0 < p95_val <= p95_limit
+        p95_num = _is_num(p95_val) and p95_val > 0
+        p95_ok = p95_num and p95_val <= p95_limit
+        hold_allowed = (
+            sla_mode == "hold"
+            and proc.returncode == 1
+            and report["certified_sla_pass"] is False
+            and p95_num
+        )
         if (parity.get("n_verified") != 500 or parity.get("cart_and_ban_leaks") != 0
                 or aba.get("exact_id_match") is not True or aba.get("max_score_diff") != 0
-                or res.get("n_iters") != 500 or not p95_ok
+                or res.get("n_iters") != 500 or (not p95_ok and not hold_allowed)
                 or (report["certified_sla_pass"] and not (eager_exact or fused_graph_exact))
                 or (not eager_exact and not fused_graph_exact)):
             raise ValueError(f"Missing or invalid cert500 evidence for {key}")

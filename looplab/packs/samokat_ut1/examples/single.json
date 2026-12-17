@@ -1,0 +1,46 @@
+{
+  "study_id": "ut1-4b-20261213",
+  "eval_contract_id": "open",
+  "common": {
+    "profile": "pilot_2gpu",
+    "query_l1024_p95_max_ms": 19.2,
+    "sla_mode": "fail_closed",
+    "sla_quiet_host": false,
+    "python": "/opt/conda/bin/python",
+    "torchrun": "/opt/conda/bin/torchrun",
+    "root": "/var/tmp/ut1_wave",
+    "durable": "/home/jovyan/data/minionerec/ut1_checkpoints",
+    "timeline": "/var/tmp/ut1_data/timelines",
+    "query": "/var/tmp/ut1_data/query_v4",
+    "priors": "/var/tmp/ut1_data/priors",
+    "cart": "/var/tmp/ut1_data/live_cart_public.npz",
+    "compare_to": [
+      {
+        "arm": "base_v51_ema",
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      }
+    ],
+    "flags": [
+      "--seed", "42",
+      "--ic-modality-dropout-probs", "0.70,0.10,0.20",
+      "--live-cart-lambda", "0.025",
+      "--live-cart-min-lambda", "0.0083"
+    ]
+  },
+  "arms": [
+    {
+      "arm": "slot_single_ema",
+      "run": "slot_single_s42",
+      "intervention": "single_2gpu_spoke_on_free_pair",
+      "workspace": "/var/tmp/ut1_worktree_single",
+      "source_sha": "0000000000000000000000000000000000000000",
+      "soa": "/var/tmp/ut1_wave/soa_plan_0p7m_s42",
+      "plan_fp": "replace_with_plan_contract_fp",
+      "param_manifest": "/var/tmp/ut1_wave/trainable_param_manifest.json",
+      "param_sha": "0000000000000000000000000000000000000000000000000000000000000000",
+      "steps": 11494,
+      "discard": true,
+      "parents": ["base_v51_ema"]
+    }
+  ]
+}

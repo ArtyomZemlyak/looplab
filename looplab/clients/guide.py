@@ -9,38 +9,34 @@ from typing import TextIO
 
 from looplab.protocol.dto import AgentGuidanceDial
 
-GUIDE = """# LoopLab FreeHand guide
+GUIDE = """# LoopLab FreeHand guide (Scenario -> Command)
 
-Use ordinary Bash for quick probes and debugging. Preserve unmanaged evidence
-with `ll adopt <dir> --study-id <id>` (metrics in `metrics.json`, outputs under
-`artifacts/`) or adopt a live PID via `ll adopt PID --run-dir DIR --study-id ID`.
-These metrics stay self-reported. Use `ll run --no-wait` for managed jobs,
-`ll backup`/`ll restore` for journals, and `ll recover-local --list` when stopped.
+Share `LOOPLAB_STATE_DIR` (or `LOOPLAB_URL` + token) between CLI and daemon; check
+`ll guide --json` for live connection status.
 
-Start a study with `ll start`, register a control, and keep comparable arms on
-one evaluation contract. Queue runs with `ll submit --study-id <id> --cmd "bash train.sh"`
-or `--stages-file`, or capture shell logs with `ll wrap --study-id <id> -- bash train.sh`
-under `$LOOPLAB_OUT_DIR`. Share `LOOPLAB_STATE_DIR` across CLI and daemon.
-
-Declare inputs, outputs, and prerequisites for prep, train, eval, and post.
-Inside scripts call `ll stage begin`, `ll stage checkpoint`, and `ll stage done`. Run a local DAG
-with `ll run --detached`, reuse verified stages with `--resume-from eval
---resume-of <attempt_id>`, and use `--isolated` when a boundary is configured.
-Bind protected scorers to the evaluation contract using stable Parquet row IDs.
-
-Check `ll status` for budgets, active slots, comparisons, and Kill-List state.
-Use `ll wait <target>` for settlement, `ll next` to claim and acknowledge work,
-and `ll finish` to verify `COMPLETED` before reporting. Pick `--guidance`
-(`freehand`, `advisory`, or `strict`); study policies control enforcement.
-
-Inspect lineage, comparable controls, and clean wins via `ll lineage --study ID`.
-`experiment_strategy` (`anchor_spoke_stack` default, `freehand`, `ablation_sweep`,
-`custom`) is advisory over the same graph; edit via `ll amend --preview`.
-Use ll amend --study ID --reason "Optimize first" --plan
-'{"attempts":{"next":{"action":"park"}}}' (resume, reprioritize or supersede).
-Use --preview and --expected-rev N for a reviewed change. See ll lineage for
-plan revisions, priorities, Git snapshots and runtime fidelity.
-Project skills are declarative guidance only and never grant capabilities.
+- **Quick probe:** Use ordinary Bash for debugging; wrap shell runs via
+  `ll wrap --study-id ID -- bash train.sh` or import past/live work read-only with
+  `ll adopt <dir|PID> --study-id ID` (`metrics.json`, `PROGRESS.json`, `artifacts/`).
+- **Start study:** `ll start --request @study.json` (pass `create_spec`, `domain`,
+  and an exploratory `eval_contracts` entry; see `ll guide --json` for full JSON).
+- **Managed run (CPU/GPU):** `ll run --study-id s1 --gpus 2 --from parent --vs ctrl --cmd 'python train.py'`
+  (write JSON metrics to `$LOOPLAB_METRICS_PATH` or `$LOOPLAB_OUT_DIR/metrics.json`;
+  add `--no-wait` to background, `--gpu-indices 2,3` to pin, or
+  `ll submit --study-id s1 --cmd ...` / `--stages-file`).
+- **Local DAG / resume:** `ll run --detached --study-id s1 --resume-from eval --resume-of <attempt_id>`
+  (`ll stage begin`, `ll stage checkpoint`, `ll stage done`; `--isolated` with a boundary).
+- **Monitor & lineage:** `ll status s1 --telemetry`, `ll wait <target>`,
+  `ll lineage --study s1` (supports unique 8-char ID prefixes).
+- **Cancel / queue edit:** `ll cancel <attempt_id> --study s1` frees leased GPUs;
+  `ll amend --study s1 --plan '{"attempts":{"next":{"action":"park"}}}' --preview`
+  (`park`, `resume`, `reprioritize`, `supersede`, `cancel`).
+- **Record decision & close:**
+  `ll verdict <attempt_id> --study s1 --decision GO --impl CLEAN --summary "..."`
+  (`GO|PIVOT|KILL|INCONCLUSIVE`), `ll next` for obligations, `ll finish` to confirm
+  `COMPLETED`, `ll backup`/`ll restore`/`ll recover-local --list` for durability.
+- **Domain packs & dial:** Inspect `ll guide --json` for installed domain pack
+  orchestrators and live daemon status. Pick `--guidance` (`freehand`, `advisory`,
+  or `strict`). Project skills are declarative guidance only.
 """
 
 _ADVICE = {
@@ -209,3 +205,93 @@ def skill_index(workspace: Path, *, role: str | None = None,
         {key: value for key, value in row.items() if key != "content"}
         for row in discover_skills(workspace, role=role, guidance=guidance).values()
     ]
+
+
+def pack_guides() -> list[dict[str, str]]:
+    """Discover installed domain pack agent playbooks without hardcoding them in core."""
+    from importlib import import_module
+    from importlib.metadata import entry_points
+    import pkgutil
+
+    import looplab.packs as packs_pkg
+
+    found: list[dict[str, str]] = []
+    seen: set[str] = set()
+    candidates: list[tuple[str, str]] = []
+    for ep in entry_points(group="looplab.packs"):
+        module_name = ep.value.partition(":")[0]
+        candidates.append((ep.name, module_name))
+    for info in pkgutil.iter_modules(packs_pkg.__path__):
+        if info.ispkg:
+            candidates.append((info.name.replace("_", "-"), f"{packs_pkg.__name__}.{info.name}"))
+    for name, module_name in candidates:
+        if module_name in seen:
+            continue
+        seen.add(module_name)
+        try:
+            mod = import_module(module_name)
+        except ImportError:
+            continue
+        text = getattr(mod, "AGENT_GUIDE", None)
+        if isinstance(text, str) and text.strip():
+            found.append({
+                "pack": name,
+                "module": module_name,
+                "version": str(getattr(mod, "PACK_VERSION", "")),
+                "guide": text.strip(),
+            })
+    return found
+
+
+def guide_payload(
+    *,
+    state_dir: Path,
+    endpoint: str,
+    transport: str,
+    reachable: bool,
+    guidance: AgentGuidanceDial = AgentGuidanceDial.FREEHAND,
+) -> dict:
+    """Structured machine-readable onboarding and live connection diagnostics for `ll guide --json`."""
+    return {
+        "guidance": guidance.value,
+        "connection": {
+            "state_dir": str(state_dir),
+            "endpoint": endpoint,
+            "transport": transport,
+            "reachable": reachable,
+        },
+        "scenarios": [
+            {"scenario": "inspect_status", "command": "ll status [STUDY_ID] [--telemetry]"},
+            {
+                "scenario": "start_study",
+                "command": (
+                    "ll start --request '{\"create_spec\":{\"study_id\":\"ID\",\"task_key\":\"ml\"},"
+                    "\"domain\":\"ml\",\"protocol\":{\"eval_contracts\":[{\"eval_contract_id\":\"open\","
+                    "\"closure_sha256\":\"open\",\"release_id\":\"dev\",\"endpoint\":\"score\"}]}}'"
+                ),
+            },
+            {
+                "scenario": "managed_run",
+                "command": (
+                    "ll run --study-id ID [--gpus N] [--gpu-indices I,J] [--from PARENT] [--vs CTRL] --cmd '...'"
+                ),
+            },
+            {"scenario": "wrap_shell", "command": "ll wrap --study-id ID -- bash train.sh"},
+            {"scenario": "adopt_existing", "command": "ll adopt <DIR|PID> [--run-dir DIR] --study-id ID"},
+            {"scenario": "view_lineage", "command": "ll lineage --study ID [--json]"},
+            {
+                "scenario": "record_verdict",
+                "command": (
+                    "ll verdict <ATTEMPT_ID> --study ID --decision GO|PIVOT|KILL|INCONCLUSIVE "
+                    "--impl CLEAN --summary '...'"
+                ),
+            },
+            {"scenario": "cancel_active", "command": "ll cancel <ATTEMPT_ID|INVOCATION_KEY> [--study ID]"},
+            {
+                "scenario": "amend_queue",
+                "command": "ll amend --study ID --plan '{\"attempts\":{...}}' [--preview] [--reason '...']",
+            },
+            {"scenario": "durable_backup", "command": "ll backup --state-dir DIR --to BACKUP_DIR"},
+        ],
+        "packs": pack_guides(),
+    }
