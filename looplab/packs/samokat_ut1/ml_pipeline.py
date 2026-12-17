@@ -216,6 +216,7 @@ class UT1LaunchProfile(d.FrozenDTO):
 LAUNCH_PROFILES = {
     "pilot_2gpu": UT1LaunchProfile(700_000, 2, 21600, 3600),
     "full_05b_2gpu": UT1LaunchProfile(7_000_000, 2, 72000, 3600),
+    "full_05b_4gpu": UT1LaunchProfile(7_000_000, 4, 72000, 3600),
     "full_4b_4gpu": UT1LaunchProfile(7_000_000, 4, 216000, 7200),
 }
 RECEIPT_OUTPUTS = {

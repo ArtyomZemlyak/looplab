@@ -50,10 +50,14 @@ def _arm(common, arm, indices, pins):
             raise ValueError("Invalid input checksum")
     cfg = {key: common[key] for key in ("python", "torchrun", "durable", "timeline", "query", "priors",
                                         "cart", "anchor", "anchor_path", "anchor_sha")}
+    q_sla_max = float(arm.get("query_l1024_p95_max_ms", common.get("query_l1024_p95_max_ms", 20.0)))
+    if not 0.0 < q_sla_max <= 20.0:
+        raise ValueError("Invalid query_l1024_p95_max_ms")
     cfg.update(arm=name, run=run, output=str(root / name), predictions=str(root / "scores" / "preds"),
                pins=str(pins), steps=arm.get("steps", 11494), soa=arm["soa"], plan_fp=arm["plan_fp"],
                controls=controls, full=arm.get("full", False), discard=arm.get("discard", False),
                checksums=checksums, indices=",".join(map(str, indices)),
+               query_l1024_p95_max_ms=q_sla_max,
                worker=pilot_worker.worker_digest(), param_sha=arm["param_sha"])
     for key in ("output", "predictions", "soa", "python", "torchrun", "durable", "timeline", "query", "priors", "cart",
                 "anchor_path", "pins"):
