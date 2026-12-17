@@ -2298,14 +2298,29 @@ def test_sla_fused_bf16_hold_verdict_and_strict_gates(tmp_path, monkeypatch):
         "checkpoint_sha256": sha, "mode": "full-graph", "n_iters": 500, "device": "cuda",
         "fp8_trunk": False, "fused_bf16_trunk": True, "fallback_count": 0,
         "matrix_complete": True, "forward_chaining_priors_verified": True,
+        "stress_query_oot_pass": True, "qwen_layer_count": 24,
         "benchmark_pass": False, "certified_sla_pass": False,
         "aba_isolation": {k: {"exact_id_match": True, "max_score_diff": 0} for k in keys},
-        "results": {k: {"p95_ms": 11.25, "n_iters": 500} for k in keys},
+        "results": {
+            k: {
+                "p95_ms": 11.25, "n_iters": 500,
+                **({"mean_eff_len_unrounded": 1024.0} if k == "query_L1024" else {}),
+            }
+            for k in keys
+        },
         "parity": {
             k: {
                 "n_verified": 500, "cart_and_ban_leaks": 0, "exact_topk_matches_vs_bf16_eager": 2,
                 "fused_bf16_graph_vs_nongraph_exact": 500, "fused_bf16_graph_vs_nongraph_max_abs_diff": 0,
                 "mean_top5_overlap_pct": 99.6, "mean_top20_overlap_pct": 99.8,
+                **(
+                    {
+                        "top5_overlap_ic": 99.6, "top5_overlap_nb": 99.7,
+                        "top20_overlap_ic": 99.5, "top20_overlap_nb": 99.8,
+                    }
+                    if k.startswith("rec_")
+                    else {}
+                ),
             }
             for k in keys
         },
@@ -2335,25 +2350,29 @@ def test_sla_fused_bf16_hold_verdict_and_strict_gates(tmp_path, monkeypatch):
         **base_sla,
         "benchmark_pass": True,
         "certified_sla_pass": True,
-        "stress_query_oot_pass": True,
-        "qwen_layer_count": 24,
         "results": {
             **base_sla["results"],
             "query_L1024": {"p95_ms": 18.55, "n_iters": 500, "mean_eff_len_unrounded": 1024.0},
-        },
-        "parity": {
-            **base_sla["parity"],
-            "rec_L192": {
-                **base_sla["parity"]["rec_L192"],
-                "top5_overlap_ic": 99.6, "top5_overlap_nb": 99.7,
-                "top20_overlap_ic": 99.5, "top20_overlap_nb": 99.8,
-            },
         },
     }
     payload_file.write_text(json.dumps(fused_pass))
     rc_file.write_text("0")
     pilot_worker._sla(cfg, receipt)
     check(json.loads((work / "sla.json").read_text())["certified_sla_pass"] is True)
+
+    # Configurable Wave 34 query_L1024 p95 limit (19.2 ms) passes at 18.55 ms and rejects 19.35 ms.
+    strict_cfg = {**cfg, "query_l1024_p95_max_ms": 19.2}
+    pilot_worker._sla(strict_cfg, receipt)
+    over_strict = {
+        **fused_pass,
+        "results": {
+            **fused_pass["results"],
+            "query_L1024": {"p95_ms": 19.35, "n_iters": 500, "mean_eff_len_unrounded": 1024.0},
+        },
+    }
+    payload_file.write_text(json.dumps(over_strict))
+    with pytest.raises(ValueError, match="cert500"):
+        pilot_worker._sla(strict_cfg, receipt)
 
     # Zero exit without certified_sla_pass=True is contradictory and rejected.
     payload_file.write_text(json.dumps(base_sla))
@@ -2362,12 +2381,30 @@ def test_sla_fused_bf16_hold_verdict_and_strict_gates(tmp_path, monkeypatch):
         pilot_worker._sla(cfg, receipt)
 
     rc_file.write_text("1")
+    missing_stress = {k: v for k, v in fused_pass.items() if k != "stress_query_oot_pass"}
+    missing_layers = {k: v for k, v in fused_pass.items() if k != "qwen_layer_count"}
+    missing_qlen = {
+        **fused_pass,
+        "results": {**fused_pass["results"], "query_L1024": {"p95_ms": 18.55, "n_iters": 500}},
+    }
+    missing_rec_split = {
+        **fused_pass,
+        "parity": {
+            **fused_pass["parity"],
+            "rec_L1024": {k: v for k, v in fused_pass["parity"]["rec_L1024"].items() if k != "top20_overlap_nb"},
+        },
+    }
     for bad in (
-        {**base_sla, "results": {**base_sla["results"], "query_L1024": {"p95_ms": 20.5, "n_iters": 500}}},
+        {**base_sla, "results": {**base_sla["results"], "query_L1024": {
+            "p95_ms": 20.5, "n_iters": 500, "mean_eff_len_unrounded": 1024.0}}},
         {**fused_pass, "results": {**fused_pass["results"], "query_L1024": {
             "p95_ms": 12.0, "n_iters": 500, "mean_eff_len_unrounded": 448.6}}},
         {**fused_pass, "stress_query_oot_pass": False},
+        missing_stress,
         {**fused_pass, "qwen_layer_count": 12},
+        missing_layers,
+        missing_qlen,
+        missing_rec_split,
         {**base_sla, "parity": {**base_sla["parity"], "rec_L192": {
             **base_sla["parity"]["rec_L192"], "fused_bf16_graph_vs_nongraph_exact": 499}}},
         {**base_sla, "parity": {**base_sla["parity"], "rec_L192": {

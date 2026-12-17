@@ -173,14 +173,22 @@ def _sla(cfg, receipt):
     q_res = report.get("results", {}).get("query_L1024", {})
     q_len = q_res.get("mean_eff_len_unrounded")
     layers = report.get("qwen_layer_count")
+    q_p95_limit = float(cfg.get("query_l1024_p95_max_ms", 20.0))
+    if not 0 < q_p95_limit <= 20.0:
+        raise ValueError("Invalid query_l1024_p95_max_ms limit")
+    q_len_ok = (
+        isinstance(q_len, (int, float))
+        and not isinstance(q_len, bool)
+        and 1020 <= q_len <= 1024
+    )
     if (report.get("checkpoint_sha256") != receipt["sha256"] or report.get("mode") != "full-graph"
             or report.get("n_iters") != 500 or set(report.get("results", ())) != expected
             or set(report.get("parity", ())) != expected or set(report.get("aba_isolation", ())) != expected
             or report.get("fallback_count") != 0 or report.get("device") != "cuda"
             or report.get("fp8_trunk") is not False
-            or report.get("stress_query_oot_pass") is False
-            or (q_len is not None and not 1020 <= q_len <= 1024)
-            or (layers is not None and layers != 24)
+            or report.get("stress_query_oot_pass") is not True
+            or not q_len_ok
+            or layers != 24
             or any(report.get(k) is not True for k in (
                 "matrix_complete", "forward_chaining_priors_verified", "fused_bf16_trunk",
             ))
@@ -190,30 +198,35 @@ def _sla(cfg, receipt):
                 report["certified_sla_pass"] is not True or report["benchmark_pass"] is not True
             ))):
         raise ValueError("Missing or invalid cert500 evidence")
+    split_fields = ("top5_overlap_ic", "top5_overlap_nb", "top20_overlap_ic", "top20_overlap_nb")
     for key in expected:
         parity = report["parity"][key]
         aba = report["aba_isolation"][key]
         res = report["results"][key]
         eager_exact = parity.get("exact_topk_matches_vs_bf16_eager") == 500
-        split_overlaps = [
-            parity[field] for field in (
-                "top5_overlap_ic", "top5_overlap_nb", "top20_overlap_ic", "top20_overlap_nb",
-            ) if field in parity
-        ]
-        split_ok = all(
-            (v >= 99.5 if v > 1.0 else v >= 0.995) for v in split_overlaps
-        )
+        if key.startswith("rec_"):
+            split_ok = all(
+                isinstance(parity.get(field), (int, float))
+                and not isinstance(parity.get(field), bool)
+                and (parity[field] >= 99.5 if parity[field] > 1.0 else parity[field] >= 0.995)
+                for field in split_fields
+            )
+        else:
+            split_ok = True
         fused_graph_exact = (
-            report.get("stress_query_oot_pass") is not False
+            report.get("stress_query_oot_pass") is True
             and parity.get("fused_bf16_graph_vs_nongraph_exact") == 500
             and parity.get("fused_bf16_graph_vs_nongraph_max_abs_diff") == 0
             and parity.get("mean_top5_overlap_pct", 0) >= 99.5
             and parity.get("mean_top20_overlap_pct", 0) >= 99.5
             and split_ok
         )
+        p95_limit = q_p95_limit if key == "query_L1024" else 20.0
+        p95_val = res.get("p95_ms")
+        p95_ok = isinstance(p95_val, (int, float)) and not isinstance(p95_val, bool) and 0 < p95_val <= p95_limit
         if (parity.get("n_verified") != 500 or parity.get("cart_and_ban_leaks") != 0
                 or aba.get("exact_id_match") is not True or aba.get("max_score_diff") != 0
-                or res.get("n_iters") != 500 or not 0 < res.get("p95_ms", 0) <= 20
+                or res.get("n_iters") != 500 or not p95_ok
                 or (report["certified_sla_pass"] and not (eager_exact or fused_graph_exact))
                 or (not eager_exact and not fused_graph_exact)):
             raise ValueError(f"Missing or invalid cert500 evidence for {key}")
