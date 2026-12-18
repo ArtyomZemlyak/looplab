@@ -136,13 +136,27 @@ class ProfileIsolationProvider:
             target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             workspaces = getattr(record.backend, "_workspaces", None)
             workspace = str(workspaces[ref]) if isinstance(workspaces, dict) and ref in workspaces else None
+            unconfirmed_payload: dict[str, object] | None = None
+            unconfirmed_map = getattr(record.backend, "_unconfirmed", None)
+            if isinstance(unconfirmed_map, dict) and ref in unconfirmed_map:
+                entry = unconfirmed_map[ref]
+                if isinstance(entry, str):
+                    unconfirmed_payload = {"kind": "unit", "name": entry}
+                elif isinstance(entry, tuple) and len(entry) == 2:
+                    unconfirmed_payload = {
+                        "kind": "container",
+                        "name": str(entry[0]),
+                        "possible_late_create": bool(entry[1]),
+                    }
             payload = {
                 "boundary_id": ref.boundary_id,
                 "nonce": record.receipt.nonce,
                 "plan": record.plan,
                 "prepared": record.prepared,
+                "busy": record.busy,
                 "teardown": record.teardown,
                 "workspace": workspace,
+                "unconfirmed": unconfirmed_payload,
             }
             fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=".bnd-")
             try:
@@ -174,15 +188,39 @@ class ProfileIsolationProvider:
             teardown = decode_value(TeardownReceipt, raw["teardown"]) if raw.get("teardown") else None
             receipt = BoundaryReceipt(ref, str(raw["nonce"]))
             prepared = bool(raw.get("prepared"))
+            busy = bool(raw.get("busy"))
             if prepared and teardown is None:
+                ws = raw.get("workspace")
+                workspaces = getattr(backend, "_workspaces", None)
+                if ws is not None:
+                    if not isinstance(ws, str) or not ws or not isinstance(workspaces, dict):
+                        return None
+                    backend_root = getattr(backend, "_root", None)
+                    if not isinstance(backend_root, Path):
+                        return None
+                    ws_path = Path(ws)
+                    resolved_root = backend_root.resolve(strict=False)
+                    resolved_ws = ws_path.resolve(strict=False)
+                    if (
+                        ws_path.is_symlink()
+                        or resolved_ws == resolved_root
+                        or not resolved_ws.is_relative_to(resolved_root)
+                    ):
+                        return None
+                    workspaces.setdefault(ref, ws_path)
                 active = getattr(backend, "_active", None)
                 if isinstance(active, dict):
                     active.setdefault(ref, plan)
-                ws = raw.get("workspace")
-                workspaces = getattr(backend, "_workspaces", None)
-                if isinstance(ws, str) and ws and isinstance(workspaces, dict):
-                    workspaces.setdefault(ref, Path(ws))
-            loaded = _Boundary(plan, receipt, backend, prepared=prepared, teardown=teardown)
+                unconfirmed_raw = raw.get("unconfirmed")
+                unconfirmed_map = getattr(backend, "_unconfirmed", None)
+                if isinstance(unconfirmed_raw, Mapping) and isinstance(unconfirmed_map, dict):
+                    kind = unconfirmed_raw.get("kind")
+                    name = unconfirmed_raw.get("name")
+                    if kind == "unit" and isinstance(name, str) and name:
+                        unconfirmed_map.setdefault(ref, name)
+                    elif kind == "container" and isinstance(name, str) and name:
+                        unconfirmed_map.setdefault(ref, (name, bool(unconfirmed_raw.get("possible_late_create"))))
+            loaded = _Boundary(plan, receipt, backend, prepared=prepared, teardown=teardown, busy=busy)
             self._boundaries[ref] = loaded
             return loaded
         except (OSError, ValueError, KeyError, TypeError, ProtocolError):
@@ -323,11 +361,13 @@ class ProfileIsolationProvider:
             if record is None:
                 raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "The boundary record is unavailable")
             record.busy = True
+            self._persist(boundary, record)
         try:
             yield record
         finally:
             with self._lock:
                 record.busy = False
+                self._persist(boundary, record)
 
     def destroy(self, boundary: BoundaryRef, fence: ExecutionFence) -> TeardownReceipt:
         with self._lock:
@@ -343,10 +383,14 @@ class ProfileIsolationProvider:
             except OSError:
                 evidence = None
             if not evidence:
+                self._persist(boundary, record)
                 raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Physical boundary teardown could not be verified")
             reference = "isolation:" + content_digest((boundary, fence, evidence))
             record.teardown = TeardownReceipt(boundary, True, reference)
-            self._persist(boundary, record)
+            target = self._record_path(boundary)
+            if target is not None:
+                with suppress(OSError):
+                    target.unlink(missing_ok=True)
             return record.teardown
 
 

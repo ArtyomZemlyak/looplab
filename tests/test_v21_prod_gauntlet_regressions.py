@@ -749,9 +749,17 @@ def test_p1_1_p1_8_p2_2_cli_topology_flags_no_gpu_ram_inflation_and_yaml_aliases
         assert spec_res["cpu_cores"] == 2
         assert spec_res["ram_mib"] == 4096
 
-        merged = _cli_json(
+        preserved = _cli_json(
             client, "submit", "--study-id", "flags-study",
             "--stages-file", str(yaml_file), "--topology", "3+1", "--cpus", "6",
+        )
+        preserved_res = preserved["response"]["stages"][0]["spec"]["resources"]
+        assert preserved_res["topology"] == "1+3"
+        assert preserved_res["cpu_cores"] == 1
+
+        merged = _cli_json(
+            client, "submit", "--study-id", "flags-study",
+            "--stages-file", str(yaml_file), "--topology", "3+1", "--cpus", "6", "--override-all",
         )
         merged_res = merged["response"]["stages"][0]["spec"]["resources"]
         assert merged_res["topology"] == "3+1"

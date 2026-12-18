@@ -6,7 +6,7 @@ Durable outbox consumers own any effect that can outlive that transaction.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from math import isfinite
 from threading import Condition
@@ -1031,6 +1031,7 @@ class KernelService:
                 or previous.state not in {d.AttemptState.RUNNING, d.AttemptState.UNKNOWN}
                 or previous.study_id != study.study_id or not any(
                     r.study_id == study.study_id and r.protocol_rev == previous.protocol_rev
+                    and r.measurement_digest == revision.measurement_digest
                     for r in snapshot.revisions
                 )
                 or previous.experiment_id != experiment.experiment_id or current.eval_contract != contract
@@ -2237,54 +2238,73 @@ class KernelService:
                 raise ProtocolError(E.INVALID_REQUEST, "Metrics must be finite numbers")
         self._verified_artifacts(evidence.artifact_refs, access, preverified=preverified)
 
-    @staticmethod
     def _resolve_attempt_metrics(
-        snapshot: d.AuthoritySnapshot, attempt: d.Attempt, stages: Mapping[str, d.StageRun],
+        self, snapshot: d.AuthoritySnapshot, attempt: d.Attempt, stages: Mapping[str, d.StageRun],
         evidence: d.StageEvidence,
-    ) -> tuple[d.JSONMap, d.MeasurementValidity]:
+    ) -> tuple[d.JSONMap, d.MeasurementValidity, tuple[str, ...]]:
         if not evidence.metrics or (
             attempt.measurement_validity == d.MeasurementValidity.VALID_PROTECTED
             and evidence.measurement_validity != d.MeasurementValidity.VALID_PROTECTED
         ):
-            return attempt.metrics, attempt.measurement_validity
+            return attempt.metrics, attempt.measurement_validity, ()
         if evidence.measurement_validity == d.MeasurementValidity.VALID_PROTECTED:
-            return evidence.metrics, evidence.measurement_validity
+            return evidence.metrics, evidence.measurement_validity, ()
         measured = {sid: row for sid, row in stages.items() if row.metrics}
         if len(measured) <= 1:
-            return evidence.metrics, evidence.measurement_validity
-        ancestors: set[str] = set()
-        for row in measured.values():
-            stack = list(row.spec.needs) if row.spec else []
-            while stack:
-                parent_id = stack.pop()
-                if parent_id in ancestors:
-                    continue
-                ancestors.add(parent_id)
-                parent_row = stages.get(parent_id)
-                if parent_row is not None and parent_row.spec:
-                    stack.extend(parent_row.spec.needs)
-        leaves = [row for sid, row in measured.items() if sid not in ancestors] or list(measured.values())
-        eval_leaves = [row for row in leaves if row.role in {"score", "postprocess"}]
-        if eval_leaves:
-            leaves = eval_leaves
-        if len(leaves) == 1:
-            return leaves[0].metrics, evidence.measurement_validity
+            return evidence.metrics, evidence.measurement_validity, ()
+        specs = tuple(row.spec for row in stages.values() if row.spec)
+        if len(specs) == len(stages):
+            topo_order = [sid for sid in self._rules.state_machine.stage_order(specs) if sid in measured]
+        else:
+            topo_order = sorted(measured)
+
+        def _non_ancestors(subset: Sequence[d.StageRun]) -> list[d.StageRun]:
+            ancestors: set[str] = set()
+            for row in subset:
+                stack = list(row.spec.needs) if row.spec else []
+                while stack:
+                    parent_id = stack.pop()
+                    if parent_id in ancestors:
+                        continue
+                    ancestors.add(parent_id)
+                    parent_row = stages.get(parent_id)
+                    if parent_row is not None and parent_row.spec:
+                        stack.extend(parent_row.spec.needs)
+            return [row for row in subset if row.stage_id not in ancestors] or list(subset)
+
         experiment = next((row for row in snapshot.experiments if row.experiment_id == attempt.experiment_id), None)
-        if experiment is not None:
-            endpoint = experiment.eval_contract.endpoint
-            direction = experiment.eval_contract.direction
-            scored = [
-                row for row in leaves
-                if endpoint in row.metrics and _finite_float(row.metrics[endpoint])
+        endpoint = experiment.eval_contract.endpoint if experiment is not None else None
+        ambiguous: tuple[str, ...] = ()
+        endpoint_rows = (
+            [
+                stages[sid] for sid in topo_order
+                if endpoint in stages[sid].metrics and _finite_float(stages[sid].metrics[endpoint])
             ]
-            if len(scored) >= 2:
-                best = (
-                    max(scored, key=lambda r: (float(r.metrics[endpoint]), r.stage_id))
-                    if direction == "max"
-                    else min(scored, key=lambda r: (float(r.metrics[endpoint]), r.stage_id))
-                )
-                return best.metrics, evidence.measurement_validity
-        return evidence.metrics, evidence.measurement_validity
+            if endpoint else []
+        )
+        if endpoint_rows:
+            leaves = _non_ancestors(endpoint_rows)
+            score_leaves = [row for row in leaves if row.role == "score"]
+            if score_leaves:
+                leaves = score_leaves
+            else:
+                eval_leaves = [row for row in leaves if row.role == "postprocess"]
+                if eval_leaves:
+                    leaves = eval_leaves
+            if len(leaves) > 1:
+                ambiguous = tuple(row.stage_id for row in leaves)
+            primary = leaves[-1]
+        else:
+            all_leaves = _non_ancestors([stages[sid] for sid in topo_order])
+            eval_leaves = [row for row in all_leaves if row.role in {"score", "postprocess"}]
+            candidates = eval_leaves or all_leaves
+            primary = candidates[-1]
+
+        merged: dict[str, object] = {}
+        for sid in topo_order:
+            merged.update(stages[sid].metrics)
+        merged.update(primary.metrics)
+        return merged, evidence.measurement_validity, ambiguous
 
     def _advance_attempt(
         self, snapshot: d.AuthoritySnapshot, study: d.Study, revision: d.ProtocolRevision, attempt: d.Attempt,
@@ -2320,8 +2340,15 @@ class KernelService:
         ):
             attempt = self._rules.state_machine.transition_attempt(attempt, d.AttemptState.RUNNING)
         if evidence != d.StageEvidence():
-            resolved_metrics, resolved_validity = self._resolve_attempt_metrics(snapshot, attempt, stages, evidence)
+            resolved_metrics, resolved_validity, ambiguous_stages = self._resolve_attempt_metrics(
+                snapshot, attempt, stages, evidence,
+            )
             refs = (*attempt.evidence_refs, evidence.evidence_ref) if evidence.evidence_ref else attempt.evidence_refs
+            updated_plan = dict(attempt.plan)
+            if ambiguous_stages:
+                updated_plan["ambiguous_endpoint_stages"] = list(ambiguous_stages)
+            else:
+                updated_plan.pop("ambiguous_endpoint_stages", None)
             attempt = replace(
                 attempt, metrics=resolved_metrics,
                 measurement_validity=resolved_validity,
@@ -2329,6 +2356,7 @@ class KernelService:
                 evidence_refs=tuple(dict.fromkeys(refs)),
                 device_hours_spent=attempt.device_hours_spent + evidence.device_hours_spent,
                 usd_spent=attempt.usd_spent + evidence.usd_spent,
+                plan=updated_plan,
             )
         card_updates = ()
         if states <= self._rules.state_machine.TERMINAL_STAGES:

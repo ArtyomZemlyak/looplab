@@ -816,11 +816,22 @@ class RuntimeSupervisor:
                     enqueue(resources, self.pool, action, priority=priority)
                 else:
                     enqueue(resources, self.pool, action)
-            plan_for = getattr(allocator, "plan_for", None)
-            plan = (
-                plan_for(resources, self.pool, action)
-                if callable(plan_for) else allocator.plan(resources, allocator.inventory(self.pool))
+            compute = getattr(self.service, "compute", None)
+            distinct_hosts = bool(
+                compute is not None and "distinct_host_groups" in compute.capabilities().features
             )
+            plan_for = getattr(allocator, "plan_for", None)
+            if callable(plan_for):
+                if distinct_hosts and hasattr(allocator, "allow_same_node_groups"):
+                    plan = plan_for(resources, self.pool, action, allow_same_node_groups=False)
+                else:
+                    plan = plan_for(resources, self.pool, action)
+            else:
+                inv = allocator.inventory(self.pool)
+                if distinct_hosts and hasattr(allocator, "allow_same_node_groups"):
+                    plan = allocator.plan(resources, inv, allow_same_node_groups=False)
+                else:
+                    plan = allocator.plan(resources, inv)
             if isinstance(plan, d.NoPlacement):
                 if not plan.retryable:
                     raise ValueError(plan.reason)

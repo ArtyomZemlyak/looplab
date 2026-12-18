@@ -538,7 +538,7 @@ class LocalProcessBackend:
         self._boot = _boot_id()
 
     def capabilities(self) -> ComputeCapabilities:
-        features = ("process_session", "durable_custody", "timeout", "telemetry")
+        features = ("process_session", "durable_custody", "timeout", "telemetry", "same_node_groups")
         if sys.platform == "linux":
             features += ("subreaper",)
         vendors = {AcceleratorVendor.CPU}

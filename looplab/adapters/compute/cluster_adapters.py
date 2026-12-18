@@ -970,13 +970,15 @@ class SSHComputeBackend(_SSHNode):
             self._endpoint = "ssh-gang:" + content_digest((state_dir, destinations))
             self._gang_custody = _Custody(Path(coordinator_state_dir) / self._endpoint.replace(":", "-"))
             self._runner_id = self._endpoint + ":" + content_digest(str(self._gang_custody.path))
+            if self._allocator is not None and hasattr(self._allocator, "configure_backend_capabilities"):
+                self._allocator.configure_backend_capabilities(self.capabilities())
 
     def capabilities(self) -> ComputeCapabilities:
         base = super().capabilities()
         if self._gang_custody is None:
             return base
         vendors = tuple(AcceleratorVendor) if self._allocator is not None else base.accelerator_vendors
-        return replace(base, accelerator_vendors=vendors, features=(*base.features, "gang"))
+        return replace(base, accelerator_vendors=vendors, features=(*base.features, "gang", "distinct_host_groups"))
 
     def _ranks(self, grant: ExecutionGrant) -> list[_SSHRank]:
         _check_grant(grant)

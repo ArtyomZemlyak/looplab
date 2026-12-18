@@ -100,6 +100,12 @@ def _stage_flags(parser: argparse.ArgumentParser) -> None:
         help="Require node-exclusive placement while stages execute",
     )
     parser.add_argument(
+        "--override-all",
+        action="store_true",
+        default=False,
+        help="Apply CLI resource/timeout flags even to stages with explicit resources in --stages-file",
+    )
+    parser.add_argument(
         "--workspace",
         type=Path,
         default=None,
@@ -508,13 +514,31 @@ def _stage_dag(options: argparse.Namespace, *, cache_dir: Path) -> StageDAG:
     if options.stages:
         if options.cmd is not None or options.stage:
             raise ValueError("Choose a stage manifest or inline Bash commands")
+        import yaml
+
         dag = StageDAG.from_yaml(options.stages, cache_dir=cache_dir)
         if not overrides and timeout_s is None:
             return dag
+        override_all = bool(getattr(options, "override_all", False))
+        explicit_res_ids: set[str] = set()
+        explicit_timeout_ids: set[str] = set()
+        if not override_all:
+            raw_doc = yaml.safe_load(Path(options.stages).read_text(encoding="utf-8"))
+            if isinstance(raw_doc, dict) and isinstance(raw_doc.get("stages"), list):
+                for raw_stage in raw_doc["stages"]:
+                    if not isinstance(raw_stage, dict):
+                        continue
+                    sid = raw_stage.get("stage_id") or raw_stage.get("id")
+                    if isinstance(sid, str):
+                        if "resources" in raw_stage:
+                            explicit_res_ids.add(sid)
+                        if "timeout_s" in raw_stage:
+                            explicit_timeout_ids.add(sid)
         patched = []
         for spec in dag.stages:
             merged_res = spec.resources
-            if overrides:
+            apply_res = bool(overrides) and (override_all or spec.stage_id not in explicit_res_ids)
+            if apply_res:
                 res_patch = dict(overrides)
                 if (
                     "gpu_indices" not in res_patch
@@ -524,11 +548,16 @@ def _stage_dag(options: argparse.Namespace, *, cache_dir: Path) -> StageDAG:
                 ):
                     res_patch["gpu_indices"] = ()
                 merged_res = replace(merged_res, **res_patch)
-            merged_timeout = (
-                timeout_s
-                if (explicit_timeout or (timeout_s is not None and spec.timeout_s is None))
-                else spec.timeout_s
-            )
+            if explicit_timeout:
+                merged_timeout = (
+                    timeout_s
+                    if (override_all or spec.stage_id not in explicit_timeout_ids)
+                    else spec.timeout_s
+                )
+            elif timeout_s is not None and spec.timeout_s is None and apply_res and merged_res.accelerator_count > 0:
+                merged_timeout = timeout_s
+            else:
+                merged_timeout = spec.timeout_s
             patched.append(replace(spec, resources=merged_res, timeout_s=merged_timeout))
         return StageDAG(patched, cache_dir=cache_dir)
 
@@ -567,7 +596,7 @@ def _command_arguments(verb: str, options: argparse.Namespace, source: TextIO, c
     for internal in ("verb", "as_json", "request", "subject", "stages", "cmd", "stage", "eval_contract_id",
                      "branch_parents", "branch_control", "branch_hypothesis", "forbid_dirty_git", "telemetry",
                      "gpus", "topology", "vendor", "cpus", "ram_mib", "gpu_indices", "stage_timeout_s",
-                     "quiet_host", "workspace"):
+                     "quiet_host", "override_all", "workspace"):
         flags.pop(internal, None)
     arguments = {**_read_request(options.request, source), **flags}
     subject = getattr(options, "subject", None)
@@ -1306,7 +1335,7 @@ def _cancel(options: argparse.Namespace, client: LoopLabClient) -> Reply:
         }
         for s in raw_stages
     }
-    if not options.no_wait:
+    if not options.no_wait and options.wait_timeout_s > 0:
         if is_stage_target:
             target_stage = next((s for s in raw_stages if s["invocation_key"] == options.target), None)
             settled_ok = bool(
@@ -2134,11 +2163,16 @@ def main(
         if verb == "guide":
             dial = options.guidance or os.getenv("LOOPLAB_GUIDANCE") or AgentGuidanceDial.FREEHAND
             dial = AgentGuidanceDial(dial)
-            if options.workspace is not None or options.role or options.skill or getattr(options, "skills", False):
+            if (
+                options.workspace is not None or options.role
+                or options.skill is not None or getattr(options, "skills", False)
+            ):
                 if options.hook or options.generate or options.out or options.format:
                     raise ValueError("Choose workspace skill discovery or guide generation")
+                if options.skill is not None and not options.skill.strip():
+                    raise ValueError("Skill topic must be nonempty")
                 skills = guide.discover_skills(options.workspace or Path.cwd(), role=options.role, guidance=dial)
-                if options.skill:
+                if options.skill is not None:
                     selected_key = options.skill
                     if selected_key not in skills and f"builtin/{selected_key}" in skills:
                         selected_key = f"builtin/{selected_key}"

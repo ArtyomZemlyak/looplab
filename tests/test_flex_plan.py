@@ -391,13 +391,13 @@ def test_parked_cards_do_not_stall_prefetch_and_multi_study_graph(tmp_path):
 
         # Multi-study graph projection retains strategy_summaries for all studies.
         assert not lab.service.start(c.StartCommand(
-            create_spec=c.CreateStudySpec("scale-4b", "training"), domain="domain",
+            create_spec=c.CreateStudySpec("scale-large", "training"), domain="domain",
             protocol=c.ProtocolSpec(eval_contracts=(d.EvalContract("open", "closure", "open", "rec"),)),
         ), lab.owner).error
         full = lab.service.status(c.StatusCommand(detail="full"), lab.owner)
         meter = lab.service.status(c.StatusCommand("ml"), lab.owner)
         projected = graph_projection(full, meter)
-        assert set(projected["strategy_summaries"]) == {"ml", "scale-4b"}
+        assert set(projected["strategy_summaries"]) == {"ml", "scale-large"}
         assert projected["strategy_summaries"]["ml"]["reason"] == "Add contract and park card"
 
     # Leased devices preserve explicit gpu_indices ordering regardless of UUID sort order.

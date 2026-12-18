@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 import sys
 from typing import TextIO
 
@@ -193,68 +194,112 @@ def _packaged_builtin_skills() -> list[tuple[str, str, bytes]]:
     return loaded
 
 
-def _external_pack_skills() -> list[tuple[str, str, bytes]]:
+_SAFE_SKILL_SEGMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}\Z")
+
+
+def _external_pack_skills() -> tuple[list[tuple[str, str, bytes]], list[dict[str, str]]]:
     """Discover optional pack-provided skills via `entry_points(group='looplab.skills')`."""
     from importlib import import_module
     from importlib.metadata import entry_points
 
     loaded: list[tuple[str, str, bytes]] = []
+    diagnostics: list[dict[str, str]] = []
     for ep in entry_points(group="looplab.skills"):
         mod_name, _, attr = ep.value.partition(":")
         try:
             mod = import_module(mod_name)
             provider = getattr(mod, attr) if attr else getattr(mod, "load_skills", None)
             items = provider() if callable(provider) else None
-        except Exception:  # noqa: BLE001 — broken external plugin must not break core onboarding
+        except Exception as exc:  # noqa: BLE001 — broken external plugin must not break core onboarding
+            diagnostics.append({
+                "id": f"pack/{ep.name}",
+                "path": ep.value,
+                "error": f"{type(exc).__name__}: {exc}",
+            })
+            continue
+        if not isinstance(ep.name, str) or not _SAFE_SKILL_SEGMENT.fullmatch(ep.name):
+            diagnostics.append({
+                "id": f"pack/{ep.name}",
+                "path": ep.value,
+                "error": "Invalid external skill pack identifier",
+            })
             continue
         if isinstance(items, dict):
             for key, body in sorted(items.items()):
+                if not isinstance(key, str) or not _SAFE_SKILL_SEGMENT.fullmatch(key) or ".." in key:
+                    diagnostics.append({
+                        "id": f"pack/{ep.name}/{key}",
+                        "path": ep.value,
+                        "error": "Invalid external skill topic key",
+                    })
+                    continue
                 raw = body.encode("utf-8") if isinstance(body, str) else body
                 if isinstance(raw, bytes):
                     skill_id = f"pack/{ep.name}/{key}"
                     loaded.append((skill_id, f"{skill_id}/SKILL.md", raw))
-    return loaded
+                else:
+                    diagnostics.append({
+                        "id": f"pack/{ep.name}/{key}",
+                        "path": ep.value,
+                        "error": "External skill content must be str or bytes",
+                    })
+    return loaded, diagnostics
+
+
+def discover_skills_with_diagnostics(
+    workspace: Path, *, role: str | None = None,
+    guidance: AgentGuidanceDial = AgentGuidanceDial.FREEHAND,
+) -> tuple[dict[str, dict[str, object]], list[dict[str, str]]]:
+    from hashlib import sha256
+    from looplab.runtime.workspace import project_skill_files
+
+    builtin = skill_markdown(guidance).encode("utf-8")
+    skills: dict[str, dict[str, object]] = {}
+    diagnostics: list[dict[str, str]] = []
+
+    def add(identifier: str, path: str, raw: bytes, *, tolerate_errors: bool = False) -> None:
+        try:
+            content = raw.decode("utf-8-sig")
+            metadata = _frontmatter(content)
+            raw_roles = metadata.get("roles", ())
+            roles = tuple(dict.fromkeys(raw_roles)) if isinstance(raw_roles, (list, tuple)) else ()
+            if role and roles and role not in roles and "*" not in roles:
+                return
+            if identifier in skills:
+                raise ValueError("Duplicate skill identifier")
+            skills[identifier] = {
+                "id": identifier,
+                "name": metadata.get("name") or identifier,
+                "description": metadata.get("description", ""),
+                "roles": roles,
+                "path": path,
+                "sha256": sha256(raw).hexdigest(),
+                "content": content,
+            }
+        except (UnicodeDecodeError, ValueError) as exc:
+            if not tolerate_errors:
+                raise
+            diagnostics.append({"id": identifier, "path": path, "error": f"{type(exc).__name__}: {exc}"})
+
+    add("looplab-freehand", "builtin/looplab-freehand/SKILL.md", builtin)
+    for identifier, rel_path, raw in _packaged_builtin_skills():
+        add(identifier, rel_path, raw)
+    external_items, external_diags = _external_pack_skills()
+    diagnostics.extend(external_diags)
+    for identifier, rel_path, raw in external_items:
+        add(identifier, rel_path, raw, tolerate_errors=True)
+    for name, data in project_skill_files(Path(workspace)).items():
+        parts = Path(name).parts
+        if len(parts) == 4 and parts[-1] == "SKILL.md":
+            add("project/" + parts[2], name, data, tolerate_errors=True)
+    return skills, diagnostics
 
 
 def discover_skills(
     workspace: Path, *, role: str | None = None,
     guidance: AgentGuidanceDial = AgentGuidanceDial.FREEHAND,
 ) -> dict[str, dict[str, object]]:
-    from hashlib import sha256
-    from looplab.runtime.workspace import project_skill_files
-
-    builtin = skill_markdown(guidance).encode("utf-8")
-    skills: dict[str, dict[str, object]] = {}
-
-    def add(identifier: str, path: str, raw: bytes) -> None:
-        content = raw.decode("utf-8-sig")
-        metadata = _frontmatter(content)
-        raw_roles = metadata.get("roles", ())
-        roles = tuple(dict.fromkeys(raw_roles)) if isinstance(raw_roles, (list, tuple)) else ()
-        if role and roles and role not in roles and "*" not in roles:
-            return
-        if identifier in skills:
-            raise ValueError("Duplicate skill identifier")
-        skills[identifier] = {
-            "id": identifier,
-            "name": metadata.get("name") or identifier,
-            "description": metadata.get("description", ""),
-            "roles": roles,
-            "path": path,
-            "sha256": sha256(raw).hexdigest(),
-            "content": content,
-        }
-
-    add("looplab-freehand", "builtin/looplab-freehand/SKILL.md", builtin)
-    for identifier, rel_path, raw in _packaged_builtin_skills():
-        add(identifier, rel_path, raw)
-    for identifier, rel_path, raw in _external_pack_skills():
-        if identifier not in skills:
-            add(identifier, rel_path, raw)
-    for name, data in project_skill_files(Path(workspace)).items():
-        parts = Path(name).parts
-        if len(parts) == 4 and parts[-1] == "SKILL.md":
-            add("project/" + parts[2], name, data)
+    skills, _ = discover_skills_with_diagnostics(workspace, role=role, guidance=guidance)
     return skills
 
 
@@ -278,20 +323,29 @@ def pack_guides() -> list[dict[str, str]]:
 
     found: list[dict[str, str]] = []
     seen: set[str] = set()
-    candidates: list[tuple[str, str]] = []
+    candidates: list[tuple[str, str, bool]] = []
     for ep in entry_points(group="looplab.packs"):
         module_name = ep.value.partition(":")[0]
-        candidates.append((ep.name, module_name))
+        candidates.append((ep.name, module_name, True))
     for info in pkgutil.iter_modules(packs_pkg.__path__):
         if info.ispkg:
-            candidates.append((info.name.replace("_", "-"), f"{packs_pkg.__name__}.{info.name}"))
-    for name, module_name in candidates:
+            candidates.append((info.name.replace("_", "-"), f"{packs_pkg.__name__}.{info.name}", False))
+    for name, module_name, is_external in candidates:
         if module_name in seen:
             continue
         seen.add(module_name)
         try:
             mod = import_module(module_name)
-        except ImportError:
+        except Exception as exc:  # noqa: BLE001 — broken external pack must never crash guide discovery
+            if is_external:
+                found.append({
+                    "pack": name,
+                    "module": module_name,
+                    "version": "",
+                    "guide": "",
+                    "status": "failed_to_load",
+                    "error": f"{type(exc).__name__}: {exc}",
+                })
             continue
         text = getattr(mod, "AGENT_GUIDE", None)
         if isinstance(text, str) and text.strip():
@@ -314,15 +368,23 @@ def guide_payload(
     workspace: Path | None = None,
 ) -> dict[str, object]:
     """Structured machine-readable onboarding and live connection diagnostics for `ll guide --json`."""
+    skill_diagnostics: list[dict[str, str]] = []
     try:
-        indexed_skills = skill_index(workspace or Path.cwd(), guidance=guidance)
-    except Exception:  # noqa: BLE001 — fall back to builtin skills if cwd has unreadable project skills
+        discovered, skill_diagnostics = discover_skills_with_diagnostics(workspace or Path.cwd(), guidance=guidance)
         indexed_skills = [
             {k: v for k, v in row.items() if k != "content"}
-            for row in discover_skills(state_dir, guidance=guidance).values()
+            for row in discovered.values()
+        ]
+    except Exception as exc:  # noqa: BLE001 — fall back to builtin+external skills if cwd has unreadable project skills
+        skill_diagnostics.append({"id": "project/*", "path": str(workspace or Path.cwd()), "error": str(exc)})
+        fallback, ext_diags = discover_skills_with_diagnostics(state_dir, guidance=guidance)
+        skill_diagnostics.extend(ext_diags)
+        indexed_skills = [
+            {k: v for k, v in row.items() if k != "content"}
+            for row in fallback.values()
             if not str(row["id"]).startswith("project/")
         ]
-    return {
+    payload: dict[str, object] = {
         "guidance": guidance.value,
         "connection": {
             "state_dir": str(state_dir),
@@ -343,7 +405,7 @@ def guide_payload(
             {
                 "scenario": "managed_run",
                 "command": (
-                    "ll run --study-id ID [--topology 1+3|2+2|cpu] [--gpus N] [--vendor nvidia|amd|tpu] "
+                    "ll run --study-id ID [--topology 1+3|2+2|cpu] [--gpus N] [--vendor nvidia|amd|rocm|tpu|cpu] "
                     "[--cpus C] [--ram-mib M] [--from PARENT] [--vs CTRL] --cmd '...'"
                 ),
             },
@@ -369,3 +431,6 @@ def guide_payload(
         "api_map": list(API_MAP),
         "packs": pack_guides(),
     }
+    if skill_diagnostics:
+        payload["skill_diagnostics"] = skill_diagnostics
+    return payload

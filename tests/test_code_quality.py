@@ -28,33 +28,28 @@ _HYGIENE_SUFFIXES = (".py", ".yaml", ".yml", ".md", ".json", ".toml")
 # Match company and internal project names as words, including underscore-separated identifiers.
 # Split prohibited spellings here so this file can be scanned alongside the rest of the tree.
 _INTERNAL_COMPANY_NAMES = (
-    "Avi" + "to", "Ecom" + ".tech", "Ku" + "per", "O" + "zon", "Sam" + "okat", "S" + "ber", "S" + "berMarket",
-    "sm" + "kt", "Tink" + "off", "Wild" + "berries", "X" + "5", "Yan" + "dex",
+    "Avi" + "to", "Ecom" + ".tech", "Ku" + "per", "O" + "zon", "Sam" + "okat", "Сам" + "окат",
+    "S" + "ber", "S" + "berMarket", "sm" + "kt", "Tink" + "off", "Wild" + "berries", "X" + "5", "Yan" + "dex",
 )
 _COMPANY_PATTERN = re.compile(
     r"(?<![^\W_])(?:" + "|".join(map(re.escape, _INTERNAL_COMPANY_NAMES)) + r")(?![^\W_])",
     re.IGNORECASE,
-)
-_INTERNAL_CONFLUENCE_IDS = (
-    "45765" + "92951",
-    "45885" + "15774",
-    "45758" + "02152",
-    "45758" + "02846",
-    "45762" + "13065",
-    "45761" + "86901",
-    "45501" + "11060",
 )
 _FORBIDDEN_TEXT = {
     "local user path": re.compile(re.escape("/" + "Users/")),
     "internal notebook home": re.compile(re.escape("/home/" + "jovyan"), re.IGNORECASE),
     "local file URI": re.compile(re.escape("file:" + "//"), re.IGNORECASE),
     "internal company name": _COMPANY_PATTERN,
-    "internal project code": re.compile(r"(?<![^\W_])" + "ut" + "1" + r"(?![^\W_])", re.IGNORECASE),
+    "internal project code": re.compile(
+        r"(?<![^\W_])(?:" + "ut" + "1|" + "h2" + "00|" + "ne" + "w19|"
+        + "qw" + "en|" + "scale-" + "4b" + r")(?![^\W_])",
+        re.IGNORECASE,
+    ),
     "internal project repo": re.compile(
         r"(?:" + re.escape("minione" + "rec") + r"|" + re.escape("llm_rnd_" + "recsys") + r")",
         re.IGNORECASE,
     ),
-    "internal confluence page id": re.compile("|".join(_INTERNAL_CONFLUENCE_IDS)),
+    "internal confluence page id": re.compile(r"(?<!\d)45\d{8}(?!\d)"),
     "open item marker": re.compile(re.escape("OPEN" + "[")),
     "claim marker": re.compile(re.escape("CLAIM" + "[")),
     "declined marker": re.compile(re.escape("DECLINED" + "[")),
@@ -83,9 +78,10 @@ def _source_files(directory: Path, suffixes: tuple[str, ...] | None = None) -> t
 
 def _all_hygiene_files() -> tuple[Path, ...]:
     files: set[Path] = set()
-    for directory in (_PACKAGE, _TESTS, _DOCS, _SKILLS, _EXAMPLES):
+    for directory in (_PACKAGE, _TESTS, _DOCS, _SKILLS, _EXAMPLES, _ROOT / ".github"):
         files.update(_source_files(directory, _HYGIENE_SUFFIXES))
-    for root_file in (_ROOT / "AGENTS.md", _ROOT / "README.md", _ROOT / "pyproject.toml"):
+    for root_file in (_ROOT / "AGENTS.md", _ROOT / "README.md", _ROOT / "pyproject.toml",
+                      _ROOT / "Dockerfile", _ROOT / "conftest.py"):
         if root_file.is_file():
             files.add(root_file)
     return tuple(sorted(files))

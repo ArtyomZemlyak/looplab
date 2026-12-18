@@ -244,6 +244,13 @@ class L1SupervisedBoundary(_PreparedBoundary):
             return None
         if boundary in self._workspaces:
             workspace = self._workspaces[boundary]
+            if workspace.is_symlink():
+                return None
+            if self._root is not None:
+                resolved_root = self._root.resolve(strict=False)
+                resolved_ws = workspace.resolve(strict=False)
+                if resolved_ws == resolved_root or not resolved_ws.is_relative_to(resolved_root):
+                    return None
             if workspace.exists():
                 shutil.rmtree(workspace)
             del self._workspaces[boundary]

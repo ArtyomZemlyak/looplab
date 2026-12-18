@@ -1233,19 +1233,28 @@ def _publish_file(source: Path, destination: Path) -> None:
     except OSError as error:
         if error.errno not in {errno.EPERM, errno.ENOSYS, errno.EOPNOTSUPP, errno.EXDEV}:
             raise
-        mode = stat.S_IMODE(source.lstat().st_mode) or 0o600
-        out = os.open(destination, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), mode)
         try:
-            with source.open("rb") as stream:
-                while chunk := stream.read(1024 * 1024):
-                    os.write(out, chunk)
-            os.fsync(out)
-        except BaseException:
-            os.close(out)
-            destination.unlink(missing_ok=True)
-            raise
+            destination.lstat()
+        except FileNotFoundError:
+            pass
         else:
-            os.close(out)
+            raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(destination)) from None
+        mode = stat.S_IMODE(source.lstat().st_mode) or 0o600
+        staged: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as target:
+                staged = Path(target.name)
+                with source.open("rb") as stream:
+                    while chunk := stream.read(1024 * 1024):
+                        target.write(chunk)
+                target.flush()
+                os.fchmod(target.fileno(), mode)
+                os.fsync(target.fileno())
+            os.replace(staged, destination)
+            staged = None
+        finally:
+            if staged is not None:
+                staged.unlink(missing_ok=True)
     directory = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(directory)

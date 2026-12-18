@@ -80,20 +80,27 @@ def _link_or_copy_exclusive(temp: Path, destination: Path, mode: int) -> None:
     except OSError as error:
         if error.errno not in {errno.EPERM, errno.ENOSYS, errno.EOPNOTSUPP, errno.EXDEV}:
             raise
-    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(destination, flags, mode)
     try:
-        with open_regular(temp) as source:
-            for chunk in file_chunks(source):
-                os.write(fd, chunk)
-        os.fchmod(fd, mode)
-        os.fsync(fd)
-    except BaseException:
-        os.close(fd)
-        destination.unlink(missing_ok=True)
-        raise
+        destination.lstat()
+    except FileNotFoundError:
+        pass
     else:
-        os.close(fd)
+        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(destination))
+    staged: Path | None = None
+    try:
+        with NamedTemporaryFile(dir=destination.parent, delete=False) as target:
+            staged = Path(target.name)
+            with open_regular(temp) as source:
+                for chunk in file_chunks(source):
+                    target.write(chunk)
+            target.flush()
+            os.fchmod(target.fileno(), mode)
+            os.fsync(target.fileno())
+        os.replace(staged, destination)
+        staged = None
+    finally:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
 
 
 def atomic_file(path: Path, chunks: Iterable[bytes], mode: int = 0o444) -> None:
@@ -139,11 +146,42 @@ class BinaryCAS:
     def publish(self, digest: str, source: BinaryIO) -> None:
         path = self._checked_path(digest, create=True)
         # Verify the concurrent or pre-existing blob before acknowledging it.
+        start_pos = source.tell() if source.seekable() else None
         with suppress(FileExistsError):
             self.materialize(digest, source, path)
-        with self.open(digest):
-            pass
+        try:
+            with self.open(digest):
+                pass
+        except ArtifactIntegrityError:
+            if start_pos is None:
+                raise
+            source.seek(start_pos)
+            self._heal_corrupt(digest, source, path)
+            with self.open(digest):
+                pass
         sync_directory(path.parent)
+
+    @staticmethod
+    def _heal_corrupt(digest: str, source: BinaryIO, path: Path) -> None:
+        """Atomically replace a pre-existing corrupt or truncated blob with verified bytes."""
+        hashed = sha256()
+        staged: Path | None = None
+        try:
+            with NamedTemporaryFile(dir=path.parent, delete=False) as target:
+                staged = Path(target.name)
+                for chunk in file_chunks(source):
+                    hashed.update(chunk)
+                    target.write(chunk)
+                if hashed.hexdigest() != digest:
+                    raise ArtifactIntegrityError("Projected artifact SHA-256 verification failed")
+                target.flush()
+                os.fchmod(target.fileno(), 0o444)
+                os.fsync(target.fileno())
+            os.replace(staged, path)
+            staged = None
+        finally:
+            if staged is not None:
+                staged.unlink(missing_ok=True)
 
     @contextmanager
     def open(self, digest: str) -> Iterator[BinaryIO]:

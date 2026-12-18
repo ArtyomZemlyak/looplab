@@ -68,6 +68,7 @@ class LocalRuntime:
     supervisor: RuntimeSupervisor
     service: KernelService
     schema_verifier: SchemaReadbackVerifier | None = None
+    external_pack_errors: tuple[dict[str, str], ...] = ()
 
     def register_schema(self, schema_ref: str, schema: Mapping[str, object]) -> None:
         """Register a named JSON Schema on the local SCHEMA_READBACK acceptance verifier."""
@@ -151,6 +152,28 @@ def _build_knowledge(
     )
     cleanup.callback(sync.close)
     return knowledge, sync
+
+
+def _install_external_packs(runtime: LocalRuntime) -> tuple[dict[str, str], ...]:
+    """Invoke external domain pack installers registered via `entry_points(group='looplab.packs')`."""
+    from importlib.metadata import entry_points
+
+    errors: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    eps = sorted(entry_points(group="looplab.packs"), key=lambda ep: (ep.name, ep.value))
+    for ep in eps:
+        identity = (ep.name, ep.value)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        try:
+            target = ep.load()
+            installer = target if callable(target) else getattr(target, "install", None)
+            if callable(installer):
+                installer(runtime)
+        except Exception as exc:  # noqa: BLE001 — broken external pack must not break runtime bootstrap
+            errors.append({"pack": ep.name, "entry_point": ep.value, "error": f"{type(exc).__name__}: {exc}"})
+    return tuple(errors)
 
 
 def _build_isolation(
@@ -298,6 +321,8 @@ def build_local_runtime(
             blades=blades, dispatcher=dispatcher, supervisor=supervisor, service=service,
             schema_verifier=schema_verifier,
         )
+        if install_packs:
+            runtime.external_pack_errors = _install_external_packs(runtime)
         cleanup.pop_all()
         return runtime
 

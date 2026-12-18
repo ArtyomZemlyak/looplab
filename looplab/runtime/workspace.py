@@ -43,15 +43,14 @@ _SECRET_TEMPLATES = frozenset({".env.example", ".env.sample", ".env.template"})
 
 
 def _is_untracked_secret(rel_posix: str) -> bool:
-    """Block accidental capture of untracked secret files (.env, PEM/key files, SSH keys)."""
+    """Block accidental capture of untracked secret files (.env, PEM/key/p12, SSH keys, credentials)."""
     base = PurePosixPath(rel_posix).name.lower()
     if base in _SECRET_TEMPLATES:
         return False
     return (
-        base == ".env"
+        base in {".env", ".envrc", ".netrc", "credentials.json", "id_rsa", "id_ed25519", "id_ecdsa"}
         or base.startswith(".env.")
-        or base.endswith((".pem", ".key"))
-        or base in {"id_rsa", "id_ed25519"}
+        or base.endswith((".pem", ".key", ".p12"))
     )
 
 
@@ -346,7 +345,7 @@ def _git_snapshot_filters(source: Path) -> tuple[frozenset[Path], frozenset[str]
     try:
         ignored_raw = _git(
             source, "ls-files", "--others", "-i", "--exclude-standard", "--directory", "-z", "--", ".",
-            read_only=True, timeout=5,
+            read_only=True, timeout=15,
         )
         for row in ignored_raw.split(b"\0"):
             if not row:
@@ -354,12 +353,15 @@ def _git_snapshot_filters(source: Path) -> tuple[frozenset[Path], frozenset[str]
             rel = os.fsdecode(row).rstrip("/")
             if rel:
                 ignored_paths.add(source / rel)
-        tracked_raw = _git(source, "ls-files", "--cached", "-z", "--", ".", read_only=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        tracked_raw = _git(source, "ls-files", "--cached", "-z", "--", ".", read_only=True, timeout=15)
         for row in tracked_raw.split(b"\0"):
             if row:
                 tracked_files.add(PurePosixPath(os.fsdecode(row)).as_posix())
     except (OSError, subprocess.SubprocessError):
-        return frozenset(), frozenset()
+        pass
     return frozenset(ignored_paths), frozenset(tracked_files)
 
 
@@ -376,7 +378,21 @@ def snapshot_workspace(
     if destination_root.is_relative_to(source_root):
         excluded |= {source / destination_root.relative_to(source_root)}
     git_ignored, git_tracked = _git_snapshot_filters(source)
-    entries = tree_entries(source, excluded=excluded | git_ignored | {source / ".git", source / ".looplab"})
+    all_excluded = excluded | git_ignored | {source / ".git", source / ".looplab"}
+    for rel in sorted(git_tracked):
+        candidate = source / rel
+        if any(parent in all_excluded for parent in (candidate, *candidate.parents)):
+            continue
+        try:
+            if stat.S_ISLNK(candidate.lstat().st_mode):
+                raise ProtocolError(
+                    ErrorCode.INVALID_REQUEST,
+                    f"Tracked Git symbolic link cannot be snapshotted safely: {rel} "
+                    "(replace with a regular file or untrack/exclude it)",
+                )
+        except FileNotFoundError:
+            continue
+    entries = tree_entries(source, excluded=all_excluded)
     identity: list[tuple[str, str, bool]] = []
     with _new_workspace(destination):
         for path, is_dir in entries:
