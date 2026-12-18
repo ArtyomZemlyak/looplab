@@ -10,6 +10,7 @@ from .cluster_adapters import (
     SlurmComputeBackend, SSHComputeBackend, SubprocessExecutor,
 )
 from .local_process import LocalProcessBackend, ProcessTelemetry
+from .telemetry import assess_gpu_efficiency, parse_gpu_telemetry, profile_gpu, profile_gpu_json
 
 __all__ = [
     "AMDRocmProvider", "AcceleratorDevice", "AcceleratorVendor", "CommandExecutor", "CommandResult",
@@ -18,4 +19,5 @@ __all__ = [
     "ProcessTelemetry",
     "RayComputeBackend", "SchedulerCommand", "SimulatedAcceleratorProvider", "SlurmComputeBackend",
     "SSHComputeBackend", "SubprocessExecutor",
+    "assess_gpu_efficiency", "parse_gpu_telemetry", "profile_gpu", "profile_gpu_json",
 ]

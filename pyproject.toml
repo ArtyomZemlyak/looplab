@@ -1,6 +1,6 @@
 [project]
 name = "looplab"
-version = "2.0.0"
+version = "2.1.0"
 description = "LoopLab scientific execution and evidence authority"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -24,9 +24,6 @@ server = ["fastapi>=0.110", "uvicorn>=0.27"]
 [project.scripts]
 looplab = "looplab.clients.cli:main"
 ll = "looplab.clients.cli:main"
-
-[project.entry-points."looplab.packs"]
-samokat-ut1 = "looplab.packs.samokat_ut1:install"
 
 [project.entry-points."looplab.agent_backend"]
 exec = "looplab.adapters.agents.exec_backend:ExecBackend"
@@ -85,9 +82,8 @@ namespaces = true
 [tool.setuptools.package-data]
 looplab = [
     "packs/manifests/*.yaml",
-    "packs/samokat_ut1/skills/*.md",
-    "packs/samokat_ut1/prompts/*.md",
-    "packs/samokat_ut1/examples/*.json",
+    "skills/*.md",
+    "skills/*/*.md",
 ]
 
 [tool.ruff]

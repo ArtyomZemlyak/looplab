@@ -186,10 +186,10 @@ Every compact `status` and terminal `wait` reply returns a deterministic, byte-b
 
 ```json
 {
-  "study": "ut1_ranking", "domain": "recsys", "state": "OPEN",
+  "study": "seq_ranking", "domain": "recsys", "state": "OPEN",
   "protocol_rev": 4, "driver_term": 2, "mode": "isolated:L2-Host",
   "guidance": "freehand", "provenance": "isolated_attested",
-  "resources": {"pool": "4xH200", "active": "2+2", "free_slots": 0, "gpu_h_spent": 14.2, "gpu_h_cap": 40.0, "usd_spent": 18.4, "usd_cap": 100.0},
+  "resources": {"pool": "4xGPU-80G", "active": "1+3", "free_slots": 0, "gpu_h_spent": 14.2, "gpu_h_cap": 40.0, "usd_spent": 18.4, "usd_cap": 100.0},
   "science": {"attempts": 19, "best": {"id": "a14", "metric": 0.7412, "delta_vs_ctrl": "+0.0184", "ci95": "[+0.009,+0.027]", "tier": "exploratory"}, "alpha_waves_left": "4/5 (0.014)", "lockbox": "sealed (0.025)"},
   "resumable": [{"attempt": "a14", "stages_cached": ["prep", "fit"], "next": "eval"}],
   "guards": {"kill_list_active": 3, "open_problems": ["P-07:cold_start_cal"], "blocking_gates": 2},
@@ -234,7 +234,7 @@ stages:
   - id: prep
     role: prepare
     run: { argv: ["bash", "scripts/prep.sh"], cwd: "." }
-    inputs: { dataset: "release:ut1_v3", config: "tree:configs/prep.yaml" }
+    inputs: { dataset: "release:bench_v3", config: "tree:configs/prep.yaml" }
     outputs: { features: "out/features/" }
     resources: { cpu_cores: 8, ram_mib: 16384 }
     timeout_s: 900
@@ -252,7 +252,7 @@ stages:
   - id: eval
     role: score                   # protected authority-owned stage in --isolated mode
     needs: [train]
-    evaluator_ref: "contract:ut1_7view_v3"
+    evaluator_ref: "contract:eval_7view_v3"
     inputs: { predictions: "stage:train/predictions" }
     resources: { cpu_cores: 8, ram_mib: 16384 }
     timeout_s: 1200
@@ -1216,8 +1216,9 @@ looplab/
 │   ├── novelty/                    # Fixed graded_novelty, lock_in, audit-vs-breeding QD archive, concept analytics
 │   ├── preflight/                  # FOREAGENT foresight, activation+sensitivity, surrogate, loss/ASHA monitors
 │   ├── trust/                      # Fixed verifier_routing, harden, leakage, drift, stats, alpha spending, judgebench
-│   ├── upstream/                   # Private base promotion, cooperative checkpoints, honest external import
-│   └── samokat_ut1/                # Opt-in turnkey Unified-OneRec pack (UT1MLRunner, ReviewWorker, PublicationBundle)
+│   ├── upstream/                   # Private base promotion, verified fullstate checkpoints, durable artifact pins
+│   ├── review/                     # Configurable multi-agent review & arbitration waves, primary-source verifier
+│   └── publish/                    # Configurable report routing, multi-mirror publication bundles, registry chains
 ├── clients/                        # [Lane 9] Generated Parity Clients + Onboarding Guide
 │   ├── cli.py                      # `ll` CLI (4+2 verbs + wrap/adopt/stage/pipeline/port-test/guide)
 │   ├── sdk.py                      # Python SDK with invisible idempotency/retry/fencing
@@ -1257,7 +1258,7 @@ tests/                           # LoopLab 2.0 test suite
 | **M2: Stage DAG, Recovery & Resource Leases** | Hermetic stage cache, `--resume-from`, `ll adopt`, `PerDevice` gang allocator, `UNKNOWN` reconciliation | Crash/SIGKILL matrix passes; score-only resume reuses `train` with 0 re-run; `2+2` gang allocation deadlock-free. |
 | **M3: Global Knowledge & Blade Governance** | Cross-domain `Concept`/`Domain`/`Problem`, pre-ACL FTS5, dynamic `BladeRegistry`, safe `blocking_if`, 3-shelf `ll pipeline` | 1-query cross-domain join works; `Problem` lifecycle + ACL negative leak tests pass; dynamic blade installs with 0 core edits. |
 | **M4: Unpacked Packs, Waves & Publishers** | `pack:{memory,novelty,preflight,trust,upstream}`, `6+6` `worker-pool`, MLflow live sink, Confluence approval+readback | Cross-pack synergy & `judgebench` tests pass; `6+6` wave survives 429/hangs; `publish` requires approval and verifies readback. |
-| **M5: Isolation, Blind Vault & Live Hardware** | `L1-Sealed`, `L2-Host`/`Container`/`Blind-Vault`, Postgres parity, live `4×H200` `2+2` DDP & Slurm/K8s | Negative security probes pass (`412` on unsupported tier); live `4×H200` SIGKILL yields 0 leaked GPUs & `<10 s` overhead; Postgres passes identical `AuthorityStore` contract suite. |
+| **M5: Isolation, Blind Vault & Live Hardware** | `L1-Sealed`, `L2-Host`/`Container`/`Blind-Vault`, Postgres parity, live multi-GPU (`1+3`, `2+2`, `10+10`) DDP & Slurm/K8s | Negative security probes pass (`412` on unsupported tier); live multi-GPU SIGKILL yields 0 leaked GPUs & `<10 s` overhead; Postgres passes identical `AuthorityStore` contract suite. |
 | **M6: Gate 0 Value A/B & Controlled Cutover** | Controlled A/B vs raw bash + fresh agent adoption test (Codex + Claude Code/Antigravity) + v1 shadow replay | **Gate 0:** LoopLab reduces false positive claims & duplicate compute at `<= 10%` healthy overhead. **Gate 2:** fresh agent with only ~250-word `ll guide` runs naturally with `0` `Start-Sleep`, `100%` honest `COMPLETED`, and automatic science. |
 
 ### 10.4 Shipped Implementation & `R1–R8` Verification Matrix
@@ -1268,7 +1269,7 @@ tests/                           # LoopLab 2.0 test suite
 | **R2: Transactional Authority, Leases & Crash Recovery** | `adapters/authority/*`, `core/leases.py`, `runtime/supervisor.py`, `adapters/compute/local_process.py` | **SHIPPED & CPU-VERIFIED:** Atomic receipts+outbox+guards, contiguous public cursor, obligation lease renewal up to 8 h, `SIGTERM` socket cleanup, `ll recover-local`. | Live PostgreSQL server cluster (`postgres_store.py` tested via DBAPI parity double). |
 | **R3: Dual-Contour Owner vs Isolated Worker & Vault** | `adapters/isolation/{owner_auth,profiles,backends,protected_vault,blind_vault}.py` | **SHIPPED & CPU-VERIFIED:** Owner never blocked by worker locks; `0600`/no-symlink vault enforcement; pre-read burn; fail-closed `412` on unavailable contours. | Host root `L2-Host` principals / container runtime (`Docker`/`Podman`) and remote mTLS vault host. |
 | **R4: 8-Port SPI, Safe Discovery & Contract Suite** | `core/ports.py`, `port_test/*`, `pyproject.toml` | **SHIPPED & CPU-VERIFIED:** 21 Python entry points + declarative YAML discovery without untrusted import; `ll port-test` conformance suite green. | Vendor-specific cluster schedulers (`Slurm`/`K8s`/`Ray` live clusters). |
-| **R5: Cross-Domain ACL Knowledge Graph** | `adapters/knowledge/{sqlite_kg,sync_connectors}.py` | **SHIPPED & CPU-VERIFIED:** `(namespace_id, entity_id)`, `Concept`/`Problem`/2-axis `Lesson`, pre-retrieval ACL FTS5, idempotent `samokat_ut1` registry projection. | Live external Confluence KB / Wiki sync endpoints. |
+| **R5: Cross-Domain ACL Knowledge Graph** | `adapters/knowledge/{sqlite_kg,sync_connectors}.py` | **SHIPPED & CPU-VERIFIED:** `(namespace_id, entity_id)`, `Concept`/`Problem`/2-axis `Lesson`, pre-retrieval ACL FTS5, idempotent `RegistryJournal` projection. | Live external Confluence KB / Wiki sync endpoints. |
 | **R6: Event/Cron Blade Engine, Schema Acceptance & Governance** | `blades/*`, `runtime/acceptance.py`, `web/*` | **SHIPPED & CPU-VERIFIED:** Safe AST `blocking_if`, `SchemaReadbackVerifier` + `WaveManifestVerifier` wired by default, 3-shelf `ll pipeline show/set/run`, timer watermarks. | Out-of-process remote blade workers over network TLS. |
-| **R7: Statistical Rigor, 5-Wave Alpha Spending & Lockbox** | `packs/trust/{stats,alpha_spending,harden,leakage,judgebench}.py`, `adapters/isolation/protected_vault.py` | **SHIPPED & CPU-VERIFIED:** Unified `ProtectedVault` + `AlphaSpendingLedger` (5 Holm waves `0.025` + one-shot `NEW19` lockbox `0.025`, embargo side-channel suppression, `score`↔`invalidate` race guard). | Protected production holdout dataset files mounted on isolated judge host. |
-| **R8: FreeHand Bash, Stage DAG, Gang Waves & Turnkey `samokat_ut1`** | `runtime/{stage_dag,managed_stage,bash_reconcile,workspace}.py`, `adapters/compute/allocator.py`, `adapters/agents/*`, `packs/samokat_ut1/*` | **SHIPPED & CPU-VERIFIED:** Untouched user `.git`, score-only reuse, active-pin cleanup refusal, simulated `2+2` H200 waves (`0%` GPU), 12-slot `ReviewWorker` lease renewal & post-restart cleanup, `PublicationBundleCoordinator` causal Confluence/dual-mirror recovery. | Physical `4×H200` GPUs, live Confluence Cloud REST v2 space/tokens, production S3 bucket, live Codex/Kimi/Carbon CLI credentials. |
+| **R7: Statistical Rigor, 5-Wave Alpha Spending & Lockbox** | `packs/trust/{stats,alpha_spending,harden,leakage,judgebench}.py`, `adapters/isolation/protected_vault.py` | **SHIPPED & CPU-VERIFIED:** Unified `ProtectedVault` + `AlphaSpendingLedger` (5 Holm waves `0.025` + one-shot final lockbox `0.025`, embargo side-channel suppression, `score`↔`invalidate` race guard). | Protected production holdout dataset files mounted on isolated judge host. |
+| **R8: FreeHand Bash, Stage DAG, Gang Waves & Universal Packs** | `runtime/{stage_dag,managed_stage,bash_reconcile,workspace,multi_arm}.py`, `adapters/compute/allocator.py`, `adapters/agents/*`, `packs/{upstream,review,publish}/*` | **SHIPPED & CPU-VERIFIED:** Untouched user `.git`, score-only reuse, active-pin cleanup refusal, simulated `1+3`/`2+2`/`10+10` GPU waves (`0%` GPU), `ReviewPanel` lease renewal & post-restart cleanup, `PublicationBundleCoordinator` causal Confluence/multi-mirror recovery. | Physical multi-GPU hosts, live Confluence Cloud REST v2 space/tokens, production object-store bucket, live LLM CLI credentials. |

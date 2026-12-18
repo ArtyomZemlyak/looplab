@@ -1,6 +1,6 @@
 """Open-validation statistical diagnostics with deterministic paired resampling."""
 
-from collections.abc import Hashable, Sequence
+from collections.abc import Hashable, Mapping, Sequence
 from dataclasses import dataclass
 from math import isfinite, sqrt
 from operator import index
@@ -9,7 +9,7 @@ from statistics import NormalDist, mean, stdev
 import numpy as np
 from numpy.typing import NDArray
 
-from looplab.protocol.dto import ScientificAssessment
+from looplab.protocol.dto import JSONMap, ScientificAssessment, to_wire
 from looplab.packs.trust.alpha_spending import holm_bonferroni as holm_bonferroni
 
 EXPLORATORY_ONLY = ScientificAssessment.EXPLORATORY_ONLY
@@ -228,3 +228,50 @@ def paired_p_value(
     """Two-sided probability using the same paired variance estimator as power."""
     estimate, error, _ = _paired_error(treatment, control, clusters)
     return p_value(estimate, error)
+
+
+def paired_scoring(
+    control: Sequence[Mapping[str, object]], treatment: Sequence[Mapping[str, object]], *,
+    seed: int = 0, replicates: int = 2000, confidence: float = 0.95,
+    identity_keys: Sequence[str] = ("release", "mode", "cohort", "endpoint", "row_key"),
+    comparable_keys: Sequence[str] = ("gt", "eligible", "mask", "support", "normalization"),
+    cluster_key: str = "cluster",
+    value_key: str = "value",
+    eligible_key: str = "eligible",
+) -> dict[tuple[str, ...], JSONMap]:
+    """Align paired populations by row key and compute cluster-resampled bootstrap CIs per metric slice."""
+    if len(identity_keys) < 2:
+        raise ValueError("identity_keys must contain at least one slice key and a final row_key")
+
+    def index_rows(rows: Sequence[Mapping[str, object]]) -> dict[tuple[str, ...], Mapping[str, object]]:
+        keyed: dict[tuple[str, ...], Mapping[str, object]] = {}
+        for row in rows:
+            key = tuple(str(row[name]) for name in identity_keys if name in row)
+            if len(key) != len(identity_keys) or key in keyed or not all(item.strip() for item in key):
+                raise ValueError("Scored rows contain incomplete or duplicate keys")
+            keyed[key] = row
+        return keyed
+
+    left, right = index_rows(control), index_rows(treatment)
+    if not left or left.keys() != right.keys():
+        raise ValueError("Paired scoring requires equal row-key populations")
+    groups: dict[tuple[str, ...], list[tuple[float, float, Hashable]]] = {}
+    for key in sorted(left):
+        before, after = left[key], right[key]
+        for name in comparable_keys:
+            if (name in before or name in after) and before.get(name) != after.get(name):
+                raise ValueError(f"Paired rows differ on invariant field {name!r}")
+        c_before = before.get(cluster_key, before.get("user"))
+        c_after = after.get(cluster_key, after.get("user"))
+        if c_before != c_after or c_before is None:
+            raise ValueError("Paired rows have missing or mismatched cluster identity")
+        if before.get(eligible_key, True):
+            groups.setdefault(key[:-1], []).append((float(before[value_key]), float(after[value_key]), c_before))
+    result: dict[tuple[str, ...], JSONMap] = {}
+    for slice_key, rows in groups.items():
+        before_vals, after_vals, cluster_ids = zip(*rows, strict=True)
+        ci = paired_bootstrap(
+            after_vals, before_vals, clusters=cluster_ids, seed=seed, replicates=replicates, confidence=confidence,
+        )
+        result[slice_key] = {**to_wire(ci), "n_train_runs": 1, "between_run_variance_known": False}
+    return result

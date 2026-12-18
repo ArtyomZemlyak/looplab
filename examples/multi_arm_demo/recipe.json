@@ -1,0 +1,24 @@
+{
+  "study_id": "synthetic-multi-arm",
+  "eval_contract_id": "val_rmse",
+  "common": {
+    "argv": ["python3", "train_synthetic.py", "--lr", "0.05", "--steps", "40"],
+    "topology": "cpu",
+    "cpu_cores": 1,
+    "timeout_s": 120
+  },
+  "arms": [
+    {
+      "arm_id": "baseline_lr05",
+      "overrides": {"--lr": "0.05"}
+    },
+    {
+      "arm_id": "fast_lr10",
+      "overrides": {"--lr": "0.10"}
+    },
+    {
+      "arm_id": "conservative_lr01",
+      "overrides": {"--lr": "0.01"}
+    }
+  ]
+}

@@ -30,7 +30,7 @@ def test_bundle_fuse_transport_restore_and_corruption(tmp_path, monkeypatch):
     with build_local_runtime(root, volatile_demo=True) as runtime:
         original = runtime.authority.health().store_incarnation_id
         remote.mkdir()
-        vault = root / "ut1_pack" / "vault"
+        vault = root / "domain_pack" / "vault"
         vault.mkdir(parents=True)
         (vault / "alpha.sqlite").write_bytes(b"excluded")
         with closing(connect(vault.parent / "pins.sqlite")) as db:
@@ -51,7 +51,7 @@ def test_bundle_fuse_transport_restore_and_corruption(tmp_path, monkeypatch):
             state_backup.restore_state_bundle(archive, remote / "new", volatile_demo=True)
         with tarfile.open(archive) as tar:
             paths = tar.getnames()
-            assert "allocator.sqlite" in paths and "ut1_pack/pins.sqlite" in paths
+            assert "allocator.sqlite" in paths and "domain_pack/pins.sqlite" in paths
             assert not any("vault" in path for path in paths)
         output = StringIO()
         assert cli.main(["restore", str(remote), "--to", str(restored), "--volatile-demo"], stdout=output) == 0
@@ -84,7 +84,7 @@ def test_dual_listener_and_explicit_tcp_policy(tmp_path, monkeypatch):
         monkeypatch.delenv("LOOPLAB_" + name, raising=False)
     base = ["ui", "--volatile-demo", "--state-dir", "state", "--socket", "ll.sock"]
     for flags, message in [
-        (["--port", "8794"], "--allow-loopback-http"),
+        (["--port", "8765"], "--allow-loopback-http"),
         (["--allow-loopback-http"], "TOKEN"),
         (["--host", "0.0.0.0", "--allow-loopback-http"], "loopback address"),
     ]:
@@ -269,7 +269,7 @@ def test_snapshot_rotation_prefers_sequence_over_coarse_mtime_and_long_paths(tmp
     from looplab.protocol import commands as c
 
     with pytest.raises(ValueError, match="loopback address"):
-        validate_tcp("localhost", 8794, None, None, True)
+        validate_tcp("localhost", 8765, None, None, True)
 
     deep_dir = "/" + "/".join(["segment_" + str(idx) for idx in range(35)])
     assert len(deep_dir) > 300

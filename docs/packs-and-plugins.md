@@ -8,16 +8,19 @@ receipts through the obligation path. Non-authority blades receive a
 `TaskEnvelope` from the dispatcher for events, cron timers, and manual
 invocations (`ll pipeline run`).
 
-Use `importlib.metadata.entry_points(group="looplab.packs")` to inspect opt-in
-installers. The `samokat-ut1` installer (`looplab.packs.samokat_ut1:install`)
-and its turnkey runtime factory
-(`looplab.packs.samokat_ut1.composition:from_env`) ship in the base wheel. The
-default `ll serve` / `ll ui` service installs the six built-in module packs
-(`memory`, `novelty`, `preflight`, `trust`, `upstream`, `publish`) and wires
-built-in verifiers for `HUMAN_APPROVAL`, `KERNEL_RECOMPUTE`, `SCHEMA_READBACK`,
-and `WAVE_MANIFEST`. Use `ll ui --factory module:callable` (or `ll serve
---factory module:callable` for protocol-only mode) to serve an installation
-returning a configured `LocalRuntime`.
+Use `importlib.metadata.entry_points(group="looplab.packs")` to register and
+discover external domain packs (`install(runtime)`), and
+`importlib.metadata.entry_points(group="looplab.skills")` to expose pack-bundled
+`SKILL.md` playbooks in `ll guide --skills` and `ll guide --json`. Project-local
+skills placed under `<workspace>/.looplab/skills/<skill-id>/SKILL.md` are
+discovered automatically without installing a Python wheel.
+
+The default `ll serve` / `ll ui` service installs the built-in module packs
+(`memory`, `novelty`, `preflight`, `trust`, `upstream`, `publish`, `review`) and
+wires built-in verifiers for `HUMAN_APPROVAL`, `KERNEL_RECOMPUTE`,
+`SCHEMA_READBACK`, and `WAVE_MANIFEST`. Use `ll ui --factory module:callable`
+(or `ll serve --factory module:callable` for headless mode) to serve an external
+domain composition returning a configured `LocalRuntime`.
 
 The wheel exports adapter classes in groups `looplab.authority_store`,
 `looplab.knowledge_store`, `looplab.knowledge_sync`, `looplab.artifact_store`,

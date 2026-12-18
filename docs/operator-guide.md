@@ -33,7 +33,7 @@ routes retain the `/v1/` path prefix for client compatibility.
 **Два способа подключения.** По умолчанию работает локальный Unix-сокет с проверкой
 пользователя ОС. Для второго слушателя задайте токен владельца или рабочего процесса
 в окружении сервиса и выполните
-`ll ui --host 127.0.0.1 --port 8794 --allow-loopback-http`.
+`ll ui --host 127.0.0.1 --port 8765 --allow-loopback-http`.
 При этом CLI продолжает использовать сокет. Для одного TCP-слушателя добавьте
 `--no-unix-socket`. TLS с парой `--cert` и `--key` использует отдельный TCP-режим
 без Unix-сокета. Не задавайте `LOOPLAB_SOCKET` в этом режиме.
@@ -168,13 +168,12 @@ NVIDIA в доступном инвентаре узла. Без индексо�
 видимости устройств вручную. Для Slurm, Kubernetes и Ray используйте требования
 к ресурсам без локальных индексов.
 
-В пакете UT1 вызовы `stage_plan` и `submit_experiment` принимают
-`gpu_indices=(2, 3)`, `fit_overrides={"--cat-id-dropout": 0.0}` и
-`predict_overrides={"--lc_full_contract": 1}`. Задавайте прямой вектор аргументов
-(не `sh -c`) и точное имя длинной опции со скалярным значением. Для переключателей без
-значения используйте исходный список аргументов. Для выбора зарегистрированного оценщика
-передайте `eval_contract_id` в `submit_experiment`. При продолжении обучения команда
-восстановления передаётся отдельно через `resume_argv`.
+В универсальном планировщике `looplab.runtime.multi_arm` (`plan_multi_arm`,
+`submit_multi_arm` и `override_argv_flags`) ветки принимают произвольные топологии
+(`1+3`, `3+1`, `2+2`, `10+10`, `cpu`), `gpu_indices=(2, 3)` и скалярные переопределения
+флагов `overrides={"--lr": 0.05}`. Задавайте прямой вектор аргументов (не `sh -c`) и
+точное имя длинной опции со скалярным значением. Для выбора зарегистрированного
+оценщика передайте `eval_contract_id`.
 
 ## Acceptance verifiers, leases, and recovery
 
@@ -186,7 +185,7 @@ NVIDIA в доступном инвентаре узла. Без индексо�
 4. `WAVE_MANIFEST` — heterogeneous quorum, provider-family diversity, and CAS manifest verification (`WaveManifestVerifier`), enabling built-in `research_wave` obligations from `pack:novelty` without external glue.
 
 Blocking domain gates using `BLADE_RECEIPT` require an owner-supplied trusted
-verifier at the composition root (for example, `samokat_ut1.composition.build_runtime`).
+verifier at the composition root (for example, `my_domain_pack.composition:build_runtime`).
 
 Keep the exact request body, idempotency key, `protocol_rev`, `driver_term`,
 `claim_rev`, and invocation identity with recovery evidence. A lost reply can be
@@ -262,14 +261,14 @@ If a worker crashes during delivery, `PublicationOutbox` reconciles by readback:
 
 - **Verified end-to-end on CPU:** Microkernel state machines and leases, SQLite
   authority (`synchronous=FULL` + schema migrations + restore fencing), stage DAG
-  and score-only reuse, simulated `4xH200` (`2+2` and `4`-rank) gang allocation
-  with `CUDA_VISIBLE_DEVICES=""`, `ProtectedVault` + `AlphaSpendingLedger` 5-wave
-  Holm & one-shot lockbox, `ExecBackend` + `WorkerPool` + `ReviewWorker` lease
-  renewal and post-restart process-group cleanup, `SchemaReadbackVerifier` &
-  `WaveManifestVerifier`, `ConfluencePublisher` causal recovery against a REST v2
-  double, and `samokat_ut1` CLI daemon simulation (`ll ui --factory` + `SIGTERM`
-  + `ll recover-local`).
-- **Requires live target environment at cutover:** Physical `4xH200` NVLink/NCCL
+  and score-only reuse, simulated multi-GPU (`1+3`, `3+1`, `2+2`, `10+10`, and `4`-rank)
+  gang allocation with `CUDA_VISIBLE_DEVICES=""`, `ProtectedVault` +
+  `AlphaSpendingLedger` 5-wave Holm & one-shot lockbox, `ExecBackend` +
+  `WorkerPool` + `ReviewPanel` lease renewal and post-restart process-group
+  cleanup, `SchemaReadbackVerifier` & `WaveManifestVerifier`,
+  `ConfluencePublisher` causal recovery against a REST v2 double, and custom
+  factory CLI daemon simulation (`ll ui --factory` + `SIGTERM` + `ll recover-local`).
+- **Requires live target environment at cutover:** Physical multi-GPU NVLink/NCCL
   runs, live PostgreSQL cluster server, live Confluence Cloud space/tokens, live
-  S3 bucket object versioning, OS-level `L2-Host`/`L2-Container` sandboxes, and
+  object-store bucket versioning, OS-level `L2-Host`/`L2-Container` sandboxes, and
   live external LLM provider credentials.
