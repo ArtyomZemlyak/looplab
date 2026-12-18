@@ -431,10 +431,14 @@ class KernelService:
             current.publication_barrier, current.publishers, current.experiment_strategy,
         )
         plan = payload.plan
+        cancel_only = self._is_cancel_only_amendment(payload)
         if plan:
+            allowed_study = study.state == d.StudyState.OPEN or (
+                cancel_only and study.state in {d.StudyState.DRAINING, d.StudyState.ABORTING}
+            )
             if (not isinstance(plan, Mapping) or set(plan) - {"attempts", "cards", "stages", "runtime_gate", "strategy"}
                     or not payload.reason.strip() or len(payload.reason) > 256 or len(d.canonical_json(plan)) > 32768
-                    or study.state != d.StudyState.OPEN or not isinstance(plan.get("strategy", {}), Mapping)):
+                    or not allowed_study or not isinstance(plan.get("strategy", {}), Mapping)):
                 raise ProtocolError(E.INVALID_REQUEST, "Invalid plan update or reason")
             spec = replace(spec, experiment_strategy={**spec.experiment_strategy, **plan.get("strategy", {})})
         self._check_release_history(spec, snapshot)

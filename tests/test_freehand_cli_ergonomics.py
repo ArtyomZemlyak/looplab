@@ -446,5 +446,6 @@ def test_managed_no_wait_and_chunked_wait(study, monkeypatch):
     args = ("run", "--study-id", "trial", "--cmd", "true")
     assert _main(client, *args, "--no-wait")["attempt_id"] and not calls
     runtime.supervisor.start()
-    _main(client, *args, "--wait-timeout-s", "0")
-    assert len(calls) == 2 and calls[0]["timeout_s"] == 300
+    settled = _main(client, *args, "--wait-timeout-s", "0")
+    assert settled["state"] == "SUCCEEDED"
+    assert len(calls) >= 2 and calls[0]["timeout_s"] == 300

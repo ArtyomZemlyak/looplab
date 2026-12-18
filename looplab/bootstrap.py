@@ -105,7 +105,9 @@ class LocalRuntime:
     def create_http_app(self, *, auth: HeaderAuth | None = None) -> FastAPI:
         from looplab.clients.http_server import create_app
 
-        return create_app(self.service, auth=auth)
+        app = create_app(self.service, auth=auth)
+        app.state.external_pack_errors = self.external_pack_errors
+        return app
 
     def create_web_app(
         self, *, auth: HeaderAuth | None = None, director: Director | None = None,
@@ -114,10 +116,12 @@ class LocalRuntime:
     ) -> FastAPI:
         from looplab.web.app import create_app
 
-        return create_app(
+        app = create_app(
             self.service, auth=auth, director=director, publications=self.publications,
             attempt_detail=attempt_detail, approve_obligation=approve_obligation, run_blade=self.supervisor.run_blade,
         )
+        app.state.external_pack_errors = self.external_pack_errors
+        return app
 
     def close(self) -> None:
         """Stop background work before closing every persistent adapter handle."""

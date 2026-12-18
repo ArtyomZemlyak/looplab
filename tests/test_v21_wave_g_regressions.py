@@ -78,10 +78,12 @@ def test_wave_g_p0_1_aged_gang_prevents_bypass_when_own_gpus_marked_externally_b
         one_gpu = d.ResourceSpec(accelerator_count=1, accelerator_vendor="nvidia")
         four_gpu = d.ResourceSpec(accelerator_count=4, accelerator_vendor="nvidia", gang=True)
 
-        # Round 0: LoopLab's own 1-GPU job leases GPU 0; nvidia-smi reports GPU 0 as externally_busy.
+        # Round 0: LoopLab's own 1-GPU job leases GPU 0 and binds execution (ACTIVE);
+        # nvidia-smi then reports GPU 0 as externally_busy.
         alloc.enqueue(one_gpu, POOL, d.ActionKey("own-small-0"))
         r0 = alloc.dispatch(POOL)
         assert r0 is not None
+        alloc.bind_execution(r0.ref, "inv-own-0", FENCE, one_gpu, runner_id="local")
         own_busy_indices.add(0)
 
         # Enqueue 4-GPU gang and advance clock past aging threshold.
@@ -94,7 +96,6 @@ def test_wave_g_p0_1_aged_gang_prevents_bypass_when_own_gpus_marked_externally_b
             assert alloc.dispatch(POOL) is None, f"1-GPU job bypassed aged 4-GPU gang on round {i}"
 
         # Once our own 1-GPU job releases GPU 0, the aged 4-GPU gang immediately takes all 4 GPUs.
-        alloc.bind_execution(r0.ref, "inv-own-0", FENCE, one_gpu, runner_id="local")
         alloc.release(r0.ref, d.ReleaseProof("inv-own-0", FENCE, "evidence:done", tree_terminated=True))
         own_busy_indices.clear()
         granted_big = alloc.dispatch(POOL)

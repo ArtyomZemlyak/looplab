@@ -408,6 +408,13 @@ class GangResourceAllocator:
         allow = self.allow_same_node_groups if allow_same_node_groups is None else allow_same_node_groups
         return _placement(request, inventory, allow_same_node_groups=allow)
 
+    @staticmethod
+    def _held_reservations(db: sqlite3.Connection) -> tuple[tuple[AllocationPlan, str, str], ...]:
+        return tuple(
+            (_plan_from_json(record["plan"]), str(record["state"]), str(record["id"]))
+            for record in db.execute("SELECT id, state, plan FROM reservations WHERE state != 'RELEASED'")
+        )
+
     def plan_for(
         self, request: ResourceSpec, pool: PoolRef, key: ActionKey, *,
         allow_same_node_groups: bool | None = None,
@@ -416,12 +423,11 @@ class GangResourceAllocator:
         allow = self.allow_same_node_groups if allow_same_node_groups is None else allow_same_node_groups
         rows = self._rows(pool)
         with self._transaction() as db:
-            active = tuple(
-                _plan_from_json(record["plan"])
-                for record in db.execute("SELECT plan FROM reservations WHERE state != 'RELEASED'")
-            )
+            held = self._held_reservations(db)
+            active = tuple(plan for plan, _, _ in held)
+            own_active = tuple(plan for plan, state, _ in held if state in {"ACTIVE", "UNKNOWN_HELD"})
             inventory = self._project_inventory(pool, rows, active)
-            aged = self._aged(self._queue(db, pool), inventory, active, allow_same_node_groups=allow)
+            aged = self._aged(self._queue(db, pool), inventory, own_active, allow_same_node_groups=allow)
             protected, ram = (
                 self._protection(aged[1], inventory, active)
                 if aged and aged[0]["id"] != key.action_id else (None, None)
@@ -525,17 +531,16 @@ class GangResourceAllocator:
                 if previous["plan"] != canonical_json(plan):
                     raise ProtocolError(ErrorCode.IDEMPOTENCY_PAYLOAD_MISMATCH, "Reservation plan changed")
                 return ReservationReceipt(ReservationRef(key.action_id), plan)
-            active = tuple(
-                _plan_from_json(record["plan"])
-                for record in db.execute("SELECT plan FROM reservations WHERE state != 'RELEASED'")
-            )
+            held = self._held_reservations(db)
+            active = tuple(plan for plan, _, _ in held)
+            own_active = tuple(plan for plan, state, _ in held if state in {"ACTIVE", "UNKNOWN_HELD"})
             inventory = self._project_inventory(plan.pool, rows, active)
             queued = db.execute("SELECT * FROM queue WHERE id=?", (key.action_id,)).fetchone()
             if queued is not None and (queued["pool"], queued["request"]) != (
                 plan.pool.pool_id, canonical_json(plan.request)
             ):
                 raise ProtocolError(ErrorCode.IDEMPOTENCY_PAYLOAD_MISMATCH, "Queued request changed")
-            aged = self._aged(self._queue(db, plan.pool), inventory, active)
+            aged = self._aged(self._queue(db, plan.pool), inventory, own_active)
             protected, ram = (
                 self._protection(aged[1], inventory, active)
                 if aged and aged[0]["id"] != key.action_id else (None, None)
@@ -584,13 +589,12 @@ class GangResourceAllocator:
     def dispatch(self, pool: PoolRef) -> ReservationReceipt | None:
         rows = self._rows(pool)
         with self._transaction() as db:
-            active = tuple(
-                _plan_from_json(record["plan"])
-                for record in db.execute("SELECT plan FROM reservations WHERE state != 'RELEASED'")
-            )
+            held = self._held_reservations(db)
+            active = tuple(plan for plan, _, _ in held)
+            own_active = tuple(plan for plan, state, _ in held if state in {"ACTIVE", "UNKNOWN_HELD"})
             inventory = self._project_inventory(pool, rows, active)
             queue = self._queue(db, pool)
-            aged = self._aged(queue, inventory, active)
+            aged = self._aged(queue, inventory, own_active)
             protected, ram = None, None
             if aged:
                 row, hold = aged
@@ -634,13 +638,17 @@ class GangResourceAllocator:
         etas = {ref.reservation_id: _prefetch_seconds(eta) for ref, eta in (running_eta_s or {}).items()}
         rows = self._rows(pool)
         with self._transaction() as db:
+            held_rows = self._held_reservations(db)
             active = tuple(
-                (_plan_from_json(row["plan"]), etas.get(row["id"]) if row["state"] == "ACTIVE" else None)
-                for row in db.execute("SELECT id, state, plan FROM reservations WHERE state != 'RELEASED'")
+                (plan, etas.get(rid) if state == "ACTIVE" else None)
+                for plan, state, rid in held_rows
             )
-            active_plans = [plan for plan, _ in active]
+            active_plans = [plan for plan, _, _ in held_rows]
+            own_active = tuple(plan for plan, state, _ in held_rows if state in {"ACTIVE", "UNKNOWN_HELD"})
             current = self._project_inventory(pool, rows, active_plans)
-            aged = self._aged(self._queue(db, pool), current)
+            aged = self._aged(
+                self._queue(db, pool), current, own_active, allow_same_node_groups=self.allow_same_node_groups,
+            )
         windows = sorted({0.0, *(eta for _, eta in active if eta is not None and eta <= horizon)})
         provisioned = {row["id"]: row for row in rows}
         targets = []
@@ -653,7 +661,10 @@ class GangResourceAllocator:
                 held = [plan for plan, eta in active if eta is None or eta > when]
                 held.extend(target.placement for target in targets)
                 inventory = self._project_inventory(pool, rows, held, inventory_rev=current.inventory_rev)
-                plan = _placement(request, inventory, protected=protected, protected_ram=ram)
+                plan = _placement(
+                    request, inventory, protected=protected, protected_ram=ram,
+                    allow_same_node_groups=self.allow_same_node_groups,
+                )
                 if isinstance(plan, AllocationPlan):
                     groups = defaultdict(list)
                     for identity in plan.resource_ids:

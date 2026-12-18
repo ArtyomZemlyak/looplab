@@ -119,6 +119,17 @@ def create_app(service: KernelService, *, auth: HeaderAuth | None = None) -> Fas
     for verb in COMMANDS:
         app.add_api_route(f"/v1/{verb}", bind(verb), methods=["POST"], name=verb)
 
+    @app.get("/api/health", include_in_schema=False)
+    def health(request: Request) -> Response:
+        app.state.auth(request)
+        pack_errors = list(getattr(app.state, "external_pack_errors", ()))
+        store_health = service.authority.health()
+        return json_response({
+            "ok": not pack_errors,
+            "store_incarnation_id": store_health.store_incarnation_id,
+            "external_pack_errors": pack_errors,
+        })
+
     @app.get("/api/events", include_in_schema=False)
     def events(request: Request, after: int = 0, limit: int = 100) -> Response:
         access = app.state.auth(request)

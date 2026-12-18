@@ -28,7 +28,7 @@ with build_local_runtime(state_dir, namespace_id="local", volatile_demo=True) as
 ## 2. Multi-Arm & Stage DAGs (`looplab.runtime.multi_arm`, `looplab.runtime.stage_dag`)
 - **`StageDAG.from_yaml(path, cache_dir=...)`** — Parse `looplab.stages/v1` YAML (`accelerators: {vendor, count, model, memory_mib, topology, gang, indices}`).
 - **`plan_multi_arm(recipe)` -> `dict[str, tuple[StageSpec, ...]]`** — Compile `1..N` experimental arms (`ArmSpec` or JSON dict) across arbitrary topologies (`"1+3"`, `"3+1"`, `"2+2"`, `"10+10"`, `"cpu"`, `"nvidia"`, `"rocm"`, `"tpu"`), applying structured `override_argv_flags(argv, changes)` without shell injection and using `reserve_node` for cooperative host quietness.
-- **`submit_multi_arm(client, recipe, *, workspace, forbid_dirty_git=False)` -> `dict[str, Reply]`** — Snapshot `workspace` once and submit all arms atomically to the study queue.
+- **`submit_multi_arm(client, recipe, *, workspace, forbid_dirty_git=False, submission_id=None)` -> `dict[str, Reply]`** — Snapshot `workspace` once and submit arms sequentially with deterministic per-arm idempotency keys (safe to retry without duplicates).
 
 ## 3. Compute & Telemetry (`looplab.adapters.compute`)
 - **Inventory providers:** `LocalInventoryProvider`, `CPUProvider` (cgroup v1/v2 quota-aware), `NvidiaGPUProvider` (container `NVIDIA_VISIBLE_DEVICES` remap-aware), `AMDRocmProvider`, `GoogleTPUProvider`, `SimulatedAcceleratorProvider`.

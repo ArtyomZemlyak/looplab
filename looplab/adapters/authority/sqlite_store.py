@@ -15,7 +15,6 @@ import os
 from pathlib import Path
 import re
 import sqlite3
-import stat
 import subprocess
 import sys
 import tempfile
@@ -1220,6 +1219,8 @@ def _sqlite_lock_errors() -> Iterator[None]:
 
 def _publish_file(source: Path, destination: Path) -> None:
     """Publish a complete file atomically without replacing an existing destination."""
+    from looplab.adapters.artifacts.local_cas import publish_file_exclusive
+
     fd = os.open(source, os.O_RDWR)
     try:
         os.fsync(fd)
@@ -1228,33 +1229,7 @@ def _publish_file(source: Path, destination: Path) -> None:
             raise
     finally:
         os.close(fd)
-    try:
-        os.link(source, destination)
-    except OSError as error:
-        if error.errno not in {errno.EPERM, errno.ENOSYS, errno.EOPNOTSUPP, errno.EXDEV}:
-            raise
-        try:
-            destination.lstat()
-        except FileNotFoundError:
-            pass
-        else:
-            raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(destination)) from None
-        mode = stat.S_IMODE(source.lstat().st_mode) or 0o600
-        staged: Path | None = None
-        try:
-            with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as target:
-                staged = Path(target.name)
-                with source.open("rb") as stream:
-                    while chunk := stream.read(1024 * 1024):
-                        target.write(chunk)
-                target.flush()
-                os.fchmod(target.fileno(), mode)
-                os.fsync(target.fileno())
-            os.replace(staged, destination)
-            staged = None
-        finally:
-            if staged is not None:
-                staged.unlink(missing_ok=True)
+    publish_file_exclusive(source, destination)
     directory = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(directory)

@@ -35,7 +35,7 @@ ll start --request '{
 }'
 ```
 
-### Run a Managed Stage (`STAGED_VERIFIED`, `VALID_OBSERVED`)
+### Run a Managed Stage (`STAGED_VERIFIED`; `UNVERIFIED_SELF_REPORTED` unless scored by an evaluator)
 ```bash
 # Single inline stage writing JSON metrics to $LOOPLAB_METRICS_PATH
 ll run --study-id tabular-exp --cpus 4 --ram-mib 8192 \

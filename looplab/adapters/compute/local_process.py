@@ -717,8 +717,9 @@ class LocalProcessBackend:
             _write(path, {**record, "unknown_observed": True})
             self._mark(record, lookup, True)
             return ExecutionObservation(lookup.invocation_key, lookup.fence, StageState.UNKNOWN, ref)
-        if not record.get("settled") and (state != StageState.CRASHED or record.get("unknown_observed")):
-            _write(path, {**record, "settled": result})
+        if state != StageState.CRASHED or record.get("unknown_observed"):
+            if not record.get("settled"):
+                _write(path, {**record, "settled": result})
             if type(record.get("master_port")) is int:
                 self._custody.release_port(path)
         evidence = "local:" + content_digest((lookup.invocation_key, lookup.fence, ref, result))

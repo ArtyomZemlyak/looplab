@@ -1,6 +1,6 @@
 # CLI Reference (`ll` / `looplab` / `python -m looplab`)
 
-All commands accept `--json` for JSON output and exit `0` on `2xx` (all stages `SUCCEEDED`/`REUSED` on `ll run`), or `1` on refusals, failures, or timeouts.
+Protocol/run commands emit JSON by default (status/inspection commands accept `--json`); exit `0` on `2xx` (`SUCCEEDED`/`REUSED`), or `1` on errors/timeouts.
 
 ## Environment
 - `LOOPLAB_STATE_DIR` (default `.looplab`): state root (`control.sock`, `authority.sqlite`, `artifacts/`).

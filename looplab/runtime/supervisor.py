@@ -998,8 +998,7 @@ class RuntimeSupervisor:
             _require_receipt(self.service.record_stage_custody(d.StageCustodyUpdate(
                 stage.invocation_key, proof.fence, "supervisor:release:" + item.key.action_id, release=proof,
             ), self.access))
-        lock_file = self._journal.path.parent / ("launch-" + d.content_digest(stage.invocation_key) + ".lock")
-        lock_file.unlink(missing_ok=True)
+        # Keep the launch flock file in place to avoid POSIX unlink/recreate inode races.
         return True
 
     def _teardown(self, plan: d.BoundaryPlan, boundary: d.BoundaryRef) -> bool:

@@ -8,7 +8,6 @@ from math import isfinite
 from pathlib import Path
 import re
 from typing import Any
-from uuid import uuid4
 
 from looplab.clients.sdk import LoopLabClient, Reply
 from looplab.protocol import dto as d
@@ -296,10 +295,18 @@ def submit_multi_arm(
     *,
     workspace: Path,
     forbid_dirty_git: bool = False,
+    submission_id: str | None = None,
 ) -> dict[str, Reply]:
-    """Snapshot workspace once and submit all planned arms to the authority study queue."""
+    """Snapshot workspace once and submit all planned arms sequentially with per-arm idempotency keys.
+
+    Safe to retry after partial failures or dropped responses: supplying the same ``submission_id``
+    (or omitting it for an identical study/protocol/contract/source/recipe) reuses deterministic
+    attempt and idempotency keys so already-accepted arms are never duplicated.
+    """
     from looplab.clients.cli import _fences, _source_reference, _study_context
 
+    if submission_id is not None and (not isinstance(submission_id, str) or not submission_id.strip()):
+        raise ValueError("submission_id must be a non-empty string when provided")
     parsed = _coerce_recipe(recipe)
     stage_plans = plan_multi_arm(parsed)
     snapshot, study, _ = _study_context(client, parsed.study_id)
@@ -308,10 +315,32 @@ def submit_multi_arm(
         snapshot["namespace_id"],
         forbid_dirty_git=forbid_dirty_git,
     )
+    if submission_id is not None:
+        batch_key = d.content_digest(("multi-arm", parsed.study_id, submission_id.strip()))[:16]
+    else:
+        batch_key = d.content_digest((
+            "multi-arm",
+            parsed.study_id,
+            study["protocol_rev"],
+            parsed.eval_contract_id,
+            source.sha256,
+            tuple(
+                (
+                    arm.arm_id,
+                    stage_plans[arm.arm_id],
+                    arm.parent_attempt_ids,
+                    arm.control_exp_id,
+                    arm.hypothesis_id,
+                )
+                for arm in parsed.arms
+            ),
+        ))[:16]
     replies: dict[str, Reply] = {}
     for arm in parsed.arms:
         stages = stage_plans[arm.arm_id]
-        attempt_id = f"{arm.arm_id}-{uuid4().hex[:12]}"
+        arm_hash = d.content_digest((batch_key, arm.arm_id))[:12]
+        attempt_id = f"{arm.arm_id}-{arm_hash}"
+        idempotency_key = f"multi-arm:{batch_key}:{arm.arm_id}"
         est_hours = sum(s.resources.accelerator_count * (s.timeout_s or 0.0) for s in stages) / 3600.0
         payload: dict[str, Any] = {
             "eval_contract_id": parsed.eval_contract_id,
@@ -329,14 +358,23 @@ def submit_multi_arm(
             payload["parent_attempt_ids"] = list(arm.parent_attempt_ids)
         if arm.control_exp_id:
             payload["control_exp_id"] = arm.control_exp_id
+        if arm.hypothesis_id:
+            payload["hypothesis_id"] = arm.hypothesis_id
         if est_hours > 0:
             payload["estimated_device_hours"] = est_hours
         request = {
             **_fences(study),
             "study_id": parsed.study_id,
             "kind": "experiment",
-            "idempotency_key": attempt_id,
+            "idempotency_key": idempotency_key,
             "payload": payload,
         }
-        replies[arm.arm_id] = client.invoke("submit", request)
+        try:
+            replies[arm.arm_id] = client.invoke("submit", request)
+        except Exception as exc:
+            accepted = ", ".join(replies) if replies else "none"
+            raise RuntimeError(
+                f"submit_multi_arm interrupted at arm {arm.arm_id!r} "
+                f"(already accepted: {accepted}); retry with the same submission_id to resume safely"
+            ) from exc
     return replies

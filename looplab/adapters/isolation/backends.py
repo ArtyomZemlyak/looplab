@@ -483,6 +483,18 @@ class L2HostBoundary(_PreparedBoundary):
         self._unconfirmed.pop(boundary, None)
         return subprocess.CompletedProcess(argv, result.returncode, result.stdout, result.stderr)
 
+    def recover_crashed(self, plan: BoundaryPlan, boundary: BoundaryRef) -> bool:
+        """Stop and verify an unconfirmed systemd unit left behind by a controller crash."""
+        if self._active.get(boundary, plan) != plan:
+            return False
+        unit = self._unconfirmed.get(boundary)
+        if unit is None:
+            return False
+        if not self._stop(unit):
+            return False
+        self._unconfirmed.pop(boundary, None)
+        return True
+
     def destroy(self, plan: BoundaryPlan, boundary: BoundaryRef) -> str | None:
         if self._active.get(boundary, plan) != plan:
             return None
@@ -628,6 +640,19 @@ class L2ContainerBoundary(_PreparedBoundary):
 
         result = self._execute(name, argv, input=input, timeout_s=timeout_s, mark_uncertain=mark_uncertain)
         return subprocess.CompletedProcess(argv, result.returncode, result.stdout, result.stderr)
+
+    def recover_crashed(self, plan: BoundaryPlan, boundary: BoundaryRef) -> bool:
+        """Remove and verify an unconfirmed container left behind by a controller crash."""
+        if self._active.get(boundary, plan) != plan:
+            return False
+        pending = self._unconfirmed.get(boundary)
+        if pending is None:
+            return False
+        name, possible_late_create = pending
+        if not self._remove(name, possible_late_create=possible_late_create):
+            return False
+        self._unconfirmed.pop(boundary, None)
+        return True
 
     def destroy(self, plan: BoundaryPlan, boundary: BoundaryRef) -> str | None:
         if self._active.get(boundary, plan) != plan:

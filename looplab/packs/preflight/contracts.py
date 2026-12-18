@@ -38,11 +38,11 @@ def _read_param_groups(
     payload = json.loads(data)
     if not isinstance(payload, Mapping):
         raise ValueError("Parameter manifest must be a JSON object")
+    if expected_plan_fp is not None:
+        plan_meta = payload.get("plan_meta")
+        if not isinstance(plan_meta, Mapping) or plan_meta.get("plan_contract_fp") != expected_plan_fp:
+            raise ValueError("Trainer parameter manifest is missing or binds a different plan_meta.plan_contract_fp")
     if "manifest" in payload and isinstance(payload["manifest"], Mapping):
-        if expected_plan_fp is not None and "plan_meta" in payload:
-            plan_meta = payload["plan_meta"]
-            if not isinstance(plan_meta, Mapping) or plan_meta.get("plan_contract_fp") != expected_plan_fp:
-                raise ValueError("Trainer parameter manifest binds a different plan fingerprint")
         manifest: Mapping[str, object] = payload["manifest"]
     else:
         manifest = payload
@@ -126,11 +126,13 @@ def matches_contract(
         or len(names) != len(frozen_raw) or len(trainable) != len(opt_raw)
     ):
         return False
-    manifest = evidence.get("param_manifest", {})
+    manifest = evidence.get("param_manifest")
     if not isinstance(manifest, Mapping):
         return False
-    raw_frozen = manifest.get("expected_frozen_names", tuple(names))
-    raw_count = manifest.get("expected_trainable_count", len(trainable))
+    if "expected_frozen_names" not in manifest or "expected_trainable_count" not in manifest:
+        return False
+    raw_frozen = manifest["expected_frozen_names"]
+    raw_count = manifest["expected_trainable_count"]
     return (
         len(contract.expected_frozen_names) == len(names)
         and names == set(contract.expected_frozen_names)
@@ -141,7 +143,8 @@ def matches_contract(
             or (
                 len(contract.manifest_sha256) == 64
                 and not set(contract.manifest_sha256) - set("0123456789abcdef")
-                and manifest.get("manifest_sha256", contract.manifest_sha256) == contract.manifest_sha256
+                and isinstance(manifest.get("manifest_sha256"), str)
+                and manifest.get("manifest_sha256") == contract.manifest_sha256
             )
         )
         and isinstance(raw_frozen, (list, tuple)) and len(raw_frozen) == len(names)

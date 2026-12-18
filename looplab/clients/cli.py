@@ -916,7 +916,20 @@ def _validate_plan_preview(
 ) -> None:
     from looplab.protocol.dto import experiment_strategy_defaults
 
-    if study.get("state") != "OPEN":
+    is_cancel_only = (
+        isinstance(plan, Mapping)
+        and bool(plan)
+        and not (set(plan) - {"attempts", "stages"})
+        and isinstance(plan.get("attempts", {}), Mapping)
+        and isinstance(plan.get("stages", {}), Mapping)
+        and bool(plan.get("attempts") or plan.get("stages"))
+        and all(isinstance(v, Mapping) and v.get("action") == "cancel" for v in plan.get("attempts", {}).values())
+        and all(isinstance(v, Mapping) and v.get("action") == "cancel" for v in plan.get("stages", {}).values())
+    )
+    allowed_study = study.get("state") == "OPEN" or (
+        is_cancel_only and study.get("state") in {"DRAINING", "ABORTING"}
+    )
+    if not allowed_study:
         raise ValueError(f"Plan amendments require an OPEN study (state={study.get('state')!r})")
     if (
         not isinstance(plan, Mapping)
@@ -1599,6 +1612,11 @@ def _observe_bash(options: argparse.Namespace, client: LoopLabClient | None, out
             ]
             if len(matched_rows) != 1 or psutil.pid_exists(observation.pid):
                 raise ValueError("Cannot identify a previously observed stopped PID")
+            if options.exit_code is None:
+                raise ProtocolError(
+                    ErrorCode.INVALID_REQUEST,
+                    f"Observed PID {observation.pid} has exited; pass --exit-code N to finalize the attempt",
+                )
             existing_attempt = matched_rows[0]
             previous = existing_attempt["observed_process"]
             directory = Path(previous["run_dir"])
@@ -2062,6 +2080,13 @@ def _serve(options: argparse.Namespace) -> int:
                 from looplab.web.app import _mount_knowledge
                 _mount_knowledge(app, service)
         if runtime is not None:
+            if runtime.external_pack_errors:
+                for pack_err in runtime.external_pack_errors:
+                    print(
+                        f"WARNING: external pack installer failed: {canonical_json(pack_err).decode()}",
+                        file=sys.stderr,
+                    )
+            app.state.external_pack_errors = runtime.external_pack_errors
             app.router.on_startup.append(runtime.supervisor.start)
         serve(app, host=host, port=port, unix_socket=unix_socket, tcp=tcp,
               allow_loopback_http=options.allow_loopback_http,

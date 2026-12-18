@@ -6,12 +6,14 @@ from collections.abc import Iterable, Iterator
 from contextlib import ExitStack, contextmanager, suppress
 from hashlib import sha256
 import errno
+import fcntl
 import json
 import os
 from pathlib import Path
 import re
 import stat
 from tempfile import NamedTemporaryFile, SpooledTemporaryFile
+import threading
 from typing import BinaryIO
 
 from looplab.protocol.dto import (
@@ -72,7 +74,21 @@ def ensure_directory(path: Path) -> None:
         sync_directory(path.parent)
 
 
-def _link_or_copy_exclusive(temp: Path, destination: Path, mode: int) -> None:
+_DIR_LOCKS_GUARD = threading.Lock()
+_DIR_LOCKS: dict[Path, threading.Lock] = {}
+
+
+def _dir_lock(directory: Path) -> threading.Lock:
+    key = directory.resolve(strict=False)
+    with _DIR_LOCKS_GUARD:
+        lock = _DIR_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _DIR_LOCKS[key] = lock
+        return lock
+
+
+def publish_file_exclusive(temp: Path, destination: Path, mode: int | None = None) -> None:
     """Publish temp at destination without overwriting an existing target, even on FUSE without hardlinks."""
     try:
         os.link(temp, destination)
@@ -80,27 +96,39 @@ def _link_or_copy_exclusive(temp: Path, destination: Path, mode: int) -> None:
     except OSError as error:
         if error.errno not in {errno.EPERM, errno.ENOSYS, errno.EOPNOTSUPP, errno.EXDEV}:
             raise
-    try:
-        destination.lstat()
-    except FileNotFoundError:
-        pass
-    else:
-        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(destination))
-    staged: Path | None = None
-    try:
-        with NamedTemporaryFile(dir=destination.parent, delete=False) as target:
-            staged = Path(target.name)
-            with open_regular(temp) as source:
-                for chunk in file_chunks(source):
-                    target.write(chunk)
-            target.flush()
-            os.fchmod(target.fileno(), mode)
-            os.fsync(target.fileno())
-        os.replace(staged, destination)
-        staged = None
-    finally:
-        if staged is not None:
-            staged.unlink(missing_ok=True)
+    resolved_mode = mode if mode is not None else (stat.S_IMODE(temp.lstat().st_mode) or 0o600)
+    lock_path = destination.parent / ".looplab-publish.lock"
+    with _dir_lock(destination.parent):
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            try:
+                destination.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(destination)) from None
+            staged: Path | None = None
+            try:
+                with NamedTemporaryFile(dir=destination.parent, delete=False) as target:
+                    staged = Path(target.name)
+                    with open_regular(temp) as source:
+                        for chunk in file_chunks(source):
+                            target.write(chunk)
+                    target.flush()
+                    os.fchmod(target.fileno(), resolved_mode)
+                    os.fsync(target.fileno())
+                os.replace(staged, destination)
+                staged = None
+                sync_directory(destination.parent)
+            finally:
+                if staged is not None:
+                    staged.unlink(missing_ok=True)
+        finally:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
 
 
 def atomic_file(path: Path, chunks: Iterable[bytes], mode: int = 0o444) -> None:
@@ -115,7 +143,7 @@ def atomic_file(path: Path, chunks: Iterable[bytes], mode: int = 0o444) -> None:
             target.flush()
             os.fchmod(target.fileno(), mode)
             os.fsync(target.fileno())
-        _link_or_copy_exclusive(temp, path, mode)
+        publish_file_exclusive(temp, path, mode)
     finally:
         if temp is not None:
             temp.unlink(missing_ok=True)

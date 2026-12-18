@@ -67,11 +67,11 @@ ll amend --study s1 --reason "Prioritize low-latency spoke" \
 ```
 
 ## 3. Invariants & Guardrails
-- **Multi-stage DAG metric preservation:** Every stage in a DAG persists its own
-  `StageRun.metrics` (projected in `ll lineage` as `metrics_by_stage`). Downstream
-  `score`/`postprocess` leaves supersede upstream `fit` stages; concurrent peer
-  leaves resolve `attempt.metrics` deterministically by the contract's `endpoint`
-  and `direction` rather than wall-clock exit races.
+- **Multi-stage DAG metric preservation:** Every stage persists its own
+  `StageRun.metrics` (`metrics_by_stage` in `ll lineage`). Downstream
+  `score`/`postprocess` leaves supersede upstream `fit`; a downstream
+  `benchmark` leaf without the contract `endpoint` preserves the upstream
+  `endpoint`, and peer leaves resolve deterministically in topological order.
 - **Prepared card parent binding:** When a card (`kind="card"`, `prepared=True`)
   freezes `depends_on.parent_attempt_ids`, submitting an experiment with `--hyp`
   automatically inherits those parents—do not pass conflicting `--from` flags.

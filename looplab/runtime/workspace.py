@@ -353,15 +353,19 @@ def _git_snapshot_filters(source: Path) -> tuple[frozenset[Path], frozenset[str]
             rel = os.fsdecode(row).rstrip("/")
             if rel:
                 ignored_paths.add(source / rel)
-    except (OSError, subprocess.SubprocessError):
-        pass
-    try:
         tracked_raw = _git(source, "ls-files", "--cached", "-z", "--", ".", read_only=True, timeout=15)
         for row in tracked_raw.split(b"\0"):
             if row:
                 tracked_files.add(PurePosixPath(os.fsdecode(row)).as_posix())
-    except (OSError, subprocess.SubprocessError):
-        pass
+    except (OSError, subprocess.SubprocessError) as error:
+        if isinstance(error, OSError) and "not a git repository" in str(error).lower():
+            return frozenset(), frozenset()
+        raise ProtocolError(
+            ErrorCode.ADMISSION_REFUSED,
+            "Git index query failed or timed out while building workspace snapshot filters; "
+            "retry on a responsive local filesystem",
+            retryable=True,
+        ) from error
     return frozenset(ignored_paths), frozenset(tracked_files)
 
 
@@ -524,8 +528,16 @@ def materialize_workspace(
             if rel_posix not in git_tracked and _is_untracked_secret(rel_posix):
                 continue
             original = contained_path(source, member)
-            if not original.exists() or original.is_symlink():
-                continue  # Tracked file deleted or symlinked in the source working tree.
+            if original.is_symlink():
+                if rel_posix in git_tracked:
+                    raise ProtocolError(
+                        ErrorCode.INVALID_REQUEST,
+                        f"Tracked Git symbolic link cannot be snapshotted safely: {rel_posix} "
+                        "(replace the symlink with a regular file or untrack it)",
+                    )
+                continue
+            if not original.exists():
+                continue  # Tracked file deleted in the source working tree.
             target = destination / member
             with open_regular(original) as stream:
                 executable = bool(os.fstat(stream.fileno()).st_mode & stat.S_IXUSR)

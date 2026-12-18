@@ -75,7 +75,7 @@ from my_looplab_pack import install
 
 def from_env() -> LocalRuntime:
     state_dir = Path(os.getenv("LOOPLAB_STATE_DIR", ".looplab"))
-    runtime = build_local_runtime(state_dir, preset="heavy-gpu-ddp")
+    runtime = build_local_runtime(state_dir, preset="heavy-gpu-ddp", install_packs=False)
     install(runtime)
     return runtime
 ```
@@ -95,9 +95,11 @@ ll port-test artifacts local-cas
   building blocks from `looplab.runtime.multi_arm`, `looplab.packs.upstream`,
   `looplab.packs.preflight`, `looplab.packs.trust`, `looplab.packs.review`, and
   `looplab.packs.publish` inside your external pack.
-- **Bounded, safe project skills:** `.looplab/skills/` enforces regular files only
-  (no symlinks, no `..`, no NUL bytes, strict duplicate-key-free JSON, `<=64 KiB`
-  per file, `<=256 KiB` total) using descriptor-relative `O_NOFOLLOW` I/O.
+- **Bounded, safe project skills:** `.looplab/skills/` enforces regular UTF-8 files
+  only (no symlinks, no `..`, no NUL bytes, valid UTF-8, strict duplicate-key-free
+  JSON, `<=64 KiB` per file, `<=256 KiB` total) using descriptor-relative
+  `O_NOFOLLOW` I/O and fails closed on unreadable or malformed skill files during
+  workspace snapshotting.
 - **Blade selftests:** Every blade manifest registered by a pack must pass both
   its positive and negative selftest fixtures (`protocol_rev == 0`) before activation.
 

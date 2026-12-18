@@ -93,6 +93,15 @@ class _Boundary:
     prepared: bool = False
     teardown: TeardownReceipt | None = None
     busy: bool = False
+    recovered: bool = False
+
+
+def _fsync_directory(directory: Path) -> None:
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 class ProfileIsolationProvider:
@@ -128,11 +137,13 @@ class ProfileIsolationProvider:
             return None
         return self._state_dir / f"{content_digest(ref)}.json"
 
-    def _persist(self, ref: BoundaryRef, record: _Boundary) -> None:
+    def _persist(
+        self, ref: BoundaryRef, record: _Boundary, *, error_code: ErrorCode = ErrorCode.EXECUTION_UNKNOWN,
+    ) -> None:
         target = self._record_path(ref)
         if target is None:
             return
-        with suppress(OSError):
+        try:
             target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             workspaces = getattr(record.backend, "_workspaces", None)
             workspace = str(workspaces[ref]) if isinstance(workspaces, dict) and ref in workspaces else None
@@ -166,9 +177,14 @@ class ProfileIsolationProvider:
                     os.fsync(stream.fileno())
                 os.chmod(tmp, 0o600)
                 os.replace(tmp, target)
+                _fsync_directory(target.parent)
             finally:
                 with suppress(FileNotFoundError):
                     os.unlink(tmp)
+        except OSError as exc:
+            raise ProtocolError(
+                error_code, f"Could not durably persist boundary custody record: {exc}",
+            ) from None
 
     def _lookup_boundary(self, ref: BoundaryRef) -> _Boundary | None:
         record = self._boundaries.get(ref)
@@ -220,7 +236,7 @@ class ProfileIsolationProvider:
                         unconfirmed_map.setdefault(ref, name)
                     elif kind == "container" and isinstance(name, str) and name:
                         unconfirmed_map.setdefault(ref, (name, bool(unconfirmed_raw.get("possible_late_create"))))
-            loaded = _Boundary(plan, receipt, backend, prepared=prepared, teardown=teardown, busy=busy)
+            loaded = _Boundary(plan, receipt, backend, prepared=prepared, teardown=teardown, busy=busy, recovered=True)
             self._boundaries[ref] = loaded
             return loaded
         except (OSError, ValueError, KeyError, TypeError, ProtocolError):
@@ -294,7 +310,14 @@ class ProfileIsolationProvider:
             except OSError:
                 raise ProtocolError(ErrorCode.ISOLATION_UNENFORCEABLE, "Physical boundary preparation failed") from None
             boundary.prepared = True
-            self._persist(ref, boundary)
+            try:
+                self._persist(ref, boundary, error_code=ErrorCode.ISOLATION_UNENFORCEABLE)
+            except ProtocolError:
+                boundary.prepared = False
+                with suppress(OSError, ProtocolError):
+                    boundary.backend.destroy(plan, ref)
+                self._boundaries.pop(ref, None)
+                raise
             return boundary.receipt
 
     def attest(self, boundary: BoundaryRef, nonce: str) -> IsolationAttestation:
@@ -361,21 +384,43 @@ class ProfileIsolationProvider:
             if record is None:
                 raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "The boundary record is unavailable")
             record.busy = True
-            self._persist(boundary, record)
+            try:
+                self._persist(boundary, record, error_code=ErrorCode.EXECUTION_UNKNOWN)
+            except ProtocolError:
+                record.busy = False
+                raise
         try:
             yield record
         finally:
             with self._lock:
                 record.busy = False
-                self._persist(boundary, record)
+                try:
+                    self._persist(boundary, record, error_code=ErrorCode.EXECUTION_UNKNOWN)
+                except ProtocolError:
+                    record.busy = True
+                    raise
 
     def destroy(self, boundary: BoundaryRef, fence: ExecutionFence) -> TeardownReceipt:
         with self._lock:
             record = self._lookup_boundary(boundary)
-            if record is None or record.plan.fence != fence or record.busy:
+            if record is None or record.plan.fence != fence:
                 raise ProtocolError(
                     ErrorCode.EXECUTION_UNKNOWN, "Boundary custody could not be verified for this fence",
                 )
+            if record.busy:
+                recover = getattr(record.backend, "recover_crashed", None) if record.recovered else None
+                recovered_ok = False
+                if callable(recover):
+                    try:
+                        recovered_ok = bool(recover(record.plan, boundary))
+                    except OSError:
+                        recovered_ok = False
+                if not recovered_ok:
+                    raise ProtocolError(
+                        ErrorCode.EXECUTION_UNKNOWN, "Boundary custody could not be verified for this fence",
+                    )
+                record.busy = False
+                self._persist(boundary, record, error_code=ErrorCode.EXECUTION_UNKNOWN)
             if record.teardown is not None:
                 return record.teardown
             try:
@@ -383,14 +428,19 @@ class ProfileIsolationProvider:
             except OSError:
                 evidence = None
             if not evidence:
-                self._persist(boundary, record)
+                self._persist(boundary, record, error_code=ErrorCode.EXECUTION_UNKNOWN)
                 raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Physical boundary teardown could not be verified")
             reference = "isolation:" + content_digest((boundary, fence, evidence))
             record.teardown = TeardownReceipt(boundary, True, reference)
             target = self._record_path(boundary)
             if target is not None:
-                with suppress(OSError):
+                try:
                     target.unlink(missing_ok=True)
+                    _fsync_directory(target.parent)
+                except OSError as exc:
+                    raise ProtocolError(
+                        ErrorCode.EXECUTION_UNKNOWN, f"Could not durably remove destroyed boundary record: {exc}",
+                    ) from None
             return record.teardown
 
 
