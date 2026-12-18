@@ -14,7 +14,7 @@ from pathlib import Path
 from threading import RLock
 from typing import NamedTuple
 
-from looplab.adapters.sqlite import connect as connect_journal
+from looplab.adapters.sqlite import connect as connect_journal, retry_sqlite_busy
 from looplab.protocol.dto import (
     ActionKey, AllocationPlan, AllocationSnapshot, ExecutionFence, InventorySnapshot, JSONMap,
     NoPlacement, PoolRef, ReleaseProof, ReleaseReceipt, ReservationReceipt, ReservationRef,
@@ -24,20 +24,27 @@ from looplab.protocol.errors import ErrorCode, ProtocolError
 
 from .accelerators import AcceleratorVendor, InventoryProvider, LocalInventoryProvider, normalize_vendor
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS reservations (
-    id TEXT PRIMARY KEY, pool TEXT NOT NULL, plan BLOB NOT NULL,
-    state TEXT NOT NULL DEFAULT 'RESERVED',
-    invocation TEXT UNIQUE, fence BLOB, runner TEXT, release_proof BLOB
-);
-CREATE TABLE IF NOT EXISTS occupancy (
-    resource_id TEXT PRIMARY KEY, reservation TEXT NOT NULL REFERENCES reservations(id)
-);
-CREATE TABLE IF NOT EXISTS queue (
-    sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, pool TEXT NOT NULL,
-    request BLOB NOT NULL, queued_at REAL NOT NULL
-);
-"""
+_SCHEMA_STATEMENTS = (
+    """
+    CREATE TABLE IF NOT EXISTS reservations (
+        id TEXT PRIMARY KEY, pool TEXT NOT NULL, plan BLOB NOT NULL,
+        state TEXT NOT NULL DEFAULT 'RESERVED',
+        invocation TEXT UNIQUE, fence BLOB, runner TEXT, release_proof BLOB
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS occupancy (
+        resource_id TEXT PRIMARY KEY, reservation TEXT NOT NULL REFERENCES reservations(id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS queue (
+        sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, pool TEXT NOT NULL,
+        request BLOB NOT NULL, queued_at REAL NOT NULL,
+        priority INTEGER NOT NULL DEFAULT 0
+    )
+    """,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,23 +137,33 @@ def _prefetch_seconds(seconds: float) -> float:
 def _match_device_groups(
     groups: Mapping[tuple[str, str], list[JSONMap]], sizes: tuple[int, ...], anchor: str | None,
 ) -> tuple[JSONMap, ...] | None:
-    """Choose distinct groups in inventory order, largest request first."""
-    available = dict(groups)
-    selected: list[JSONMap] = []
-    for index, size in enumerate(sizes):
-        required_node = anchor if index == len(sizes) - 1 else None
-        # Any group that can fill this slot can fill every later slot. If we
-        # still need the anchor, it can take the smallest slot at the end.
-        for key, members in available.items():
-            if len(members) >= size and required_node in (None, key[0]):
+    """Prefer distinct groups (multi-node / multi-island), falling back to slicing within larger pools."""
+    for distinct in (True, False):
+        available = {key: list(members) for key, members in groups.items()}
+        selected: list[JSONMap] = []
+        needed_anchor = anchor
+        matched = True
+        for index, size in enumerate(sizes):
+            required_node = needed_anchor if index == len(sizes) - 1 else None
+            chosen_key: tuple[str, str] | None = None
+            for key, members in available.items():
+                if len(members) >= size and required_node in (None, key[0]):
+                    chosen_key = key
+                    break
+            if chosen_key is None:
+                matched = False
                 break
-        else:
-            return None
-        selected.extend(members[:size])
-        del available[key]
-        if key[0] == anchor:
-            anchor = None
-    return tuple(selected)
+            members = available[chosen_key]
+            selected.extend(members[:size])
+            if distinct or len(members) == size:
+                del available[chosen_key]
+            else:
+                available[chosen_key] = members[size:]
+            if chosen_key[0] == needed_anchor:
+                needed_anchor = None
+        if matched:
+            return tuple(selected)
+    return None
 
 
 def _device_sets(
@@ -282,11 +299,16 @@ class GangResourceAllocator:
         try:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys=ON")
-            db.executescript(_SCHEMA)
-            with db:
-                db.execute("BEGIN IMMEDIATE")
-                if "priority" not in {row["name"] for row in db.execute("PRAGMA table_info(queue)")}:
-                    db.execute("ALTER TABLE queue ADD COLUMN priority INTEGER NOT NULL DEFAULT 0")
+
+            def bootstrap_schema() -> None:
+                with db:
+                    db.execute("BEGIN IMMEDIATE")
+                    for statement in _SCHEMA_STATEMENTS:
+                        db.execute(statement)
+                    if "priority" not in {row["name"] for row in db.execute("PRAGMA table_info(queue)")}:
+                        db.execute("ALTER TABLE queue ADD COLUMN priority INTEGER NOT NULL DEFAULT 0")
+
+            retry_sqlite_busy(bootstrap_schema, timeout=15)
         except sqlite3.Error:
             db.close()
             raise
@@ -298,9 +320,18 @@ class GangResourceAllocator:
 
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
-        with self._lock, self._db:
-            self._db.execute("BEGIN IMMEDIATE")
-            yield self._db
+        with self._lock:
+            try:
+                with self._db:
+                    retry_sqlite_busy(lambda: self._db.execute("BEGIN IMMEDIATE"), timeout=15)
+                    yield self._db
+            except sqlite3.OperationalError as error:
+                code = getattr(error, "sqlite_errorcode", 0) & 0xFF
+                if code in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED} or "locked" in str(error).lower():
+                    raise ProtocolError(
+                        ErrorCode.RESOURCE_BUSY, "Allocator database lock is busy", retryable=True,
+                    ) from error
+                raise
 
     def _rows(self, pool: PoolRef) -> tuple[JSONMap, ...]:
         rows = list(self.provider.resources(pool))
@@ -402,8 +433,12 @@ class GangResourceAllocator:
                 str(row["id"]),
             ),
         )
+        externally_busy_nodes = {str(row["node"]) for row in ordered if row.get("externally_busy")}
         static = InventorySnapshot(inventory.pool, inventory.inventory_rev, tuple({
-            **row, "busy": False, "node_busy": False, "free_ram_mib": row.get("ram_mib", 0),
+            **row,
+            "busy": bool(row.get("externally_busy")),
+            "node_busy": str(row["node"]) in externally_busy_nodes,
+            "free_ram_mib": row.get("ram_mib", 0),
         } for row in ordered))
         for row in queue:
             if 0 <= now - row["queued_at"] < self.aging_s:
@@ -421,8 +456,9 @@ class GangResourceAllocator:
     def _protection(
         plan: AllocationPlan, inventory: InventorySnapshot, active: Sequence[AllocationPlan] = (),
     ) -> tuple[set[str], tuple[str, int] | None]:
-        ids = set(plan.resource_ids)
-        selected = [row for row in inventory.resources if row["id"] in ids]
+        all_ids = set(plan.resource_ids)
+        ids = {item for item in all_ids if plan.request.node_exclusive or not item.startswith("ram:")}
+        selected = [row for row in inventory.resources if row["id"] in all_ids]
         nodes = {str(row["node"]) for row in selected}
         protected = ids | nodes
         if plan.request.node_exclusive:
@@ -435,7 +471,7 @@ class GangResourceAllocator:
             held.request.ram_mib for held in active
             if held.request.ram_mib and any(
                 by_id.get(item, {}).get("node") == anchor for item in held.resource_ids
-            ) and (plan.request.node_exclusive or not ids.isdisjoint(held.resource_ids))
+            ) and (plan.request.node_exclusive or not all_ids.isdisjoint(held.resource_ids))
         )
         needed = max(0, plan.request.ram_mib - reclaimed)
         return protected, (anchor, needed) if needed else None

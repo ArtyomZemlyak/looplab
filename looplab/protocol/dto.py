@@ -697,6 +697,7 @@ class StageSpec(FrozenDTO):
             self.role != "score" and not self.evaluator_ref and all(
                 re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*", name)
                 and not name.startswith("LOOPLAB_")
+                and name not in {"LD_PRELOAD", "PYTHONSTARTUP"}
                 and not (self.resources.accelerator_count and name in {
                     "MASTER_PORT", "MASTER_ADDR", "PET_MASTER_PORT", "PET_MASTER_ADDR", "PET_RDZV_ENDPOINT",
                 })
@@ -733,6 +734,7 @@ class StageRun(FrozenDTO):
     reserved_resource_ids: tuple[str, ...] = field(default=(), metadata={"omit_empty": True})
     placement_rev: int = field(default=0, metadata={"omit_empty": True})
     exit_code: int | None = field(default=None, metadata={"omit_none": True})
+    metrics: JSONMap = field(default_factory=dict, metadata={"omit_empty": True})
 
 
 @dataclass(frozen=True, slots=True)
@@ -1069,10 +1071,12 @@ class ResourceSpec(FrozenDTO):
         topology = (self.topology or "").strip().lower().removesuffix(" ddp").strip()
         if topology == "gpu":
             return (self.accelerator_count or 1,)
-        if topology.endswith("gpu") and topology[:-3].isdecimal():
-            return (int(topology[:-3]),)
-        if "+" in topology and all(part.isdecimal() for part in topology.split("+")):
-            return tuple(map(int, topology.split("+")))
+        if topology.endswith("gpu") and topology[:-3].strip().isascii() and topology[:-3].strip().isdecimal():
+            return (int(topology[:-3].strip()),)
+        if "+" in topology:
+            parts = [part.strip() for part in topology.split("+")]
+            if all(part.isascii() and part.isdecimal() for part in parts):
+                return tuple(int(part) for part in parts)
         return ()
 
     @property

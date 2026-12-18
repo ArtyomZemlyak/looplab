@@ -147,8 +147,14 @@ class L1SupervisedBoundary(_PreparedBoundary):
                 workspace = Path(directory)
                 if not self._private(workspace):
                     return None
-                probe = (sys.executable, "-I", "-c",
-                         "import os; assert os.getsid(0) == os.getpgrp() != os.getpid() and os.geteuid() > 0")
+                probe = (
+                    sys.executable,
+                    "-I",
+                    "-c",
+                    "import os, sys; "
+                    "ok = os.getsid(0) == os.getpgrp() != os.getpid() and os.geteuid() > 0; "
+                    "sys.exit(0 if ok else 1)",
+                )
                 result = self._execute(workspace, probe, input=None, timeout_s=_PROBE_TIMEOUT)
         except (OSError, subprocess.SubprocessError):
             return None
@@ -168,6 +174,8 @@ class L1SupervisedBoundary(_PreparedBoundary):
         if boundary in self._workspaces:
             super().prepare(plan, boundary)
             return
+        if self._root is not None:
+            self._root.mkdir(mode=0o700, parents=True, exist_ok=True)
         workspace = Path(tempfile.mkdtemp(dir=self._root, prefix="looplab-worker-"))
         try:
             self._populate(workspace)
@@ -310,31 +318,34 @@ def _system_command(
 
 _HOST_PROBE = """
 import os, pathlib, socket, sys
+def _req(cond):
+    if not cond:
+        raise SystemExit(1)
 uid, gid = map(int, sys.argv[1:3])
-assert os.getresuid() == (uid,) * 3 and os.getresgid() == (gid,) * 3 and set(os.getgroups()) <= {gid}
+_req(os.getresuid() == (uid,) * 3 and os.getresgid() == (gid,) * 3 and set(os.getgroups()) <= {gid})
 status = dict(line.split(":", 1) for line in pathlib.Path("/proc/self/status").read_text().splitlines())
-assert int(status["CapEff"], 16) == int(status["CapBnd"], 16) == 0
-assert status["NoNewPrivs"].strip() == "1" and status["Seccomp"].strip() == "2"
-assert os.readlink("/proc/self/ns/net") != sys.argv[3]
+_req(int(status["CapEff"], 16) == int(status["CapBnd"], 16) == 0)
+_req(status["NoNewPrivs"].strip() == "1" and status["Seccomp"].strip() == "2")
+_req(os.readlink("/proc/self/ns/net") != sys.argv[3])
 for family in (socket.AF_INET, socket.AF_INET6, socket.AF_UNIX, socket.AF_PACKET):
     try:
         sock = socket.socket(family)
     except OSError:
         continue
     sock.close()
-    raise AssertionError("Unexpected socket access")
+    raise SystemExit(1)
 for item in sys.argv[4:6]:
-    assert os.statvfs(item).f_flag & os.ST_RDONLY and not os.access(item, os.W_OK)
+    _req(bool(os.statvfs(item).f_flag & os.ST_RDONLY) and not os.access(item, os.W_OK))
 for item in sys.argv[6:]:
-    assert not os.access(item, os.R_OK) and not os.access(item, os.X_OK)
-assert os.environ == {"PATH": "/usr/bin:/bin", "HOME": "/tmp", "TMPDIR": "/tmp", "LC_ALL": "C"}
-assert set(os.listdir("/dev")) <= {
+    _req(not os.access(item, os.R_OK) and not os.access(item, os.X_OK))
+_req(os.environ == {"PATH": "/usr/bin:/bin", "HOME": "/tmp", "TMPDIR": "/tmp", "LC_ALL": "C"})
+_req(set(os.listdir("/dev")) <= {
     "null", "zero", "full", "random", "urandom", "tty", "ptmx", "pts", "shm",
     "stdin", "stdout", "stderr", "fd", "mqueue", "core", "hugepages", "log",
-}
+})
 scope = pathlib.Path("/proc/self/cgroup").read_text().strip()
-assert scope.startswith("0::/") and scope.endswith(".service")
-assert (pathlib.Path("/sys/fs/cgroup") / scope[4:] / "pids.max").read_text().strip() == "128"
+_req(scope.startswith("0::/") and scope.endswith(".service"))
+_req((pathlib.Path("/sys/fs/cgroup") / scope[4:] / "pids.max").read_text().strip() == "128")
 print("looplab-host-probe-ok")
 """
 

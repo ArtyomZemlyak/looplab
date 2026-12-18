@@ -302,7 +302,8 @@ class StageDAG:
                 resources = dict(resources)
                 accelerators = resources.pop("accelerators")
                 aliases = {"vendor": "accelerator_vendor", "count": "accelerator_count",
-                           "memory_mib": "accelerator_memory_mib", "gang": "gang", "indices": "gpu_indices"}
+                           "model": "accelerator_model", "memory_mib": "accelerator_memory_mib",
+                           "topology": "topology", "gang": "gang", "indices": "gpu_indices"}
                 if not isinstance(accelerators, dict) or accelerators.keys() - aliases.keys():
                     raise _invalid("Invalid accelerator resource declaration")
                 for name, value in accelerators.items():

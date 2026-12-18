@@ -1,7 +1,7 @@
 """Owner-configured CLI agents started with argv, isolated env, and process custody."""
 
 from collections.abc import Mapping, Sequence
-from contextlib import closing
+from contextlib import closing, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from importlib.metadata import entry_points
@@ -267,46 +267,31 @@ def validate_invocation(request: d.AgentInvocation) -> float:
 
 def project_skill_hint(index: object) -> str:
     """Pass only bounded identifiers and digests, never repository instructions."""
-    from collections.abc import Mapping as SkillMapping
-    import re as skill_re
-
-    if index is not None:
-        project_rows = []
-        seen_skill_ids = set()
-        for skill_row in index:
-            if not isinstance(skill_row, SkillMapping):
-                raise ValueError("Invalid project skill record")
-            identifier = skill_row.get("id")
-            digest = skill_row.get("sha256")
-            if not isinstance(identifier, str):
-                raise ValueError("Invalid project skill ID")
-            if skill_re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}", identifier):
-                continue
-            if (not skill_re.fullmatch(r"project/[A-Za-z0-9][A-Za-z0-9_.-]{0,95}", identifier)
-                    or not isinstance(digest, str)
-                    or not skill_re.fullmatch(r"[0-9a-f]{64}", digest)
-                    or identifier in seen_skill_ids):
-                raise ValueError("Invalid or duplicate project skill hint")
-            seen_skill_ids.add(identifier)
-            if len(seen_skill_ids) > 1024:
-                raise ValueError("Project skill index exceeds its entry limit")
-            project_rows.append({"id": identifier, "sha256": digest})
-        index = project_rows
     if index is None:
         return ""
-    if not isinstance(index, (tuple, list)) or len(index) > 256:
+    if not isinstance(index, (tuple, list)):
         raise ValueError("Invalid project skill index")
     rows = []
-    for item in index:
-        if not isinstance(item, Mapping):
+    seen_skill_ids: set[str] = set()
+    for skill_row in index:
+        if not isinstance(skill_row, Mapping):
             raise ValueError("Invalid project skill record")
-        identifier, digest = item.get("id"), item.get("sha256")
-        if identifier == "looplab-freehand":
+        identifier = skill_row.get("id")
+        digest = skill_row.get("sha256")
+        if not isinstance(identifier, str):
+            raise ValueError("Invalid project skill ID")
+        if identifier == "looplab-freehand" or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}", identifier) or (
+            identifier.startswith("builtin/")
+        ):
             continue
-        if (not isinstance(identifier, str)
-            or not re.fullmatch(r"project/[A-Za-z0-9][A-Za-z0-9_.-]{0,95}", identifier)
-            or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
-            raise ValueError("Invalid project skill identity")
+        if (not re.fullmatch(r"project/[A-Za-z0-9][A-Za-z0-9_.-]{0,95}", identifier)
+                or not isinstance(digest, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                or identifier in seen_skill_ids):
+            raise ValueError("Invalid or duplicate project skill hint")
+        seen_skill_ids.add(identifier)
+        if len(seen_skill_ids) > 1024:
+            raise ValueError("Project skill index exceeds its entry limit")
         rows.append({"id": identifier, "sha256": digest})
     if not rows:
         return ""
@@ -331,19 +316,23 @@ class ExecBackend:
         self._state_path = state_path
         self._boot = _host_boot_id()
         if state_path is not None:
-            with closing(self._connect()) as db, db:
-                db.execute("PRAGMA journal_mode=WAL")
-                db.execute(
-                    "CREATE TABLE IF NOT EXISTS invocations ("
-                    "action TEXT PRIMARY KEY, digest TEXT, receipt BLOB, "
-                    "claim_json TEXT, pid INTEGER, started REAL, boot_id TEXT)",
-                )
-                cols = {row[1] for row in db.execute("PRAGMA table_info(invocations)")}
-                for col, sql_type in (
-                    ("claim_json", "TEXT"), ("pid", "INTEGER"), ("started", "REAL"), ("boot_id", "TEXT"),
-                ):
-                    if col not in cols:
-                        db.execute(f"ALTER TABLE invocations ADD COLUMN {col} {sql_type}")
+            from looplab.adapters.sqlite import retry_sqlite_busy
+
+            def bootstrap_invocations() -> None:
+                with closing(self._connect()) as db, db:
+                    db.execute(
+                        "CREATE TABLE IF NOT EXISTS invocations ("
+                        "action TEXT PRIMARY KEY, digest TEXT, receipt BLOB, "
+                        "claim_json TEXT, pid INTEGER, started REAL, boot_id TEXT)",
+                    )
+                    cols = {row[1] for row in db.execute("PRAGMA table_info(invocations)")}
+                    for col, sql_type in (
+                        ("claim_json", "TEXT"), ("pid", "INTEGER"), ("started", "REAL"), ("boot_id", "TEXT"),
+                    ):
+                        if col not in cols:
+                            db.execute(f"ALTER TABLE invocations ADD COLUMN {col} {sql_type}")
+
+            retry_sqlite_busy(bootstrap_invocations, timeout=15)
 
     def _connect(self) -> sqlite3.Connection:
         if self._state_path is None:
@@ -423,6 +412,12 @@ class ExecBackend:
                 Thread(target=self._execute, args=(invocation, request, spec, timeout), daemon=True).start()
             except RuntimeError:
                 del self._invocations[ref]
+                if self._state_path is not None:
+                    with suppress(sqlite3.Error), closing(self._connect()) as db, db:
+                        db.execute(
+                            "DELETE FROM invocations WHERE action=? AND pid IS NULL AND receipt IS NULL",
+                            (key.action_id,),
+                        )
                 raise
             return observation
 

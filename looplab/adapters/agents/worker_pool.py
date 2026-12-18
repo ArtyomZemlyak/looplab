@@ -4,7 +4,7 @@ from argparse import ArgumentParser
 from collections import Counter
 from collections.abc import Callable, Mapping
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from contextlib import closing
+from contextlib import closing, suppress
 from dataclasses import dataclass, field, replace
 import json
 import logging
@@ -138,14 +138,18 @@ class WorkerPool:
         self._actions: dict[d.ActionKey, d.WaveRef] = {}
         self._state_path = state_path
         if state_path is not None:
-            with closing(self._connect()) as db, db:
-                db.execute("PRAGMA journal_mode=WAL")
-                db.execute(
-                    "CREATE TABLE IF NOT EXISTS waves ("
-                    "wave_id TEXT PRIMARY KEY, action_id TEXT UNIQUE NOT NULL, digest TEXT NOT NULL, "
-                    "claim_json BLOB NOT NULL, order_json BLOB NOT NULL, "
-                    "receipt_json BLOB NOT NULL, manifest_json BLOB)",
-                )
+            from looplab.adapters.sqlite import retry_sqlite_busy
+
+            def bootstrap_waves() -> None:
+                with closing(self._connect()) as db, db:
+                    db.execute(
+                        "CREATE TABLE IF NOT EXISTS waves ("
+                        "wave_id TEXT PRIMARY KEY, action_id TEXT UNIQUE NOT NULL, digest TEXT NOT NULL, "
+                        "claim_json BLOB NOT NULL, order_json BLOB NOT NULL, "
+                        "receipt_json BLOB NOT NULL, manifest_json BLOB)",
+                    )
+
+            retry_sqlite_busy(bootstrap_waves, timeout=15)
 
     def _connect(self) -> sqlite3.Connection:
         if self._state_path is None:
@@ -209,6 +213,9 @@ class WorkerPool:
             except RuntimeError:
                 del self._waves[ref]
                 del self._actions[key]
+                if self._state_path is not None:
+                    with suppress(sqlite3.Error), closing(self._connect()) as db, db:
+                        db.execute("DELETE FROM waves WHERE wave_id=? AND manifest_json IS NULL", (ref.wave_id,))
                 raise
             return ref
 
@@ -367,14 +374,18 @@ class WorkerPool:
                             (d.canonical_json(wave.receipt), d.canonical_json(manifest), manifest.wave.wave_id),
                         )
                     wave.persisted = True
-                    if len(self._waves) > 64:
-                        done = [key for key, entry in self._waves.items()
-                                if entry.persisted and entry.complete.is_set()]
-                        for key in done[:-63]:
-                            self._actions.pop(self._waves.pop(key).action, None)
                 except sqlite3.Error:
                     _LOG.warning("Failed to persist wave manifest for %s", manifest.wave.wave_id)
+            else:
+                wave.persisted = True
             wave.complete.set()
+            if len(self._waves) > 64:
+                done = [
+                    key for key, entry in self._waves.items()
+                    if entry.persisted and entry.complete.is_set()
+                ]
+                for key in done[:-64]:
+                    self._actions.pop(self._waves.pop(key).action, None)
 
     def _collect(
         self, wave: _Wave, order: d.WaveOrder, families: tuple[str, ...], min_families: int,

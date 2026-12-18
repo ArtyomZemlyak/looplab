@@ -35,6 +35,7 @@ from .allocator import GangResourceAllocator, _requirements
 
 _TERMINAL = {StageState.SUCCEEDED, StageState.FAILED, StageState.CANCELLED, StageState.CRASHED}
 _POLL_S = 0.025
+_CUSTODY_ENV = "_LOOPLAB_CUSTODY_TOKEN"
 _BOOTSTRAP = (
     "import sys; sys.path.insert(0, sys.argv.pop(1)); "
     "from looplab.adapters.compute.local_process import _supervise; _supervise()"
@@ -130,6 +131,40 @@ class _Custody:
         finally:
             os.close(fd)
 
+    def _active_ports(self) -> dict[str, int]:
+        index_path = self.path / ".active_ports"
+        cached = _read(index_path)
+        if isinstance(cached, dict) and all(isinstance(k, str) and type(v) is int for k, v in cached.items()):
+            return dict(cached)
+        rebuilt: dict[str, int] = {}
+        for entry in self.path.glob("*.json"):
+            if entry.name.startswith("."):
+                continue
+            with suppress(OSError, ValueError, TypeError):
+                active = _read(entry)
+                if (
+                    isinstance(active, dict)
+                    and not active.get("settled")
+                    and type(active.get("master_port")) is int
+                ):
+                    rebuilt[entry.stem] = active["master_port"]
+        _write(index_path, rebuilt)
+        return rebuilt
+
+    def release_port(self, path: Path) -> None:
+        index_path = self.path / ".active_ports"
+        if not index_path.exists():
+            return
+        fd = os.open(self.path / ".ports.lock", os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            ports = self._active_ports()
+            if path.stem in ports:
+                del ports[path.stem]
+                _write(index_path, ports)
+        finally:
+            os.close(fd)
+
     def write_preparing(
         self, path: Path, record: dict[str, object], *, allocate_port: bool,
     ) -> dict[str, object]:
@@ -139,22 +174,15 @@ class _Custody:
         fd = os.open(self.path / ".ports.lock", os.O_CREAT | os.O_RDWR, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
-            held: set[int] = set()
-            for entry in self.path.glob("*.json"):
-                if entry == path:
-                    continue
-                with suppress(OSError, ValueError, TypeError):
-                    active = _read(entry)
-                    if (
-                        isinstance(active, dict)
-                        and not active.get("settled")
-                        and type(active.get("master_port")) is int
-                    ):
-                        held.add(active["master_port"])
+            ports = self._active_ports()
+            ports.pop(path.stem, None)
+            held = set(ports.values())
             port = next((candidate for candidate in range(29500, 32768)
                          if candidate not in held and _port_free(candidate)), None)
             if port is None:
                 raise ProtocolError(ErrorCode.RESOURCE_BUSY, "No free local rendezvous port", retryable=True)
+            ports[path.stem] = port
+            _write(self.path / ".active_ports", ports)
             updated = {**record, "master_port": port}
             _write(path, updated)
             return updated
@@ -257,13 +285,48 @@ def _session_members(session: int) -> dict[int, float]:
     return members
 
 
+def _token_members(token: str) -> dict[int, float]:
+    """Find surviving processes carrying this invocation's unforgeable custody token."""
+    if not token:
+        return {}
+    needle = f"{_CUSTODY_ENV}={token}".encode("utf-8")
+    uid = os.geteuid()
+    found: dict[int, float] = {}
+    for pid in _all_pids():
+        if pid <= 0 or pid == os.getpid():
+            continue
+        try:
+            proc_env = Path(f"/proc/{pid}/environ")
+            if sys.platform == "linux" and proc_env.exists():
+                if proc_env.stat().st_uid != uid:
+                    continue
+                raw = proc_env.read_bytes()
+                if needle not in raw.split(b"\0"):
+                    continue
+                process = psutil.Process(pid)
+            else:
+                process = psutil.Process(pid)
+                if process.uids().effective != uid or process.environ().get(_CUSTODY_ENV) != token:
+                    continue
+            if process.status() not in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD):
+                found[pid] = process.create_time()
+        except (OSError, ProcessLookupError, psutil.Error):
+            continue
+    return found
+
+
 def _signal_members(members: Mapping[int, float], sig: signal.Signals) -> bool:
     delivered = False
     for pid, started in members.items():
         if pid <= 0:
             continue
-        with suppress(ProcessLookupError, psutil.NoSuchProcess):
+        with suppress(ProcessLookupError, psutil.NoSuchProcess, PermissionError):
             if (process := _process(pid, started)) is not None:
+                with suppress(ProcessLookupError, PermissionError):
+                    if os.getpgid(pid) == pid:
+                        os.killpg(pid, sig)
+                        delivered = True
+                        continue
                 process.send_signal(sig)
                 delivered = True
     return delivered
@@ -362,16 +425,29 @@ def _wait_for_stage(
 
 def _drain_stage(
     child: subprocess.Popen[bytes], parent: psutil.Process, tracked: dict[int, float], grace: float,
+    result_path: Path | None = None,
 ) -> int:
     """Terminate remaining descendants and reap the stage and adopted children."""
     if sys.platform == "linux" and child.poll() is not None and _reap_adopted():
         # The subreaper now has no children, so a host-wide process scan
         # adds no evidence. Retain the slower fenced path for detached work.
         return child.wait()
+    detached_path = result_path.with_suffix(".detached") if result_path is not None else None
+    detached: dict[str, float] = dict(_read(detached_path) or {}) if detached_path is not None else {}
     settle_at = time.monotonic() + grace
     sent: set[tuple[int, float]] = set()
     try:
         while members := _supervised_tree(parent, tracked, settling=True):
+            if detached_path is not None:
+                newly_detached = {}
+                for pid, started in members.items():
+                    with suppress(ProcessLookupError):
+                        if os.getsid(pid) != parent.pid and detached.get(str(pid)) != started:
+                            newly_detached[str(pid)] = started
+                if newly_detached:
+                    detached.update(newly_detached)
+                    with suppress(OSError):
+                        _write(detached_path, detached)
             child.poll()
             force = time.monotonic() >= settle_at
             new = members if force else {pid: started for pid, started in members.items()
@@ -424,7 +500,7 @@ def _supervise() -> None:
     try:
         outcome, timed_out = _wait_for_stage(child, parent, tracked, result_path, config["timeout_s"], stopping)
     finally:
-        code = _drain_stage(child, parent, tracked, config["grace_s"])
+        code = _drain_stage(child, parent, tracked, config["grace_s"], result_path)
     _write(result_path, {"state": outcome, "exit_code": code, "timed_out": timed_out,
                          "elapsed_s": time.monotonic() - launched_at})
 
@@ -510,25 +586,18 @@ class LocalProcessBackend:
             needs = _requirements(grant.stage.resources)
             devices = assigned_devices
             if devices is None:
-                try:
-                    devices = () if self._allocator is None else self._allocator.leased_devices(grant.reservation)
-                except ProtocolError as exc:
-                    if exc.code == ErrorCode.RESOURCE_BUSY:
-                        # Under the custody lock, a fresh invocation cannot already have launched.
-                        _write(path, {"invocation_key": grant.invocation_key, "grant_digest": digest,
-                                      "fence": grant.fence, "boot_id": self._boot, "reservation": grant.reservation,
-                                      "resources": grant.stage.resources})
-                    raise
+                devices = () if self._allocator is None else self._allocator.leased_devices(grant.reservation)
             if len(devices) != needs.count or any(row["node"] != "local" for row in devices) or (
                 needs.vendor is not None and any(row["vendor"] != needs.vendor for row in devices)
             ):
                 raise ProtocolError(ErrorCode.ISOLATION_UNENFORCEABLE, "This host cannot bind the reserved devices")
 
+            custody_token = content_digest((grant.invocation_key, grant.fence, self._boot))
             record = self._custody.write_preparing(
                 path,
                 {"invocation_key": grant.invocation_key, "grant_digest": digest, "fence": grant.fence,
                  "reservation": grant.reservation, "resources": grant.stage.resources, "boot_id": self._boot,
-                 "cooperative_cancel": True, "phase": "PREPARING"},
+                 "custody_token": custody_token, "cooperative_cancel": True, "phase": "PREPARING"},
                 allocate_port=bool(devices) and rank_environment is None,
             )
             if self._allocator is not None:
@@ -536,9 +605,10 @@ class LocalProcessBackend:
                     self._allocator.bind_execution(grant.reservation, grant.invocation_key, grant.fence,
                                                    grant.stage.resources, runner_id=self._runner_id)
                 except ProtocolError:
-                    path.unlink()
+                    self._custody.release_port(path)
+                    path.unlink(missing_ok=True)
                     raise
-            slot_env: dict[str, str] = {}
+            slot_env: dict[str, str] = {_CUSTODY_ENV: custody_token}
             indices = [str(row["gpu_index"]) for row in devices if type(row.get("gpu_index")) is int]
             if indices:
                 slot_env["LOOPLAB_GPU_INDICES"] = ",".join(indices)
@@ -647,6 +717,8 @@ class LocalProcessBackend:
             return ExecutionObservation(lookup.invocation_key, lookup.fence, StageState.UNKNOWN, ref)
         if not record.get("settled") and (state != StageState.CRASHED or record.get("unknown_observed")):
             _write(path, {**record, "settled": result})
+            if type(record.get("master_port")) is int:
+                self._custody.release_port(path)
         evidence = "local:" + content_digest((lookup.invocation_key, lookup.fence, ref, result))
         proof = ReleaseProof(lookup.invocation_key, lookup.fence, evidence,
                              tree_terminated=not absent, never_spawned=absent)
@@ -684,8 +756,9 @@ class LocalProcessBackend:
                 self._mark(record, lookup, False)
                 state = StageState.RUNNING if path.with_suffix(".running").is_file() else StageState.STARTING
                 return ExecutionObservation(lookup.invocation_key, lookup.fence, state, ref)
-            if self._members(path, record):
-                # A dead supervisor with a live session requires explicit reaping.
+            result_exists = path.with_suffix(".result").is_file()
+            if self._members(path, record, scan_env=not result_exists):
+                # A dead supervisor with a live session or detached orphan requires explicit reaping.
                 self._mark(record, lookup, True)
                 return unknown
         except (PermissionError, psutil.AccessDenied):
@@ -744,12 +817,30 @@ class LocalProcessBackend:
                                  evidence_ref=proof.evidence_ref if proof else None)
 
     @staticmethod
-    def _members(path: Path, record: dict) -> dict[int, float]:
+    def _members(path: Path, record: dict, *, scan_env: bool = False) -> dict[int, float]:
         members = _session_members(record["pid"])
-        for raw_pid, started in (_read(path.with_suffix(".detached")) or {}).items():
+        detached_path = path.with_suffix(".detached")
+        persisted = dict(_read(detached_path) or {})
+        for raw_pid, started in persisted.items():
             pid = int(raw_pid)
             if _process(pid, started) is not None:
                 members[pid] = started
+        if sup := _process(record["pid"], record["started"]):
+            for child in _descendants(sup):
+                with suppress(psutil.NoSuchProcess):
+                    started = child.create_time()
+                    if child.status() not in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD):
+                        members[child.pid] = started
+        if scan_env and isinstance(token := record.get("custody_token"), str) and token:
+            newly_found: dict[str, float] = {}
+            for pid, started in _token_members(token).items():
+                members[pid] = started
+                if pid != record["pid"] and persisted.get(str(pid)) != started:
+                    newly_found[str(pid)] = started
+            if newly_found:
+                persisted.update(newly_found)
+                with suppress(OSError):
+                    _write(detached_path, persisted)
         return members
 
     def _terminate(self, path: Path, record: dict) -> bool:
@@ -760,8 +851,8 @@ class LocalProcessBackend:
                 if _pid_reused(pid, record["started"]):
                     return delivered
                 if _process(pid, record["started"]) is None:
-                    # Check each surviving session member's birth fingerprint before signaling.
-                    delivered = _signal_members(self._members(path, record), sig) or delivered
+                    # Check each surviving session or detached member's birth fingerprint before signaling.
+                    delivered = _signal_members(self._members(path, record, scan_env=True), sig) or delivered
                 elif sig == signal.SIGTERM and record.get("cooperative_cancel"):
                     # The supervisor may still be starting. A durable request
                     # gives it a chance to confirm that the stage never ran.
@@ -771,21 +862,39 @@ class LocalProcessBackend:
                         raise _unknown("The cancellation request could not be recorded") from exc
                     delivered = True
                 else:
-                    # Supervisors started by older daemons still need a signal.
+                    # Supervisors started by older daemons or exceeding grace still need a signal.
                     if sig == signal.SIGKILL:
-                        detached = {child_pid: started for child_pid, started in self._members(path, record).items()
-                                    if child_pid != pid}
-                        delivered = _signal_members(detached, sig) or delivered
+                        # Snapshot and kill all subreaper descendants BEFORE killing the subreaper itself.
+                        live_children = {
+                            child_pid: started
+                            for child_pid, started in self._members(path, record, scan_env=True).items()
+                            if child_pid != pid
+                        }
+                        if live_children:
+                            detached_path = path.with_suffix(".detached")
+                            persisted = dict(_read(detached_path) or {})
+                            persisted.update({str(k): v for k, v in live_children.items()})
+                            with suppress(OSError):
+                                _write(detached_path, persisted)
+                            delivered = _signal_members(live_children, sig) or delivered
                     with suppress(ProcessLookupError):
                         os.killpg(pid, sig)
                         delivered = True
                         if sig == signal.SIGKILL:
+                            # Catch any grandchild spawned right before supervisor death.
+                            post_children = {
+                                child_pid: started
+                                for child_pid, started in self._members(path, record, scan_env=True).items()
+                                if child_pid != pid
+                            }
+                            if post_children:
+                                _signal_members(post_children, sig)
                             # The supervisor cannot persist a result after a forced signal.
                             # Record delivery while holding the invocation custody lock.
                             _write(path, {**(_read(path) or record), "forced_cancel_delivered": True})
                 deadline = time.monotonic() + duration
                 while time.monotonic() < deadline:
-                    if not self._members(path, record):
+                    if not self._members(path, record, scan_env=sig == signal.SIGKILL):
                         return delivered
                     time.sleep(_POLL_S)
             except (PermissionError, psutil.AccessDenied):
@@ -799,6 +908,8 @@ class LocalProcessBackend:
         """
         observations = []
         for path in sorted(self._custody.path.glob("*.json")):
+            if path.name.startswith("."):
+                continue
             record = _read(path)
             if record is None:
                 continue
@@ -817,7 +928,7 @@ class LocalProcessBackend:
 def _ssh_worker() -> None:
     """Remote entry point for the SSH adapter's JSON request over standard input."""
     request = json.load(sys.stdin)
-    backend = LocalProcessBackend(request["state_dir"])
+    backend = LocalProcessBackend(request["state_dir"], term_grace_s=float(request.get("term_grace_s", 1.0)))
     method = request["method"]
     payload = request["payload"]
     fence = ExecutionFence(**payload["fence"])

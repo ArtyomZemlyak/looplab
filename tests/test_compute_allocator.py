@@ -231,10 +231,10 @@ def test_large_gang_placement_does_not_depend_on_python_recursion() -> None:
         allocator.close()
 
 
-def test_prefetch_targets_use_live_h200_capacity_without_taking_leases(
+def test_prefetch_targets_use_live_gpu_capacity_without_taking_leases(
     allocator: GangResourceAllocator,
 ) -> None:
-    ddp = ResourceSpec(topology="2+2 DDP", accelerator_model="H200")
+    ddp = ResourceSpec(topology="2+2 DDP", accelerator_model="SIM-GPU-80G")
     gang = reserve(allocator, ddp, "running-ddp")
     allocator.bind_execution(gang.ref, "running-ddp", FENCE, ddp)
     etas = {gang.ref: 45}
@@ -318,7 +318,7 @@ def test_reservations_fence_release_and_bind_idempotently(allocator: GangResourc
 
 
 @pytest.mark.parametrize(("vendor", "count", "model", "topology", "visibility"), [
-    ("NVIDIA_GPU", 4, "H200", "4gpu", "CUDA_VISIBLE_DEVICES"),
+    ("NVIDIA_GPU", 4, "SIM-GPU-80G", "4gpu", "CUDA_VISIBLE_DEVICES"),
     ("AMD_ROCM", 4, "MI300X", "4gpu", "ROCR_VISIBLE_DEVICES"),
     ("GOOGLE_TPU", 8, "v5e", "tpu", "TPU_VISIBLE_CHIPS"),
 ])
@@ -351,7 +351,7 @@ def test_native_nvidia_void_uses_discovery_without_cuda_mask(monkeypatch):
     monkeypatch.setenv("NVIDIA_VISIBLE_DEVICES", "void")
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     monkeypatch.setattr(accelerators, "_query", lambda argv, **_: (
-        "0,GPU-busy,NVIDIA H200,143360\n1,GPU-free,NVIDIA H200,143360\n"
+        "0,GPU-busy,NVIDIA SIM-GPU-80G,81920\n1,GPU-free,NVIDIA SIM-GPU-80G,81920\n"
         if argv[1].startswith("--query-gpu") else "GPU-busy\n"
     ))
     provider = NvidiaGPUProvider()
@@ -362,7 +362,7 @@ def test_native_nvidia_void_uses_discovery_without_cuda_mask(monkeypatch):
 
 def test_native_inventory_parsing_and_cpu_ram_partition(monkeypatch: pytest.MonkeyPatch) -> None:
     stdout = {
-        "nvidia-smi": "0, GPU-123, NVIDIA H200, 143360\n",
+        "nvidia-smi": "0, GPU-123, NVIDIA SIM-GPU-80G, 81920\n",
         "rocm-smi": json.dumps({"card7": {"Unique ID": "unique-id", "Card Series": "MI300X",
                                           "VRAM Total Memory (B)": 192 * 2**30}}),
     }
@@ -377,7 +377,7 @@ def test_native_inventory_parsing_and_cpu_ram_partition(monkeypatch: pytest.Monk
     assert {device.spec.tpu_slice for device in providers[2].devices()} == {"slice"}
     discovered = GangResourceAllocator(LocalInventoryProvider(accelerators=providers))
     try:
-        gpu = reserve(discovered, ResourceSpec(accelerator_model="H200", topology="1gpu"), "native")
+        gpu = reserve(discovered, ResourceSpec(accelerator_model="SIM-GPU-80G", topology="1gpu"), "native")
         assert discovered.leased_devices(gpu.ref)[0]["id"] == "nvidia:GPU-123"
         release(discovered, gpu)
     finally:
@@ -1157,10 +1157,10 @@ def test_nvidia_gpu_provider_cvd_void_order_and_stop_at_negative(
     from looplab.adapters.compute import accelerators as acc
 
     fake_smi = (
-        "0, GPU-0000, NVIDIA H200, 143771\n"
-        "1, GPU-1111, NVIDIA H200, 143771\n"
-        "2, GPU-2222, NVIDIA H200, 143771\n"
-        "3, GPU-3333, NVIDIA H200, 143771\n"
+        "0, GPU-0000, NVIDIA SIM-GPU-80G, 81920\n"
+        "1, GPU-1111, NVIDIA SIM-GPU-80G, 81920\n"
+        "2, GPU-2222, NVIDIA SIM-GPU-80G, 81920\n"
+        "3, GPU-3333, NVIDIA SIM-GPU-80G, 81920\n"
     )
 
     def fake_query(argv, *, missing=""):
@@ -1178,14 +1178,14 @@ def test_nvidia_gpu_provider_cvd_void_order_and_stop_at_negative(
 
 
 def test_external_load_is_not_a_physical_inventory_revision(monkeypatch, tmp_path):
-    devices = "".join(f"{i},GPU-{i},NVIDIA H200,143360\n" for i in range(4))
+    devices = "".join(f"{i},GPU-{i},NVIDIA SIM-GPU-80G,81920\n" for i in range(4))
     occupied = ""
     monkeypatch.setattr(accelerators, "_query", lambda cmd, **kw: devices if "query-gpu" in cmd[1] else occupied)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,3")
     monkeypatch.setenv("NVIDIA_VISIBLE_DEVICES", "all")
     provider = LocalInventoryProvider(accelerators.CPUProvider(32, 262144), (NvidiaGPUProvider(),))
     allocator = GangResourceAllocator(provider, database=tmp_path / "pool.sqlite")
-    request = ResourceSpec(accelerator_count=2, gang=2, accelerator_model="H200")
+    request = ResourceSpec(accelerator_count=2, gang=2, accelerator_model="SIM-GPU-80G")
     try:
         initial = allocator.inventory(POOL)
         a, b = [reserve(allocator, request, str(i)) for i in range(2)]

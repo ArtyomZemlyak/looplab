@@ -22,8 +22,8 @@ def _simulated_four_gpu_inventory() -> SimulatedAcceleratorProvider:
     return SimulatedAcceleratorProvider(
         AcceleratorVendor.NVIDIA_GPU,
         4,
-        model="H200",
-        memory_mib=143 * 1024,
+        model="SIM-GPU-80G",
+        memory_mib=80 * 1024,
         cpu_cores=32,
         ram_mib=256 * 1024,
         cpu_only_bindings=True,

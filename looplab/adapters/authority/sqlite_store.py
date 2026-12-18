@@ -8,12 +8,14 @@ from dataclasses import dataclass, field as dataclass_field, fields, replace
 from datetime import datetime, timezone
 from enum import StrEnum
 from graphlib import CycleError, TopologicalSorter
+import errno
 import json
 from math import isfinite
 import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -92,7 +94,14 @@ def check_local_filesystem(
         allowed = _LOCAL_FILESYSTEMS | {"overlay", "tmpfs", "ramfs"}
     if not filesystems or filesystems - allowed or (not volatile_demo and resolved.is_relative_to("/dev/shm")):
         detected = ", ".join(sorted(filesystems)) or "unknown"
-        raise ProtocolError(E.ISOLATION_UNENFORCEABLE, f"Authority filesystem refused ({detected}). {remediation}.")
+        hint = (
+            " (for ephemeral/container runs pass --volatile-demo, or set LOOPLAB_ALLOW_OVERLAY_LOCAL=1 on overlayfs)"
+            if "overlay" in filesystems or resolved.is_relative_to("/dev/shm") or "tmpfs" in filesystems
+            else ""
+        )
+        raise ProtocolError(
+            E.ISOLATION_UNENFORCEABLE, f"Authority filesystem refused ({detected}). {remediation}{hint}.",
+        )
 
 
 # The wire format omits types nested in JSONMap. Keep those types on disk so an
@@ -1211,9 +1220,32 @@ def _sqlite_lock_errors() -> Iterator[None]:
 
 def _publish_file(source: Path, destination: Path) -> None:
     """Publish a complete file atomically without replacing an existing destination."""
-    with source.open("rb") as stream:
-        os.fsync(stream.fileno())
-    os.link(source, destination)
+    fd = os.open(source, os.O_RDWR)
+    try:
+        os.fsync(fd)
+    except OSError as error:
+        if error.errno not in {errno.EBADF, errno.EINVAL, errno.EROFS}:
+            raise
+    finally:
+        os.close(fd)
+    try:
+        os.link(source, destination)
+    except OSError as error:
+        if error.errno not in {errno.EPERM, errno.ENOSYS, errno.EOPNOTSUPP, errno.EXDEV}:
+            raise
+        mode = stat.S_IMODE(source.lstat().st_mode) or 0o600
+        out = os.open(destination, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), mode)
+        try:
+            with source.open("rb") as stream:
+                while chunk := stream.read(1024 * 1024):
+                    os.write(out, chunk)
+            os.fsync(out)
+        except BaseException:
+            os.close(out)
+            destination.unlink(missing_ok=True)
+            raise
+        else:
+            os.close(out)
     directory = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(directory)
@@ -1264,12 +1296,12 @@ class SQLiteAuthorityStore(_SQLAuthorityStore):
     def _transaction(self, *, write: bool, migration: bool = False, dry_run: bool = False) -> Iterator[SQL]:
         with closing(self._connect()) as connection:
             try:
-                with closing(connection.cursor()) as cursor:
-                    with _sqlite_lock_errors():
-                        cursor.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+                with closing(connection.cursor()) as cursor, _sqlite_lock_errors():
+                    cursor.execute("BEGIN IMMEDIATE" if write else "BEGIN")
                     yield cursor
                 if not dry_run:
-                    connection.commit()
+                    with _sqlite_lock_errors():
+                        connection.commit()
             finally:
                 if connection.in_transaction:
                     connection.rollback()

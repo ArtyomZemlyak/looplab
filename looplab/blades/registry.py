@@ -21,7 +21,7 @@ from typing import Any
 
 import yaml
 
-from looplab.adapters.sqlite import connect as connect_journal
+from looplab.adapters.sqlite import connect as connect_journal, retry_sqlite_busy
 from looplab.core.policy import compile_blocking_if
 from looplab.protocol.dto import (
     AcceptanceReceipt, BladeRevision, BladeSelection, FixtureRef, FrozenManifest, JSONMap,
@@ -538,14 +538,15 @@ class SQLiteBladeRegistry:
             cleanup.callback(self._db.close)
             self._db.row_factory = sqlite3.Row
             self._db.execute("PRAGMA foreign_keys=ON")
-            self._db.execute("PRAGMA busy_timeout=15000")
-            self._db.execute("PRAGMA journal_mode=WAL")
-            self._db.executescript(_SCHEMA)
-            with self._write() as db:
-                db.executemany("INSERT OR IGNORE INTO blade_registry_kinds VALUES (?, ?, 1, ?)", (
-                    (kind, "looplab.blade/v1", int(kind == "validator"))
-                    for kind in ("validator", "cognition", "projector", "publisher", "hook")
-                ))
+            def bootstrap_registry() -> None:
+                self._db.executescript(_SCHEMA)
+                with self._write() as db:
+                    db.executemany("INSERT OR IGNORE INTO blade_registry_kinds VALUES (?, ?, 1, ?)", (
+                        (kind, "looplab.blade/v1", int(kind == "validator"))
+                        for kind in ("validator", "cognition", "projector", "publisher", "hook")
+                    ))
+
+            retry_sqlite_busy(bootstrap_registry, timeout=15)
             cleanup.pop_all()
 
     def __enter__(self) -> SQLiteBladeRegistry:
@@ -561,7 +562,7 @@ class SQLiteBladeRegistry:
     @contextmanager
     def _write(self) -> Iterator[sqlite3.Connection]:
         with self._lock, self._db:
-            self._db.execute("BEGIN IMMEDIATE")
+            retry_sqlite_busy(lambda: self._db.execute("BEGIN IMMEDIATE"), timeout=15)
             yield self._db
 
     def register_kind(

@@ -49,7 +49,8 @@ def _run_rank(config: dict, rank: int) -> tuple[StageState, int | None, bool]:
         cpu_cores=bundle.get("CPU", 0), ram_mib=bundle.get("memory", 0) // 2**20,
         accelerator_vendor=vendor if count else None, accelerator_count=count,
     )
-    stage = StageSpec("rank", "train", tuple(config["argv"]), resources=request)
+    stage = StageSpec("rank", "train", tuple(config["argv"]), resources=request,
+                      env=dict(config.get("env") or {}))
     key = f'{config["name"]}:{rank}'
     fence = ExecutionFence(config["name"], 1)
     grant = ExecutionGrant(key, content_digest(stage), fence, ReservationRef(key), BoundaryRef(key), stage)

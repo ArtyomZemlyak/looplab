@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator
 from contextlib import ExitStack, contextmanager, suppress
 from hashlib import sha256
+import errno
 import json
 import os
 from pathlib import Path
@@ -71,6 +72,30 @@ def ensure_directory(path: Path) -> None:
         sync_directory(path.parent)
 
 
+def _link_or_copy_exclusive(temp: Path, destination: Path, mode: int) -> None:
+    """Publish temp at destination without overwriting an existing target, even on FUSE without hardlinks."""
+    try:
+        os.link(temp, destination)
+        return
+    except OSError as error:
+        if error.errno not in {errno.EPERM, errno.ENOSYS, errno.EOPNOTSUPP, errno.EXDEV}:
+            raise
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(destination, flags, mode)
+    try:
+        with open_regular(temp) as source:
+            for chunk in file_chunks(source):
+                os.write(fd, chunk)
+        os.fchmod(fd, mode)
+        os.fsync(fd)
+    except BaseException:
+        os.close(fd)
+        destination.unlink(missing_ok=True)
+        raise
+    else:
+        os.close(fd)
+
+
 def atomic_file(path: Path, chunks: Iterable[bytes], mode: int = 0o444) -> None:
     """Publish a complete file exclusively. A concurrent winner is never replaced."""
     ensure_directory(path.parent)
@@ -83,7 +108,7 @@ def atomic_file(path: Path, chunks: Iterable[bytes], mode: int = 0o444) -> None:
             target.flush()
             os.fchmod(target.fileno(), mode)
             os.fsync(target.fileno())
-        os.link(temp, path)
+        _link_or_copy_exclusive(temp, path, mode)
     finally:
         if temp is not None:
             temp.unlink(missing_ok=True)
@@ -116,8 +141,8 @@ class BinaryCAS:
         # Verify the concurrent or pre-existing blob before acknowledging it.
         with suppress(FileExistsError):
             self.materialize(digest, source, path)
-        with self.open(digest) as verified:
-            os.fsync(verified.fileno())
+        with self.open(digest):
+            pass
         sync_directory(path.parent)
 
     @contextmanager
@@ -185,8 +210,8 @@ class LocalCASArtifactStore:
         try:
             atomic_file(path, (data,))
         except FileExistsError:
-            with open_regular(path) as verified:
-                os.fsync(verified.fileno())
+            with open_regular(path):
+                pass
             sync_directory(path.parent)
 
     def _metadata(self, ref: ArtifactRef, access: AccessContext) -> ArtifactMetadata:

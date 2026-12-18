@@ -696,7 +696,7 @@ def test_e2e_heavy_gpu_ddp_supervisor_packs_and_waves(tmp_path: Path) -> None:
             family="moonshot", models=("kimi-k2",), prompt_stdin=False,
         ),
     })
-    gpu_provider = SimulatedAcceleratorProvider(AcceleratorVendor.NVIDIA_GPU, count=4, model="H200")
+    gpu_provider = SimulatedAcceleratorProvider(AcceleratorVendor.NVIDIA_GPU, count=4, model="SIM-GPU-80G")
 
     with build_local_runtime(
         state_dir,

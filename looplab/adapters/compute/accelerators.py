@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import csv
 import json
+from math import ceil
 import os
+from pathlib import Path
 import subprocess
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Protocol
@@ -57,6 +60,61 @@ class AcceleratorDevice:
         )
 
 
+def _cgroup_paths() -> tuple[Path, ...]:
+    candidates: list[Path] = []
+    with suppress(OSError):
+        for line in Path("/proc/self/cgroup").read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = line.split(":", 2)
+            if len(parts) == 3 and parts[2].startswith("/"):
+                rel = parts[2].lstrip("/")
+                base = Path("/sys/fs/cgroup")
+                candidates.append(base / rel if rel else base)
+    candidates.append(Path("/sys/fs/cgroup"))
+    seen: set[Path] = set()
+    ordered: list[Path] = []
+    for path in candidates:
+        if path not in seen:
+            seen.add(path)
+            ordered.append(path)
+    return tuple(ordered)
+
+
+def _cgroup_cpu_limit() -> int | None:
+    limits: list[int] = []
+    for root in _cgroup_paths():
+        with suppress(OSError, ValueError):
+            cpu_max = (root / "cpu.max").read_text(encoding="utf-8").strip().split()
+            if len(cpu_max) == 2 and cpu_max[0] != "max":
+                quota, period = int(cpu_max[0]), int(cpu_max[1])
+                if quota > 0 and period > 0:
+                    limits.append(max(1, ceil(quota / period)))
+    v1_root = Path("/sys/fs/cgroup/cpu")
+    with suppress(OSError, ValueError):
+        quota = int((v1_root / "cpu.cfs_quota_us").read_text(encoding="utf-8").strip())
+        period = int((v1_root / "cpu.cfs_period_us").read_text(encoding="utf-8").strip())
+        if quota > 0 and period > 0:
+            limits.append(max(1, ceil(quota / period)))
+    return min(limits) if limits else None
+
+
+def _cgroup_ram_mib() -> int | None:
+    limits: list[int] = []
+    for root in _cgroup_paths():
+        with suppress(OSError, ValueError):
+            raw = (root / "memory.max").read_text(encoding="utf-8").strip()
+            if raw and raw != "max":
+                val = int(raw)
+                if 0 < val < 2**60:
+                    limits.append(max(1, val // 2**20))
+    with suppress(OSError, ValueError):
+        raw_v1 = Path("/sys/fs/cgroup/memory/memory.limit_in_bytes").read_text(encoding="utf-8").strip()
+        if raw_v1:
+            val_v1 = int(raw_v1)
+            if 0 < val_v1 < 2**60:
+                limits.append(max(1, val_v1 // 2**20))
+    return min(limits) if limits else None
+
+
 @dataclass(frozen=True, slots=True)
 class CPUProvider:
     core_count: int | None = None
@@ -65,11 +123,19 @@ class CPUProvider:
     slurm_partition: str | None = None
 
     def resources(self) -> tuple[JSONMap, ...]:
-        own = psutil.Process()
-        cores = tuple(own.cpu_affinity()) if self.core_count is None and hasattr(own, "cpu_affinity") else (
-            tuple(range(self.core_count if self.core_count is not None else (os.cpu_count() or 1)))
-        )
-        ram = self.ram_mib if self.ram_mib is not None else psutil.virtual_memory().total // 2**20
+        if self.core_count is not None:
+            cores: tuple[int, ...] = tuple(range(self.core_count))
+        else:
+            own = psutil.Process()
+            affinity = tuple(own.cpu_affinity()) if hasattr(own, "cpu_affinity") else (
+                tuple(range(os.cpu_count() or 1))
+            )
+            quota = _cgroup_cpu_limit()
+            cores = affinity[:quota] if quota is not None and quota < len(affinity) else affinity
+        host_ram = psutil.virtual_memory().total // 2**20
+        cgroup_ram = _cgroup_ram_mib()
+        effective_ram = min(host_ram, cgroup_ram) if cgroup_ram is not None else host_ram
+        ram = self.ram_mib if self.ram_mib is not None else effective_ram
         return tuple({"id": f"cpu:{self.node}:{index}", "kind": "cpu", "vendor": AcceleratorVendor.CPU,
                       "node": self.node, "ram_mib": ram, "slurm_partition": self.slurm_partition}
                      for index in cores)
@@ -142,16 +208,36 @@ class NvidiaGPUProvider:
         c_mask = _parse_ordered_mask(container_mask)
         cuda_mask = _parse_ordered_mask(mask)
 
-        # Apply container mask first (preserving order), then CUDA_VISIBLE_DEVICES (preserving order & stop-at-invalid).
+        # In container runtimes (nvidia-container-toolkit), nvidia-smi already sees only the
+        # mounted subset remapped to 0..K-1 while NVIDIA_VISIBLE_DEVICES retains host indices.
+        # Only apply c_mask when its tokens match the visible nvidia-smi rows (UUIDs or unremapped host view).
         selected = all_rows
-        for active_mask in (c_mask, cuda_mask):
-            if active_mask is None:
-                continue
-            by_key = {idx: r for r in selected for idx in (r[0], r[1])}
-            next_sel: list[tuple[str, str, str, int]] = []
-            seen_uids: set[str] = set()
-            for tok in active_mask:
-                r = by_key.get(tok)
+        if c_mask is not None:
+            known_keys = {key for r in selected for key in (r[0], r[1])}
+            if not (all(tok.isascii() and tok.isdecimal() for tok in c_mask)
+                    and any(tok not in known_keys for tok in c_mask)):
+                by_host_key = {idx: r for pos, r in enumerate(selected) for idx in (str(pos), r[0], r[1])}
+                next_sel: list[tuple[str, str, str, int]] = []
+                seen_uids: set[str] = set()
+                for tok in c_mask:
+                    r = by_host_key.get(tok)
+                    if r is None:
+                        break
+                    if r[1] not in seen_uids:
+                        next_sel.append(r)
+                        seen_uids.add(r[1])
+                selected = next_sel
+
+        if cuda_mask is not None:
+            # CUDA_VISIBLE_DEVICES indexes into the currently visible ordinal list (0..len-1) or by UUID.
+            by_visible_key: dict[str, tuple[str, str, str, int]] = {}
+            for pos, r in enumerate(selected):
+                by_visible_key[r[1]] = r
+                by_visible_key[str(pos)] = r
+            next_sel = []
+            seen_uids = set()
+            for tok in cuda_mask:
+                r = by_visible_key.get(tok)
                 if r is None:
                     break  # CUDA stops at the first unknown token
                 if r[1] not in seen_uids:
@@ -247,7 +333,7 @@ class SimulatedAcceleratorProvider(LocalInventoryProvider):
         if vendor is None or count < 0:
             raise ValueError("A simulator requires a vendor and a nonnegative device count")
         defaults = {
-            AcceleratorVendor.NVIDIA_GPU: ("H200", 141 * 1024, "nvidia"),
+            AcceleratorVendor.NVIDIA_GPU: ("SIM-GPU-80G", 80 * 1024, "nvidia"),
             AcceleratorVendor.AMD_ROCM: ("MI300X", 192 * 1024, "rocm"),
             AcceleratorVendor.GOOGLE_TPU: ("v5e", 16 * 1024, "tpu"),
             AcceleratorVendor.CPU: ("CPU", 0, "cpu"),

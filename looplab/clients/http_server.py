@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from hmac import compare_digest
 from ipaddress import ip_address
 import errno
@@ -217,11 +217,10 @@ def serve(
             path = Path(unix_socket)
             stack.enter_context(_socket_lock(path))
             listener = stack.enter_context(socket.socket(socket.AF_UNIX))
-            previous = os.umask(0o177)
-            try:
-                listener.bind(str(path))
-            finally:
-                os.umask(previous)
+            with suppress(OSError):
+                os.fchmod(listener.fileno(), 0o600)
+            listener.bind(str(path))
+            os.chmod(path, 0o600)
             stack.callback(_unlink_socket, path, path.lstat())
             listeners.append(listener)
             addresses.append(f"unix={path}")
@@ -247,7 +246,14 @@ def _socket_lock(path: Path) -> Iterator[None]:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path.with_name(path.name + ".lock"), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ProtocolError(
+                ErrorCode.RESOURCE_BUSY,
+                f"Another LoopLab listener or recovery command holds {path}",
+                retryable=True,
+            ) from error
         try:
             identity = path.lstat()
         except FileNotFoundError:

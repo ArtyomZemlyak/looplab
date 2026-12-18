@@ -39,12 +39,30 @@ def contained_path(root: Path, value: str) -> Path:
     return current
 
 
+_SECRET_TEMPLATES = frozenset({".env.example", ".env.sample", ".env.template"})
+
+
+def _is_untracked_secret(rel_posix: str) -> bool:
+    """Block accidental capture of untracked secret files (.env, PEM/key files, SSH keys)."""
+    base = PurePosixPath(rel_posix).name.lower()
+    if base in _SECRET_TEMPLATES:
+        return False
+    return (
+        base == ".env"
+        or base.startswith(".env.")
+        or base.endswith((".pem", ".key"))
+        or base in {"id_rsa", "id_ed25519"}
+    )
+
+
 def tree_entries(root: Path, *, excluded: frozenset[Path] = frozenset()) -> Iterator[tuple[Path, bool]]:
-    """Yield regular files and real directories in a stable traversal order."""
+    """Yield regular files and real directories in a stable traversal order, skipping symlinks."""
     for item in sorted(root.iterdir()):
         if item in excluded:
             continue
         mode = item.lstat().st_mode
+        if stat.S_ISLNK(mode):
+            continue
         if stat.S_ISDIR(mode):
             yield item, True
             yield from tree_entries(item, excluded=excluded)
@@ -319,6 +337,32 @@ def _snapshot_file(path: Path, target: Path, name: str) -> tuple[str, str, bool]
     return name, hashed.hexdigest(), executable
 
 
+def _git_snapshot_filters(source: Path) -> tuple[frozenset[Path], frozenset[str]]:
+    """Return gitignored paths to exclude and explicitly tracked relative POSIX paths."""
+    if not _inside_git(source):
+        return frozenset(), frozenset()
+    ignored_paths: set[Path] = set()
+    tracked_files: set[str] = set()
+    try:
+        ignored_raw = _git(
+            source, "ls-files", "--others", "-i", "--exclude-standard", "--directory", "-z", "--", ".",
+            read_only=True, timeout=5,
+        )
+        for row in ignored_raw.split(b"\0"):
+            if not row:
+                continue
+            rel = os.fsdecode(row).rstrip("/")
+            if rel:
+                ignored_paths.add(source / rel)
+        tracked_raw = _git(source, "ls-files", "--cached", "-z", "--", ".", read_only=True, timeout=5)
+        for row in tracked_raw.split(b"\0"):
+            if row:
+                tracked_files.add(PurePosixPath(os.fsdecode(row)).as_posix())
+    except (OSError, subprocess.SubprocessError):
+        return frozenset(), frozenset()
+    return frozenset(ignored_paths), frozenset(tracked_files)
+
+
 def snapshot_workspace(
     source: Path, destination: Path, *, excluded: frozenset[Path] = frozenset(),
     forbid_dirty_git: bool = False,
@@ -331,11 +375,14 @@ def snapshot_workspace(
     destination_root = destination.resolve()
     if destination_root.is_relative_to(source_root):
         excluded |= {source / destination_root.relative_to(source_root)}
-    entries = tree_entries(source, excluded=excluded | {source / ".git", source / ".looplab"})
+    git_ignored, git_tracked = _git_snapshot_filters(source)
+    entries = tree_entries(source, excluded=excluded | git_ignored | {source / ".git", source / ".looplab"})
     identity: list[tuple[str, str, bool]] = []
     with _new_workspace(destination):
         for path, is_dir in entries:
             name = path.relative_to(source).as_posix()
+            if not is_dir and name not in git_tracked and _is_untracked_secret(name):
+                continue
             target = destination / name
             if is_dir:
                 target.mkdir()
@@ -449,15 +496,20 @@ def materialize_workspace(
     provenance = checked_git_provenance(source, forbid_dirty_git=forbid_dirty_git)
     skills = project_skill_files(source)
     listed = _git(source, "ls-files", "--cached", "--others", "--exclude-standard", "-z", read_only=True)
+    tracked_raw = _git(source, "ls-files", "--cached", "-z", read_only=True)
+    git_tracked = {PurePosixPath(os.fsdecode(row)).as_posix() for row in tracked_raw.split(b"\0") if row}
     destination = managed / name
     with _new_workspace(destination):
         for encoded in sorted(set(listed.split(b"\0")) - {b""}):
             member = os.fsdecode(encoded)
+            rel_posix = relative_path(member).as_posix()
             if any(part.lower() in {".git", ".looplab"} for part in relative_path(member).parts):
                 continue
+            if rel_posix not in git_tracked and _is_untracked_secret(rel_posix):
+                continue
             original = contained_path(source, member)
-            if not original.exists():
-                continue  # Tracked file deleted from the source working tree.
+            if not original.exists() or original.is_symlink():
+                continue  # Tracked file deleted or symlinked in the source working tree.
             target = destination / member
             with open_regular(original) as stream:
                 executable = bool(os.fstat(stream.fileno()).st_mode & stat.S_IXUSR)

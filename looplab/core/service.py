@@ -170,7 +170,11 @@ class KernelService:
         key = d.CommandKey(access.principal_id, d.content_digest((access.namespace_id, scope_id)), command_id)
         digest = d.content_digest((verb, access.session_id, request))
 
+        transient_receipt: d.CommandReceipt | None = None
+
         def transaction(view: Any, time: d.AuthorityTime) -> d.CommitPlan:
+            nonlocal transient_receipt
+            transient_receipt = None
             existing = view.get_receipt(key)
             if existing is not None:
                 if existing.request_digest != digest:
@@ -185,10 +189,18 @@ class KernelService:
             try:
                 response, events, changes, outbox = apply(snapshot, time, key)
             except ProtocolError as error:
+                receipt = d.CommandReceipt(key, digest, http_status=error.http_status, error=error.detail)
+                if error.detail.retryable:
+                    # Retryable failures must not poison command_receipts for exact caller retries.
+                    transient_receipt = receipt
+                    return d.CommitPlan()
                 # Refusals commit only a receipt. A caller may use a new key after recovery.
-                return d.CommitPlan(d.CommandReceipt(key, digest, http_status=error.http_status, error=error.detail))
+                return d.CommitPlan(receipt)
             if isinstance(response, ProtocolError):
                 receipt = d.CommandReceipt(key, digest, http_status=response.http_status, error=response.detail)
+                if response.detail.retryable and not events and changes == d.AuthorityChanges() and not outbox:
+                    transient_receipt = receipt
+                    return d.CommitPlan()
                 return d.CommitPlan(receipt, events, changes, outbox)
             if claim and not events:
                 return d.CommitPlan()
@@ -196,6 +208,8 @@ class KernelService:
 
         # The namespace lock serializes cross-study guards and unscoped claims.
         committed = self.authority.transact(d.LockScope(access.namespace_id, ("namespace",)), transaction)
+        if transient_receipt is not None:
+            return d.CommitReceipt(transient_receipt, committed.cursor, replayed=False)
         if not committed.replayed and committed.receipt is not None:
             self._notify(access.namespace_id, committed.cursor)
         return committed
@@ -339,13 +353,21 @@ class KernelService:
         self._require(access, "drive")
         if isinstance(request, cmd.SubmitAmend) and access.role != "owner":
             raise ProtocolError(E.FORBIDDEN_CAPABILITY, "Only the owner can amend a protocol")
+        preload_refs: tuple[d.ArtifactRef, ...] = ()
+        if isinstance(request, cmd.SubmitArtifact):
+            preload_refs = (request.payload.artifact,)
+        elif isinstance(request, cmd.SubmitAdopt):
+            preload_refs = request.payload.artifacts
+        elif isinstance(request, cmd.SubmitDisclosure):
+            preload_refs = (request.payload.receipt.artifact,)
+        preverified = self._preverify_artifacts(preload_refs, access)
 
         def apply(snapshot: d.AuthoritySnapshot, time: d.AuthorityTime, key: d.CommandKey) -> _WriteResult:
             study = self._study(snapshot, request.study_id)
             revision = self._protocol(snapshot, study)
             self._rules.leases.require_revision(study, request.protocol_rev)
             if isinstance(request, cmd.SubmitDisclosure):
-                return self._disclose(request.payload, snapshot, study, access, time, key)
+                return self._disclose(request.payload, snapshot, study, access, time, key, preverified=preverified)
             if isinstance(request, cmd.SubmitAmend):
                 if request.payload.plan and request.protocol_rev is None:
                     raise ProtocolError(E.PROTOCOL_REV_CONFLICT, "Plan changes require the current protocol_rev")
@@ -362,16 +384,35 @@ class KernelService:
             if isinstance(request, cmd.SubmitCard):
                 return self._card(request.payload, snapshot, study, revision, access, time, key)
             if isinstance(request, cmd.SubmitArtifact):
-                return self._artifact(request.payload, study, access, time, key)
+                return self._artifact(request.payload, study, access, time, key, preverified=preverified)
             if isinstance(request, cmd.SubmitProblem):
                 return self._problem(request.payload, snapshot, study, access, time, key)
             if isinstance(request, cmd.SubmitLesson):
                 return self._lesson(request.payload, study, access, time, key)
             if isinstance(request, cmd.SubmitVerdict):
                 return self._verdict(request.payload, snapshot, study, access, time, key)
-            return self._experiment(request, snapshot, study, revision, access, time, key)
+            return self._experiment(request, snapshot, study, revision, access, time, key, preverified=preverified)
 
         return self._write("submit", request, access, request.study_id, apply).receipt
+
+    @staticmethod
+    def _is_cancel_only_amendment(payload: cmd.AmendPayload) -> bool:
+        plan = payload.plan
+        if (
+            not isinstance(plan, Mapping) or not plan
+            or payload.protocol is not None or payload.preset is not None
+            or payload.guidance is not None or payload.blade_enforcement
+            or set(plan) - {"attempts", "stages"}
+        ):
+            return False
+        attempts = plan.get("attempts", {})
+        stages = plan.get("stages", {})
+        if not isinstance(attempts, Mapping) or not isinstance(stages, Mapping) or not (attempts or stages):
+            return False
+        return (
+            all(isinstance(v, Mapping) and v.get("action") == "cancel" for v in attempts.values())
+            and all(isinstance(v, Mapping) and v.get("action") == "cancel" for v in stages.values())
+        )
 
     def _amend(
         self, payload: cmd.AmendPayload, snapshot: d.AuthoritySnapshot, study: d.Study, current: d.ProtocolRevision,
@@ -410,7 +451,8 @@ class KernelService:
                     raise ProtocolError(E.INVALID_REQUEST, "Invalid enforcement for the pinned blade")
                 pinned[blade_id] = replace(manifest, enforcement=mode)
             manifests = tuple(pinned.values())
-        revision = self._revision(study, spec, access, payload.reason, manifests)
+        revision_reason = current.reason if self._is_cancel_only_amendment(payload) else payload.reason
+        revision = self._revision(study, spec, access, revision_reason, manifests)
         self._probe_isolation(study, revision, d.ResourceSpec())
         anchor = revision.experiment_strategy.get("anchor_attempt_id")
         if anchor and not any(
@@ -425,7 +467,7 @@ class KernelService:
         revision = replace(revision, runtime_gate=gate)
         cards = self._rules.state_machine.stale_cards(snapshot.cards, revision)
         changed_cards, attempts, stages, outbox = self._revise_queue(
-            snapshot, study, revision, cards, plan, key,
+            snapshot, study, revision, cards, plan, key, default_reason=payload.reason,
         )
         merged_cards = tuple({card.card_id: card for card in (*cards, *changed_cards)}.values())
         affected = {card.card_id for card in merged_cards
@@ -459,7 +501,9 @@ class KernelService:
         return self._verify_fidelity(attempt, stages[0], access)
 
     @staticmethod
-    def _plan_change(row: d.Card | d.Attempt, change: d.JSONMap, revision: d.ProtocolRevision) -> dict:
+    def _plan_change(
+        row: d.Card | d.Attempt, change: d.JSONMap, revision: d.ProtocolRevision, default_reason: str = "",
+    ) -> dict:
         if (
             not isinstance(change, Mapping)
             or set(change) - {"action", "priority", "replacement", "reason"}
@@ -476,13 +520,13 @@ class KernelService:
                 or action == "resume" and not parked or action == "park" and parked
                 or "replacement" in change and action != "supersede"):
             raise ProtocolError(E.INVALID_REQUEST, "Invalid action for this branch or priority outside ±10000")
-        reason = change.get("reason") or revision.reason
+        reason = change.get("reason") or default_reason or revision.reason
         return {**change, "priority": priority, "revision": revision.protocol_rev, "reason": reason,
                 "parked": action == "park" or action == "reprioritize" and parked}
 
     def _revise_queue(
         self, snapshot: d.AuthoritySnapshot, study: d.Study, revision: d.ProtocolRevision,
-        stale: tuple[d.Card, ...], plan: d.JSONMap, key: d.CommandKey,
+        stale: tuple[d.Card, ...], plan: d.JSONMap, key: d.CommandKey, *, default_reason: str = "",
     ) -> tuple[tuple[d.Card, ...], tuple[d.Attempt, ...], tuple[d.StageRun, ...], tuple[d.OutboxItem, ...]]:
         """Revise queued branches or request live cancellation. Old placement messages become cleanup-only."""
         machine = self._rules.state_machine
@@ -506,7 +550,7 @@ class KernelService:
                 row = available.get(identity)
                 if not row:
                     raise ProtocolError(E.INVALID_REQUEST, "Branch unavailable in this study")
-                update = self._plan_change(row, change, revision)
+                update = self._plan_change(row, change, revision, default_reason=default_reason)
                 supersede = update["action"] == "supersede"
                 cancel = update["action"] == "cancel"
                 if "replacement" in update:
@@ -717,17 +761,38 @@ class KernelService:
         event = self._event(key, access, time, study, "card_submitted", {"card": card})
         return {"card": card}, (event,), d.AuthorityChanges(cards=(card,)), ()
 
-    def _verified_artifacts(self, refs: tuple[d.ArtifactRef, ...], access: d.AccessContext) -> None:
+    def _preverify_artifacts(
+        self, refs: tuple[d.ArtifactRef, ...], access: d.AccessContext,
+    ) -> dict[d.ArtifactRef, d.ArtifactVerification]:
+        if not refs or self.artifacts is None:
+            return {}
+        verified: dict[d.ArtifactRef, d.ArtifactVerification] = {}
+        for ref in dict.fromkeys(refs):
+            try:
+                receipt = self.artifacts.verify(ref, access)
+            except Exception:  # noqa: BLE001 — defer verification errors to the transactional apply path
+                continue
+            if receipt is not None and receipt.verified and receipt.ref == ref:
+                verified[ref] = receipt
+        return verified
+
+    def _verified_artifacts(
+        self, refs: tuple[d.ArtifactRef, ...], access: d.AccessContext,
+        *, preverified: Mapping[d.ArtifactRef, d.ArtifactVerification] | None = None,
+    ) -> None:
         for ref in refs:
-            receipt = self.artifacts.verify(ref, access) if self.artifacts else None
+            receipt = preverified.get(ref) if preverified else None
+            if receipt is None:
+                receipt = self.artifacts.verify(ref, access) if self.artifacts else None
             if receipt is None or not receipt.verified or receipt.ref != ref:
                 raise refuse_admission("artifact_integrity", ref.sha256, "Artifact could not be verified")
 
     def _artifact(
         self, payload: cmd.ArtifactPayload, study: d.Study, access: d.AccessContext,
         time: d.AuthorityTime, key: d.CommandKey,
+        *, preverified: Mapping[d.ArtifactRef, d.ArtifactVerification] | None = None,
     ) -> _WriteResult:
-        self._verified_artifacts((payload.artifact,), access)
+        self._verified_artifacts((payload.artifact,), access, preverified=preverified)
         if payload.fact_ref not in (None, payload.artifact.sha256):
             raise ProtocolError(E.INVALID_REQUEST, "Artifact fact reference must match the verified digest")
         event = self._event(key, access, time, study, "artifact_registered",
@@ -825,9 +890,19 @@ class KernelService:
                 or bool(attempt.evidence_refs)
             )
         )
-        if (attempt is None or attempt.state not in {d.AttemptState.SUCCEEDED, d.AttemptState.REUSED}
+        verdict = payload.scientific_assessment
+        implementation = payload.implementation_assessment
+        failed_impl_verdict = (
+            attempt is not None
+            and attempt.state in {d.AttemptState.FAILED, d.AttemptState.CRASHED, d.AttemptState.CANCELLED}
+            and verdict == d.ScientificAssessment.INCONCLUSIVE
+            and implementation != d.ImplementationAssessment.CLEAN
+            and bool(attempt.evidence_refs)
+        )
+        if (attempt is None
+                or (attempt.state not in {d.AttemptState.SUCCEEDED, d.AttemptState.REUSED} and not failed_impl_verdict)
                 or not attempt.evidence_refs
-                or not (valid_measured or exploratory_evidenced)):
+                or not (valid_measured or exploratory_evidenced or failed_impl_verdict)):
             raise refuse_admission(
                 "verdict_evidence", payload.attempt_id, "A settled and measured attempt is required",
             )
@@ -844,8 +919,6 @@ class KernelService:
         ), None)
         if experiment is None:
             raise ProtocolError(E.EXECUTION_UNKNOWN, "The attempt design is unavailable")
-        verdict = payload.scientific_assessment
-        implementation = payload.implementation_assessment
         if verdict in {d.ScientificAssessment.GO, d.ScientificAssessment.KILL} and (
             implementation != d.ImplementationAssessment.CLEAN
         ):
@@ -865,8 +938,14 @@ class KernelService:
             raise refuse_admission(
                 "paired_comparison", attempt.attempt_id, "The required paired comparison is unresolved",
             )
+        updated_plan = dict(attempt.plan)
+        if payload.tactical_decision is not None:
+            updated_plan["tactical_decision"] = payload.tactical_decision
+        else:
+            updated_plan.pop("tactical_decision", None)
         updated = replace(
             attempt, scientific_assessment=verdict, implementation_assessment=implementation,
+            plan=updated_plan,
         )
         guards = ()
         if verdict == d.ScientificAssessment.KILL and attempt.scientific_assessment != verdict:
@@ -889,19 +968,28 @@ class KernelService:
                 d.ScientificAssessment.KILL: d.DirectionAssessment.REFUTED,
                 d.ScientificAssessment.INCONCLUSIVE: d.DirectionAssessment.INCONCLUSIVE,
             }[verdict]
+        lesson_scope: dict[str, object] = {
+            "attempt_id": attempt.attempt_id, "scope_key": experiment.scope_key, "summary": payload.summary,
+        }
+        if payload.tactical_decision is not None:
+            lesson_scope["tactical_decision"] = payload.tactical_decision
         lesson = cmd.LessonPayload(
             "assessment-" + d.content_digest((study.study_id, payload)),
             direction, status,
-            {"attempt_id": attempt.attempt_id, "scope_key": experiment.scope_key, "summary": payload.summary},
+            lesson_scope,
             payload.evidence_refs,
         )
         _, lesson_events, _, outbox = self._lesson(lesson, study, access, time, key)
+        decision = payload.tactical_decision or verdict.value
         event = self._event(
             key, access, time, study, "attempt.assessed",
-            {"attempt": updated, "summary": payload.summary, "evidence_refs": payload.evidence_refs},
+            {"attempt": updated, "summary": payload.summary, "evidence_refs": payload.evidence_refs,
+             "decision": decision},
         )
         changes = d.AuthorityChanges(attempts=(updated,), guards=guards)
-        return {"attempt": updated, "lesson_id": lesson.lesson_id}, (event, *lesson_events), changes, outbox
+        return {
+            "attempt": updated, "lesson_id": lesson.lesson_id, "decision": decision,
+        }, (event, *lesson_events), changes, outbox
 
     @staticmethod
     def _eval_contract(revision: d.ProtocolRevision, contract_id: str) -> d.EvalContract:
@@ -915,6 +1003,7 @@ class KernelService:
     def _experiment(
         self, request: cmd.SubmitExperiment | cmd.SubmitEval | cmd.SubmitAdopt, snapshot: d.AuthoritySnapshot,
         study: d.Study, revision: d.ProtocolRevision, access: d.AccessContext, time: d.AuthorityTime, key: d.CommandKey,
+        *, preverified: Mapping[d.ArtifactRef, d.ArtifactVerification] | None = None,
     ) -> _WriteResult:
         """Freeze a submission and admit it, or record the gate that holds it."""
         payload = request.payload
@@ -942,8 +1031,7 @@ class KernelService:
                 or previous.state not in {d.AttemptState.RUNNING, d.AttemptState.UNKNOWN}
                 or previous.study_id != study.study_id or not any(
                     r.study_id == study.study_id and r.protocol_rev == previous.protocol_rev
-                    and r.measurement_digest == revision.measurement_digest
-                    and r.admission_digest == revision.admission_digest for r in snapshot.revisions
+                    for r in snapshot.revisions
                 )
                 or previous.experiment_id != experiment.experiment_id or current.eval_contract != contract
                 or previous.source_digest != attempt.source_digest
@@ -954,7 +1042,7 @@ class KernelService:
                 raise ProtocolError(E.PROTOCOL_REV_CONFLICT, "Cannot replace an unrelated or settled attempt")
             pinned = replace(study, protocol_rev=previous.protocol_rev)
             body, events, changes, outbox = self._adopt_experiment(
-                payload, pinned, current, previous, access, time, key,
+                payload, pinned, current, previous, access, time, key, preverified=preverified,
             )
             changes, terminal = self._settle_study(snapshot, changes, study, key, access, time)
             return body, (*events, *terminal), changes, outbox
@@ -965,7 +1053,7 @@ class KernelService:
         experiment = replace(experiment, fingerprint=fingerprint)
         if isinstance(request, cmd.SubmitAdopt):
             body, events, changes, outbox = self._adopt_experiment(
-                request.payload, study, experiment, attempt, access, time, key,
+                request.payload, study, experiment, attempt, access, time, key, preverified=preverified,
             )
             if card is not None:
                 admitted = self._rules.state_machine.transition_card(card, d.CardState.ADMITTED)
@@ -1106,6 +1194,7 @@ class KernelService:
     def _disclose(
         self, receipt: d.ProtectedDisclosure, snapshot: d.AuthoritySnapshot, study: d.Study,
         access: d.AccessContext, time: d.AuthorityTime, key: d.CommandKey,
+        *, preverified: Mapping[d.ArtifactRef, d.ArtifactVerification] | None = None,
     ) -> _WriteResult:
         if access.role != "owner" or not access.session_id:
             raise ProtocolError(E.FORBIDDEN_CAPABILITY, "Protected disclosure requires an authenticated owner")
@@ -1121,7 +1210,7 @@ class KernelService:
             if experiment.disclosed_artifact != receipt.artifact:
                 raise ProtocolError(E.PROTOCOL_REV_CONFLICT, "The protected result was already disclosed")
             return body, (), d.AuthorityChanges(), ()
-        self._verified_artifacts((receipt.artifact,), access)
+        self._verified_artifacts((receipt.artifact,), access, preverified=preverified)
         event = self._event(key, access, time, study, "protected_disclosed", {
             **body, "fact_ref": receipt.artifact.sha256, "settled_target": binding.attempt_id,
         })
@@ -1289,9 +1378,10 @@ class KernelService:
     def _adopt_experiment(
         self, payload: cmd.AdoptPayload, study: d.Study, experiment: d.Experiment, attempt: d.Attempt,
         access: d.AccessContext, time: d.AuthorityTime, key: d.CommandKey,
+        *, preverified: Mapping[d.ArtifactRef, d.ArtifactVerification] | None = None,
     ) -> _WriteResult:
         """Record adopted artifacts without promoting self-reported metrics to measured evidence."""
-        self._verified_artifacts(payload.artifacts, access)
+        self._verified_artifacts(payload.artifacts, access, preverified=preverified)
         validity = (
             d.MeasurementValidity.UNVERIFIED_SELF_REPORTED if payload.self_reported_metrics
             else d.MeasurementValidity.NOT_MEASURED
@@ -1334,7 +1424,7 @@ class KernelService:
             return body, (event,), d.AuthorityChanges(experiments=(experiment,), attempts=(attempt,)), ()
         fact_ref = (
             payload.artifacts[-1].sha256
-            if (attempt.state == d.AttemptState.SUCCEEDED and payload.artifacts)
+            if (attempt.state in {d.AttemptState.SUCCEEDED, d.AttemptState.FAILED} and payload.artifacts)
             else None
         )
         if fact_ref:
@@ -1967,6 +2057,7 @@ class KernelService:
         """Accept runner observations only through an authenticated, fenced consumer."""
         self._require(access, "compute:observe")
         observed = request.observation
+        preverified = self._preverify_artifacts(request.evidence.artifact_refs, access)
 
         def apply(snapshot: d.AuthoritySnapshot, time: d.AuthorityTime, key: d.CommandKey) -> _WriteResult:
             study, revision, attempt, stage = self._stage_context(snapshot, observed.invocation_key)
@@ -2008,17 +2099,26 @@ class KernelService:
             stage = self._rules.state_machine.transition_stage(stage, observed.state)
             stage = replace(stage, observation_rev=stage.observation_rev + 1)
             evidence = request.evidence
-            self._validate_stage_evidence(evidence, stage, access)
+            self._validate_stage_evidence(evidence, stage, access, preverified=preverified)
+            if evidence.metrics:
+                stage = replace(stage, metrics=dict(evidence.metrics))
             changes, outbox = self._advance_attempt(snapshot, study, revision, attempt, stage, evidence, key)
             settled_attempt = changes.attempts[0]
             fact_ref = evidence.evidence_ref
-            if (settled_attempt.state == d.AttemptState.SUCCEEDED
+            if (settled_attempt.state in {
+                    d.AttemptState.SUCCEEDED, d.AttemptState.FAILED,
+                    d.AttemptState.CRASHED, d.AttemptState.CANCELLED,
+                }
                     and not settled_attempt.evidence_refs
                     and settled_attempt.inferential_tier == d.InferentialTier.EXPLORATORY):
                 fallback_fact = (
                     stage.output_manifest_ref
                     or (settled_attempt.artifact_refs[-1].sha256 if settled_attempt.artifact_refs else None)
                     or (settled_attempt.source_ref.sha256 if settled_attempt.source_ref else None)
+                    or (
+                        f"stage-exit:{stage.invocation_key}"
+                        if settled_attempt.state != d.AttemptState.SUCCEEDED else None
+                    )
                 )
                 if fallback_fact:
                     settled_attempt = replace(settled_attempt, evidence_refs=(fallback_fact,))
@@ -2077,6 +2177,7 @@ class KernelService:
 
     def _validate_stage_evidence(
         self, evidence: d.StageEvidence, stage: d.StageRun, access: d.AccessContext,
+        *, preverified: Mapping[d.ArtifactRef, d.ArtifactVerification] | None = None,
     ) -> None:
         cost = (evidence.device_hours_spent, evidence.usd_spent)
         if any(not _finite_float(value) or value < 0 for value in cost):
@@ -2103,7 +2204,56 @@ class KernelService:
                     raise ProtocolError(E.FORBIDDEN_CAPABILITY, "Protected measurement requires a bound score stage")
             if not all(map(_finite_float, evidence.metrics.values())):
                 raise ProtocolError(E.INVALID_REQUEST, "Metrics must be finite numbers")
-        self._verified_artifacts(evidence.artifact_refs, access)
+        self._verified_artifacts(evidence.artifact_refs, access, preverified=preverified)
+
+    @staticmethod
+    def _resolve_attempt_metrics(
+        snapshot: d.AuthoritySnapshot, attempt: d.Attempt, stages: Mapping[str, d.StageRun],
+        evidence: d.StageEvidence,
+    ) -> tuple[d.JSONMap, d.MeasurementValidity]:
+        if not evidence.metrics or (
+            attempt.measurement_validity == d.MeasurementValidity.VALID_PROTECTED
+            and evidence.measurement_validity != d.MeasurementValidity.VALID_PROTECTED
+        ):
+            return attempt.metrics, attempt.measurement_validity
+        if evidence.measurement_validity == d.MeasurementValidity.VALID_PROTECTED:
+            return evidence.metrics, evidence.measurement_validity
+        measured = {sid: row for sid, row in stages.items() if row.metrics}
+        if len(measured) <= 1:
+            return evidence.metrics, evidence.measurement_validity
+        ancestors: set[str] = set()
+        for row in measured.values():
+            stack = list(row.spec.needs) if row.spec else []
+            while stack:
+                parent_id = stack.pop()
+                if parent_id in ancestors:
+                    continue
+                ancestors.add(parent_id)
+                parent_row = stages.get(parent_id)
+                if parent_row is not None and parent_row.spec:
+                    stack.extend(parent_row.spec.needs)
+        leaves = [row for sid, row in measured.items() if sid not in ancestors] or list(measured.values())
+        eval_leaves = [row for row in leaves if row.role in {"score", "postprocess"}]
+        if eval_leaves:
+            leaves = eval_leaves
+        if len(leaves) == 1:
+            return leaves[0].metrics, evidence.measurement_validity
+        experiment = next((row for row in snapshot.experiments if row.experiment_id == attempt.experiment_id), None)
+        if experiment is not None:
+            endpoint = experiment.eval_contract.endpoint
+            direction = experiment.eval_contract.direction
+            scored = [
+                row for row in leaves
+                if endpoint in row.metrics and _finite_float(row.metrics[endpoint])
+            ]
+            if len(scored) >= 2:
+                best = (
+                    max(scored, key=lambda r: (float(r.metrics[endpoint]), r.stage_id))
+                    if direction == "max"
+                    else min(scored, key=lambda r: (float(r.metrics[endpoint]), r.stage_id))
+                )
+                return best.metrics, evidence.measurement_validity
+        return evidence.metrics, evidence.measurement_validity
 
     def _advance_attempt(
         self, snapshot: d.AuthoritySnapshot, study: d.Study, revision: d.ProtocolRevision, attempt: d.Attempt,
@@ -2139,14 +2289,11 @@ class KernelService:
         ):
             attempt = self._rules.state_machine.transition_attempt(attempt, d.AttemptState.RUNNING)
         if evidence != d.StageEvidence():
-            carry_metrics = not evidence.metrics or (
-                attempt.measurement_validity == d.MeasurementValidity.VALID_PROTECTED
-                and evidence.measurement_validity != d.MeasurementValidity.VALID_PROTECTED
-            )
+            resolved_metrics, resolved_validity = self._resolve_attempt_metrics(snapshot, attempt, stages, evidence)
             refs = (*attempt.evidence_refs, evidence.evidence_ref) if evidence.evidence_ref else attempt.evidence_refs
             attempt = replace(
-                attempt, metrics=attempt.metrics if carry_metrics else evidence.metrics,
-                measurement_validity=attempt.measurement_validity if carry_metrics else evidence.measurement_validity,
+                attempt, metrics=resolved_metrics,
+                measurement_validity=resolved_validity,
                 artifact_refs=tuple(dict.fromkeys((*attempt.artifact_refs, *evidence.artifact_refs))),
                 evidence_refs=tuple(dict.fromkeys(refs)),
                 device_hours_spent=attempt.device_hours_spent + evidence.device_hours_spent,

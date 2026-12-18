@@ -527,22 +527,32 @@ class RuntimeSupervisor:
         try:
             for event in events:
                 if event.study_id is not None:
-                    study = studies[event.study_id]
-                    revision = revisions[(study.study_id, event.protocol_rev or study.protocol_rev)]
-                    attempt = event.payload.get("attempt")
-                    context = self._blade_context(study)
-                    if isinstance(attempt, d.Attempt):
-                        context["subject_id"] = attempt.attempt_id
-                    report = await self.dispatcher.dispatch(event, d.PolicySnapshot(revision), context=context)
-                    if report.background:
-                        deliveries = await asyncio.gather(*(asyncio.shield(task) for task in report.background))
-                        if any(row.state == d.ObligationState.RETRY_WAIT for row in deliveries):
-                            return
-                        for row in deliveries:
-                            if row.state == d.ObligationState.NEEDS_BACKFILL:
-                                identity = d.content_digest((event.event_id, row.selection))
-                                await asyncio.to_thread(self._journal.remember, "blade_backfill", identity,
-                                                        d.canonical_json(row.receipt).decode())
+                    current_rev = studies[event.study_id].protocol_rev if event.study_id in studies else 0
+                    rev_key = (event.study_id, event.protocol_rev or current_rev)
+                    if event.study_id not in studies or rev_key not in revisions:
+                        snapshot = await asyncio.to_thread(self._snapshot)
+                        studies = {row.study_id: row for row in snapshot.studies}
+                        revisions = {(row.study_id, row.protocol_rev): row for row in snapshot.revisions}
+                    study = studies.get(event.study_id)
+                    revision = (
+                        revisions.get((study.study_id, event.protocol_rev or study.protocol_rev))
+                        if study is not None else None
+                    )
+                    if study is not None and revision is not None:
+                        attempt = event.payload.get("attempt")
+                        context = self._blade_context(study)
+                        if isinstance(attempt, d.Attempt):
+                            context["subject_id"] = attempt.attempt_id
+                        report = await self.dispatcher.dispatch(event, d.PolicySnapshot(revision), context=context)
+                        if report.background:
+                            deliveries = await asyncio.gather(*(asyncio.shield(task) for task in report.background))
+                            if any(row.state == d.ObligationState.RETRY_WAIT for row in deliveries):
+                                return
+                            for row in deliveries:
+                                if row.state == d.ObligationState.NEEDS_BACKFILL:
+                                    identity = d.content_digest((event.event_id, row.selection))
+                                    await asyncio.to_thread(self._journal.remember, "blade_backfill", identity,
+                                                            d.canonical_json(row.receipt).decode())
                 await asyncio.to_thread(self._journal.advance, "blades", event.seq)
         except Exception:  # noqa: BLE001 — keep the cursor at the last settled event for retry
             _LOG.exception("Authority event blade dispatch failed")
@@ -977,6 +987,8 @@ class RuntimeSupervisor:
             _require_receipt(self.service.record_stage_custody(d.StageCustodyUpdate(
                 stage.invocation_key, proof.fence, "supervisor:release:" + item.key.action_id, release=proof,
             ), self.access))
+        lock_file = self._journal.path.parent / ("launch-" + d.content_digest(stage.invocation_key) + ".lock")
+        lock_file.unlink(missing_ok=True)
         return True
 
     def _teardown(self, plan: d.BoundaryPlan, boundary: d.BoundaryRef) -> bool:

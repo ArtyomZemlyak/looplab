@@ -320,7 +320,8 @@ class SlurmComputeBackend(_SchedulerBackend):
         if stage.timeout_s is not None:
             argv.append(f"--time={ceil(stage.timeout_s / 60)}")
         nodes = len(needs.groups) or 1
-        step = ()
+        env_assignments = tuple(f"{k}={v}" for k, v in sorted(stage.env.items()))
+        step: tuple[str, ...] = ("env", *env_assignments) if env_assignments else ()
         if needs.count:
             gpu_type = self.gpu_types.get(str(vendor), "")
             if vendor == AcceleratorVendor.GOOGLE_TPU and request.tpu_slice:
@@ -346,11 +347,11 @@ class SlurmComputeBackend(_SchedulerBackend):
             if nodes > 1:
                 argv.append(f"--ntasks={nodes}")
                 step = ("srun", f"--nodes={nodes}", f"--ntasks={nodes}", "--ntasks-per-node=1",
-                        "--kill-on-bad-exit=1", resource, "env", f"LOOPLAB_NODE_COUNT={nodes}",
+                        "--kill-on-bad-exit=1", resource, "env", *env_assignments, f"LOOPLAB_NODE_COUNT={nodes}",
                         "sh", "-c", 'LOOPLAB_HEAD_HOST=$(scontrol show hostnames "$SLURM_JOB_NODELIST" | head -n 1); '
                         'export LOOPLAB_HEAD_HOST LOOPLAB_NODE_RANK="$SLURM_PROCID"; exec "$@"', "looplab")
             else:
-                step = ("env", "LOOPLAB_NODE_COUNT=1", "LOOPLAB_NODE_RANK=0")
+                step = ("env", *env_assignments, "LOOPLAB_NODE_COUNT=1", "LOOPLAB_NODE_RANK=0")
         return self._command("sbatch", *argv, "--wrap=exec " + shlex.join((*step, *stage.argv)))
 
     def _parse_launch(self, stdout: str, name: str) -> str:
@@ -476,7 +477,9 @@ class KubernetesComputeBackend(_SchedulerBackend):
             selector.update(selected)
         if (request.accelerator_model or request.accelerator_memory_mib) and not selector:
             raise _unsupported("Configure a Kubernetes node selector for the requested accelerator hardware")
-        resources = {"cpu": str(request.cpu_cores)}
+        resources: dict[str, str] = {}
+        if request.cpu_cores > 0:
+            resources["cpu"] = str(request.cpu_cores)
         if request.ram_mib:
             resources["memory"] = f"{request.ram_mib}Mi"
         if needs.count:
@@ -487,8 +490,13 @@ class KubernetesComputeBackend(_SchedulerBackend):
             resource_key = resource_keys[vendor]
             resources[resource_key] = str(needs.count)
         name = self._job_name(content_digest(grant))
-        container = {"name": "stage", "image": self.image, "command": list(stage.argv),
-                     "resources": {"requests": resources, "limits": resources}}
+        container_env = [{"name": k, "value": v} for k, v in sorted(stage.env.items())]
+        container: dict[str, object] = {
+            "name": "stage", "image": self.image, "command": list(stage.argv),
+            "resources": {"requests": resources, "limits": resources},
+        }
+        if container_env:
+            container["env"] = container_env
         if stage.cwd != ".":
             container["workingDir"] = stage.cwd
         pod_spec = {"restartPolicy": "Never", "nodeSelector": selector, "containers": [container]}
@@ -499,8 +507,11 @@ class KubernetesComputeBackend(_SchedulerBackend):
         manifest = {"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": name}, "spec": spec}
         if self.volcano_queue:
             pod_label = {"looplab-job": name}
-            container["env"] = [{"name": "LOOPLAB_NODE_COUNT", "value": str(nodes)},
-                                {"name": "LOOPLAB_HEAD_HOST", "value": f"{name}-rank-0-0.{name}"}]
+            container["env"] = [
+                *container_env,
+                {"name": "LOOPLAB_NODE_COUNT", "value": str(nodes)},
+                {"name": "LOOPLAB_HEAD_HOST", "value": f"{name}-rank-0-0.{name}"},
+            ]
             pod_spec["affinity"] = {"podAntiAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": [
                 {"topologyKey": "kubernetes.io/hostname", "labelSelector": {"matchLabels": pod_label}}
             ]}}
@@ -679,6 +690,8 @@ class RayComputeBackend(_SchedulerBackend):
             argv.append(f"--entrypoint-num-gpus={needs.count}")
         if request.ram_mib:
             argv.append(f"--entrypoint-memory={request.ram_mib * 2**20}")
+        if stage.env:
+            argv.append(f"--runtime-env-json={canonical_json({'env_vars': dict(stage.env)}).decode()}")
         prefix = () if stage.timeout_s is None else ("timeout", "--kill-after=5s", f"{stage.timeout_s}s")
         return self._command("submit", *argv, "--", *prefix, *stage.argv)
 
@@ -712,12 +725,17 @@ class RayComputeBackend(_SchedulerBackend):
             raise _unsupported("Ray needs at least one schedulable resource per bundle")
         name = self._job_name(content_digest(grant))
         payload = urlsafe_b64encode(canonical_json({
-            "argv": stage.argv, "timeout_s": stage.timeout_s, "vendor": vendor, "bundles": bundles,
-            "strategy": "STRICT_SPREAD" if len(bundles) > 1 else "STRICT_PACK",
+            "argv": stage.argv, **({"env": dict(stage.env)} if stage.env else {}),
+            "timeout_s": stage.timeout_s, "vendor": vendor,
+            "bundles": bundles, "strategy": "STRICT_SPREAD" if len(bundles) > 1 else "STRICT_PACK",
             "directory": str(self.gang_state_dir / name), "name": name,
         })).decode()
+        extra_args = (
+            (f"--runtime-env-json={canonical_json({'env_vars': dict(stage.env)}).decode()}",)
+            if stage.env else ()
+        )
         return self._command("submit", "--no-wait", f"--submission-id={name}", f"--working-dir={stage.cwd}",
-                             "--", "python", "-m", "looplab.adapters.compute.ray_gang", payload)
+                             *extra_args, "--", "python", "-m", "looplab.adapters.compute.ray_gang", payload)
 
     def _parse_launch(self, stdout: str, name: str) -> str:
         # The submitted ID is specified by the caller and accepted by a successful CLI call.
@@ -1121,7 +1139,12 @@ class SSHComputeBackend(_SSHNode):
             return super().cancel(target, fence)
         observation = self._gang_observation(ExecutionLookup(target.invocation_key, fence, target), cancel=True)
         proof = observation.release_proof
+        stopping_recorded = False
+        if self._gang_custody is not None:
+            with self._gang_custody.locked(target.invocation_key) as path:
+                stored = _read(path)
+                stopping_recorded = bool(stored and (stored.get("stopping") or "terminal" in stored))
         return CancelReceipt(
-            True, delivered=observation.state == StageState.CANCELLED,
+            True, delivered=stopping_recorded or observation.state == StageState.CANCELLED,
             termination_confirmed=proof is not None, evidence_ref=proof.evidence_ref if proof else None,
         )

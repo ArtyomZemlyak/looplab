@@ -165,7 +165,7 @@ def _build_isolation(
     }
     if overrides:
         boundaries.update(overrides)
-    return ProfileIsolationProvider(boundaries)
+    return ProfileIsolationProvider(boundaries, state_dir=isolation_dir / ".boundaries")
 
 
 def build_local_runtime(

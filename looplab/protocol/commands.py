@@ -187,6 +187,7 @@ class VerdictPayload(FrozenDTO):
     implementation_assessment: ImplementationAssessment
     summary: Annotated[str, ("minLength", 1), ("maxLength", 4096)]
     evidence_refs: Annotated[tuple[Identifier, ...], ("minItems", 1)]
+    tactical_decision: Literal["PIVOT"] | None = field(default=None, metadata={"omit_empty": True})
 
     def __post_init__(self) -> None:
         FrozenDTO.__post_init__(self)
@@ -194,6 +195,14 @@ class VerdictPayload(FrozenDTO):
             ScientificAssessment.GO, ScientificAssessment.KILL, ScientificAssessment.INCONCLUSIVE,
         }:
             raise ValueError("Unsupported scientific decision")
+        if (
+            self.tactical_decision is not None
+            and (
+                self.tactical_decision != "PIVOT"
+                or self.scientific_assessment != ScientificAssessment.INCONCLUSIVE
+            )
+        ):
+            raise ValueError("Tactical PIVOT must pair with INCONCLUSIVE scientific assessment")
         if self.implementation_assessment == ImplementationAssessment.NOT_CHECKED:
             raise ValueError("An explicit implementation assessment is required")
         if (self.scientific_assessment in {ScientificAssessment.GO, ScientificAssessment.KILL}
@@ -300,7 +309,7 @@ class FinishCommand(FrozenDTO):
     study_id: Identifier
     intent: Literal["complete", "abort"]
     summary: str
-    fact_refs: tuple[Identifier, ...]
+    fact_refs: tuple[Identifier, ...] = ()
     findings: tuple[Finding, ...] = ()
     force_reason: str | None = None
     protocol_rev: PositiveInt | None = None

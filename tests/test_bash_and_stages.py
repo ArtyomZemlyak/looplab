@@ -148,7 +148,7 @@ def test_nested_snapshot_can_retry_after_a_partial_copy(tmp_path: Path) -> None:
     source.mkdir()
     (source / "data").write_bytes(b"snapshot")
     link = source / "unsupported"
-    link.symlink_to(source / "data")
+    os.mkfifo(link)
     destination = source / "snapshot"
 
     with pytest.raises(ProtocolError, match="Unsupported snapshot entry"):
