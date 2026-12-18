@@ -1805,13 +1805,44 @@ class KernelService:
             return snapshot
         return self._rules.meter.build_meter(snapshot, request.study_id, scope_key=request.scope_key)
 
+    @staticmethod
+    def _resolve_wait_targets(snapshot: d.AuthoritySnapshot, raw_targets: tuple[str, ...]) -> set[str]:
+        known = (
+            {row.study_id for row in snapshot.studies}
+            | {row.attempt_id for row in snapshot.attempts}
+            | {row.invocation_key for row in snapshot.stages}
+            | {row.obligation_id for row in snapshot.obligations}
+            | set(snapshot.settled_targets)
+            | {row.protected_binding.attempt_id for row in snapshot.experiments if row.protected_binding is not None}
+        )
+        resolved: set[str] = set()
+        for target in raw_targets:
+            if target in known or len(target) < 8:
+                resolved.add(target)
+                continue
+            matches = [
+                row.attempt_id for row in snapshot.attempts
+                if row.attempt_id.startswith(target) or row.attempt_id.removeprefix("observed-").startswith(target)
+            ]
+            stage_matches = [
+                row.invocation_key for row in snapshot.stages
+                if row.invocation_key.startswith(target) and row.invocation_key not in matches
+            ]
+            combined = [*matches, *stage_matches]
+            if len(combined) > 1:
+                raise ProtocolError(
+                    E.INVALID_REQUEST, f"Ambiguous wait target prefix {target!r} matches {len(combined)} targets",
+                )
+            resolved.add(combined[0] if len(combined) == 1 else target)
+        return resolved
+
     def wait(self, request: cmd.WaitCommand, access: d.AccessContext) -> dict[str, object]:
         self._require(access, "read")
         deadline = monotonic() + request.timeout_s
-        targets = set(request.targets)
         machine = self._rules.state_machine
         while True:
             snapshot = self.authority.snapshot(d.AuthorityQuery(access.namespace_id), access)
+            targets = self._resolve_wait_targets(snapshot, request.targets)
             visible = {row.study_id for row in snapshot.studies if row.state in machine.TERMINAL_STUDIES}
             visible.update(row.attempt_id for row in snapshot.attempts if row.state in machine.TERMINAL_ATTEMPTS)
             visible.update(row.invocation_key for row in snapshot.stages if row.state in machine.TERMINAL_STAGES)

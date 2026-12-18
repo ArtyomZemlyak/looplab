@@ -83,9 +83,19 @@ def _parents(row: Mapping, card: Mapping) -> list[str]:
 
 def _summary(
     strategy: Mapping, anchor: str | None, nodes: dict, attempts: Mapping, experiments: Mapping,
-    study_id: str,
+    study_id: str, eval_contracts: tuple | list = (),
 ) -> dict:
     fast = strategy.get("fast_contract_id")
+    if not fast and eval_contracts:
+        exploratory = [
+            row.get("eval_contract_id") for row in eval_contracts
+            if isinstance(row, Mapping)
+            and row.get("inferential_tier", "EXPLORATORY") == "EXPLORATORY"
+            and not row.get("protected_release_digest")
+            and row.get("eval_contract_id")
+        ]
+        if len(exploratory) == 1:
+            fast = exploratory[0]
     spokes = []
     wins = []
     used = {
@@ -148,10 +158,20 @@ def project_lineage(
         if (study_id is None or row["study_id"] == study_id)
         and (domain is None or row.get("domain_id") == domain)
     }
+    attempt_order = {
+        row["attempt_id"]: index for index, row in enumerate(data.get("attempts", ()))
+        if row.get("study_id") in studies
+    }
     attempts = {
         row["attempt_id"]: row for row in data.get("attempts", ())
         if row.get("study_id") in studies
     }
+    stage_metrics_by_attempt: dict[str, dict[str, dict]] = defaultdict(dict)
+    for stage in sorted(data.get("stages", ()), key=lambda item: (item.get("run_no", 1), item.get("stage_id", ""))):
+        target_attempt = stage.get("attempt_id")
+        stage_metrics = _mapping(stage.get("metrics"))
+        if target_attempt in attempts and stage_metrics:
+            stage_metrics_by_attempt[target_attempt][stage["stage_id"]] = dict(stage_metrics)
     experiments = {
         row["experiment_id"]: row for row in data.get("experiments", ())
         if row.get("study_id") in studies
@@ -231,11 +251,16 @@ def project_lineage(
                         if _number(value):
                             raw_delta = value
                             delta = -value if contract.get("direction") == "min" else value
-        verdict = row.get("scientific_assessment", "PENDING")
+        raw_verdict = row.get("scientific_assessment", "PENDING")
+        verdict = (
+            "PIVOT"
+            if raw_verdict == "INCONCLUSIVE" and _mapping(row.get("plan")).get("tactical_decision") == "PIVOT"
+            else raw_verdict
+        )
         implementation = row.get("implementation_assessment", "NOT_CHECKED")
         tier = contract.get("inferential_tier", row.get("inferential_tier", "EXPLORATORY"))
         evidenced = _measured(row) if tier != "EXPLORATORY" else row.get("state") in _SUCCESS
-        conflict = verdict in {"GO", "KILL"} and (
+        conflict = raw_verdict in {"GO", "KILL"} and (
             implementation != "CLEAN" or not evidenced or not row.get("evidence_refs")
         )
         if conflict:
@@ -246,9 +271,14 @@ def project_lineage(
         role = "anchor" if is_anchor else (
             "stack" if len(parents) > 1 else "spoke" if parents else "standalone"
         )
+        endpoint_name = contract.get("endpoint")
+        row_metrics = dict(_mapping(row.get("metrics")))
+        primary_metric = row_metrics.get(endpoint_name) if endpoint_name else None
         nodes[identity] = {
             "id": identity, "kind": "attempt", "label": design.get("arm_name") or identity,
             "study_id": study, "state": row.get("state"), "role": role,
+            "attempt_no": row.get("attempt_no", 1),
+            "order_index": attempt_order.get(identity, 0),
             "measurement_validity": row.get("measurement_validity", "NOT_MEASURED"),
             "plan": row.get("plan", {}), "priority": row.get("plan", {}).get("priority", 0),
             "plan_status": "PARKED" if row.get("plan", {}).get("parked") and row.get("state") == "READY"
@@ -261,7 +291,12 @@ def project_lineage(
             "is_anchor": is_anchor, "anchor_rev": anchor.protocol_rev if is_anchor else None,
             "hypothesis_id": card.get("hypothesis_id"), "parent_attempt_ids": parents,
             "control_attempt_id": control_id, "verdict": verdict,
+            "scientific_assessment": raw_verdict,
             "implementation_assessment": implementation,
+            "endpoint": endpoint_name,
+            "metric_value": primary_metric if _number(primary_metric) else None,
+            "metrics": row_metrics,
+            "metrics_by_stage": stage_metrics_by_attempt.get(identity, {}),
             "metric_delta": delta, "raw_metric_delta": raw_delta,
             "direction": contract.get("direction", "max"),
             "eval_contract_id": contract.get("eval_contract_id"),
@@ -297,11 +332,12 @@ def project_lineage(
     summaries = {}
     for key in sorted(studies):
         anchor = anchors[key]
-        summary = _summary(
-            strategies[key], anchor.attempt_id if anchor else None, nodes, attempts, experiments, key,
-        )
         rev = studies[key].get("protocol_rev", 1)
         active = revisions.get((key, rev), {})
+        summary = _summary(
+            strategies[key], anchor.attempt_id if anchor else None, nodes, attempts, experiments, key,
+            eval_contracts=active.get("eval_contracts", ()),
+        )
         summary.update(
             protocol_rev=rev, reason=active.get("reason", ""), runtime_gate=active.get("runtime_gate", {}),
             anchor_source="strategy" if strategies[key].get("anchor_attempt_id") else "managed_base",

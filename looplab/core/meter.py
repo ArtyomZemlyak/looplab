@@ -7,7 +7,7 @@ from typing import TypeGuard, TypeVar
 
 from looplab.protocol.dto import (
     Attempt, AttemptState, AuthoritySnapshot, CardState, EvalContract, Experiment, MeasurementValidity, Obligation,
-    ObligationState, ProblemState, ProtocolRevision, StageRun, StageState, Study, canonical_json,
+    ObligationState, ProblemState, ProtocolRevision, StageRun, StageState, Study, StudyState, canonical_json,
 )
 
 METER_BYTE_LIMIT = 2048
@@ -329,9 +329,25 @@ def build_meter(
         output.add_field(resources, "pool", snapshot.resource_meter["pool"])
     if best is not None and "ci95" in best:
         output.add_field(best_summary, "ci95", best["ci95"])
-    if provenance_attempt := display_attempt or (attempts[-1] if attempts else None):
+    provenance_rank = {
+        "UNMANAGED_ADOPTED": 0,
+        "WRAPPED_OBSERVED": 1,
+        "STAGED_VERIFIED": 2,
+        "ISOLATED_ATTESTED": 3,
+    }
+    provenance_attempt = (
+        display_attempt
+        if display_attempt is not None and display_attempt.state in _ACTIVE_ATTEMPTS
+        else max(attempts, key=lambda row: provenance_rank.get(row.provenance_level.value, 0), default=None)
+    )
+    if provenance_attempt is not None:
         output.add_field(result, "provenance", provenance_attempt.provenance_level.value.lower())
-    next_hint = "Wait for admitted work to settle." if slots else "Peek at the next obligation."
+    if study.state in {StudyState.COMPLETED, StudyState.ABORTED}:
+        next_hint = "Study is closed; inspect lineage."
+    elif slots:
+        next_hint = "Wait for admitted work to settle."
+    else:
+        next_hint = "Peek at the next obligation."
     output.add_field(result, "next_hint", next_hint)
     if resume_rows:
         output.add_rows(resume_rows, resumable[1:], output.resume_row)

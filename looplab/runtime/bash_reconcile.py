@@ -264,7 +264,7 @@ def _collection_options(metrics_file: str | None, max_artifact_bytes: int) -> No
 
 def wrap_command(
     argv: Sequence[str], run_dir: str | os.PathLike[str], *, cwd: str | os.PathLike[str] | None = None,
-    env: Mapping[str, str] | None = None, store: ArtifactStore | None = None,
+    env: Mapping[str, str | None] | None = None, store: ArtifactStore | None = None,
     access: AccessContext = _LOCAL_ACCESS, timeout_s: float | None = None,
     metrics_file: str | None = None, max_artifact_bytes: int = 32 * 1024**2,
 ) -> BashObservation:
@@ -281,7 +281,12 @@ def wrap_command(
         (root / name).mkdir()
     store = store if store is not None else LocalCASArtifactStore(root / "storage")
     stdout, stderr = root / "stdout.log", root / "stderr.log"
-    command_env = {**os.environ, **(env or {})}
+    command_env = dict(os.environ)
+    for key, value in (env or {}).items():
+        if value is None:
+            command_env.pop(key, None)
+        else:
+            command_env[key] = value
     for key in ("LOOPLAB_STAGE_ID", "LOOPLAB_STAGE_CACHE_KEY", "LOOPLAB_STAGE_INPUTS",
                 "LOOPLAB_RESUME_FROM_CHECKPOINT"):
         command_env.pop(key, None)
