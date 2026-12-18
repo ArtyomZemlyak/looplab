@@ -140,7 +140,9 @@ def test_skill_cli_and_agent_hint(skill_workspace) -> None:
     code, raw = run_cli(["guide", "--workspace", str(skill_workspace), "--role", "analyst", "--json"])
     assert code == 0
     records = json.loads(raw)["skills"]
-    assert len(records) == 2
+    record_ids = {item["id"] for item in records}
+    assert {"looplab-freehand", "project/looplab-freehand"} <= record_ids
+    assert "builtin/compute-topologies" not in record_ids
     assert all("content" not in item and len(item["sha256"]) == 64 for item in records)
     hint = project_skill_hint(records)
     assert "project/looplab-freehand" in hint

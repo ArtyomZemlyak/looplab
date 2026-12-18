@@ -344,6 +344,8 @@ def _subreaper() -> None:
 def _descendants(parent: psutil.Process) -> Iterator[psutil.Process]:
     try:
         yield from parent.children(recursive=True)
+    except (psutil.NoSuchProcess, ProcessLookupError):
+        return
     except PermissionError:
         if sys.platform != "darwin":
             raise

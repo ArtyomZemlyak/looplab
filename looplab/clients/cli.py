@@ -2144,6 +2144,8 @@ def main(
                         selected_key = f"builtin/{selected_key}"
                     elif selected_key not in skills and f"project/{selected_key}" in skills:
                         selected_key = f"project/{selected_key}"
+                    elif selected_key not in skills and f"pack/{selected_key}" in skills:
+                        selected_key = f"pack/{selected_key}"
                     if selected_key not in skills:
                         raise ValueError("Unknown skill or skill unavailable for this role")
                     row = skills[selected_key]

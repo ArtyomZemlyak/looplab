@@ -26,9 +26,16 @@ from looplab.packs.preflight.surrogate import (
 )
 
 PACK_ID = "pack:preflight"
+PACK_VERSION = "2.1.0"
+AGENT_GUIDE = (
+    "Universal preflight & contract pack: run `causal_cpu_gate`, `packing_invariance`, "
+    "and `train_eval_contract_parity` before launching expensive accelerator stages."
+)
 
 __all__ = [
+    "AGENT_GUIDE",
     "PACK_ID",
+    "PACK_VERSION",
     "FidelityPair",
     "FidelityReport",
     "ModelParamContract",

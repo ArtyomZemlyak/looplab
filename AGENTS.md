@@ -1,6 +1,30 @@
-# LoopLab 2.1 repository
+# LoopLab Agent Onboarding (Tier-0 Router)
 
-- **Running experiments as an ML agent:** start with `ll guide` (or `ll guide --json` for live daemon connection and installed domain packs) and [docs/operator-guide.md](docs/operator-guide.md). Do not read kernel architecture documents for routine experiment submission.
-- **Modifying LoopLab internals:** see [Architecture 92](docs/92-looplab-2-master-architecture-2026-12-08.md) for invariants `R1–R8`, acceptance gates, and shipped vs external verification boundaries.
+LoopLab is a transactional scientific execution and evidence authority. Load only
+the playbook you need—never dump all skills or docs into context at once.
 
-Keep `looplab/core/` and `looplab/protocol/` strictly on the Python standard library with zero domain or LLM imports and zero `assert` statements (`python -O` safe). Put domain policies, role schemas, and orchestrators in packs (`looplab/packs/`), runtime acceptance verifiers in `looplab/runtime/`, and external connectors in `looplab/adapters/`. Validate all changes on CPU with `CUDA_VISIBLE_DEVICES="" pytest tests`, `CUDA_VISIBLE_DEVICES="" python -O -m pytest tests`, and `ruff check looplab tests --select F,E,W,B,C4,BLE,SIM`. Keep protected label bytes, `0600` regular-file vault ledgers, and statistical alpha-spending custody at the trusted scorer. Bind Confluence publication to the approved target, base version, direct parent, content SHA-256, and causal action marker before accepting readback.
+## 1. Check Live Daemon & Environment First
+- Share `LOOPLAB_STATE_DIR` (Unix socket `$LOOPLAB_STATE_DIR/control.sock`) or
+  `LOOPLAB_URL` + `LOOPLAB_OWNER_TOKEN` between daemon and CLI.
+- Run `ll guide --json` to inspect live connection reachability, `skills_index`,
+  `api_map`, and installed external domain packs.
+- For CPU-only work, export `CUDA_VISIBLE_DEVICES=""`.
+
+## 2. Core Invariants
+1. **Metrics contract:** Managed stages write finite JSON numbers to
+   `$LOOPLAB_METRICS_PATH` (or `$LOOPLAB_OUT_DIR/metrics.json`).
+2. **Untouched user Git:** `ll run` / `ll submit` snapshot tracked and non-ignored
+   files into a private workspace (skipping `.gitignore`, symlinks, and untracked
+   secrets) without mutating your checkout.
+3. **2-Axis Verdicts:** Separate scientific outcome (`GO`, `PIVOT`, `KILL`,
+   `INCONCLUSIVE`) from implementation health (`CLEAN`, `DEFECTIVE_IMPL`,
+   `INERT_PATH`, `LEAKAGE_DETECTED`). Use `--decision PIVOT --impl DEFECTIVE_IMPL`
+   on broken/failed runs so a code bug never bans a valid hypothesis.
+4. **Short prefixes:** Unique `>=8`-char attempt ID prefixes work across
+   `ll wait`, `ll verdict`, `ll amend`, `ll cancel`, `ll lineage`, `--from`, `--vs`.
+
+## 3. Progressive Knowledge Map
+- **Scenario playbooks (Tier 1):** Read [`skills/INDEX.md`](skills/INDEX.md) or
+  run `ll guide --skills`, then load one skill via `ll guide --skill <topic>`.
+- **Exact signatures & wire contracts (Tier 2):** Read
+  [`docs/api/INDEX.md`](docs/api/INDEX.md).
