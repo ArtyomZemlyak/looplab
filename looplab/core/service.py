@@ -242,6 +242,7 @@ class KernelService:
                     contract.primary_check_ids, contract.ordered_arm_sequence,
                 )
             d.experiment_strategy_defaults(spec.experiment_strategy, ids)
+            self._rules.policy.validate_strategy_predicates(spec.experiment_strategy)
         except (TypeError, ValueError, RecursionError) as error:
             raise ProtocolError(E.INVALID_REQUEST, "Invalid vector contract or experiment strategy") from error
         self._rules.policy.validate_isolation_capabilities(spec.required_capabilities)
@@ -436,8 +437,9 @@ class KernelService:
             allowed_study = study.state == d.StudyState.OPEN or (
                 cancel_only and study.state in {d.StudyState.DRAINING, d.StudyState.ABORTING}
             )
-            if (not isinstance(plan, Mapping) or set(plan) - {"attempts", "cards", "stages", "runtime_gate", "strategy"}
-                    or not payload.reason.strip() or len(payload.reason) > 256 or len(d.canonical_json(plan)) > 32768
+            allowed_plan_keys = {"attempts", "cards", "stages", "runtime_gate", "strategy", "pipeline"}
+            if (not isinstance(plan, Mapping) or set(plan) - allowed_plan_keys
+                    or not payload.reason.strip() or len(payload.reason) > 256 or len(d.canonical_json(plan)) > 65536
                     or not allowed_study or not isinstance(plan.get("strategy", {}), Mapping)):
                 raise ProtocolError(E.INVALID_REQUEST, "Invalid plan update or reason")
             spec = replace(spec, experiment_strategy={**spec.experiment_strategy, **plan.get("strategy", {})})
@@ -468,11 +470,22 @@ class KernelService:
         gate = current.runtime_gate
         if "runtime_gate" in plan:
             gate = self._runtime_gate(snapshot, study, plan["runtime_gate"], access)
-        revision = replace(revision, runtime_gate=gate)
+        merged_pipeline = dict(current.pipeline_spec)
+        pipeline_stages: tuple[d.StageRun, ...] = ()
+        if "pipeline" in plan:
+            merged_pipeline, pipeline_stages = self._apply_pipeline_patch(
+                snapshot, study, revision, plan["pipeline"], current.pipeline_spec, access,
+            )
+        revision = replace(revision, runtime_gate=gate, pipeline_spec=merged_pipeline)
         cards = self._rules.state_machine.stale_cards(snapshot.cards, revision)
         changed_cards, attempts, stages, outbox = self._revise_queue(
             snapshot, study, revision, cards, plan, key, default_reason=payload.reason,
         )
+        if pipeline_stages:
+            by_inv = {row.invocation_key: row for row in pipeline_stages}
+            for row in stages:
+                by_inv[row.invocation_key] = row
+            stages = tuple(by_inv.values())
         merged_cards = tuple({card.card_id: card for card in (*cards, *changed_cards)}.values())
         affected = {card.card_id for card in merged_cards
                     if card.state in {d.CardState.STALE, d.CardState.SUPERSEDED}}
@@ -486,11 +499,120 @@ class KernelService:
                             {"reason": payload.reason, "measurement_digest": revision.measurement_digest,
                              "admission_digest": revision.admission_digest, "stale_cards": sorted(affected),
                              "experiment_strategy": revision.experiment_strategy,
+                             "pipeline_spec": merged_pipeline,
                              "plan": plan, "runtime_gate": gate, "previous_revision": current.protocol_rev})
-        return {"protocol": revision}, (event,), d.AuthorityChanges(
-            studies=(study,), revisions=(revision,), cards=merged_cards, obligations=obligations,
-            attempts=attempts, stages=stages,
+        return {"protocol": revision, "patched_stages": [s.invocation_key for s in pipeline_stages]}, (event,), (
+            d.AuthorityChanges(
+                studies=(study,), revisions=(revision,), cards=merged_cards, obligations=obligations,
+                attempts=attempts, stages=stages,
+            )
         ), outbox
+
+    def _apply_pipeline_patch(
+        self, snapshot: d.AuthoritySnapshot, study: d.Study, revision: d.ProtocolRevision,
+        patch: object, current_spec: d.JSONMap, access: d.AccessContext,
+    ) -> tuple[dict[str, object], tuple[d.StageRun, ...]]:
+        """Hot-amend future and WAITING stages in-flight without touching running stages."""
+        if not isinstance(patch, Mapping) or set(patch) - {
+            "stages", "apply_to_waiting", "attempt_ids", "source_ref", "strict",
+        }:
+            raise ProtocolError(E.INVALID_REQUEST, "Invalid pipeline amendment specification")
+        raw_stages = patch.get("stages")
+        if not isinstance(raw_stages, Mapping) or not raw_stages:
+            raise ProtocolError(E.INVALID_REQUEST, "Pipeline amendment requires a nonempty stages mapping")
+        allowed_stage_fields = {
+            "argv", "cwd", "inputs", "outputs", "resources", "timeout_s", "cache",
+            "evaluator_ref", "env", "argv_overrides", "optional", "priority_boost", "source_ref",
+        }
+        source_override: d.ArtifactRef | None = None
+        if "source_ref" in patch and patch["source_ref"] is not None:
+            raw_src = patch["source_ref"]
+            source_override = (
+                raw_src if isinstance(raw_src, d.ArtifactRef)
+                else cmd.decode_value(d.ArtifactRef, raw_src)
+            )
+            self._verified_artifacts((source_override,), access)
+        merged_spec = dict(current_spec)
+        stored_stages = dict(merged_spec.get("stages", {})) if isinstance(merged_spec.get("stages"), Mapping) else {}
+        validated_patches: dict[str, dict[str, object]] = {}
+        for stage_id, update in raw_stages.items():
+            if not isinstance(stage_id, str) or not stage_id.strip() or not isinstance(update, Mapping):
+                raise ProtocolError(E.INVALID_REQUEST, "Pipeline stage patch must map stage_id to a field object")
+            if set(update) - allowed_stage_fields:
+                raise ProtocolError(E.INVALID_REQUEST, f"Unsupported stage field in pipeline patch for {stage_id!r}")
+            cleaned = dict(update)
+            if "source_ref" in cleaned and cleaned["source_ref"] is not None:
+                sref = (
+                    cleaned["source_ref"] if isinstance(cleaned["source_ref"], d.ArtifactRef)
+                    else cmd.decode_value(d.ArtifactRef, cleaned["source_ref"])
+                )
+                self._verified_artifacts((sref,), access)
+                cleaned["source_ref"] = d.to_wire(sref)
+            elif source_override is not None:
+                cleaned["source_ref"] = d.to_wire(source_override)
+            validated_patches[stage_id] = cleaned
+            stored_stages[stage_id] = {**dict(stored_stages.get(stage_id, {})), **cleaned}
+        merged_spec["stages"] = stored_stages
+        if source_override is not None:
+            merged_spec["source_ref"] = d.to_wire(source_override)
+        apply_to_waiting = patch.get("apply_to_waiting", True)
+        if type(apply_to_waiting) is not bool:
+            raise ProtocolError(E.INVALID_REQUEST, "apply_to_waiting must be a boolean")
+        if not apply_to_waiting:
+            return merged_spec, ()
+        target_attempts = patch.get("attempt_ids")
+        target_set: set[str] | None = None
+        if target_attempts is not None:
+            if not isinstance(target_attempts, (list, tuple)) or any(not isinstance(a, str) for a in target_attempts):
+                raise ProtocolError(E.INVALID_REQUEST, "attempt_ids must be a list of attempt identifiers")
+            target_set = set(target_attempts)
+        strict = bool(patch.get("strict", False))
+        experiments = {row.experiment_id: row for row in snapshot.experiments if row.study_id == study.study_id}
+        attempts_by_id = {row.attempt_id: row for row in snapshot.attempts if row.study_id == study.study_id}
+        stages_by_attempt: dict[str, list[d.StageRun]] = {}
+        for row in snapshot.stages:
+            if row.attempt_id in attempts_by_id:
+                stages_by_attempt.setdefault(row.attempt_id, []).append(row)
+        patched_runs: list[d.StageRun] = []
+        for attempt_id, attempt_stages in sorted(stages_by_attempt.items()):
+            if target_set is not None and attempt_id not in target_set:
+                continue
+            attempt_row = attempts_by_id[attempt_id]
+            if attempt_row.state in self._rules.state_machine.TERMINAL_ATTEMPTS:
+                continue
+            experiment = experiments.get(attempt_row.experiment_id)
+            if experiment is None:
+                continue
+            updated_map: dict[str, d.StageRun] = {s.stage_id: s for s in attempt_stages}
+            changed_any = False
+            for stage_id, field_patch in validated_patches.items():
+                existing = updated_map.get(stage_id)
+                if existing is None or existing.spec is None:
+                    continue
+                if existing.state != d.StageState.WAITING or existing.execution_fence is not None:
+                    if strict:
+                        raise ProtocolError(
+                            E.PROTOCOL_REV_CONFLICT,
+                            f"Stage {stage_id!r} on attempt {attempt_id!r} is already started or terminal",
+                        )
+                    continue
+                spec_wire = d.to_wire(existing.spec)
+                if not isinstance(spec_wire, dict):
+                    continue
+                spec_wire.update(field_patch)
+                new_spec = cmd.decode_value(d.StageSpec, spec_wire)
+                updated_map[stage_id] = replace(existing, spec=new_spec)
+                changed_any = True
+            if changed_any:
+                specs_tuple = tuple(s.spec for s in updated_map.values() if s.spec is not None)
+                self._validate_pipeline(specs_tuple, study, revision, experiment.eval_contract)
+                for stage_id in validated_patches:
+                    candidate = updated_map.get(stage_id)
+                    if candidate is not None and candidate.state == d.StageState.WAITING:
+                        orig = next(s for s in attempt_stages if s.stage_id == stage_id)
+                        if candidate != orig:
+                            patched_runs.append(candidate)
+        return merged_spec, tuple(patched_runs)
 
     def _runtime_gate(
         self, snapshot: d.AuthoritySnapshot, study: d.Study, identity: object, access: d.AccessContext,
@@ -1090,22 +1212,83 @@ class KernelService:
                     or attempt.git_provenance.get("git_dirty") is not False):
                 raise refuse_admission("runtime_gate", gate["attempt_id"], "Runtime differs from verified preflight")
             attempt = replace(attempt, runtime_gate=gate)
+        if isinstance(request, cmd.SubmitExperiment) and payload.priority:
+            if type(payload.priority) is not int or not -10000 <= payload.priority <= 10000:
+                raise ProtocolError(E.INVALID_REQUEST, "Attempt priority must be an integer in [-10000, 10000]")
+            attempt = replace(attempt, plan={**attempt.plan, "priority": payload.priority})
         if isinstance(request, cmd.SubmitExperiment) and payload.start_parked:
             attempt = replace(attempt, plan=self._plan_change(attempt, {"action": "park"}, revision))
+        for spec in payload.stages:
+            if spec.source_ref is not None:
+                self._verified_artifacts((spec.source_ref,), access)
         if self._validate_admission is not None:
             self._validate_admission(study, experiment, payload.stages)
         if self._validate_execution is not None:
             self._validate_execution(attempt, payload.stages, access)
         attempt = self._reserve_experiment_budget(snapshot, study, revision, attempt, payload)
         specs = {spec.stage_id: spec for spec in payload.stages}
-        stages = tuple(
-            d.StageRun(
-                attempt.attempt_id, stage_id, 1, specs[stage_id].role,
-                d.content_digest((study.namespace_id, attempt.attempt_id, stage_id, 1)),
-                d.StageState.WAITING if specs[stage_id].needs else d.StageState.READY, specs[stage_id],
+        reuse_map = payload.reuse_stages if isinstance(request, cmd.SubmitExperiment) else {}
+        if reuse_map and not set(reuse_map) <= set(specs):
+            raise ProtocolError(E.INVALID_REQUEST, "Reuse map references an unknown stage_id")
+        reused_refs: list[d.ArtifactRef] = []
+        built_stages: list[d.StageRun] = []
+        reused_ids: set[str] = set()
+        for stage_id in order:
+            spec = specs[stage_id]
+            inv_key = d.content_digest((study.namespace_id, attempt.attempt_id, stage_id, 1))
+            if stage_id in reuse_map:
+                info = reuse_map[stage_id]
+                if not isinstance(info, Mapping):
+                    raise ProtocolError(E.INVALID_REQUEST, f"Invalid reuse specification for stage {stage_id!r}")
+                from_attempt = info.get("from_attempt_id") or info.get("from_attempt")
+                manifest_ref = info.get("output_manifest_ref")
+                if isinstance(manifest_ref, Mapping):
+                    manifest_ref = manifest_ref.get("sha256")
+                if not isinstance(from_attempt, str) or not from_attempt.strip() or not isinstance(manifest_ref, str):
+                    raise ProtocolError(
+                        E.INVALID_REQUEST,
+                        f"Stage reuse for {stage_id!r} requires from_attempt_id and output_manifest_ref",
+                    )
+                if not any(
+                    row.attempt_id == from_attempt and row.study_id == study.study_id
+                    for row in snapshot.attempts
+                ):
+                    raise refuse_admission(
+                        "stage_reuse", from_attempt, f"Reuse producer attempt {from_attempt!r} is unavailable",
+                    )
+                artifact = d.ArtifactRef(manifest_ref)
+                self._verified_artifacts((artifact,), access)
+                reused_refs.append(artifact)
+                ext_ckpt = info.get("external_checkpoint", {})
+                if not isinstance(ext_ckpt, Mapping):
+                    raise ProtocolError(E.INVALID_REQUEST, "Reused stage external_checkpoint must be an object")
+                base_stage = d.StageRun(
+                    attempt.attempt_id, stage_id, 1, spec.role, inv_key,
+                    d.StageState.READY, spec,
+                    cache_key=str(info["cache_key"]) if isinstance(info.get("cache_key"), str) else None,
+                    reused_from_attempt=from_attempt,
+                    output_manifest_ref=manifest_ref,
+                    external_checkpoint=dict(ext_ckpt),
+                    finished_at_utc=time.now,
+                )
+                reused_stage = self._rules.state_machine.transition_stage(
+                    base_stage, d.StageState.REUSED, producer_verified=True,
+                )
+                built_stages.append(reused_stage)
+                reused_ids.add(stage_id)
+            else:
+                initial_state = (
+                    d.StageState.READY if all(need in reused_ids for need in spec.needs) else d.StageState.WAITING
+                )
+                built_stages.append(d.StageRun(
+                    attempt.attempt_id, stage_id, 1, spec.role, inv_key, initial_state, spec,
+                ))
+        if reused_refs:
+            attempt = replace(
+                attempt,
+                artifact_refs=tuple(dict.fromkeys((*attempt.artifact_refs, *reused_refs))),
             )
-            for stage_id in order
-        )
+        stages = tuple(built_stages)
         gates, blocker = self._blocking_gates(snapshot, study, revision, attempt, stages)
         if blocker:
             event = self._event(
@@ -1327,15 +1510,50 @@ class KernelService:
         parents = KernelService._parents(snapshot, study, parents, child=payload.attempt_id)
         provenance = {}
         skills = ()
+        attempt_no = 1
         if isinstance(request, cmd.SubmitExperiment):
-            if payload.inferential_tier != d.InferentialTier.EXPLORATORY or payload.wave_id is not None:
+            if payload.inferential_tier != d.InferentialTier.EXPLORATORY:
                 raise refuse_admission(
                     "protected_release", contract.release_id,
                     "Confirmatory work requires the protected release workflow",
                 )
+            retry_source = None
+            if payload.retry_of_attempt_id:
+                retry_source = next(
+                    (row for row in snapshot.attempts
+                     if row.attempt_id == payload.retry_of_attempt_id and row.study_id == study.study_id),
+                    None,
+                )
+                if retry_source is None:
+                    raise refuse_admission(
+                        "retry_source", payload.retry_of_attempt_id, "Original attempt is unavailable in this study",
+                    )
+                previous_exp = next(
+                    (row for row in snapshot.experiments if row.experiment_id == retry_source.experiment_id), None,
+                )
+                if previous_exp is None:
+                    raise refuse_admission(
+                        "retry_source", payload.retry_of_attempt_id, "Original experiment is unavailable",
+                    )
+                if payload.experiment_id == previous_exp.experiment_id:
+                    if previous_exp.eval_contract != contract:
+                        raise refuse_admission(
+                            "pinned_eval_contract", previous_exp.experiment_id,
+                            "Retrying on the same experiment requires the same evaluation contract",
+                        )
+                    attempt_no = 1 + max(
+                        row.attempt_no for row in snapshot.attempts if row.experiment_id == previous_exp.experiment_id
+                    )
+                    experiment = replace(
+                        experiment,
+                        control_exp_id=payload.control_exp_id or previous_exp.control_exp_id,
+                        wave_id=payload.wave_id or previous_exp.wave_id,
+                    )
+                if not parents:
+                    parents = (retry_source.attempt_id,)
             experiment = replace(
                 experiment, intervention=payload.intervention, contrast=payload.contrast,
-                scope_key=payload.scope_key,
+                scope_key=payload.scope_key, wave_id=payload.wave_id or experiment.wave_id,
             )
             seed = payload.seed
             provenance = payload.git_provenance
@@ -1354,7 +1572,7 @@ class KernelService:
                         or set(digest) - set("0123456789abcdef")):
                     raise ProtocolError(E.INVALID_REQUEST, "Invalid project skill index entry")
         attempt = d.Attempt(
-            payload.attempt_id, experiment.experiment_id, study.study_id, 1, study.protocol_rev,
+            payload.attempt_id, experiment.experiment_id, study.study_id, attempt_no, study.protocol_rev,
             payload.source_digest, payload.applied_config_digest, attempt_kind=request.kind, seed=seed,
             source_ref=payload.source_ref if isinstance(request, cmd.SubmitExperiment) else None,
             parent_attempt_id=parents[0] if len(parents) == 1 else None, parent_attempt_ids=parents,
@@ -1468,6 +1686,8 @@ class KernelService:
                 stage.timeout_s is not None and (not _finite_float(stage.timeout_s) or stage.timeout_s <= 0)
             ):
                 raise ProtocolError(E.INVALID_REQUEST, "Stage cache policy or deadline is invalid")
+            if type(stage.priority_boost) is not int or not -10000 <= stage.priority_boost <= 10000:
+                raise ProtocolError(E.INVALID_REQUEST, "Stage priority_boost must be an integer in [-10000, 10000]")
             if stage.role == "score":
                 if stage.evaluator_ref != f"contract:{contract.eval_contract_id}" or stage.argv:
                     raise refuse_admission(
@@ -1508,7 +1728,11 @@ class KernelService:
             if any(row.pending_cost_invocations and row.estimated_device_hours <= row.device_hours_spent
                    for row in live):
                 raise refuse_admission("device_budget", study.study_id, "Unbounded recovery costs require settlement")
-            accelerated = tuple(stage for stage in payload.stages if stage.resources.accelerator_count)
+            reused_stage_ids = set(getattr(payload, "reuse_stages", ()) or ())
+            accelerated = tuple(
+                stage for stage in payload.stages
+                if stage.resources.accelerator_count and stage.stage_id not in reused_stage_ids
+            )
             if any(stage.timeout_s is None for stage in accelerated):
                 raise refuse_admission("device_budget", study.study_id, "A capped accelerator stage needs a deadline")
             device_hours = max(device_hours, sum(stage.resources.accelerator_count * stage.timeout_s / 3600
@@ -1656,6 +1880,10 @@ class KernelService:
                 events += terminal
                 if receipt.accepted and ob.kind == "publish":
                     outbox = (self._outbox(key, study, "deliver_publication", ob.obligation_id),)
+                elif receipt.accepted and ob.kind == "author_report_card":
+                    draft = receipt.payload.get("publication_draft") or request.payload.get("publication_draft")
+                    if isinstance(draft, Mapping):
+                        outbox = (self._outbox(key, study, "publish", ob.obligation_id, draft=draft),)
             return {"obligation": ob}, events, changes, outbox
 
         return self._write("ack", request, access, request.obligation_id, apply).receipt
@@ -1845,9 +2073,46 @@ class KernelService:
         self._require(access, "read")
         deadline = monotonic() + request.timeout_s
         machine = self._rules.state_machine
+        stage_filter = set(request.on_stage)
         while True:
             snapshot = self.authority.snapshot(d.AuthorityQuery(access.namespace_id), access)
-            targets = self._resolve_wait_targets(snapshot, request.targets)
+            raw_targets = request.targets
+            if not raw_targets and request.study_id is not None:
+                study_attempts = [
+                    row.attempt_id for row in snapshot.attempts
+                    if row.study_id == request.study_id and row.state != d.AttemptState.SUPERSEDED
+                ]
+                raw_targets = tuple(study_attempts)
+            resolved = self._resolve_wait_targets(snapshot, raw_targets)
+            studies_by_id = {row.study_id: row for row in snapshot.studies}
+            stages_by_inv = {row.invocation_key: row for row in snapshot.stages}
+            if stage_filter:
+                expanded: set[str] = set()
+                for target in resolved:
+                    if target in stages_by_inv:
+                        expanded.add(target)
+                        continue
+                    if target in studies_by_id:
+                        study_attempt_ids = {
+                            row.attempt_id for row in snapshot.attempts
+                            if row.study_id == target and row.state != d.AttemptState.SUPERSEDED
+                        }
+                        matched = [
+                            row.invocation_key for row in snapshot.stages
+                            if row.attempt_id in study_attempt_ids
+                            and (row.stage_id in stage_filter or row.role in stage_filter)
+                        ]
+                        expanded.update(matched)
+                    else:
+                        matched = [
+                            row.invocation_key for row in snapshot.stages
+                            if row.attempt_id == target
+                            and (row.stage_id in stage_filter or row.role in stage_filter)
+                        ]
+                        expanded.update(matched)
+                targets = expanded
+            else:
+                targets = resolved
             visible = {row.study_id for row in snapshot.studies if row.state in machine.TERMINAL_STUDIES}
             visible.update(row.attempt_id for row in snapshot.attempts if row.state in machine.TERMINAL_ATTEMPTS)
             visible.update(row.invocation_key for row in snapshot.stages if row.state in machine.TERMINAL_STAGES)
@@ -1858,13 +2123,33 @@ class KernelService:
             visible.update(row.protected_binding.attempt_id for row in snapshot.experiments
                            if row.protected_binding is not None and row.disclosed_artifact is not None)
             settled = sorted(targets & visible)
-            done = len(settled) == len(targets) and (
-                request.after_cursor is None or snapshot.cursor.seq >= request.after_cursor.seq
-            )
+            cursor_ok = request.after_cursor is None or snapshot.cursor.seq >= request.after_cursor.seq
+            if request.mode == "any":
+                done = bool(settled) and cursor_ok
+            else:
+                done = bool(targets) and len(settled) == len(targets) and cursor_ok
             remaining = deadline - monotonic()
             if done or remaining <= 0:
-                return {"settled": settled, "pending": sorted(targets - visible), "timed_out": not done,
-                        "cursor": snapshot.cursor, "meter": self._rules.meter.build_meter(snapshot)}
+                response: dict[str, object] = {
+                    "settled": settled,
+                    "pending": sorted(targets - visible),
+                    "timed_out": not done,
+                    "mode": request.mode,
+                    "cursor": snapshot.cursor,
+                    "meter": self._rules.meter.build_meter(snapshot, request.study_id),
+                }
+                if stage_filter:
+                    response["settled_stages"] = [
+                        {
+                            "invocation_key": key,
+                            "attempt_id": stages_by_inv[key].attempt_id,
+                            "stage_id": stages_by_inv[key].stage_id,
+                            "role": stages_by_inv[key].role,
+                            "state": stages_by_inv[key].state.value,
+                        }
+                        for key in settled if key in stages_by_inv
+                    ]
+                return response
             self._wait_change(snapshot.cursor, remaining, access)
 
     @staticmethod
@@ -2110,6 +2395,8 @@ class KernelService:
                 raise ProtocolError(E.EXECUTION_UNKNOWN, "Running observation requires a native execution identity")
             stage = replace(stage, native_handle=native,
                             output_manifest_ref=observed.output_manifest_ref or stage.output_manifest_ref)
+            if observed.state in {d.StageState.STARTING, d.StageState.RUNNING} and stage.started_at_utc is None:
+                stage = replace(stage, started_at_utc=time.now)
             terminal_states = {
                 d.StageState.SUCCEEDED, d.StageState.FAILED, d.StageState.CANCELLED, d.StageState.CRASHED,
             }
@@ -2132,12 +2419,22 @@ class KernelService:
                 )
                 if not collecting and observed.state != d.StageState.CRASHED and stage.state != d.StageState.EXITED:
                     stage = self._rules.state_machine.transition_stage(stage, d.StageState.EXITED)
-            stage = self._rules.state_machine.transition_stage(stage, observed.state)
-            stage = replace(stage, observation_rev=stage.observation_rev + 1)
+            if observed.state == stage.state == d.StageState.RUNNING and observed.progress:
+                stage = replace(stage, observation_rev=stage.observation_rev + 1)
+            else:
+                stage = self._rules.state_machine.transition_stage(stage, observed.state)
+                stage = replace(stage, observation_rev=stage.observation_rev + 1)
+            if stage.state in terminal_states and stage.finished_at_utc is None:
+                stage = replace(stage, finished_at_utc=time.now)
             evidence = request.evidence
             self._validate_stage_evidence(evidence, stage, access, preverified=preverified)
             if evidence.metrics:
                 stage = replace(stage, metrics=dict(evidence.metrics))
+            if evidence.external_checkpoint:
+                merged_ext = {**stage.external_checkpoint, **evidence.external_checkpoint}
+                stage = replace(stage, external_checkpoint=merged_ext)
+            if observed.progress:
+                attempt = replace(attempt, progress={**attempt.progress, **observed.progress})
             changes, outbox = self._advance_attempt(snapshot, study, revision, attempt, stage, evidence, key)
             settled_attempt = changes.attempts[0]
             fact_ref = evidence.evidence_ref
@@ -2246,6 +2543,12 @@ class KernelService:
         self, snapshot: d.AuthoritySnapshot, attempt: d.Attempt, stages: Mapping[str, d.StageRun],
         evidence: d.StageEvidence,
     ) -> tuple[d.JSONMap, d.MeasurementValidity, tuple[str, ...]]:
+        validity_rank = {
+            d.MeasurementValidity.NOT_MEASURED: 0,
+            d.MeasurementValidity.UNVERIFIED_SELF_REPORTED: 1,
+            d.MeasurementValidity.VALID_OBSERVED: 2,
+            d.MeasurementValidity.VALID_PROTECTED: 3,
+        }
         if not evidence.metrics or (
             attempt.measurement_validity == d.MeasurementValidity.VALID_PROTECTED
             and evidence.measurement_validity != d.MeasurementValidity.VALID_PROTECTED
@@ -2253,9 +2556,29 @@ class KernelService:
             return attempt.metrics, attempt.measurement_validity, ()
         if evidence.measurement_validity == d.MeasurementValidity.VALID_PROTECTED:
             return evidence.metrics, evidence.measurement_validity, ()
+        # Monotonic validity lock: a subsequent self-reported stage (e.g. benchmark/postprocess)
+        # must NEVER downgrade VALID_OBSERVED back to UNVERIFIED_SELF_REPORTED or overwrite score metrics.
+        if (
+            attempt.measurement_validity == d.MeasurementValidity.VALID_OBSERVED
+            and (
+                validity_rank.get(evidence.measurement_validity, 0)
+                < validity_rank[d.MeasurementValidity.VALID_OBSERVED]
+            )
+        ):
+            merged_safe: dict[str, object] = dict(evidence.metrics)
+            merged_safe.update(attempt.metrics)
+            for row in stages.values():
+                if row.role == "score" and row.metrics:
+                    merged_safe.update(row.metrics)
+            return merged_safe, d.MeasurementValidity.VALID_OBSERVED, ()
+        resolved_validity = (
+            attempt.measurement_validity
+            if validity_rank.get(attempt.measurement_validity, 0) > validity_rank.get(evidence.measurement_validity, 0)
+            else evidence.measurement_validity
+        )
         measured = {sid: row for sid, row in stages.items() if row.metrics}
         if len(measured) <= 1:
-            return evidence.metrics, evidence.measurement_validity, ()
+            return evidence.metrics, resolved_validity, ()
         specs = tuple(row.spec for row in stages.values() if row.spec)
         if len(specs) == len(stages):
             topo_order = [sid for sid in self._rules.state_machine.stage_order(specs) if sid in measured]
@@ -2308,7 +2631,11 @@ class KernelService:
         for sid in topo_order:
             merged.update(stages[sid].metrics)
         merged.update(primary.metrics)
-        return merged, evidence.measurement_validity, ambiguous
+        if resolved_validity == d.MeasurementValidity.VALID_OBSERVED:
+            for sid in topo_order:
+                if stages[sid].role == "score" and stages[sid].metrics:
+                    merged.update(stages[sid].metrics)
+        return merged, resolved_validity, ambiguous
 
     def _advance_attempt(
         self, snapshot: d.AuthoritySnapshot, study: d.Study, revision: d.ProtocolRevision, attempt: d.Attempt,
@@ -2317,24 +2644,34 @@ class KernelService:
         stages = {row.stage_id: row for row in snapshot.stages if row.attempt_id == attempt.attempt_id}
         stages[current.stage_id] = current
         updates, outbox, obligations = [current], (), ()
+        passed = {d.StageState.SUCCEEDED, d.StageState.REUSED}
+        failed_terminal = self._rules.state_machine.TERMINAL_STAGES - passed
         if study.state != d.StudyState.ABORTING:
             order = self._rules.state_machine.stage_order(tuple(row.spec for row in stages.values() if row.spec))
             for stage_id in order:
                 stage = stages[stage_id]
                 if stage.state != d.StageState.WAITING or stage.spec is None:
                     continue
-                prerequisites = tuple(stages[need].state for need in stage.spec.needs)
-                passed = {d.StageState.SUCCEEDED, d.StageState.REUSED}
-                if all(state in passed for state in prerequisites):
+                prereqs = tuple(stages[need] for need in stage.spec.needs)
+                req_failed = any(
+                    not (p.spec and p.spec.optional) and p.state in failed_terminal
+                    for p in prereqs
+                )
+                all_satisfied = all(
+                    (p.state in self._rules.state_machine.TERMINAL_STAGES)
+                    if (p.spec and p.spec.optional) else (p.state in passed)
+                    for p in prereqs
+                )
+                if req_failed:
+                    skipped = self._rules.state_machine.transition_stage(stage, d.StageState.SKIPPED)
+                    updates.append(skipped)
+                    stages[stage.stage_id] = skipped
+                elif all_satisfied:
                     ready = self._rules.state_machine.transition_stage(stage, d.StageState.READY)
                     updates.append(ready)
                     stages[stage.stage_id] = ready
                     outbox += (self._outbox(key, study, "place_stage", ready.invocation_key,
                                             attempt_id=attempt.attempt_id, stage_id=ready.stage_id),)
-                elif any(state in self._rules.state_machine.TERMINAL_STAGES - passed for state in prerequisites):
-                    skipped = self._rules.state_machine.transition_stage(stage, d.StageState.SKIPPED)
-                    updates.append(skipped)
-                    stages[stage.stage_id] = skipped
         states = {row.state for row in stages.values()}
         if d.StageState.UNKNOWN in states and attempt.state in {d.AttemptState.STARTING, d.AttemptState.RUNNING,
                                                                d.AttemptState.EXITED}:
@@ -2363,18 +2700,21 @@ class KernelService:
                 plan=updated_plan,
             )
         card_updates = ()
+        unparked_attempts: list[d.Attempt] = []
         if states <= self._rules.state_machine.TERMINAL_STAGES:
             success = {d.StageState.SUCCEEDED, d.StageState.REUSED}
-            if attempt.state == d.AttemptState.UNKNOWN and d.StageState.CRASHED in states:
+            required_stages = [row for row in stages.values() if not (row.spec and row.spec.optional)]
+            check_states = {row.state for row in required_stages} if required_stages else states
+            if attempt.state == d.AttemptState.UNKNOWN and d.StageState.CRASHED in check_states:
                 attempt = self._rules.state_machine.transition_attempt(attempt, d.AttemptState.CRASHED)
             else:
                 attempt = self._rules.state_machine.transition_attempt(attempt, d.AttemptState.EXITED)
                 cancelled = (
                     study.state == d.StudyState.ABORTING
-                    or d.StageState.CANCELLED in states
+                    or d.StageState.CANCELLED in check_states
                     or attempt.plan.get("action") == "cancel"
                 )
-                target = d.AttemptState.SUCCEEDED if states <= success else (
+                target = d.AttemptState.SUCCEEDED if check_states <= success else (
                     d.AttemptState.CANCELLED if cancelled else d.AttemptState.FAILED
                 )
                 attempt = self._rules.state_machine.transition_attempt(attempt, target)
@@ -2384,13 +2724,73 @@ class KernelService:
                 for row in snapshot.cards if row.card_id == experiment.card_id and row.state == d.CardState.ADMITTED
             )
             obligations = self._comparison_obligations(snapshot, study, attempt)
+            if (
+                attempt.state in {d.AttemptState.SUCCEEDED, d.AttemptState.REUSED}
+                and revision.experiment_strategy.get("auto_report_obligation") is True
+            ):
+                report_ctx = {
+                    "attempt_id": attempt.attempt_id,
+                    "experiment_id": attempt.experiment_id,
+                    "study_id": study.study_id,
+                    "eval_contract_id": experiment.eval_contract.eval_contract_id,
+                    "measurement_validity": attempt.measurement_validity.value,
+                    "protocol_rev": attempt.protocol_rev,
+                }
+                report_digest = d.content_digest(("report-card", report_ctx))
+                report_ob_id = f"report:{report_digest}"
+                if not any(row.obligation_id == report_ob_id for row in snapshot.obligations):
+                    report_env = d.TaskEnvelope(
+                        report_ob_id, report_digest, attempt.protocol_rev,
+                        "looplab.report-card/v1", report_ctx,
+                    )
+                    obligations += (d.Obligation(
+                        report_ob_id, study.namespace_id, study.study_id, "author_report_card",
+                        report_env, d.PriorityClass.SHOULD, acceptance=d.AcceptanceMode.SCHEMA_READBACK,
+                    ),)
+            if (
+                attempt.state in {d.AttemptState.SUCCEEDED, d.AttemptState.REUSED}
+                and revision.experiment_strategy.get("execution_mode") == "auto_unpark"
+                and revision.experiment_strategy.get("promote_if")
+            ):
+                ctx = {
+                    "valid": attempt.measurement_validity in {
+                        d.MeasurementValidity.VALID_OBSERVED, d.MeasurementValidity.VALID_PROTECTED,
+                    },
+                    "measurement_validity": attempt.measurement_validity.value,
+                    "impl": attempt.implementation_assessment.value,
+                    "verdict": attempt.scientific_assessment.value,
+                    "metrics": dict(attempt.metrics),
+                    **{k: v for k, v in attempt.metrics.items() if isinstance(k, str)},
+                }
+                if self._rules.policy.evaluate_strategy_predicate(
+                    str(revision.experiment_strategy["promote_if"]), ctx,
+                ):
+                    for candidate in snapshot.attempts:
+                        if (
+                            candidate.study_id == study.study_id
+                            and candidate.state == d.AttemptState.READY
+                            and candidate.plan.get("parked")
+                            and attempt.attempt_id in candidate.parent_attempt_ids
+                        ):
+                            resumed_plan = {**candidate.plan, "parked": False, "action": "resume",
+                                            "reason": "Auto-unparked by strategy promote_if"}
+                            unparked_attempts.append(replace(candidate, plan=resumed_plan))
+                            for c_stage in snapshot.stages:
+                                if c_stage.attempt_id == candidate.attempt_id and c_stage.state == d.StageState.READY:
+                                    bumped = replace(c_stage, placement_rev=c_stage.placement_rev + 1)
+                                    updates.append(bumped)
+                                    outbox += (self._outbox(
+                                        key, study, "place_stage", bumped.invocation_key,
+                                        attempt_id=candidate.attempt_id, stage_id=bumped.stage_id,
+                                        protocol_rev=candidate.protocol_rev, placement_rev=bumped.placement_rev,
+                                    ),)
             outbox += tuple(self._outbox(key, study, "obligation_available", ob.obligation_id) for ob in obligations)
             outbox += (self._outbox(key, study, "project_knowledge", attempt.attempt_id),)
         elif current.state == d.StageState.RUNNING and study.state == d.StudyState.OPEN:
             obligations = self._prefetch(snapshot, study, revision, current)
             outbox += tuple(self._outbox(key, study, "obligation_available", ob.obligation_id) for ob in obligations)
         changes = d.AuthorityChanges(
-            cards=card_updates, attempts=(attempt,), stages=tuple(updates), obligations=obligations,
+            cards=card_updates, attempts=(attempt, *unparked_attempts), stages=tuple(updates), obligations=obligations,
         )
         return changes, outbox
 

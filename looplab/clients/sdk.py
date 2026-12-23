@@ -93,7 +93,7 @@ def _validate_reply(verb: str, arguments: Mapping, reply: Reply) -> Reply:
             valid = ("cursor" in body and isinstance(body.get("studies"), list)
                      if arguments.get("detail") == "full" else
                      "study" in body and ("state" in body or body["study"] is None))
-        elif verb == "next" and "targets" in arguments:
+        elif verb == "next" and any(key in arguments for key in ("targets", "mode", "on_stage", "after_cursor")):
             valid = type(body.get("timed_out")) is bool and isinstance(body.get("pending"), list) and "cursor" in body
         elif verb == "next":
             valid = "obligation" in body and "cursor" in body
@@ -107,9 +107,14 @@ def dispatch(service: KernelService, access: AccessContext, verb: str, arguments
     """Preserve both committed refusal receipts and pre-dispatch protocol errors."""
     try:
         # Validate the alias before it is folded into the wire verb.
+        wire_args = arguments
         if verb == "wait":
-            cmd.parse_command(verb, arguments)
-        result = service.dispatch(wire_verb(verb), arguments, access)
+            parsed = cmd.parse_command(verb, arguments)
+            if isinstance(parsed, cmd.WaitCommand) and not any(
+                key in arguments for key in ("targets", "mode", "on_stage", "after_cursor")
+            ):
+                wire_args = {**arguments, "mode": parsed.mode}
+        result = service.dispatch(wire_verb(verb), wire_args, access)
     except ProtocolError as error:
         return Reply.refusal(error)
     return Reply(result.http_status if isinstance(result, CommandReceipt) else 200, to_wire(result))
@@ -304,9 +309,15 @@ class LoopLabClient:
             wire = wire_verb(verb)
             write = cmd.COMMANDS[wire].writes or isinstance(request, cmd.NextCommand) and request.claim
             outgoing = self._prepare(wire, arguments, write) if prepare else arguments
-            if isinstance(request, cmd.WaitCommand) and "timeout_s" not in outgoing:
-                # The HTTP socket deadline must include the schema's default long wait.
-                outgoing = {**outgoing, "timeout_s": request.timeout_s}
+            if isinstance(request, cmd.WaitCommand):
+                # Ensure wire 'next' dispatches to WaitCommand and carries explicit wait timeout.
+                extra: dict[str, Any] = {}
+                if "timeout_s" not in outgoing:
+                    extra["timeout_s"] = request.timeout_s
+                if not any(key in outgoing for key in ("targets", "mode", "on_stage", "after_cursor")):
+                    extra["mode"] = request.mode
+                if extra:
+                    outgoing = {**outgoing, **extra}
             reply = self._send(wire, outgoing, safe_to_retry=not write or bool(outgoing.get("idempotency_key")))
             if prepare:
                 self._remember_fence(wire, outgoing, reply)

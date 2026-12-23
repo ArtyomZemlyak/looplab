@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from hashlib import sha256
 import json
 from math import isfinite
@@ -97,6 +97,61 @@ BUILTIN_SCHEMAS: dict[str, dict[str, object]] = {
             "manifest": {"type": "object"},
         },
         "additionalProperties": False,
+    },
+    "looplab.output-receipt/v1": {
+        "type": "object",
+        "required": ["schema", "output_name", "bytes", "sha256"],
+        "properties": {
+            "schema": {"const": "looplab.output-receipt/v1"},
+            "output_name": {"type": "string", "minLength": 1, "maxLength": 128},
+            "bytes": {"type": "integer", "minimum": 0},
+            "sha256": {"type": "string", "pattern": _HEX64},
+            "local_uri": {"type": ["string", "null"]},
+            "durable_uri": {"type": ["string", "null"]},
+            "step": {"type": ["integer", "null"], "minimum": 0},
+            "expected_steps": {"type": ["integer", "null"], "minimum": 0},
+            "verification_scope": {"type": ["string", "null"]},
+            "verified_at_utc": {"type": ["string", "null"]},
+        },
+        "additionalProperties": True,
+    },
+    "looplab.report-bundle/v1": {
+        "type": "object",
+        "required": [
+            "schema", "study_id", "protocol_rev", "eval_contract_id", "producer_attempt_id",
+            "measurement_validity", "metrics_summary", "receipt_refs", "missing_evidence", "domain_extensions",
+        ],
+        "properties": {
+            "schema": {"const": "looplab.report-bundle/v1"},
+            "study_id": {"type": "string", "minLength": 1},
+            "wave_id": {"type": ["string", "null"]},
+            "protocol_rev": {"type": "integer", "minimum": 1},
+            "eval_contract_id": {"type": "string", "minLength": 1},
+            "control_exp_id": {"type": ["string", "null"]},
+            "producer_attempt_id": {"type": "string", "minLength": 1},
+            "eval_attempt_id": {"type": ["string", "null"]},
+            "measurement_validity": {"type": "string", "minLength": 1},
+            "metrics_summary": {"type": "object"},
+            "benchmark_attestation": {"type": ["object", "null"]},
+            "receipt_refs": {"type": "object"},
+            "missing_evidence": {"type": "array", "items": {"type": "string"}},
+            "domain_extensions": {"type": "object"},
+        },
+        "additionalProperties": True,
+    },
+    "looplab.report-card/v1": {
+        "type": "object",
+        "required": ["bundle_ref", "summary"],
+        "properties": {
+            "input_digest": {"type": "string", "minLength": 1},
+            "bundle_ref": {"type": "string", "pattern": _HEX64},
+            "summary": {"type": "string", "minLength": 1},
+            "content_ref": {"type": "string", "pattern": _HEX64},
+            "attachments": {"type": "array"},
+            "publication_draft": {"type": "object"},
+            "domain_extensions": {"type": "object"},
+        },
+        "additionalProperties": True,
     },
 }
 
@@ -250,6 +305,9 @@ class SchemaReadbackVerifier:
         self._schemas: dict[str, dict[str, object]] = {
             name: dict(spec) for name, spec in BUILTIN_SCHEMAS.items()
         }
+        self._validators: dict[
+            str, Callable[[d.Obligation, Mapping[str, object]], d.AcceptanceReceipt | Mapping[str, object] | None]
+        ] = {}
         if schemas is not None:
             for name, spec in schemas.items():
                 self.register(name, spec)
@@ -261,6 +319,17 @@ class SchemaReadbackVerifier:
         d.canonical_json(schema)
         with self._lock:
             self._schemas[schema_ref] = dict(schema)
+
+    def register_validator(
+        self,
+        schema_ref: str,
+        validator: Callable[[d.Obligation, Mapping[str, object]], d.AcceptanceReceipt | Mapping[str, object] | None],
+    ) -> None:
+        """Register an optional deterministic project validator for a named schema_ref."""
+        if not schema_ref or not callable(validator):
+            raise ValueError("Validator registration requires a nonempty schema_ref and callable")
+        with self._lock:
+            self._validators[schema_ref] = validator
 
     def resolve(self, envelope: d.TaskEnvelope) -> Mapping[str, object] | None:
         """Resolve an obligation's output schema by registered ID, inline context, or CAS digest."""
@@ -321,6 +390,28 @@ class SchemaReadbackVerifier:
                 return d.AcceptanceReceipt(False, reason="Output input_digest does not bind the frozen envelope")
             if "input_digest" in payload and payload["input_digest"] != envelope.input_digest:
                 return d.AcceptanceReceipt(False, reason="Payload input_digest does not bind the frozen envelope")
+            extra_payload: dict[str, object] = {}
+            with self._lock:
+                custom_validator = self._validators.get(envelope.output_schema_ref)
+            if custom_validator is not None:
+                verdict = custom_validator(obligation, target)
+                if isinstance(verdict, d.AcceptanceReceipt):
+                    if not verdict.accepted:
+                        return verdict
+                    extra_payload.update(verdict.payload)
+                elif verdict is not None:
+                    errors = verdict.get("errors", 0) if isinstance(verdict, Mapping) else 1
+                    if type(errors) is not int or errors != 0:
+                        reason = str(
+                            verdict.get("reason", "Project acceptance validator reported errors")
+                        ) if isinstance(verdict, Mapping) else "Project acceptance validator failed"
+                        retryable = bool(verdict.get("retryable", False)) if isinstance(verdict, Mapping) else False
+                        return d.AcceptanceReceipt(
+                            False, evidence_ref, retryable=retryable, reason=reason,
+                            payload=dict(verdict) if isinstance(verdict, Mapping) else {},
+                        )
+                    if isinstance(verdict, Mapping):
+                        extra_payload.update(verdict)
             if evidence_ref is None:
                 raw_bytes = d.canonical_json(target)
                 if self._artifacts is not None:
@@ -333,7 +424,7 @@ class SchemaReadbackVerifier:
                 else:
                     evidence_ref = "schema:" + sha256(raw_bytes).hexdigest()
             return d.AcceptanceReceipt(True, evidence_ref, payload={
-                "schema_ref": envelope.output_schema_ref, **(gate or {}),
+                "schema_ref": envelope.output_schema_ref, **(gate or {}), **extra_payload,
             })
         except (OSError, TypeError, ValueError, RecursionError) as exc:
             return d.AcceptanceReceipt(False, reason=f"Schema validation failed: {exc}")

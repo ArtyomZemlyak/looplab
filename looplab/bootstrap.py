@@ -36,6 +36,7 @@ from looplab.protocol import dto as d
 from looplab.runtime.acceptance import SchemaReadbackVerifier, WaveManifestVerifier
 from looplab.runtime.managed_stage import ManagedStageFiles
 from looplab.runtime.paired_comparison import LocalComparison
+from looplab.runtime.project_config import ProjectConfig, discover_project_config
 from looplab.runtime.supervisor import RuntimeSupervisor, SupervisorTickReport
 from looplab.web.approval_controls import human_acceptance
 
@@ -68,6 +69,8 @@ class LocalRuntime:
     supervisor: RuntimeSupervisor
     service: KernelService
     schema_verifier: SchemaReadbackVerifier | None = None
+    stage_files: ManagedStageFiles | None = None
+    project_config: ProjectConfig | None = None
     external_pack_errors: tuple[dict[str, str], ...] = ()
 
     def register_schema(self, schema_ref: str, schema: Mapping[str, object]) -> None:
@@ -75,6 +78,16 @@ class LocalRuntime:
         if self.schema_verifier is None:
             raise RuntimeError("No schema readback verifier is attached to this runtime")
         self.schema_verifier.register(schema_ref, schema)
+
+    def register_report_validator(
+        self,
+        schema_ref: str,
+        validator: Callable[[d.Obligation, Mapping[str, object]], d.AcceptanceReceipt | Mapping[str, object] | None],
+    ) -> None:
+        """Register a deterministic project validator invoked during SCHEMA_READBACK acceptance."""
+        if self.schema_verifier is None:
+            raise RuntimeError("No schema readback verifier is attached to this runtime")
+        self.schema_verifier.register_validator(schema_ref, validator)
 
     def tick(self) -> SupervisorTickReport:
         """Advance projection, blade dispatch, outbox delivery, and stage reconciliation once."""
@@ -208,6 +221,7 @@ def build_local_runtime(
     fixture_loader: FixtureLoader | None = None,
     accept: Mapping[d.AcceptanceMode, Callable[[d.Obligation, d.JSONMap], d.AcceptanceReceipt]] | None = None,
     open_evaluators: Mapping[str, tuple[str, ...]] | None = None,
+    workspace: str | Path | None = None,
     configure_blades: Callable[
         [SQLiteBladeRegistry, d.OwnerGrant], Callable[[d.Study], tuple[d.FrozenManifest, ...]],
     ] | None = None,
@@ -275,8 +289,20 @@ def build_local_runtime(
         if install_packs and preset is not None:
             install_builtin_packs(blades, preset=preset, actor=d.OwnerGrant(default_owner))
         dispatcher = BladeDispatcher(blades)
+        project_dir_raw = workspace if workspace is not None else os.getenv("LOOPLAB_PROJECT_DIR")
+        project_config = (
+            discover_project_config(Path(project_dir_raw))
+            if project_dir_raw is not None and str(project_dir_raw).strip()
+            else None
+        )
+        merged_open_evaluators: dict[str, tuple[str, ...]] = {}
+        if project_config is not None:
+            merged_open_evaluators.update(project_config.open_evaluators)
+        if open_evaluators:
+            merged_open_evaluators.update(open_evaluators)
         stage_files = ManagedStageFiles(
-            root / "stage-work", artifacts, protected_execution=protected_execution, open_evaluators=open_evaluators,
+            root / "stage-work", artifacts, protected_execution=protected_execution,
+            open_evaluators=merged_open_evaluators or None,
         )
         resolve_blades = (
             (lambda study: apply_preset(blades, study.preset_id if study.preset_id in PRESETS else "classic-ml-fast",
@@ -323,7 +349,7 @@ def build_local_runtime(
             knowledge_sync=knowledge_sync, artifacts=artifacts, allocator=allocator, compute=compute,
             isolation=isolation, agent=agent, waves=waves, event_sink=event_sink, publications=publications,
             blades=blades, dispatcher=dispatcher, supervisor=supervisor, service=service,
-            schema_verifier=schema_verifier,
+            schema_verifier=schema_verifier, stage_files=stage_files, project_config=project_config,
         )
         if install_packs:
             runtime.external_pack_errors = _install_external_packs(runtime)

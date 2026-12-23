@@ -634,14 +634,35 @@ class LocalProcessBackend:
                     )
                     native = self._open_launch_gate(
                         runner, path, record, grant, cwd=prepared[0] if prepared else None, evaluator=evaluator,
+                        prepared_env=prepared[1] if prepared else None,
                     )
             except OSError as exc:
                 raise _unknown("The supervisor could not start") from exc
             return LaunchReceipt(native, grant.fence)
 
+    @staticmethod
+    def _expand_prepared_argv(
+        argv: tuple[str, ...], prepared_env: Mapping[str, str] | None,
+    ) -> tuple[str, ...]:
+        """Resolve exact $LOOPLAB_* token references from the stage's prepared environment."""
+        if not prepared_env:
+            return argv
+        expanded: list[str] = []
+        for token in argv:
+            if token.startswith("$LOOPLAB_"):
+                key = token[1:]
+                expanded.append(prepared_env.get(key, token))
+            elif token.startswith("${LOOPLAB_") and token.endswith("}"):
+                key = token[2:-1]
+                expanded.append(prepared_env.get(key, token))
+            else:
+                expanded.append(token)
+        return tuple(expanded)
+
     def _open_launch_gate(
         self, runner: subprocess.Popen[bytes], path: Path, record: dict[str, object], grant: ExecutionGrant,
         *, cwd: Path | None = None, evaluator: tuple[str, ...] | None = None,
+        prepared_env: Mapping[str, str] | None = None,
     ) -> ExecutionRef:
         """Start reaping and persist supervisor identity before sending the stage."""
         reaping = False
@@ -657,8 +678,9 @@ class LocalProcessBackend:
                 started = psutil.Process(runner.pid).create_time()
                 native = ExecutionRef(grant.invocation_key, f"{runner.pid}:{started!r}", self._boot)
                 _write(path, {**record, "phase": "SPAWN_INTENT", "pid": runner.pid, "started": started, "ref": native})
+                raw_argv = evaluator if evaluator is not None else grant.stage.argv
                 config: _StageConfig = {
-                    "argv": evaluator if evaluator is not None else grant.stage.argv,
+                    "argv": self._expand_prepared_argv(raw_argv, prepared_env),
                     "cwd": str(cwd) if cwd is not None else grant.stage.cwd,
                     "timeout_s": grant.stage.timeout_s, "grace_s": self._term_grace_s,
                 }

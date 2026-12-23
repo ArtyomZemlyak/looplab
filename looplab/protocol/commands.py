@@ -102,6 +102,9 @@ class ExperimentPayload(FrozenDTO):
     git_provenance: JSONMap = field(default_factory=dict, metadata={"omit_empty": True})
     project_skill_index: tuple[JSONMap, ...] = field(default=(), metadata={"omit_empty": True})
     start_parked: bool = field(default=False, metadata={"omit_empty": True})
+    priority: int = field(default=0, metadata={"omit_empty": True})
+    retry_of_attempt_id: Identifier | None = field(default=None, metadata={"omit_none": True})
+    reuse_stages: Mapping[str, JSONMap] = field(default_factory=dict, metadata={"omit_empty": True})
 
 
 @dataclass(frozen=True, slots=True)
@@ -340,9 +343,12 @@ class NextCommand(FrozenDTO):
 
 @dataclass(frozen=True, slots=True)
 class WaitCommand(FrozenDTO):
-    targets: Annotated[tuple[Identifier, ...], ("minItems", 1)]
+    targets: tuple[Identifier, ...] = ()
     after_cursor: Cursor | None = None
     timeout_s: Timeout = 120
+    mode: Literal["all", "any"] = "all"
+    study_id: Identifier | None = field(default=None, metadata={"omit_none": True})
+    on_stage: tuple[Identifier, ...] = field(default=(), metadata={"omit_empty": True})
 
 
 Command = StartCommand | SubmitCommand | AckCommand | FinishCommand | StatusCommand | NextCommand | WaitCommand
@@ -416,7 +422,8 @@ def decode_value(model: object, value: object, path: str = "$") -> object:
                     return decode_value(variant, value, path)
             raise ValueError(f"{path}.kind must identify a submit variant")
         if isinstance(value, Mapping) and args == (NextCommand, WaitCommand):
-            return decode_value(WaitCommand if "targets" in value else NextCommand, value, path)
+            is_wait = any(key in value for key in ("targets", "mode", "on_stage", "after_cursor"))
+            return decode_value(WaitCommand if is_wait else NextCommand, value, path)
         for variant in args:
             try:
                 return decode_value(variant, value, path)
@@ -478,4 +485,6 @@ def parse_command(verb: str, arguments: JSONMap) -> Command:
             raise ProtocolError(ErrorCode.INVALID_REQUEST, "Choose exactly one of study_id and create_spec")
         if creating and command.domain is None:
             raise ProtocolError(ErrorCode.INVALID_REQUEST, "Creating a study requires a domain")
+    if isinstance(command, WaitCommand) and not command.targets and command.study_id is None:
+        raise ProtocolError(ErrorCode.INVALID_REQUEST, "Wait requires at least one target or a study_id")
     return command

@@ -11,6 +11,7 @@ from math import isfinite
 import re
 from types import SimpleNamespace
 
+from looplab.core.policy import evaluate_strategy
 from looplab.packs.upstream.promotion import current_base
 from looplab.protocol import dto as d
 
@@ -103,31 +104,54 @@ def _summary(
         if row.get("study_id") == study_id and len(row.get("parent_attempt_ids", ())) > 1
         for parent in row["parent_attempt_ids"]
     }
-    designs = set()
+    designs: set[tuple[str, str | None]] = set()
+    candidates: list[dict[str, object]] = []
     for identity, node in sorted(nodes.items()):
         if node.get("kind") != "attempt" or node.get("study_id") != study_id:
-            continue
-        if not anchor or node.get("parent_attempt_ids") != [anchor]:
-            continue
-        if not fast or node.get("eval_contract_id") != fast:
             continue
         attempt = attempts[identity]
         if attempt.get("attempt_kind") == "eval":
             continue
+        candidates.append({
+            "id": identity,
+            "eval_contract_id": node.get("eval_contract_id"),
+            "measurement_validity": node.get("measurement_validity"),
+            "is_valid": node.get("measurement_validity") in _VALID,
+            "metrics": node.get("metrics", {}),
+            "metric_value": node.get("metric_value"),
+            "value": node.get("metric_value"),
+            "metric_delta": node.get("metric_delta"),
+            "delta": node.get("metric_delta"),
+            "verdict": node.get("verdict"),
+            "implementation_assessment": node.get("implementation_assessment"),
+            "state": node.get("state"),
+            "role": node.get("role"),
+            "gpu_hours": node.get("gpu_hours", 0.0),
+        })
+        if not anchor or node.get("parent_attempt_ids") != [anchor]:
+            continue
+        if not fast or node.get("eval_contract_id") != fast:
+            continue
         spokes.append(identity)
         design = experiments.get(attempt.get("experiment_id"), {})
-        fingerprint = design.get("fingerprint") or design.get("experiment_id") or identity
+        fingerprint = str(design.get("fingerprint") or design.get("experiment_id") or identity)
+        win_key = (fingerprint, node.get("eval_contract_id"))
+        node_measured = node.get("state") in _SUCCESS and node.get("measurement_validity") in _VALID
+        has_evidence = bool(attempt.get("evidence_refs") or node.get("verified_eval_attempt_id"))
         if (node.get("verdict") == "GO" and node.get("implementation_assessment") == "CLEAN"
-                and _measured(attempt) and attempt.get("evidence_refs") and not node.get("review")
-                and identity not in used and fingerprint not in designs):
+                and node_measured and has_evidence and not node.get("review")
+                and identity not in used and win_key not in designs):
             wins.append(identity)
-            designs.add(fingerprint)
+            designs.add(win_key)
     threshold = strategy["min_clean_wins_to_stack"]
-    enabled = strategy["mode"] == "anchor_spoke_stack"
-    ready = enabled and len(wins) >= threshold
+    evaluation = evaluate_strategy(
+        strategy, candidates, clean_wins_count=len(wins), fanout=len(spokes),
+    )
+    ready = bool(evaluation["ready_for_stack"])
     return {
         "study_id": study_id,
         "mode": strategy["mode"],
+        "execution_mode": strategy.get("execution_mode", "advisory"),
         "anchor_attempt_id": anchor,
         "fast_contract_id": fast,
         "full_contract_id": strategy.get("full_contract_id"),
@@ -139,7 +163,12 @@ def _summary(
         "min_clean_wins_to_stack": threshold,
         "threshold_reached": len(wins) >= threshold,
         "ready_for_stack": ready,
-        "advisory": True,
+        "promoted": evaluation["promoted"],
+        "killed": evaluation["killed"],
+        "pareto_frontier": evaluation["pareto_frontier"],
+        "recommendations": evaluation["recommendations"],
+        "policy_evaluation": evaluation,
+        "advisory": strategy.get("execution_mode", "advisory") == "advisory",
         "skill_id": strategy.get("skill_id"),
         "selection_notes": strategy.get("selection_notes", ""),
         "strategy": strategy,
@@ -191,10 +220,33 @@ def project_lineage(
         # A planning reference never changes the verified source base in upstream.
         if identity := strategy.get("anchor_attempt_id"):
             anchors[key] = SimpleNamespace(attempt_id=identity, protocol_rev=studies[key]["protocol_rev"])
+    verified_eval_for_parent: dict[str, Mapping] = {}
+    for row in sorted(attempts.values(), key=lambda item: (item.get("attempt_no", 1), item["attempt_id"])):
+        if row.get("attempt_kind") == "eval" and _measured(row):
+            parent_id = row.get("parent_attempt_id")
+            if parent_id in attempts:
+                parent_exp = experiments.get(attempts[parent_id].get("experiment_id"), {})
+                eval_exp = experiments.get(row.get("experiment_id"), {})
+                if parent_exp.get("eval_contract") == eval_exp.get("eval_contract"):
+                    verified_eval_for_parent[parent_id] = row
+
+    def effective_measurement(row: Mapping) -> tuple[str, dict, str | None]:
+        validity = str(row.get("measurement_validity", "NOT_MEASURED"))
+        metrics = dict(_mapping(row.get("metrics")))
+        if row.get("attempt_kind") != "eval" and not _measured(row):
+            child = verified_eval_for_parent.get(row["attempt_id"])
+            if child is not None:
+                merged = {**metrics, **dict(_mapping(child.get("metrics")))}
+                return str(child.get("measurement_validity", validity)), merged, str(child["attempt_id"])
+        return validity, metrics, None
+
     controls = {}
     for row in sorted(attempts.values(), key=lambda item: (item.get("attempt_no", 1), item["attempt_id"])):
-        if _comparable(row):
-            controls[(row["study_id"], row["experiment_id"], row["measurement_validity"])] = row
+        eff_val, eff_metrics, _ = effective_measurement(row)
+        if row.get("state") in _SUCCESS and eff_val in _REPORTED:
+            controls[(row["study_id"], row["experiment_id"], eff_val)] = {
+                **row, "measurement_validity": eff_val, "metrics": eff_metrics,
+            }
     nodes = {}
     edges = set()
 
@@ -218,6 +270,9 @@ def project_lineage(
         contract = _mapping(design.get("eval_contract"))
         card = cards.get(design.get("card_id"), {})
         parents = _parents(row, card)
+        eff_validity, row_metrics, verified_eval_id = effective_measurement(row)
+        eff_comparable = row.get("state") in _SUCCESS and eff_validity in _REPORTED
+        eff_measured = row.get("state") in _SUCCESS and eff_validity in _VALID
         unresolved = [
             parent for parent in parents
             if parent not in attempts or attempts[parent].get("study_id") != study or parent == identity
@@ -225,8 +280,8 @@ def project_lineage(
         for parent in parents:
             if parent not in unresolved:
                 edge(parent, identity, "stack" if len(parents) > 1 else "derived_from")
-        baseline = controls.get((study, design.get("control_exp_id"), row.get("measurement_validity")))
-        if baseline is None and design.get("control_exp_id") and not _comparable(row):
+        baseline = controls.get((study, design.get("control_exp_id"), eff_validity))
+        if baseline is None and design.get("control_exp_id") and not eff_comparable:
             possible = [
                 candidate for (sid, eid, _), candidate in controls.items()
                 if sid == study and eid == design["control_exp_id"]
@@ -242,9 +297,9 @@ def project_lineage(
                 control_id = baseline["attempt_id"]
                 edge(control_id, identity, "compared_to")
                 endpoint = contract.get("endpoint")
-                a = _mapping(row.get("metrics")).get(endpoint)
+                a = row_metrics.get(endpoint)
                 b = _mapping(baseline.get("metrics")).get(endpoint)
-                if (_comparable(row) and row.get("measurement_validity") == baseline.get("measurement_validity")
+                if (eff_comparable and eff_validity == baseline.get("measurement_validity")
                         and _number(a) and _number(b)):
                     with suppress(OverflowError):
                         value = a - b
@@ -259,9 +314,9 @@ def project_lineage(
         )
         implementation = row.get("implementation_assessment", "NOT_CHECKED")
         tier = contract.get("inferential_tier", row.get("inferential_tier", "EXPLORATORY"))
-        evidenced = _measured(row) if tier != "EXPLORATORY" else row.get("state") in _SUCCESS
+        evidenced = eff_measured if tier != "EXPLORATORY" else row.get("state") in _SUCCESS
         conflict = raw_verdict in {"GO", "KILL"} and (
-            implementation != "CLEAN" or not evidenced or not row.get("evidence_refs")
+            implementation != "CLEAN" or not evidenced or not (row.get("evidence_refs") or verified_eval_id)
         )
         if conflict:
             verdict = "REVIEW_REQUIRED"
@@ -272,14 +327,14 @@ def project_lineage(
             "stack" if len(parents) > 1 else "spoke" if parents else "standalone"
         )
         endpoint_name = contract.get("endpoint")
-        row_metrics = dict(_mapping(row.get("metrics")))
         primary_metric = row_metrics.get(endpoint_name) if endpoint_name else None
         nodes[identity] = {
             "id": identity, "kind": "attempt", "label": design.get("arm_name") or identity,
             "study_id": study, "state": row.get("state"), "role": role,
             "attempt_no": row.get("attempt_no", 1),
             "order_index": attempt_order.get(identity, 0),
-            "measurement_validity": row.get("measurement_validity", "NOT_MEASURED"),
+            "measurement_validity": eff_validity,
+            "verified_eval_attempt_id": verified_eval_id,
             "plan": row.get("plan", {}), "priority": row.get("plan", {}).get("priority", 0),
             "plan_status": "PARKED" if row.get("plan", {}).get("parked") and row.get("state") == "READY"
             else row.get("state"),

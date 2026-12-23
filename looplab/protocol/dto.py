@@ -492,18 +492,23 @@ class ProtocolRevision(FrozenDTO):
     blade_manifests: tuple[FrozenManifest, ...] = ()
     experiment_strategy: JSONMap = field(default_factory=dict, metadata={"omit_empty": True})
     runtime_gate: JSONMap = field(default_factory=dict, metadata={"omit_empty": True})
+    pipeline_spec: JSONMap = field(default_factory=dict, metadata={"omit_empty": True})
+
+
+_STRATEGY_ID = re.compile(r"[a-z][a-z0-9_-]{0,63}\Z")
 
 
 def experiment_strategy_defaults(
     strategy: JSONMap | None = None, contract_ids: set[str] | None = None,
 ) -> dict[str, object]:
-    """An advisory preset. It never schedules attempts or changes measurement identity."""
+    """Normalize a declarative strategy specification without pinning a single search mode."""
     if strategy is None:
         strategy = {}
-    if not isinstance(strategy, Mapping) or len(canonical_json(strategy)) > 8192:
+    if not isinstance(strategy, Mapping) or len(canonical_json(strategy)) > 16384:
         raise ValueError("Experiment strategy must be a bounded JSON object")
-    result = {
-        "mode": "anchor_spoke_stack",
+    result: dict[str, object] = {
+        "mode": "freehand",
+        "execution_mode": "advisory",
         "fast_contract_id": None,
         "full_contract_id": None,
         "target_fanout": 4,
@@ -513,11 +518,19 @@ def experiment_strategy_defaults(
         "selection_notes": "",
         "anchor_attempt_id": None,
     }
-    if set(strategy) - set(result) - {"parameters"}:
+    optional_keys = {
+        "parameters", "tiers", "transitions", "promote_if", "stack_if", "kill_if",
+        "pareto_objectives", "auto_report_obligation",
+    }
+    if set(strategy) - set(result) - optional_keys:
         raise ValueError("Unknown experiment strategy field")
     result.update(strategy)
-    if result["mode"] not in {"anchor_spoke_stack", "freehand", "ablation_sweep", "custom"}:
+    mode = result["mode"]
+    if not isinstance(mode, str) or not _STRATEGY_ID.fullmatch(mode):
         raise ValueError("Unknown experiment strategy mode")
+    exec_mode = result["execution_mode"]
+    if exec_mode not in {"advisory", "auto_unpark"}:
+        raise ValueError("Strategy execution_mode must be 'advisory' or 'auto_unpark'")
     for key in ("target_fanout", "min_clean_wins_to_stack"):
         if type(result[key]) is not int or not 1 <= result[key] <= 10000:
             raise ValueError("Strategy counts must be positive bounded integers")
@@ -547,6 +560,69 @@ def experiment_strategy_defaults(
         raise ValueError("Selection notes must fit in four KiB")
     if "parameters" in result and not isinstance(result["parameters"], Mapping):
         raise ValueError("Strategy parameters must be declarative JSON")
+    for pred_key in ("promote_if", "stack_if", "kill_if"):
+        if pred_key in result and result[pred_key] is not None:
+            expr = result[pred_key]
+            if type(expr) is not str or not expr.strip() or len(expr) > 1024:
+                raise ValueError(f"Strategy {pred_key} must be a bounded expression string")
+    if "tiers" in result and result["tiers"] is not None:
+        tiers = result["tiers"]
+        if not isinstance(tiers, (list, tuple)) or len(tiers) > 32:
+            raise ValueError("Strategy tiers must be a bounded list")
+        seen_tiers: set[str] = set()
+        for tier in tiers:
+            if not isinstance(tier, Mapping):
+                raise ValueError("Each strategy tier must be an object")
+            tier_id = tier.get("id")
+            if not isinstance(tier_id, str) or not _STRATEGY_ID.fullmatch(tier_id) or tier_id in seen_tiers:
+                raise ValueError("Each strategy tier requires a unique valid id")
+            seen_tiers.add(tier_id)
+            allowed_tier = {
+                "id", "contract_id", "promote_if", "stack_if", "kill_if", "next_tier", "budget_share", "notes",
+            }
+            if set(tier) - allowed_tier:
+                raise ValueError("Unknown field in strategy tier")
+            cid = tier.get("contract_id")
+            if cid is not None and (
+                not isinstance(cid, str) or not cid.strip()
+                or contract_ids is not None and cid not in contract_ids
+            ):
+                raise ValueError("Strategy tier references an unavailable evaluation contract")
+            for pkey in ("promote_if", "stack_if", "kill_if"):
+                if pkey in tier and tier[pkey] is not None and (
+                    type(tier[pkey]) is not str or not tier[pkey].strip() or len(tier[pkey]) > 1024
+                ):
+                    raise ValueError(f"Tier {tier_id!r} has invalid {pkey} predicate")
+    if "transitions" in result and result["transitions"] is not None:
+        transitions = result["transitions"]
+        if not isinstance(transitions, (list, tuple)) or len(transitions) > 64:
+            raise ValueError("Strategy transitions must be a bounded list")
+        for edge in transitions:
+            if not isinstance(edge, Mapping) or set(edge) - {"from_tier", "to_tier", "when", "action"}:
+                raise ValueError("Invalid strategy transition entry")
+            if not isinstance(edge.get("from_tier"), str) or not isinstance(edge.get("to_tier"), str):
+                raise ValueError("Strategy transition requires from_tier and to_tier")
+            if "when" in edge and edge["when"] is not None and (
+                type(edge["when"]) is not str or not edge["when"].strip() or len(edge["when"]) > 1024
+            ):
+                raise ValueError("Strategy transition predicate must be a bounded string")
+    if "pareto_objectives" in result and result["pareto_objectives"] is not None:
+        objectives = result["pareto_objectives"]
+        if not isinstance(objectives, (list, tuple)) or not objectives or len(objectives) > 16:
+            raise ValueError("Strategy pareto_objectives must be a nonempty bounded list")
+        for obj in objectives:
+            if not isinstance(obj, Mapping) or set(obj) - {"metric", "direction", "constraint"}:
+                raise ValueError("Invalid pareto objective specification")
+            if not isinstance(obj.get("metric"), str) or not obj["metric"].strip():
+                raise ValueError("Pareto objective requires a metric name")
+            if obj.get("direction", "max") not in {"max", "min"}:
+                raise ValueError("Pareto objective direction must be 'max' or 'min'")
+            if "constraint" in obj and obj["constraint"] is not None and (
+                type(obj["constraint"]) is not str or not obj["constraint"].strip() or len(obj["constraint"]) > 1024
+            ):
+                raise ValueError("Pareto objective constraint must be a bounded expression string")
+    if "auto_report_obligation" in result and type(result["auto_report_obligation"]) is not bool:
+        raise ValueError("auto_report_obligation must be a boolean")
     return result
 
 
@@ -690,6 +766,9 @@ class StageSpec(FrozenDTO):
     evaluator_ref: str | None = None
     env: Mapping[str, str] = field(default_factory=dict, metadata={"omit_empty": True})
     argv_overrides: Mapping[str, str] = field(default_factory=dict, metadata={"omit_empty": True})
+    optional: bool = field(default=False, metadata={"omit_empty": True})
+    priority_boost: int = field(default=0, metadata={"omit_empty": True})
+    source_ref: ArtifactRef | None = field(default=None, metadata={"omit_none": True})
 
     def valid_environment(self) -> bool:
         """Only the runner may set resource bindings or configure the trusted evaluator."""
@@ -735,6 +814,8 @@ class StageRun(FrozenDTO):
     placement_rev: int = field(default=0, metadata={"omit_empty": True})
     exit_code: int | None = field(default=None, metadata={"omit_none": True})
     metrics: JSONMap = field(default_factory=dict, metadata={"omit_empty": True})
+    started_at_utc: datetime | None = field(default=None, metadata={"omit_none": True})
+    finished_at_utc: datetime | None = field(default=None, metadata={"omit_none": True})
 
 
 @dataclass(frozen=True, slots=True)
@@ -1248,6 +1329,7 @@ class ExecutionObservation(FrozenDTO):
     output_manifest_ref: str | None = None
     release_proof: ReleaseProof | None = None
     elapsed_s: float | None = None
+    progress: JSONMap = field(default_factory=dict, metadata={"omit_empty": True})
 
 
 @dataclass(frozen=True, slots=True)
@@ -1443,6 +1525,7 @@ class StageEvidence(FrozenDTO):
     evidence_ref: str | None = None
     device_hours_spent: float = 0.0
     usd_spent: float = 0.0
+    external_checkpoint: JSONMap = field(default_factory=dict, metadata={"omit_empty": True})
 
 
 @dataclass(frozen=True, slots=True)

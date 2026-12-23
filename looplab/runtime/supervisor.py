@@ -209,6 +209,7 @@ class RuntimeSupervisor:
         self._daemon: asyncio.Task[None] | None = None
         self._blades: asyncio.Task[None] | None = None
         self._publishing: asyncio.Task[tuple[str, ...]] | None = None
+        self._last_progress: dict[str, str] = {}
 
     @classmethod
     def from_runtime(
@@ -317,12 +318,17 @@ class RuntimeSupervisor:
 
     async def _run_daemon(self) -> None:
         while not self._wake.is_set():
+            made_progress = False
             try:
                 report = await self._tick()
+                made_progress = bool(report.outbox_acknowledged or report.stage_observations) and not report.errors
                 for error in report.errors:
                     _LOG.warning("%s", error)
             except Exception:  # noqa: BLE001 — an adapter outage must leave the daemon available for retry
                 _LOG.exception("Supervisor tick failed")
+            if made_progress:
+                await asyncio.sleep(0)
+                continue
             try:
                 await asyncio.wait_for(self._wake.wait(), self._interval)
             except TimeoutError:
@@ -595,6 +601,7 @@ class RuntimeSupervisor:
         items = self.authority.pending_outbox(self.access, expected_incarnation=incarnation, limit=self._outbox_limit)
         priority = {kind: i for i, kind in enumerate((*_STAGE_EFFECTS, "publish", "deliver_publication"))}
         acknowledged = 0
+        released_any = False
         planned = {row.attempt_id: row.plan.get("priority", 0) for row in snapshot.attempts if row.plan}
         stages = {row.invocation_key: row for row in snapshot.stages}
 
@@ -604,8 +611,9 @@ class RuntimeSupervisor:
             if item.kind != "place_stage" or not stage:
                 return rank, 0
             if stage.state in TERMINAL_STAGES or stage.placement_rev != item.payload.get("placement_rev", 0):
-                return rank, -10001  # Withdraw obsolete allocator entries before competing for devices.
-            return rank, -planned.get(stage.attempt_id, 0)
+                return rank, -20001  # Withdraw obsolete allocator entries before competing for devices.
+            boost = stage.spec.priority_boost if stage.spec is not None else 0
+            return rank, -(planned.get(stage.attempt_id, 0) + boost)
 
         for item in sorted(items, key=ordering):
             try:
@@ -614,8 +622,43 @@ class RuntimeSupervisor:
                 if not self.authority.acknowledge_outbox(self.access, item.key, expected_incarnation=incarnation):
                     raise _unknown("Authority did not acknowledge the outbox action")
                 acknowledged += 1
+                if item.kind == "release_stage":
+                    released_any = True
             except Exception as error:  # noqa: BLE001 — leave unconfirmed effects pending for recovery
                 errors.append(f"{item.kind} {item.key.action_id}: {error}")
+        if released_any:
+            # Immediate same-tick re-dispatch of waiting place_stage items right after accelerator release (< 1s).
+            fresh = self._snapshot()
+            if fresh.store_incarnation_id == incarnation and not fresh.reconciliation_required:
+                fresh_planned = {row.attempt_id: row.plan.get("priority", 0) for row in fresh.attempts if row.plan}
+                fresh_stages = {row.invocation_key: row for row in fresh.stages}
+                follow_items = [
+                    row for row in self.authority.pending_outbox(
+                        self.access, expected_incarnation=incarnation, limit=self._outbox_limit,
+                    )
+                    if row.kind == "place_stage"
+                ]
+
+                def follow_ordering(item: d.OutboxItem) -> int:
+                    stage = fresh_stages.get(item.subject_id)
+                    if not stage:
+                        return 0
+                    if stage.state in TERMINAL_STAGES or stage.placement_rev != item.payload.get("placement_rev", 0):
+                        return -20001
+                    boost = stage.spec.priority_boost if stage.spec is not None else 0
+                    return -(fresh_planned.get(stage.attempt_id, 0) + boost)
+
+                for item in sorted(follow_items, key=follow_ordering):
+                    try:
+                        if not self._consume(item, incarnation, fresh, watermark):
+                            continue
+                        if not self.authority.acknowledge_outbox(
+                            self.access, item.key, expected_incarnation=incarnation,
+                        ):
+                            raise _unknown("Authority did not acknowledge the outbox action")
+                        acknowledged += 1
+                    except Exception as error:  # noqa: BLE001 — leave unconfirmed effects pending for recovery
+                        errors.append(f"{item.kind} {item.key.action_id}: {error}")
         if len(items) == self._outbox_limit and acknowledged < len(items):
             # The authority interface has no pagination cursor. Widen the next
             # read so waiting or broken actions cannot hide later cancellations.
@@ -623,7 +666,7 @@ class RuntimeSupervisor:
         elif len(items) < self._outbox_limit:
             self._outbox_limit = max(self._page_size, len(items) + self._page_size)
         observations = self._observe_active(incarnation, errors)
-        return acknowledged, len(items) - acknowledged, observations
+        return acknowledged, max(0, len(items) - acknowledged), observations
 
     def _consume(
         self, item: d.OutboxItem, incarnation: str, snapshot: d.AuthoritySnapshot, watermark: d.ProjectionWatermark,
@@ -768,8 +811,9 @@ class RuntimeSupervisor:
             if saved is None and isinstance(isolation, ProfileIsolationProvider):
                 isolation.require_launch(boundary_plan.request)
         attempt = next(row for row in snapshot.attempts if row.attempt_id == stage.attempt_id)
+        effective_priority = attempt.plan.get("priority", 0) + stage.spec.priority_boost
         reservation = self._reserve_placement(
-            allocator, stage.spec.resources, item.key, saved, priority=attempt.plan.get("priority", 0),
+            allocator, stage.spec.resources, item.key, saved, priority=effective_priority,
         )
         if reservation is None:
             if terminal and callable(withdraw := getattr(allocator, "withdraw", None)):
@@ -1163,8 +1207,24 @@ class RuntimeSupervisor:
             if self._journal.get("launch", stage.invocation_key) == "suppressed":
                 continue
             try:
-                _, observed = self._reconcile(stage)
+                reconciled_stage, observed = self._reconcile(stage)
                 count += observed
+                if reconciled_stage.state == d.StageState.RUNNING and self._stage_files is not None:
+                    live_progress = self._stage_files.read_live_progress(reconciled_stage)
+                    if live_progress:
+                        prog_digest = d.content_digest(live_progress)
+                        if self._last_progress.get(reconciled_stage.invocation_key) != prog_digest:
+                            self._observe(
+                                reconciled_stage,
+                                d.ExecutionObservation(
+                                    reconciled_stage.invocation_key,
+                                    reconciled_stage.execution_fence,
+                                    d.StageState.RUNNING,
+                                    self._lookup(reconciled_stage).native_ref,
+                                    progress=live_progress,
+                                ),
+                            )
+                            self._last_progress[reconciled_stage.invocation_key] = prog_digest
             except Exception as error:  # noqa: BLE001 — keep unknown execution occupancy available for reconciliation
                 errors.append(f"Observe stage {stage.invocation_key}: {error}")
         return count
@@ -1188,7 +1248,10 @@ class RuntimeSupervisor:
         if item.kind == "publish" and (draft := item.payload.get("draft")) is not None:
             if not isinstance(draft, PublicationDraft):
                 fields = dict(draft)
-                fields["target"] = d.PublicationTarget(**fields["target"])
+                fields.setdefault("study_id", item.study_id)
+                target_raw = dict(fields["target"])
+                target_raw.setdefault("namespace_id", item.namespace_id)
+                fields["target"] = d.PublicationTarget(**target_raw)
                 fields["preview"] = PublicationPreview(**fields["preview"])
                 fields["content_ref"] = d.ArtifactRef(**fields["content_ref"])
                 fields["phase"] = PublicationPhase(fields["phase"])

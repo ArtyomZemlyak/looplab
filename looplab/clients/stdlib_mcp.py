@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import sys
-from typing import TextIO
+from typing import Any, TextIO
 
-from looplab.clients.sdk import LoopLabClient, MAX_COMMAND_BYTES
+from looplab.clients.sdk import LoopLabClient, MAX_COMMAND_BYTES, Reply
 from looplab.protocol import SCHEMA_VERSION
 from looplab.protocol.dto import canonical_json
 from looplab.protocol.schema_gen import mcp_tools
@@ -14,14 +15,159 @@ from looplab.protocol.schema_gen import mcp_tools
 _VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 _TOOLS = frozenset(tool["name"] for tool in mcp_tools())
 
+_HELPER_TOOLS: tuple[dict[str, Any], ...] = (
+    {
+        "name": "looplab_guide",
+        "description": "Return the compact LoopLab v2.3 onboarding card and discovered .looplab/ config.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"workspace": {"type": "string"}},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "looplab_preview_recipe",
+        "description": "Validate a multi-arm recipe without writing to authority or grabbing devices.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "recipe": {"type": "object"},
+                "recipe_path": {"type": "string"},
+                "workspace": {"type": "string"},
+                "allow_gpu_indices": {"type": "boolean"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "looplab_submit_recipe",
+        "description": "Snapshot workspace and submit a validated multi-arm recipe.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "recipe": {"type": "object"},
+                "recipe_path": {"type": "string"},
+                "workspace": {"type": "string"},
+                "submission_id": {"type": "string"},
+                "allow_gpu_indices": {"type": "boolean"},
+            },
+            "required": ["workspace"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "looplab_wait_any",
+        "description": "Wait for the first settled attempt or stage in a study.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "study_id": {"type": "string"},
+                "targets": {"type": "array", "items": {"type": "string"}},
+                "on_stage": {"type": "array", "items": {"type": "string"}},
+                "timeout_s": {"type": "number"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "looplab_lineage",
+        "description": "Project experiment lineage, metric deltas, and declarative strategy evaluation.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"study_id": {"type": "string"}},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "looplab_doctor",
+        "description": "Run local read-only health diagnostics for LoopLab state and project configuration.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"workspace": {"type": "string"}, "state_dir": {"type": "string"}},
+            "additionalProperties": False,
+        },
+    },
+)
+_HELPER_TOOL_NAMES = frozenset(tool["name"] for tool in _HELPER_TOOLS)
+
 
 def _error(request_id: object, code: int, message: str) -> dict[str, object]:
     return {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}
 
 
 class MCPServer:
-    def __init__(self, client: LoopLabClient) -> None:
+    def __init__(self, client: LoopLabClient, *, include_helpers: bool = False) -> None:
         self.client = client
+        self.include_helpers = include_helpers
+
+    def _call_helper(self, name: str, arguments: dict[str, Any]) -> Reply:
+        from looplab.clients import cli, guide
+        from looplab.runtime.lineage import project_lineage
+        from looplab.runtime.multi_arm import load_recipe_file, preview_multi_arm, submit_multi_arm
+
+        try:
+            if name == "looplab_guide":
+                ws = Path(arguments["workspace"]).resolve() if arguments.get("workspace") else Path.cwd()
+                status_reply = self.client.invoke("status", {"detail": "full"})
+                studies = [
+                    r["study_id"] for r in status_reply.body.get("studies", ())
+                    if r.get("state") == "OPEN"
+                ] if status_reply.status < 400 else []
+                text = guide.render_compact(
+                    state_dir=cli._state_dir().resolve(),
+                    endpoint="mcp",
+                    reachable=status_reply.status < 500,
+                    workspace=ws,
+                    active_studies=studies,
+                )
+                return Reply(200, {"guide": text})
+            if name in {"looplab_preview_recipe", "looplab_submit_recipe"}:
+                recipe = arguments.get("recipe")
+                if recipe is None and arguments.get("recipe_path"):
+                    recipe = load_recipe_file(Path(arguments["recipe_path"]))
+                if recipe is None:
+                    raise ValueError("Provide either recipe or recipe_path")
+                ws = Path(arguments["workspace"]).resolve() if arguments.get("workspace") else None
+                if name == "looplab_preview_recipe":
+                    body = preview_multi_arm(
+                        recipe,
+                        workspace=ws,
+                        client=self.client,
+                        allow_gpu_indices=bool(arguments.get("allow_gpu_indices", False)),
+                    )
+                    return Reply(200 if body["ready"] else 422, body)
+                if ws is None:
+                    raise ValueError("workspace is required for looplab_submit_recipe")
+                replies = submit_multi_arm(
+                    self.client,
+                    recipe,
+                    workspace=ws,
+                    submission_id=arguments.get("submission_id"),
+                    allow_gpu_indices=bool(arguments.get("allow_gpu_indices", False)),
+                )
+                return Reply(200, {"arms": {k: v.body for k, v in replies.items()}})
+            if name == "looplab_wait_any":
+                req: dict[str, Any] = {"mode": "any"}
+                if arguments.get("study_id"):
+                    req["study_id"] = arguments["study_id"]
+                if arguments.get("targets"):
+                    req["targets"] = arguments["targets"]
+                if arguments.get("on_stage"):
+                    req["on_stage"] = arguments["on_stage"]
+                if arguments.get("timeout_s") is not None:
+                    req["timeout_s"] = arguments["timeout_s"]
+                return self.client.invoke("wait", req)
+            if name == "looplab_lineage":
+                sid = arguments.get("study_id")
+                snap = self.client.status(study_id=sid, detail="full") if sid else self.client.status(detail="full")
+                return Reply(200, project_lineage(snap, study_id=sid))
+            if name == "looplab_doctor":
+                state_dir = Path(arguments["state_dir"]).resolve() if arguments.get("state_dir") else cli._state_dir()
+                ws = Path(arguments["workspace"]).resolve() if arguments.get("workspace") else Path.cwd()
+                return cli.run_doctor(state_dir=state_dir, workspace=ws, client=self.client)
+        except Exception as exc:  # noqa: BLE001 — return structured error to MCP caller
+            return Reply(422, {"error": {"code": "INVALID_REQUEST", "message": str(exc), "retryable": False}})
+        return Reply(404, {"error": {"code": "INVALID_REQUEST", "message": f"Unknown helper {name!r}"}})
 
     def handle(self, request: object) -> dict[str, object] | None:
         if not isinstance(request, dict):
@@ -46,12 +192,22 @@ class MCPServer:
         elif method == "ping":
             result = {}
         elif method == "tools/list":
-            result = {"tools": mcp_tools()}
+            tools = list(mcp_tools())
+            if self.include_helpers:
+                tools.extend(_HELPER_TOOLS)
+            result = {"tools": tools}
         elif method == "tools/call":
             name, arguments = params.get("name"), params.get("arguments", {})
-            if not isinstance(name, str) or name not in _TOOLS or not isinstance(arguments, dict):
+            allowed_helpers = _HELPER_TOOL_NAMES if self.include_helpers else frozenset()
+            if not isinstance(name, str) or (name not in _TOOLS and name not in allowed_helpers) or not isinstance(
+                arguments, dict
+            ):
                 return _error(request_id, -32602, "Unknown tool or invalid tool arguments")
-            reply = self.client.invoke(name, arguments, prepare=False)
+            reply = (
+                self._call_helper(name, arguments)
+                if name in allowed_helpers
+                else self.client.invoke(name, arguments, prepare=False)
+            )
             try:
                 body = canonical_json(reply.body).decode()
             except (TypeError, ValueError, RecursionError):

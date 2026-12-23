@@ -253,8 +253,12 @@ def _project_columns(row: d.FrozenDTO) -> dict[str, object]:
     if isinstance(row, d.Attempt):
         return {"isolation_attest_json": _wire(row.isolation_attestation), "metrics_json": _wire(row.metrics)}
     if isinstance(row, d.StageRun):
-        return {"execution_fence": row.execution_fence.execution_fence if row.execution_fence else None,
-                "native_handle_json": _wire(row.native_handle) if row.native_handle else None}
+        return {
+            "execution_fence": row.execution_fence.execution_fence if row.execution_fence else None,
+            "native_handle_json": _wire(row.native_handle) if row.native_handle else None,
+            "started_at_utc": _utc_text(row.started_at_utc),
+            "finished_at_utc": _utc_text(row.finished_at_utc),
+        }
     if isinstance(row, d.Obligation):
         return {"input_digest": row.envelope.input_digest, "context_json": _wire(row.envelope.context),
                 "output_schema_ref": row.envelope.output_schema_ref,

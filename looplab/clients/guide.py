@@ -434,3 +434,52 @@ def guide_payload(
     if skill_diagnostics:
         payload["skill_diagnostics"] = skill_diagnostics
     return payload
+
+
+def render_compact(
+    *,
+    state_dir: Path,
+    endpoint: str,
+    reachable: bool,
+    workspace: Path | None = None,
+    active_studies: list[str] | tuple[str, ...] = (),
+) -> str:
+    """Return a concise (<= 1.5 KiB) agent onboarding card with live server and .looplab/ state."""
+    from looplab.runtime.project_config import discover_project_config
+
+    contracts: list[str] = []
+    templates: list[str] = []
+    config_error = ""
+    if workspace is not None:
+        try:
+            cfg = discover_project_config(workspace)
+            contracts = [c.eval_contract_id for c in cfg.contracts]
+            templates = sorted(cfg.templates)
+        except Exception as exc:  # noqa: BLE001 — compact guide never crashes on bad local config
+            config_error = str(exc)[:120]
+    studies_str = ", ".join(active_studies[:5]) if active_studies else "none"
+    contracts_str = ", ".join(contracts[:6]) if contracts else "none"
+    templates_str = ", ".join(templates[:6]) if templates else "none"
+    lines = [
+        "# LoopLab v2.3 Quick Card",
+        f"Server: {'ONLINE' if reachable else 'OFFLINE'} ({endpoint}) | state={state_dir}",
+        f"Studies: {studies_str} | .looplab contracts: {contracts_str} | templates: {templates_str}",
+    ]
+    if config_error:
+        lines.append(f"Config warning: {config_error}")
+    lines.extend([
+        "Commands:",
+        "  ll start <id> --preset heavy-gpu-ddp --contract <eval_id> [--domain ml]",
+        "  ll submit --recipe <file.yaml> --preview   # dry-run DAG + path lint (0 writes)",
+        "  ll submit --recipe <file.yaml> [--priority urgent|high|normal|low]",
+        "  ll wait --study <id> --any [--on-stage fit]",
+        "  ll stage retry <attempt> --from <stage> [--with-spec <json|@file>]",
+        "  ll study amend-pipeline <id> --stage <stage> --argv '[...]' [--with-snapshot]",
+        "  ll queue inject --study <id> --priority urgent (--attempt <id> | --recipe <f>)",
+        "  ll status [id] [--telemetry] | ll lineage --study <id> | ll doctor",
+    ])
+    text = "\n".join(lines) + "\n"
+    raw = text.encode("utf-8")
+    if len(raw) > 1536:
+        text = raw[:1532].decode("utf-8", errors="ignore").rstrip() + "...\n"
+    return text

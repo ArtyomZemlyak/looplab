@@ -591,3 +591,78 @@ def export_bundle(workspace: PrivateWorkspace, destination: str | os.PathLike[st
         with open_regular(bundle) as source:
             atomic_file(path, file_chunks(source))
     return path
+
+
+_INLINE_ABS_PATH = re.compile(r"""(?:^|[\s"'=:(;])(/(?:[^\s"'`;|&()<>])+)""")
+
+
+def _git_root(path: Path) -> Path | None:
+    current = Path(path).resolve()
+    for parent in (current, *current.parents):
+        if (parent / ".git").exists():
+            return parent
+    return None
+
+
+def _path_inside(candidate: Path, root: Path) -> bool:
+    try:
+        resolved = candidate.resolve()
+    except OSError:
+        resolved = candidate
+    return resolved == root or resolved.is_relative_to(root)
+
+
+def lint_stage_argv_paths(stages: object, workspace: Path) -> list[dict[str, str]]:
+    """Detect absolute paths inside the mutable live workspace/Git tree that bypass the frozen snapshot."""
+    ws_root = Path(workspace).resolve()
+    roots = [ws_root]
+    git_root = _git_root(ws_root)
+    if git_root is not None and git_root != ws_root:
+        roots.append(git_root)
+    violations: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for stage in stages:
+        stage_id = getattr(stage, "stage_id", str(stage))
+        argv = getattr(stage, "argv", ()) or ()
+        for arg in argv:
+            if not isinstance(arg, str) or not arg:
+                continue
+            candidates: list[str] = []
+            if arg.startswith("/"):
+                candidates.append(arg)
+            else:
+                if "=" in arg:
+                    _, _, rhs = arg.partition("=")
+                    if rhs.startswith("/"):
+                        candidates.append(rhs)
+                for match in _INLINE_ABS_PATH.finditer(arg):
+                    candidates.append(match.group(1))
+            for raw_token in candidates:
+                cleaned = raw_token.rstrip(".,;:'\"")
+                if not cleaned.startswith("/"):
+                    continue
+                target = Path(cleaned)
+                for root in roots:
+                    if _path_inside(target, root):
+                        key = (stage_id, cleaned)
+                        if key in seen:
+                            break
+                        seen.add(key)
+                        try:
+                            rel = target.resolve().relative_to(ws_root).as_posix()
+                        except ValueError:
+                            rel = target.name or "."
+                        hint_path = rel if rel else "."
+                        violations.append({
+                            "stage_id": stage_id,
+                            "arg": cleaned,
+                            "reason": (
+                                "Absolute path points into the mutable live workspace instead of the frozen snapshot"
+                            ),
+                            "hint": (
+                                f"Replace {cleaned!r} with workspace-relative path {hint_path!r} "
+                                "(runs from snapshot $PWD)"
+                            ),
+                        })
+                        break
+    return violations

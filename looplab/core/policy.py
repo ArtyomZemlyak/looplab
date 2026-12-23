@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import ast
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from math import isfinite
 import operator
+import re
 
 from looplab.protocol.dto import Budget, Guard, IsolationAttestation, IsolationContour, content_digest
 from looplab.protocol.errors import ErrorCode, ProtocolError, refuse_admission
@@ -169,3 +170,349 @@ class KillList:
             return previous
         return replace(previous, evidence_refs=(*previous.evidence_refs, evidence_ref),
                        strikes=previous.strikes + 1, active=previous.strikes + 1 >= 3)
+
+
+_STRATEGY_IDENTIFIER = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}\Z")
+_FORBIDDEN_STRATEGY_NAMES = frozenset({
+    "__import__", "__builtins__", "__class__", "__bases__", "__subclasses__", "__globals__",
+    "eval", "exec", "compile", "open", "getattr", "setattr", "delattr", "globals", "locals", "vars",
+})
+_STRATEGY_BINOPS: dict[type[ast.operator], Callable[[float, float], float | None]] = {
+    ast.Add: lambda a, b: a + b,
+    ast.Sub: lambda a, b: a - b,
+    ast.Mult: lambda a, b: a * b,
+    ast.Div: lambda a, b: (a / b) if b != 0 else None,
+}
+_STRATEGY_COMPARISONS = {
+    ast.Eq: operator.eq,
+    ast.NotEq: operator.ne,
+    ast.Lt: operator.lt,
+    ast.LtE: operator.le,
+    ast.Gt: operator.gt,
+    ast.GtE: operator.ge,
+    ast.In: lambda left, right: left in right,
+    ast.NotIn: lambda left, right: left not in right,
+    ast.Is: operator.is_,
+    ast.IsNot: operator.is_not,
+}
+
+
+def _safe_strategy_value(value: object) -> bool:
+    return (
+        value is None
+        or type(value) in (str, bool, int)
+        or (type(value) is float and isfinite(value))
+    )
+
+
+def _is_finite_num(value: object) -> bool:
+    return type(value) is int or (type(value) is float and isfinite(value))
+
+
+def _resolve_dotted(context: Mapping[str, object], parts: tuple[str, ...]) -> object:
+    current: object = context
+    for index, part in enumerate(parts):
+        if isinstance(current, Mapping):
+            if part in current:
+                current = current[part]
+                continue
+            if index == 0 and ".".join(parts) in current:
+                return current[".".join(parts)]
+            return None
+        return None
+    return current if _safe_strategy_value(current) else None
+
+
+def _compare_strategy_values(op_type: type[ast.cmpop], left: object, right: object) -> bool:
+    if op_type in (ast.Is, ast.IsNot):
+        return _STRATEGY_COMPARISONS[op_type](left, right)
+    if op_type in (ast.Eq, ast.NotEq):
+        if left is None or right is None:
+            return (left is right) if op_type is ast.Eq else (left is not right)
+        if type(left) is bool or type(right) is bool:
+            eq = type(left) is bool and type(right) is bool and left == right
+            return eq if op_type is ast.Eq else not eq
+        return bool(_STRATEGY_COMPARISONS[op_type](left, right))
+    if op_type in (ast.In, ast.NotIn):
+        if not isinstance(right, tuple):
+            return False
+        return bool(_STRATEGY_COMPARISONS[op_type](left, right))
+    # Ordered comparisons strictly refuse None/unmeasured values (never coerce None -> 0.0).
+    if left is None or right is None:
+        return False
+    if _is_finite_num(left) and _is_finite_num(right):
+        return bool(_STRATEGY_COMPARISONS[op_type](left, right))
+    if type(left) is str and type(right) is str:
+        return bool(_STRATEGY_COMPARISONS[op_type](left, right))
+    return False
+
+
+def compile_strategy_predicate(expression: str) -> Callable[[Mapping[str, object]], bool]:
+    """Compile a declarative strategy predicate using a closed, side-effect-free AST subset."""
+    if type(expression) is not str or not expression.strip() or len(expression) > 1024:
+        raise ProtocolError(ErrorCode.INVALID_REQUEST, "Invalid strategy predicate expression")
+    try:
+        tree = ast.parse(expression.strip(), mode="eval")
+    except (SyntaxError, ValueError, RecursionError):
+        raise ProtocolError(ErrorCode.INVALID_REQUEST, "Invalid strategy predicate syntax") from None
+    if sum(1 for _ in ast.walk(tree)) > 160:
+        raise ProtocolError(ErrorCode.INVALID_REQUEST, "Strategy predicate exceeds its complexity limit")
+
+    def extract_path(node: ast.expr) -> tuple[str, ...] | None:
+        parts: list[str] = []
+        current: ast.expr = node
+        while isinstance(current, ast.Attribute):
+            if not _STRATEGY_IDENTIFIER.fullmatch(current.attr) or current.attr in _FORBIDDEN_STRATEGY_NAMES:
+                return None
+            parts.append(current.attr)
+            current = current.value
+        if isinstance(current, ast.Name):
+            if not _STRATEGY_IDENTIFIER.fullmatch(current.id) or current.id in _FORBIDDEN_STRATEGY_NAMES:
+                return None
+            parts.append(current.id)
+            parts.reverse()
+            if len(parts) > 4:
+                return None
+            return tuple(parts)
+        return None
+
+    def bind(node: ast.expr) -> Callable[[Mapping[str, object]], object]:
+        if isinstance(node, ast.Constant) and _safe_strategy_value(node.value):
+            const_val = node.value
+            return lambda _ctx: const_val
+        if isinstance(node, (ast.Name, ast.Attribute)):
+            path = extract_path(node)
+            if path is None:
+                raise ProtocolError(ErrorCode.INVALID_REQUEST, "Forbidden identifier in strategy predicate")
+            return lambda ctx, p=path: _resolve_dotted(ctx, p)
+        if isinstance(node, (ast.List, ast.Tuple)):
+            if len(node.elts) > 64 or not all(
+                isinstance(item, ast.Constant) and _safe_strategy_value(item.value) for item in node.elts
+            ):
+                raise ProtocolError(ErrorCode.INVALID_REQUEST, "Strategy predicate collections must hold constants")
+            values = tuple(item.value for item in node.elts)
+            return lambda _ctx, vals=values: vals
+        if isinstance(node, ast.UnaryOp):
+            if isinstance(node.op, ast.Not):
+                operand = bind(node.operand)
+                return lambda ctx: not bool(operand(ctx))
+            if isinstance(node.op, (ast.USub, ast.UAdd)):
+                operand = bind(node.operand)
+                neg = isinstance(node.op, ast.USub)
+
+                def _unary_num(ctx: Mapping[str, object]) -> object:
+                    val = operand(ctx)
+                    if not _is_finite_num(val):
+                        return None
+                    return -val if neg else +val
+
+                return _unary_num
+        if isinstance(node, ast.BinOp) and type(node.op) in _STRATEGY_BINOPS:
+            left_fn = bind(node.left)
+            right_fn = bind(node.right)
+            op_fn = _STRATEGY_BINOPS[type(node.op)]
+
+            def _binop(ctx: Mapping[str, object]) -> object:
+                lv, rv = left_fn(ctx), right_fn(ctx)
+                if not (_is_finite_num(lv) and _is_finite_num(rv)):
+                    return None
+                try:
+                    res = op_fn(lv, rv)
+                except OverflowError:
+                    return None
+                return res if (res is not None and _is_finite_num(res)) else None
+
+            return _binop
+        if isinstance(node, ast.BoolOp) and type(node.op) in (ast.And, ast.Or):
+            terms = tuple(bind(term) for term in node.values)
+            is_and = isinstance(node.op, ast.And)
+            return lambda ctx: all(bool(t(ctx)) for t in terms) if is_and else any(bool(t(ctx)) for t in terms)
+        if isinstance(node, ast.Compare) and all(type(op) in _STRATEGY_COMPARISONS for op in node.ops):
+            left_fn = bind(node.left)
+            ops = tuple(type(op) for op in node.ops)
+            comps = tuple(bind(comp) for comp in node.comparators)
+
+            def _compare(ctx: Mapping[str, object]) -> bool:
+                prev = left_fn(ctx)
+                for op_type, comp_fn in zip(ops, comps, strict=True):
+                    nxt = comp_fn(ctx)
+                    if not _compare_strategy_values(op_type, prev, nxt):
+                        return False
+                    prev = nxt
+                return True
+
+            return _compare
+        raise ProtocolError(ErrorCode.INVALID_REQUEST, "Forbidden syntax in strategy predicate")
+
+    compiled = bind(tree.body)
+    return lambda context: bool(compiled(context))
+
+
+def evaluate_strategy_predicate(expression: str, context: Mapping[str, object]) -> bool:
+    """Compile and evaluate a declarative strategy predicate over a candidate context."""
+    return compile_strategy_predicate(expression)(context)
+
+
+def validate_strategy_predicates(strategy: Mapping[str, object] | None) -> None:
+    """Compile-check every AST predicate declared inside an experiment_strategy mapping."""
+    if not strategy:
+        return
+    for key in ("promote_if", "stack_if", "kill_if"):
+        expr = strategy.get(key)
+        if expr is not None:
+            compile_strategy_predicate(str(expr))
+    for tier in strategy.get("tiers") or ():
+        if isinstance(tier, Mapping):
+            for key in ("promote_if", "stack_if", "kill_if"):
+                expr = tier.get(key)
+                if expr is not None:
+                    compile_strategy_predicate(str(expr))
+    for edge in strategy.get("transitions") or ():
+        if isinstance(edge, Mapping) and edge.get("when") is not None:
+            compile_strategy_predicate(str(edge["when"]))
+    for obj in strategy.get("pareto_objectives") or ():
+        if isinstance(obj, Mapping) and obj.get("constraint") is not None:
+            compile_strategy_predicate(str(obj["constraint"]))
+
+
+def _pareto_frontier(
+    candidates: Sequence[Mapping[str, object]], objectives: Sequence[Mapping[str, object]],
+) -> list[str]:
+    """Compute the deterministic non-dominated frontier over finite measured objective vectors."""
+    eligible: list[tuple[str, tuple[float, ...]]] = []
+    for row in candidates:
+        cand_id = str(row.get("id", ""))
+        if not cand_id:
+            continue
+        metrics = row.get("metrics") if isinstance(row.get("metrics"), Mapping) else {}
+        vec: list[float] = []
+        valid = True
+        for obj in objectives:
+            constraint = obj.get("constraint")
+            if isinstance(constraint, str) and not evaluate_strategy_predicate(constraint, row):
+                valid = False
+                break
+            metric_name = str(obj["metric"])
+            val = metrics.get(metric_name) if isinstance(metrics, Mapping) else None
+            if val is None and metric_name in row:
+                val = row[metric_name]
+            if not _is_finite_num(val):
+                valid = False
+                break
+            sign = -1.0 if obj.get("direction", "max") == "min" else 1.0
+            vec.append(sign * float(val))
+        if valid:
+            eligible.append((cand_id, tuple(vec)))
+    frontier: list[str] = []
+    for cid, vec in eligible:
+        dominated = False
+        for other_id, other_vec in eligible:
+            if other_id == cid:
+                continue
+            if all(o >= v for o, v in zip(other_vec, vec, strict=True)) and any(
+                o > v for o, v in zip(other_vec, vec, strict=True)
+            ):
+                dominated = True
+                break
+        if not dominated:
+            frontier.append(cid)
+    return sorted(frontier)
+
+
+def evaluate_strategy(
+    strategy: Mapping[str, object],
+    candidates: Sequence[Mapping[str, object]],
+    *,
+    clean_wins_count: int = 0,
+    fanout: int = 0,
+) -> dict[str, object]:
+    """Deterministically evaluate tiers, promote/kill/stack predicates, and Pareto frontiers."""
+    mode = str(strategy.get("mode", "freehand"))
+    execution_mode = str(strategy.get("execution_mode", "advisory"))
+    tiers = strategy.get("tiers") or ()
+    promoted: list[str] = []
+    killed: list[str] = []
+    tier_results: dict[str, dict[str, list[str]]] = {}
+    recommendations: list[dict[str, object]] = []
+
+    top_promote = compile_strategy_predicate(str(strategy["promote_if"])) if strategy.get("promote_if") else None
+    top_kill = compile_strategy_predicate(str(strategy["kill_if"])) if strategy.get("kill_if") else None
+    top_stack = compile_strategy_predicate(str(strategy["stack_if"])) if strategy.get("stack_if") else None
+
+    tier_by_contract: dict[str, Mapping[str, object]] = {}
+    for tier in tiers:
+        if isinstance(tier, Mapping):
+            tier_id = str(tier["id"])
+            tier_results[tier_id] = {"promoted": [], "killed": [], "evaluated": []}
+            if tier.get("contract_id"):
+                tier_by_contract[str(tier["contract_id"])] = tier
+
+    for row in sorted(candidates, key=lambda item: str(item.get("id", ""))):
+        cid = str(row.get("id", ""))
+        if not cid:
+            continue
+        contract_id = str(row.get("eval_contract_id") or "")
+        tier = tier_by_contract.get(contract_id)
+        if tier is not None:
+            tid = str(tier["id"])
+            tier_results[tid]["evaluated"].append(cid)
+            t_promote = compile_strategy_predicate(str(tier["promote_if"])) if tier.get("promote_if") else top_promote
+            t_kill = compile_strategy_predicate(str(tier["kill_if"])) if tier.get("kill_if") else top_kill
+            if t_kill is not None and t_kill(row):
+                killed.append(cid)
+                tier_results[tid]["killed"].append(cid)
+                recommendations.append({
+                    "attempt_id": cid, "action": "kill", "tier": tid,
+                    "reason": f"Matched kill_if predicate in tier {tid}",
+                })
+            elif t_promote is not None and t_promote(row):
+                promoted.append(cid)
+                tier_results[tid]["promoted"].append(cid)
+                rec: dict[str, object] = {
+                    "attempt_id": cid, "action": "promote", "tier": tid,
+                    "reason": f"Matched promote_if predicate in tier {tid}",
+                }
+                if tier.get("next_tier"):
+                    rec["next_tier"] = str(tier["next_tier"])
+                recommendations.append(rec)
+        else:
+            if top_kill is not None and top_kill(row):
+                killed.append(cid)
+                recommendations.append({
+                    "attempt_id": cid, "action": "kill", "reason": "Matched strategy kill_if predicate",
+                })
+            elif top_promote is not None and top_promote(row):
+                promoted.append(cid)
+                recommendations.append({
+                    "attempt_id": cid, "action": "promote", "reason": "Matched strategy promote_if predicate",
+                })
+
+    objectives = strategy.get("pareto_objectives")
+    frontier = _pareto_frontier(candidates, objectives) if isinstance(objectives, (list, tuple)) and objectives else []
+
+    threshold = int(strategy.get("min_clean_wins_to_stack", 2))
+    study_ctx = {
+        "clean_wins": clean_wins_count,
+        "promoted_count": len(promoted),
+        "killed_count": len(killed),
+        "fanout": fanout,
+        "frontier_count": len(frontier),
+        "min_clean_wins_to_stack": threshold,
+    }
+    if top_stack is not None:
+        ready_for_stack = bool(top_stack(study_ctx))
+    elif mode in {"freehand", "pareto", "successive_halving"} or tiers:
+        ready_for_stack = False
+    else:
+        ready_for_stack = clean_wins_count >= threshold
+
+    return {
+        "mode": mode,
+        "execution_mode": execution_mode,
+        "promoted": sorted(dict.fromkeys(promoted)),
+        "killed": sorted(dict.fromkeys(killed)),
+        "pareto_frontier": frontier,
+        "tiers": tier_results,
+        "ready_for_stack": ready_for_stack,
+        "recommendations": recommendations,
+    }

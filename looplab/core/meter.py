@@ -320,11 +320,21 @@ def build_meter(
     for key, value in accounting.items():
         output.add_field(resources, key, value)
     output.add_rows(resume_rows, resumable[:1], output.resume_row)
-    if display_attempt and display_attempt.observed_process:
-        output.add_field(resources, "observed_accelerators", display_attempt.observed_accelerator_count)
-        for key in ("step", "total_steps"):
+    if display_attempt:
+        if display_attempt.observed_process:
+            output.add_field(resources, "observed_accelerators", display_attempt.observed_accelerator_count)
+        for key in ("step", "total_steps", "eta_s", "sec_per_step"):
             if key in display_attempt.progress:
                 output.add_field(resources, key, display_attempt.progress[key])
+        active_stages = [
+            row for row in snapshot.stages
+            if row.attempt_id == display_attempt.attempt_id
+            and not row.termination_confirmed
+            and row.state in _OCCUPIED_STAGES
+        ]
+        if active_stages:
+            active_stage = max(active_stages, key=lambda row: (row.run_no, row.stage_id))
+            output.add_field(resources, "active_stage", active_stage.stage_id)
     if "pool" in snapshot.resource_meter:
         output.add_field(resources, "pool", snapshot.resource_meter["pool"])
     if best is not None and "ci95" in best:
@@ -354,7 +364,7 @@ def build_meter(
     output.add_rows(problem_rows, problems, compact)
     output.add_rows(obligation_rows, pending, output.obligation_row)
     if revision and revision.experiment_strategy:
-        output.add_field(science, "strategy", revision.experiment_strategy.get("mode", "anchor_spoke_stack"))
+        output.add_field(science, "strategy", revision.experiment_strategy.get("mode", "freehand"))
     parked = sum(row.plan.get("parked", False) and row.state == AttemptState.READY for row in attempts)
     parked += sum(
         row.plan.get("parked", False) and row.state in {
