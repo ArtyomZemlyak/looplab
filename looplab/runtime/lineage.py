@@ -11,7 +11,7 @@ from math import isfinite
 import re
 from types import SimpleNamespace
 
-from looplab.core.policy import evaluate_strategy
+from looplab.core.policy import build_strategy_candidate, evaluate_strategy
 from looplab.packs.upstream.promotion import current_base
 from looplab.protocol import dto as d
 
@@ -112,27 +112,29 @@ def _summary(
         attempt = attempts[identity]
         if attempt.get("attempt_kind") == "eval":
             continue
-        candidates.append({
-            "id": identity,
-            "eval_contract_id": node.get("eval_contract_id"),
-            "measurement_validity": node.get("measurement_validity"),
-            "is_valid": node.get("measurement_validity") in _VALID,
-            "metrics": node.get("metrics", {}),
-            "metric_value": node.get("metric_value"),
-            "value": node.get("metric_value"),
-            "metric_delta": node.get("metric_delta"),
-            "delta": node.get("metric_delta"),
-            "verdict": node.get("verdict"),
-            "implementation_assessment": node.get("implementation_assessment"),
-            "state": node.get("state"),
-            "role": node.get("role"),
-            "gpu_hours": node.get("gpu_hours", 0.0),
-        })
-        if not anchor or node.get("parent_attempt_ids") != [anchor]:
+        candidates.append(build_strategy_candidate(
+            attempt_id=identity,
+            eval_contract_id=node.get("eval_contract_id"),
+            endpoint=node.get("endpoint"),
+            direction=str(node.get("direction", "max")),
+            measurement_validity=str(node.get("measurement_validity", "NOT_MEASURED")),
+            metrics=node.get("metrics", {}),
+            metric_value=node.get("metric_value"),
+            metric_delta=node.get("metric_delta"),
+            verdict=str(node.get("verdict", "PENDING")),
+            implementation_assessment=str(node.get("implementation_assessment", "NOT_CHECKED")),
+            state=str(node.get("state", "")),
+            role=str(node.get("role", "")),
+            gpu_hours=float(node.get("gpu_hours", 0.0) or 0.0),
+        ))
+        if anchor:
+            if node.get("parent_attempt_ids") != [anchor]:
+                continue
+            if not fast or node.get("eval_contract_id") != fast:
+                continue
+            spokes.append(identity)
+        elif fast and node.get("eval_contract_id") != fast:
             continue
-        if not fast or node.get("eval_contract_id") != fast:
-            continue
-        spokes.append(identity)
         design = experiments.get(attempt.get("experiment_id"), {})
         fingerprint = str(design.get("fingerprint") or design.get("experiment_id") or identity)
         win_key = (fingerprint, node.get("eval_contract_id"))
@@ -166,6 +168,7 @@ def _summary(
         "promoted": evaluation["promoted"],
         "killed": evaluation["killed"],
         "pareto_frontier": evaluation["pareto_frontier"],
+        "transitions": evaluation["transitions"],
         "recommendations": evaluation["recommendations"],
         "policy_evaluation": evaluation,
         "advisory": strategy.get("execution_mode", "advisory") == "advisory",

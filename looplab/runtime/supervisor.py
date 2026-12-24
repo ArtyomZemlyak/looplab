@@ -811,7 +811,8 @@ class RuntimeSupervisor:
             if saved is None and isinstance(isolation, ProfileIsolationProvider):
                 isolation.require_launch(boundary_plan.request)
         attempt = next(row for row in snapshot.attempts if row.attempt_id == stage.attempt_id)
-        effective_priority = attempt.plan.get("priority", 0) + stage.spec.priority_boost
+        raw_priority = int(attempt.plan.get("priority", 0)) + int(stage.spec.priority_boost)
+        effective_priority = max(-10000, min(10000, raw_priority))
         reservation = self._reserve_placement(
             allocator, stage.spec.resources, item.key, saved, priority=effective_priority,
         )

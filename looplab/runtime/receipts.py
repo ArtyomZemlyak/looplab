@@ -239,41 +239,51 @@ def build_report_bundle(
     endpoint = str(contract.get("endpoint", ""))
     direction = str(contract.get("direction", "max"))
 
-    # Resolve best verified evaluation (either on this attempt or on a settled child SubmitEval).
-    eval_attempt = attempt
-    if attempt.get("measurement_validity") not in _VALID_MEASUREMENTS:
+    def resolve_effective_eval(target: Mapping[str, Any]) -> Mapping[str, Any]:
+        if target.get("measurement_validity") in _VALID_MEASUREMENTS:
+            return target
+        target_id = target["attempt_id"]
         eval_children = [
             row for row in attempts.values()
             if row.get("study_id") == study_id
             and row.get("attempt_kind") == "eval"
-            and row.get("parent_attempt_id") == attempt_id
+            and row.get("parent_attempt_id") == target_id
             and row.get("state") in _SUCCESS_STATES
             and row.get("measurement_validity") in _VALID_MEASUREMENTS
             and experiments.get(row["experiment_id"], {}).get("eval_contract") == contract
         ]
         if eval_children:
-            eval_attempt = max(eval_children, key=lambda r: (r.get("attempt_no", 1), r["attempt_id"]))
+            return max(eval_children, key=lambda r: (r.get("attempt_no", 1), r["attempt_id"]))
+        return target
 
+    # Resolve best verified evaluation (either on this attempt or on a settled child SubmitEval).
+    eval_attempt = resolve_effective_eval(attempt)
     validity = str(eval_attempt.get("measurement_validity", "NOT_MEASURED"))
     raw_metrics = eval_attempt.get("metrics") if isinstance(eval_attempt.get("metrics"), Mapping) else {}
 
-    # Find matching control baseline under the identical contract and validity level.
+    # Find matching control baseline under the identical contract and validity level (including child SubmitEval).
     control_exp_id = experiment.get("control_exp_id")
     control_attempt: Mapping[str, Any] | None = None
+    control_eval_attempt: Mapping[str, Any] | None = None
     if control_exp_id:
-        candidates = [
-            row for row in attempts.values()
-            if row.get("study_id") == study_id
-            and row.get("experiment_id") == control_exp_id
-            and row.get("state") in _SUCCESS_STATES
-            and row.get("measurement_validity") == validity
-            and experiments.get(row["experiment_id"], {}).get("eval_contract") == contract
-        ]
-        if candidates:
-            control_attempt = max(candidates, key=lambda r: (r.get("attempt_no", 1), r["attempt_id"]))
+        control_pairs: list[tuple[Mapping[str, Any], Mapping[str, Any]]] = []
+        for row in attempts.values():
+            if (
+                row.get("study_id") == study_id
+                and row.get("experiment_id") == control_exp_id
+                and row.get("state") in _SUCCESS_STATES
+                and experiments.get(row["experiment_id"], {}).get("eval_contract") == contract
+            ):
+                eff_ctrl = resolve_effective_eval(row)
+                if eff_ctrl.get("measurement_validity") == validity:
+                    control_pairs.append((row, eff_ctrl))
+        if control_pairs:
+            control_attempt, control_eval_attempt = max(
+                control_pairs, key=lambda pair: (pair[0].get("attempt_no", 1), pair[0]["attempt_id"]),
+            )
     control_metrics = (
-        control_attempt.get("metrics")
-        if control_attempt is not None and isinstance(control_attempt.get("metrics"), Mapping)
+        control_eval_attempt.get("metrics")
+        if control_eval_attempt is not None and isinstance(control_eval_attempt.get("metrics"), Mapping)
         else {}
     )
 
@@ -310,7 +320,12 @@ def build_report_bundle(
     benchmark_attestation: dict[str, Any] | None = None
     for stage in sorted(own_stages, key=lambda s: (s.get("run_no", 1), s.get("stage_id", ""))):
         ext = stage.get("external_checkpoint") if isinstance(stage.get("external_checkpoint"), Mapping) else {}
-        if ext.get("ref") and ext.get("output_name"):
+        by_out = ext.get("receipts_by_output")
+        if isinstance(by_out, Mapping) and by_out:
+            for out_key, rec_info in by_out.items():
+                if isinstance(rec_info, Mapping) and rec_info.get("ref"):
+                    receipt_refs[str(rec_info.get("output_name") or out_key)] = str(rec_info["ref"])
+        elif ext.get("ref") and ext.get("output_name"):
             receipt_refs[str(ext["output_name"])] = str(ext["ref"])
         elif stage.get("output_manifest_ref"):
             receipt_refs[f"stage:{stage['stage_id']}"] = str(stage["output_manifest_ref"])
@@ -359,6 +374,14 @@ def build_report_bundle(
     if not parents and attempt.get("parent_attempt_id"):
         parents = [attempt["parent_attempt_id"]]
 
+    sci_assessment = str(attempt.get("scientific_assessment", "PENDING"))
+    if sci_assessment == "PENDING" and eval_attempt.get("scientific_assessment", "PENDING") != "PENDING":
+        sci_assessment = str(eval_attempt["scientific_assessment"])
+    impl_assessment = str(attempt.get("implementation_assessment", "NOT_CHECKED"))
+    eval_impl = str(eval_attempt.get("implementation_assessment", "NOT_CHECKED"))
+    if impl_assessment == "NOT_CHECKED" and eval_impl != "NOT_CHECKED":
+        impl_assessment = eval_impl
+
     bundle: dict[str, Any] = {
         "schema": REPORT_BUNDLE_SCHEMA_ID,
         "study_id": study_id,
@@ -371,8 +394,8 @@ def build_report_bundle(
         "parent_attempt_ids": parents,
         "git_provenance": git_block,
         "measurement_validity": validity,
-        "scientific_assessment": str(eval_attempt.get("scientific_assessment", "PENDING")),
-        "implementation_assessment": str(eval_attempt.get("implementation_assessment", "NOT_CHECKED")),
+        "scientific_assessment": sci_assessment,
+        "implementation_assessment": impl_assessment,
         "metrics_summary": metrics_summary,
         "benchmark_attestation": benchmark_attestation,
         "receipt_refs": receipt_refs,

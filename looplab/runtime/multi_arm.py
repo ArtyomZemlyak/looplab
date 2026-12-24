@@ -821,7 +821,7 @@ def submit_multi_arm(
     enforce_lint = (
         strict_snapshot_paths
         if strict_snapshot_paths is not None
-        else parsed.schema_version == RECIPE_SCHEMA_V23
+        else not isinstance(recipe, MultiArmRecipe)
     )
     if enforce_lint:
         for arm in parsed.arms:
@@ -829,7 +829,7 @@ def submit_multi_arm(
             if findings:
                 first = findings[0]
                 raise ValueError(
-                    f"Arm {arm.arm_id!r} stage {first['stage_id']!r}: {first['message']} ({first['hint']})"
+                    f"Arm {arm.arm_id!r} stage {first['stage_id']!r}: {first['reason']} ({first['hint']})"
                 )
     del allow_gpu_indices
 

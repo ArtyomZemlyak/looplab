@@ -236,7 +236,8 @@ def _compare_strategy_values(op_type: type[ast.cmpop], left: object, right: obje
     if op_type in (ast.In, ast.NotIn):
         if not isinstance(right, tuple):
             return False
-        return bool(_STRATEGY_COMPARISONS[op_type](left, right))
+        found = any(_compare_strategy_values(ast.Eq, left, item) for item in right)
+        return found if op_type is ast.In else not found
     # Ordered comparisons strictly refuse None/unmeasured values (never coerce None -> 0.0).
     if left is None or right is None:
         return False
@@ -419,6 +420,66 @@ def _pareto_frontier(
     return sorted(frontier)
 
 
+def build_strategy_candidate(
+    *,
+    attempt_id: str,
+    eval_contract_id: str | None = None,
+    endpoint: str | None = None,
+    direction: str = "max",
+    measurement_validity: str = "NOT_MEASURED",
+    metrics: Mapping[str, object] | None = None,
+    control_metrics: Mapping[str, object] | None = None,
+    metric_value: object = None,
+    metric_delta: object = None,
+    verdict: str = "PENDING",
+    implementation_assessment: str = "NOT_CHECKED",
+    state: str = "",
+    role: str = "",
+    gpu_hours: float = 0.0,
+) -> dict[str, object]:
+    """Build one canonical candidate context shared identically by auto_unpark and lineage."""
+    metrics_dict = dict(metrics or {})
+    resolved_value: int | float | None = metric_value if _is_finite_num(metric_value) else None
+    if resolved_value is None and endpoint:
+        raw_val = metrics_dict.get(endpoint)
+        if _is_finite_num(raw_val):
+            resolved_value = raw_val
+    resolved_delta: int | float | None = metric_delta if _is_finite_num(metric_delta) else None
+    if resolved_delta is None and endpoint and resolved_value is not None and isinstance(control_metrics, Mapping):
+        ctrl_val = control_metrics.get(endpoint)
+        if _is_finite_num(ctrl_val):
+            try:
+                raw_diff = resolved_value - ctrl_val
+            except OverflowError:
+                raw_diff = None
+            if raw_diff is not None and _is_finite_num(raw_diff):
+                resolved_delta = -raw_diff if direction == "min" else raw_diff
+    is_valid = measurement_validity in {"VALID_OBSERVED", "VALID_PROTECTED"}
+    ctx: dict[str, object] = {
+        "id": attempt_id,
+        "eval_contract_id": eval_contract_id,
+        "measurement_validity": measurement_validity,
+        "is_valid": is_valid,
+        "valid": is_valid,
+        "metrics": metrics_dict,
+        "metric_value": resolved_value,
+        "value": resolved_value,
+        "metric_delta": resolved_delta,
+        "delta": resolved_delta,
+        "verdict": verdict,
+        "scientific_assessment": verdict,
+        "implementation_assessment": implementation_assessment,
+        "impl": implementation_assessment,
+        "state": state,
+        "role": role,
+        "gpu_hours": gpu_hours,
+    }
+    for key, val in metrics_dict.items():
+        if isinstance(key, str) and key not in ctx and _safe_strategy_value(val):
+            ctx[key] = val
+    return ctx
+
+
 def evaluate_strategy(
     strategy: Mapping[str, object],
     candidates: Sequence[Mapping[str, object]],
@@ -426,7 +487,7 @@ def evaluate_strategy(
     clean_wins_count: int = 0,
     fanout: int = 0,
 ) -> dict[str, object]:
-    """Deterministically evaluate tiers, promote/kill/stack predicates, and Pareto frontiers."""
+    """Deterministically evaluate tiers, transitions, promote/kill/stack predicates, and Pareto frontiers."""
     mode = str(strategy.get("mode", "freehand"))
     execution_mode = str(strategy.get("execution_mode", "advisory"))
     tiers = strategy.get("tiers") or ()
@@ -434,6 +495,7 @@ def evaluate_strategy(
     killed: list[str] = []
     tier_results: dict[str, dict[str, list[str]]] = {}
     recommendations: list[dict[str, object]] = []
+    matched_transitions: list[dict[str, object]] = []
 
     top_promote = compile_strategy_predicate(str(strategy["promote_if"])) if strategy.get("promote_if") else None
     top_kill = compile_strategy_predicate(str(strategy["kill_if"])) if strategy.get("kill_if") else None
@@ -447,7 +509,8 @@ def evaluate_strategy(
             if tier.get("contract_id"):
                 tier_by_contract[str(tier["contract_id"])] = tier
 
-    for row in sorted(candidates, key=lambda item: str(item.get("id", ""))):
+    sorted_candidates = sorted(candidates, key=lambda item: str(item.get("id", "")))
+    for row in sorted_candidates:
         cid = str(row.get("id", ""))
         if not cid:
             continue
@@ -499,6 +562,41 @@ def evaluate_strategy(
         "frontier_count": len(frontier),
         "min_clean_wins_to_stack": threshold,
     }
+    for edge in strategy.get("transitions") or ():
+        if not isinstance(edge, Mapping):
+            continue
+        src = str(edge.get("from_tier") or edge.get("from") or "")
+        dst = str(edge.get("to_tier") or edge.get("to") or "")
+        edge_action = str(edge.get("action") or "transition")
+        if not src or not dst:
+            continue
+        when_pred = compile_strategy_predicate(str(edge["when"])) if edge.get("when") is not None else None
+        if src == "study":
+            if when_pred is None or when_pred(study_ctx):
+                matched_transitions.append({"from_tier": src, "to_tier": dst, "action": edge_action, "scope": "study"})
+                recommendations.append({
+                    "action": edge_action, "from_tier": src, "to_tier": dst,
+                    "reason": f"Matched study transition {src} -> {dst}",
+                })
+            continue
+        for row in sorted_candidates:
+            cid = str(row.get("id", ""))
+            if not cid:
+                continue
+            contract_id = str(row.get("eval_contract_id") or "")
+            tier = tier_by_contract.get(contract_id)
+            row_tier = str(tier["id"]) if tier is not None else ""
+            if src not in {"*", row_tier, contract_id}:
+                continue
+            if when_pred is None or when_pred(row):
+                matched_transitions.append({
+                    "attempt_id": cid, "from_tier": src, "to_tier": dst, "action": edge_action,
+                })
+                recommendations.append({
+                    "attempt_id": cid, "action": edge_action, "from_tier": src, "to_tier": dst,
+                    "reason": f"Matched transition {src} -> {dst}",
+                })
+
     if top_stack is not None:
         ready_for_stack = bool(top_stack(study_ctx))
     elif mode in {"freehand", "pareto", "successive_halving"} or tiers:
@@ -513,6 +611,7 @@ def evaluate_strategy(
         "killed": sorted(dict.fromkeys(killed)),
         "pareto_frontier": frontier,
         "tiers": tier_results,
+        "transitions": matched_transitions,
         "ready_for_stack": ready_for_stack,
         "recommendations": recommendations,
     }

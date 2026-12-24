@@ -472,8 +472,9 @@ class KernelService:
             gate = self._runtime_gate(snapshot, study, plan["runtime_gate"], access)
         merged_pipeline = dict(current.pipeline_spec)
         pipeline_stages: tuple[d.StageRun, ...] = ()
+        pipeline_attempts: tuple[d.Attempt, ...] = ()
         if "pipeline" in plan:
-            merged_pipeline, pipeline_stages = self._apply_pipeline_patch(
+            merged_pipeline, pipeline_stages, pipeline_attempts = self._apply_pipeline_patch(
                 snapshot, study, revision, plan["pipeline"], current.pipeline_spec, access,
             )
         revision = replace(revision, runtime_gate=gate, pipeline_spec=merged_pipeline)
@@ -481,6 +482,11 @@ class KernelService:
         changed_cards, attempts, stages, outbox = self._revise_queue(
             snapshot, study, revision, cards, plan, key, default_reason=payload.reason,
         )
+        if pipeline_attempts:
+            by_aid = {row.attempt_id: row for row in pipeline_attempts}
+            for row in attempts:
+                by_aid[row.attempt_id] = row
+            attempts = tuple(by_aid.values())
         if pipeline_stages:
             by_inv = {row.invocation_key: row for row in pipeline_stages}
             for row in stages:
@@ -511,7 +517,7 @@ class KernelService:
     def _apply_pipeline_patch(
         self, snapshot: d.AuthoritySnapshot, study: d.Study, revision: d.ProtocolRevision,
         patch: object, current_spec: d.JSONMap, access: d.AccessContext,
-    ) -> tuple[dict[str, object], tuple[d.StageRun, ...]]:
+    ) -> tuple[dict[str, object], tuple[d.StageRun, ...], tuple[d.Attempt, ...]]:
         """Hot-amend future and WAITING stages in-flight without touching running stages."""
         if not isinstance(patch, Mapping) or set(patch) - {
             "stages", "apply_to_waiting", "attempt_ids", "source_ref", "strict",
@@ -532,6 +538,11 @@ class KernelService:
                 else cmd.decode_value(d.ArtifactRef, raw_src)
             )
             self._verified_artifacts((source_override,), access)
+        attempts_by_id = {row.attempt_id: row for row in snapshot.attempts if row.study_id == study.study_id}
+        score_stage_ids = {
+            row.stage_id for row in snapshot.stages
+            if row.attempt_id in attempts_by_id and row.role == "score"
+        }
         merged_spec = dict(current_spec)
         stored_stages = dict(merged_spec.get("stages", {})) if isinstance(merged_spec.get("stages"), Mapping) else {}
         validated_patches: dict[str, dict[str, object]] = {}
@@ -550,6 +561,46 @@ class KernelService:
                 cleaned["source_ref"] = d.to_wire(sref)
             elif source_override is not None:
                 cleaned["source_ref"] = d.to_wire(source_override)
+            # Validate patch fields unconditionally, even when zero WAITING stages are currently active.
+            is_score_stage = (
+                stage_id == "score"
+                or stage_id in score_stage_ids
+                or cleaned.get("evaluator_ref") is not None
+            )
+            if is_score_stage and cleaned.get("argv"):
+                raise refuse_admission(
+                    "protected_scorer", stage_id,
+                    "Score stages must bind the authority-owned evaluation contract and cannot contain user argv",
+                )
+            probe_wire: dict[str, object] = {
+                "stage_id": stage_id,
+                "role": "score" if is_score_stage else "postprocess",
+                "argv": () if is_score_stage else ("probe",),
+                **cleaned,
+            }
+            probe_spec = cmd.decode_value(d.StageSpec, probe_wire)
+            if not probe_spec.valid_environment():
+                raise ProtocolError(E.INVALID_REQUEST, "Invalid or reserved stage environment")
+            res = probe_spec.resources
+            if min(res.cpu_cores, res.ram_mib, res.accelerator_count, res.accelerator_memory_mib) < 0:
+                raise ProtocolError(E.INVALID_REQUEST, "Stage resource requests must be nonnegative")
+            if probe_spec.cache not in {"hermetic", "declared", "disabled"} or (
+                probe_spec.timeout_s is not None
+                and (not _finite_float(probe_spec.timeout_s) or probe_spec.timeout_s <= 0)
+            ):
+                raise ProtocolError(E.INVALID_REQUEST, "Stage cache policy or deadline is invalid")
+            if type(probe_spec.priority_boost) is not int or not -10000 <= probe_spec.priority_boost <= 10000:
+                raise ProtocolError(E.INVALID_REQUEST, "Stage priority_boost must be an integer in [-10000, 10000]")
+            if not is_score_stage and "argv" in cleaned and not probe_spec.argv:
+                raise ProtocolError(E.INVALID_REQUEST, "Non-score stages require an argument vector")
+            if "cwd" in cleaned and (
+                not probe_spec.cwd or probe_spec.cwd.startswith("/") or ".." in probe_spec.cwd.split("/")
+            ):
+                raise ProtocolError(E.INVALID_REQUEST, "Stage cwd must be a safe relative path")
+            for out_path in probe_spec.outputs.values():
+                if not out_path or out_path.startswith("/") or ".." in out_path.split("/"):
+                    raise ProtocolError(E.INVALID_REQUEST, "Stage outputs must be safe relative paths")
+            self._probe_isolation(study, revision, res)
             validated_patches[stage_id] = cleaned
             stored_stages[stage_id] = {**dict(stored_stages.get(stage_id, {})), **cleaned}
         merged_spec["stages"] = stored_stages
@@ -559,7 +610,7 @@ class KernelService:
         if type(apply_to_waiting) is not bool:
             raise ProtocolError(E.INVALID_REQUEST, "apply_to_waiting must be a boolean")
         if not apply_to_waiting:
-            return merged_spec, ()
+            return merged_spec, (), ()
         target_attempts = patch.get("attempt_ids")
         target_set: set[str] | None = None
         if target_attempts is not None:
@@ -568,12 +619,18 @@ class KernelService:
             target_set = set(target_attempts)
         strict = bool(patch.get("strict", False))
         experiments = {row.experiment_id: row for row in snapshot.experiments if row.study_id == study.study_id}
-        attempts_by_id = {row.attempt_id: row for row in snapshot.attempts if row.study_id == study.study_id}
         stages_by_attempt: dict[str, list[d.StageRun]] = {}
         for row in snapshot.stages:
             if row.attempt_id in attempts_by_id:
                 stages_by_attempt.setdefault(row.attempt_id, []).append(row)
+        study_attempts = tuple(attempts_by_id.values())
+        live_attempts = [
+            row for row in study_attempts
+            if row.pending_cost_invocations or row.state not in self._rules.state_machine.TERMINAL_ATTEMPTS
+        ]
+        reserved_delta_total = 0.0
         patched_runs: list[d.StageRun] = []
+        patched_attempts: list[d.Attempt] = []
         for attempt_id, attempt_stages in sorted(stages_by_attempt.items()):
             if target_set is not None and attempt_id not in target_set:
                 continue
@@ -599,20 +656,59 @@ class KernelService:
                 spec_wire = d.to_wire(existing.spec)
                 if not isinstance(spec_wire, dict):
                     continue
-                spec_wire.update(field_patch)
+                if "env" in field_patch and isinstance(field_patch["env"], Mapping):
+                    spec_wire["env"] = {**dict(spec_wire.get("env") or {}), **dict(field_patch["env"])}
+                for key_name, val in field_patch.items():
+                    if key_name != "env":
+                        spec_wire[key_name] = val
                 new_spec = cmd.decode_value(d.StageSpec, spec_wire)
                 updated_map[stage_id] = replace(existing, spec=new_spec)
                 changed_any = True
             if changed_any:
                 specs_tuple = tuple(s.spec for s in updated_map.values() if s.spec is not None)
                 self._validate_pipeline(specs_tuple, study, revision, experiment.eval_contract)
+                updated_attempt = replace(attempt_row, applied_config_digest=d.content_digest(specs_tuple))
+                if self._validate_execution is not None:
+                    self._validate_execution(updated_attempt, specs_tuple, access)
+                if revision.budget.device_hours_cap is not None:
+                    non_reused_accel = tuple(
+                        s.spec for s in updated_map.values()
+                        if s.spec is not None
+                        and s.state != d.StageState.REUSED
+                        and s.spec.resources.accelerator_count > 0
+                    )
+                    if any(spec.timeout_s is None for spec in non_reused_accel):
+                        raise refuse_admission(
+                            "device_budget", study.study_id, "A capped accelerator stage needs a deadline",
+                        )
+                    new_est = max(
+                        updated_attempt.estimated_device_hours,
+                        sum(spec.resources.accelerator_count * spec.timeout_s / 3600.0 for spec in non_reused_accel),
+                    )
+                    delta_hours = new_est - updated_attempt.estimated_device_hours
+                    if delta_hours > 0:
+                        budget_view = replace(
+                            revision.budget,
+                            device_hours_spent=sum(row.device_hours_spent for row in study_attempts),
+                            usd_spent=sum(row.usd_spent for row in study_attempts),
+                            device_hours_reserved=(
+                                sum(max(0.0, row.estimated_device_hours - row.device_hours_spent)
+                                    for row in live_attempts)
+                                + reserved_delta_total
+                            ),
+                            usd_reserved=sum(max(0.0, row.estimated_usd - row.usd_spent) for row in live_attempts),
+                        )
+                        self._rules.policy.reserve_budget(budget_view, delta_hours, 0.0, study.study_id)
+                        reserved_delta_total += delta_hours
+                        updated_attempt = replace(updated_attempt, estimated_device_hours=new_est)
+                patched_attempts.append(updated_attempt)
                 for stage_id in validated_patches:
                     candidate = updated_map.get(stage_id)
                     if candidate is not None and candidate.state == d.StageState.WAITING:
                         orig = next(s for s in attempt_stages if s.stage_id == stage_id)
                         if candidate != orig:
                             patched_runs.append(candidate)
-        return merged_spec, tuple(patched_runs)
+        return merged_spec, tuple(patched_runs), tuple(patched_attempts)
 
     def _runtime_gate(
         self, snapshot: d.AuthoritySnapshot, study: d.Study, identity: object, access: d.AccessContext,
@@ -1199,6 +1295,35 @@ class KernelService:
                 "A scoped admission guard holds this design",
             )
         payload = request.payload
+        if isinstance(request, cmd.SubmitExperiment) and payload.retry_of_attempt_id is None:
+            stored_pipe = revision.pipeline_spec.get("stages") if isinstance(revision.pipeline_spec, Mapping) else None
+            if isinstance(stored_pipe, Mapping) and stored_pipe:
+                merged_stages: list[d.StageSpec] = []
+                pipe_applied = False
+                for spec in payload.stages:
+                    patch_fields = stored_pipe.get(spec.stage_id)
+                    if (
+                        isinstance(patch_fields, Mapping)
+                        and patch_fields
+                        and spec.stage_id not in payload.reuse_stages
+                    ):
+                        spec_wire = d.to_wire(spec)
+                        if isinstance(spec_wire, dict):
+                            if "env" in patch_fields and isinstance(patch_fields["env"], Mapping):
+                                spec_wire["env"] = {
+                                    **dict(spec_wire.get("env") or {}), **dict(patch_fields["env"]),
+                                }
+                            for key_name, val in patch_fields.items():
+                                if key_name != "env":
+                                    spec_wire[key_name] = val
+                            merged_stages.append(cmd.decode_value(d.StageSpec, spec_wire))
+                            pipe_applied = True
+                            continue
+                    merged_stages.append(spec)
+                if pipe_applied:
+                    new_stages = tuple(merged_stages)
+                    payload = replace(payload, stages=new_stages)
+                    attempt = replace(attempt, applied_config_digest=d.content_digest(new_stages))
         order = self._validate_pipeline(payload.stages, study, revision, contract)
         overrides = {s.stage_id: s.argv_overrides for s in payload.stages if s.argv_overrides}
         if overrides:
@@ -2752,25 +2877,68 @@ class KernelService:
                 and revision.experiment_strategy.get("execution_mode") == "auto_unpark"
                 and revision.experiment_strategy.get("promote_if")
             ):
-                ctx = {
-                    "valid": attempt.measurement_validity in {
-                        d.MeasurementValidity.VALID_OBSERVED, d.MeasurementValidity.VALID_PROTECTED,
-                    },
-                    "measurement_validity": attempt.measurement_validity.value,
-                    "impl": attempt.implementation_assessment.value,
-                    "verdict": attempt.scientific_assessment.value,
-                    "metrics": dict(attempt.metrics),
-                    **{k: v for k, v in attempt.metrics.items() if isinstance(k, str)},
+                control_metrics: Mapping[str, object] | None = None
+                exp_by_id = {
+                    row.experiment_id: row for row in snapshot.experiments
+                    if row.study_id == study.study_id
                 }
+                att_by_id = {
+                    row.attempt_id: row for row in snapshot.attempts
+                    if row.study_id == study.study_id
+                }
+                effective_ctrl_id = experiment.control_exp_id
+                if not effective_ctrl_id and attempt.attempt_kind == "eval" and attempt.parent_attempt_id:
+                    parent_att = att_by_id.get(attempt.parent_attempt_id)
+                    parent_exp = exp_by_id.get(parent_att.experiment_id) if parent_att is not None else None
+                    if parent_exp is not None:
+                        effective_ctrl_id = parent_exp.control_exp_id
+                if effective_ctrl_id:
+                    ctrl_parent_ids = {
+                        row.attempt_id for row in snapshot.attempts
+                        if row.study_id == study.study_id
+                        and row.experiment_id == effective_ctrl_id
+                        and row.attempt_kind != "eval"
+                    }
+                    ctrl_candidates = [
+                        row for row in snapshot.attempts
+                        if row.study_id == study.study_id
+                        and row.state in {d.AttemptState.SUCCEEDED, d.AttemptState.REUSED}
+                        and row.measurement_validity == attempt.measurement_validity
+                        and exp_by_id.get(row.experiment_id) is not None
+                        and exp_by_id[row.experiment_id].eval_contract == experiment.eval_contract
+                        and (
+                            row.experiment_id == effective_ctrl_id
+                            or (row.attempt_kind == "eval" and row.parent_attempt_id in ctrl_parent_ids)
+                        )
+                    ]
+                    if ctrl_candidates:
+                        best_ctrl = max(ctrl_candidates, key=lambda r: (r.attempt_no, r.attempt_id))
+                        control_metrics = best_ctrl.metrics
+                ctx = self._rules.policy.build_strategy_candidate(
+                    attempt_id=attempt.attempt_id,
+                    eval_contract_id=experiment.eval_contract.eval_contract_id,
+                    endpoint=experiment.eval_contract.endpoint,
+                    direction=experiment.eval_contract.direction,
+                    measurement_validity=attempt.measurement_validity.value,
+                    metrics=attempt.metrics,
+                    control_metrics=control_metrics,
+                    verdict=attempt.scientific_assessment.value,
+                    implementation_assessment=attempt.implementation_assessment.value,
+                    state=attempt.state.value,
+                    gpu_hours=attempt.device_hours_spent,
+                )
                 if self._rules.policy.evaluate_strategy_predicate(
                     str(revision.experiment_strategy["promote_if"]), ctx,
                 ):
+                    parent_matches = {attempt.attempt_id}
+                    if attempt.attempt_kind == "eval" and attempt.parent_attempt_id:
+                        parent_matches.add(attempt.parent_attempt_id)
                     for candidate in snapshot.attempts:
                         if (
                             candidate.study_id == study.study_id
                             and candidate.state == d.AttemptState.READY
                             and candidate.plan.get("parked")
-                            and attempt.attempt_id in candidate.parent_attempt_ids
+                            and bool(parent_matches.intersection(candidate.parent_attempt_ids))
                         ):
                             resumed_plan = {**candidate.plan, "parked": False, "action": "resume",
                                             "reason": "Auto-unparked by strategy promote_if"}

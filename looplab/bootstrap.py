@@ -303,6 +303,7 @@ def build_local_runtime(
         stage_files = ManagedStageFiles(
             root / "stage-work", artifacts, protected_execution=protected_execution,
             open_evaluators=merged_open_evaluators or None,
+            open_evaluator_specs=project_config.evaluator_specs if project_config is not None else None,
         )
         resolve_blades = (
             (lambda study: apply_preset(blades, study.preset_id if study.preset_id in PRESETS else "classic-ml-fast",

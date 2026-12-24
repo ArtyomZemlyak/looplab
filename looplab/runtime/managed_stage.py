@@ -14,6 +14,7 @@ from tempfile import TemporaryDirectory
 from looplab.core.ports import ArtifactStore
 from looplab.protocol import dto as d
 from looplab.protocol.errors import ErrorCode, ProtocolError
+from looplab.runtime.project_config import LoadedEvaluator, compute_closure_digest
 from looplab.runtime.receipts import (
     MAX_OUTPUT_RECEIPT_BYTES, OUTPUT_RECEIPT_SCHEMA_ID, validate_output_receipt,
 )
@@ -45,6 +46,7 @@ class ManagedStageFiles:
     def __init__(
         self, root: Path, store: ArtifactStore, *, max_output_bytes: int = 512 * 1024**2,
         open_evaluators: Mapping[str, tuple[str, ...]] | None = None,
+        open_evaluator_specs: Mapping[str, LoadedEvaluator] | None = None,
         protected_execution: Callable[[d.Attempt, tuple[d.StageSpec, ...], d.AccessContext], None] | None = None,
     ) -> None:
         if type(max_output_bytes) is not int or max_output_bytes < 1:
@@ -54,7 +56,10 @@ class ManagedStageFiles:
         self.root = root
         self.store = store
         self._protected_execution = protected_execution
+        self.open_evaluator_specs = dict(open_evaluator_specs or {})
         self.open_evaluators = dict(open_evaluators or {})
+        for ref, eval_spec in self.open_evaluator_specs.items():
+            self.open_evaluators.setdefault(ref, eval_spec.argv)
 
     def _tree(self, ref: d.ArtifactRef, access: d.AccessContext) -> OutputTree:
         row = _read_manifest(self.store, access, ref)
@@ -255,6 +260,16 @@ class ManagedStageFiles:
             _project(self._tree(source_ref, access), work, self.store, access)
         else:
             work.mkdir(parents=True, exist_ok=True)
+        eval_spec = self.open_evaluator_specs.get(spec.evaluator_ref or "")
+        if eval_spec is not None:
+            actual_digest = compute_closure_digest(work, eval_spec.argv, eval_spec.closure_files)
+            expected_contract = experiment.eval_contract.closure_sha256
+            if actual_digest != eval_spec.contract.closure_sha256 or actual_digest != expected_contract:
+                raise ProtocolError(
+                    ErrorCode.ADMISSION_REFUSED,
+                    f"Evaluator {experiment.eval_contract.eval_contract_id!r} closure_sha256 mismatch "
+                    "against frozen stage workspace",
+                )
         inputs: dict[str, str] = {}
         pred_binding = spec.inputs.get("predictions")
         is_in_attempt = attempt.attempt_kind != "eval" or any(
@@ -318,6 +333,7 @@ class ManagedStageFiles:
     ) -> dict[str, object]:
         """Validate any looplab.output-receipt/v1 outputs (< 5 KiB) and return checkpoint metadata."""
         latest_receipt: dict[str, object] = {}
+        receipts_by_output: dict[str, dict[str, object]] = {}
         for out_name, tree in sorted(outputs.items()):
             if tree.is_directory or len(tree.entries) != 1 or not tree.entries[0].sha256:
                 continue
@@ -339,7 +355,7 @@ class ManagedStageFiles:
                 continue
             if isinstance(parsed, Mapping) and parsed.get("schema") == OUTPUT_RECEIPT_SCHEMA_ID:
                 validated = validate_output_receipt(parsed)
-                latest_receipt = {
+                entry: dict[str, object] = {
                     "latest": True,
                     "ref": blob_ref.sha256,
                     "external_pin": validated["sha256"],
@@ -354,7 +370,11 @@ class ManagedStageFiles:
                     "verification_scope": validated.get("verification_scope"),
                 }
                 if isinstance(validated.get("metadata"), Mapping):
-                    latest_receipt["metadata"] = dict(validated["metadata"])
+                    entry["metadata"] = dict(validated["metadata"])
+                receipts_by_output[str(out_name)] = dict(entry)
+                latest_receipt = dict(entry)
+        if receipts_by_output:
+            latest_receipt["receipts_by_output"] = receipts_by_output
         return latest_receipt
 
     def read_live_progress(self, stage: d.StageRun) -> dict[str, object] | None:

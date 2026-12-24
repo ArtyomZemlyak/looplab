@@ -777,6 +777,19 @@ def _command_arguments(verb: str, options: argparse.Namespace, source: TextIO, c
         arguments["mode"] = "any"
     if verb == "start":
         arguments = _expand_start_shorthand(arguments, options)
+        if (
+            "create_spec" in arguments
+            and not getattr(options, "no_contract", False)
+            and (
+                options.request is not None
+                or (isinstance(arguments.get("protocol"), Mapping) and "eval_contracts" in arguments["protocol"])
+            )
+            and not (arguments.get("protocol") or {}).get("eval_contracts")
+        ):
+            raise ValueError(
+                "Study creation requires at least one eval_contracts entry "
+                "(pass --no-contract to explicitly create a study without eval_contracts)"
+            )
     if verb == "submit" and (options.stages or options.stage or options.cmd is not None):
         stages = _stage_dag(options, cache_dir=_state_dir() / "stage-cache").stages
         if not arguments.get("payload"):
@@ -1111,7 +1124,7 @@ def _validate_plan_preview(
         not isinstance(plan, Mapping)
         or set(plan) - {"attempts", "cards", "stages", "runtime_gate", "strategy", "pipeline"}
         or not reason.strip() or len(reason) > 256
-        or len(canonical_json(plan)) > 32768
+        or len(canonical_json(plan)) > 65536
         or not isinstance(plan.get("strategy", {}), Mapping)
     ):
         raise ValueError("Invalid plan update or reason")
@@ -2590,11 +2603,30 @@ def _stage_retry(options: argparse.Namespace, client: LoopLabClient) -> Reply:
         )
         fresh_source_ref, _, _ = _source_reference(fresh_ws, snapshot["namespace_id"])
 
+    active_revision = next(
+        (
+            rev for rev in snapshot.get("revisions", ())
+            if rev.get("study_id") == study_id and rev.get("protocol_rev") == study.get("protocol_rev")
+        ),
+        {},
+    )
+    rev_pipeline_stages = (
+        active_revision.get("pipeline_spec", {}).get("stages", {})
+        if isinstance(active_revision.get("pipeline_spec"), Mapping)
+        else {}
+    )
     updated_specs: list[StageSpec] = []
     for row in stage_rows:
         sid = row["stage_id"]
         spec_wire = dict(row.get("spec") or {})
         if sid in downstream:
+            if isinstance(rev_pipeline_stages, Mapping) and isinstance(rev_pipeline_stages.get(sid), Mapping):
+                rev_patch = rev_pipeline_stages[sid]
+                if "env" in rev_patch and isinstance(rev_patch["env"], Mapping):
+                    spec_wire["env"] = {**dict(spec_wire.get("env") or {}), **dict(rev_patch["env"])}
+                for key, val in rev_patch.items():
+                    if key != "env":
+                        spec_wire[key] = val
             if sid in patch_by_stage:
                 patch = patch_by_stage[sid]
                 if spec_wire.get("role") == "score" and "argv" in patch and patch["argv"]:
@@ -2613,7 +2645,7 @@ def _stage_retry(options: argparse.Namespace, client: LoopLabClient) -> Reply:
         findings = lint_stage_argv_paths(downstream_specs, fresh_ws)
         if findings:
             first = findings[0]
-            raise ValueError(f"Stage {first['stage_id']!r}: {first['message']} ({first['hint']})")
+            raise ValueError(f"Stage {first['stage_id']!r}: {first['reason']} ({first['hint']})")
 
     same_exp_nos = [
         int(r.get("attempt_no", 1))
@@ -2673,6 +2705,7 @@ def _study_amend_pipeline(options: argparse.Namespace, client: LoopLabClient) ->
     import json
 
     from looplab.protocol.dto import to_wire
+    from looplab.runtime.workspace import lint_stage_argv_paths
 
     snapshot, study, _ = _study_context(client, options.study_id)
     if options.expected_rev is not None and options.expected_rev != study["protocol_rev"]:
@@ -2697,6 +2730,23 @@ def _study_amend_pipeline(options: argparse.Namespace, client: LoopLabClient) ->
     else:
         raise ValueError("Provide either --spec <JSON|YAML|@FILE> or both --stage <ID> and --argv '<JSON>'")
 
+    lint_ws: Path | None = None
+    if options.workspace is not None:
+        lint_ws = Path(options.workspace).resolve(strict=True)
+    elif options.with_snapshot:
+        lint_ws = _resolve_workspace(options, strict=True)
+    if lint_ws is not None:
+        probe_stages = tuple(
+            StageSpec(str(sid), "postprocess", tuple(patch["argv"]))
+            for sid, patch in stage_patches.items()
+            if isinstance(patch.get("argv"), (list, tuple)) and patch["argv"]
+        )
+        if probe_stages:
+            findings = lint_stage_argv_paths(probe_stages, lint_ws)
+            if findings:
+                first = findings[0]
+                raise ValueError(f"Stage {first['stage_id']!r}: {first['reason']} ({first['hint']})")
+
     pipeline_patch: dict[str, Any] = {"stages": stage_patches, "apply_to_waiting": True}
     if options.attempt_ids:
         attempts = {r["attempt_id"]: r for r in snapshot.get("attempts", ())}
@@ -2704,11 +2754,7 @@ def _study_amend_pipeline(options: argparse.Namespace, client: LoopLabClient) ->
             _resolve_attempt_id(raw_id, attempts, options.study_id) for raw_id in options.attempt_ids
         ]
     if options.with_snapshot:
-        ws = (
-            Path(options.workspace).resolve(strict=True)
-            if options.workspace is not None
-            else _resolve_workspace(options, strict=True)
-        )
+        ws = lint_ws if lint_ws is not None else _resolve_workspace(options, strict=True)
         fresh_source, _, _ = _source_reference(ws, snapshot["namespace_id"])
         pipeline_patch["source_ref"] = to_wire(fresh_source)
 
@@ -2811,7 +2857,7 @@ def _queue_cmd(options: argparse.Namespace, client: LoopLabClient) -> Reply:
         accelerator_count=options.gpus or 0,
         gang=(options.gpus if (options.gpus or 0) > 1 else False),
     )
-    stages = (StageSpec("fit", "fit", ("bash", "-c", options.cmd), resources=res, priority_boost=priority),)
+    stages = (StageSpec("fit", "fit", ("bash", "-c", options.cmd), resources=res),)
     staged = _staged_arguments({"study_id": options.study_id}, options, stages, client)
     staged["payload"] = {**staged["payload"], "priority": priority}
     return client.invoke("submit", staged)

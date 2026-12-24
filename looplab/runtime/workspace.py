@@ -653,12 +653,14 @@ def lint_stage_argv_paths(stages: object, workspace: Path) -> list[dict[str, str
                         except ValueError:
                             rel = target.name or "."
                         hint_path = rel if rel else "."
+                        reason_text = (
+                            "Absolute path points into the mutable live workspace instead of the frozen snapshot"
+                        )
                         violations.append({
                             "stage_id": stage_id,
                             "arg": cleaned,
-                            "reason": (
-                                "Absolute path points into the mutable live workspace instead of the frozen snapshot"
-                            ),
+                            "reason": reason_text,
+                            "message": reason_text,
                             "hint": (
                                 f"Replace {cleaned!r} with workspace-relative path {hint_path!r} "
                                 "(runs from snapshot $PWD)"

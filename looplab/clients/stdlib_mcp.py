@@ -143,6 +143,7 @@ class MCPServer:
                     recipe,
                     workspace=ws,
                     submission_id=arguments.get("submission_id"),
+                    strict_snapshot_paths=True,
                     allow_gpu_indices=bool(arguments.get("allow_gpu_indices", False)),
                 )
                 return Reply(200, {"arms": {k: v.body for k, v in replies.items()}})
@@ -203,11 +204,29 @@ class MCPServer:
                 arguments, dict
             ):
                 return _error(request_id, -32602, "Unknown tool or invalid tool arguments")
-            reply = (
-                self._call_helper(name, arguments)
-                if name in allowed_helpers
-                else self.client.invoke(name, arguments, prepare=False)
-            )
+            if name in allowed_helpers:
+                reply = self._call_helper(name, arguments)
+            else:
+                call_args = dict(arguments)
+                allow_empty = bool(call_args.pop("allow_empty_contracts", False))
+                proto = call_args.get("protocol")
+                if (
+                    name == "start"
+                    and "create_spec" in call_args
+                    and not allow_empty
+                    and (proto is None or isinstance(proto, dict))
+                    and not (proto or {}).get("eval_contracts")
+                ):
+                    reply = Reply(422, {"error": {
+                        "code": "INVALID_REQUEST",
+                        "message": (
+                            "Study creation requires at least one eval_contracts entry "
+                            "(pass allow_empty_contracts=true to explicitly create a study without eval_contracts)"
+                        ),
+                        "retryable": False,
+                    }})
+                else:
+                    reply = self.client.invoke(name, call_args, prepare=False)
             try:
                 body = canonical_json(reply.body).decode()
             except (TypeError, ValueError, RecursionError):

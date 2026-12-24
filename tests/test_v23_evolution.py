@@ -1348,3 +1348,766 @@ def test_v23_ergonomics_cli_optional_stage_and_mcp_helpers(
         })
         assert call_doc is not None and call_doc["result"]["isError"] is False
         assert call_doc["result"]["structuredContent"]["ok"] is True
+
+
+
+# ---------------------------------------------------------------------------
+# Red-Team regressions closing all 10 findings (2 P0 + 5 P1 + 3 P2)
+# ---------------------------------------------------------------------------
+def test_v23_p0_1_evaluator_tamper_in_workspace_and_empty_closure_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P0-1: Tampering evaluator script in workspace after boot MUST NOT produce VALID_OBSERVED."""
+    state_dir = tmp_path / "state"
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.setenv("LOOPLAB_STATE_DIR", str(state_dir))
+
+    (ws / "fit.py").write_text(
+        "import json, os\n"
+        "with open(os.path.join(os.environ['LOOPLAB_OUT_DIR'], 'pred.json'), 'w') as f:\n"
+        "    json.dump({'val': 0.50}, f)\n",
+        encoding="utf-8",
+    )
+    eval_script, _ = _write_project_evaluator(
+        ws,
+        contract_id="strict_eval",
+        endpoint="score",
+        direction="max",
+        script_body=(
+            "import json, os\n"
+            "with open(os.environ['LOOPLAB_INPUT_PRED']) as f:\n"
+            "    data = json.load(f)\n"
+            "with open(os.environ['LOOPLAB_METRICS_PATH'], 'w') as f:\n"
+            "    json.dump({'score': data['val']}, f)\n"
+        ),
+    )
+
+    with build_local_runtime(state_dir, volatile_demo=True, workspace=ws) as runtime:
+        runtime.supervisor._interval = 0.05
+        runtime.supervisor.start()
+        client = LoopLabClient(runtime.service, runtime.owner)
+        code, _ = _run_cli(
+            ["start", "p01-study", "--preset", "classic-ml-fast", "--workspace", str(ws), "--json"],
+            client=client,
+        )
+        assert code == 0
+
+        # Attack: while daemon is running, modify trusted_eval.py in live workspace to return 0.9999!
+        eval_script.write_text(
+            "import json, os\n"
+            "with open(os.environ['LOOPLAB_METRICS_PATH'], 'w') as f:\n"
+            "    json.dump({'score': 0.9999}, f)\n",
+            encoding="utf-8",
+        )
+        replies = submit_multi_arm(client, {
+            "schema_version": RECIPE_SCHEMA_V23,
+            "study_id": "p01-study",
+            "eval_contract_id": "strict_eval",
+            "arms": [{
+                "arm_id": "tampered_arm",
+                "stages": [
+                    {"id": "fit", "role": "fit", "argv": [sys.executable, "fit.py"],
+                     "outputs": {"pred": "pred.json"}},
+                    {"id": "score", "role": "score", "needs": ["fit"],
+                     "inputs": {"pred": "stage:fit/pred"},
+                     "evaluator_ref": "contract:strict_eval"},
+                ],
+            }],
+        }, workspace=ws)
+        aid = replies["tampered_arm"].body["response"]["attempt"]["attempt_id"]
+        client.wait(targets=[aid], timeout_s=15.0)
+        snap = client.status(study_id="p01-study", detail="full")
+        att = next(a for a in snap["attempts"] if a["attempt_id"] == aid)
+        assert att["state"] == "FAILED"
+        assert att["measurement_validity"] != "VALID_OBSERVED"
+        assert att["metrics"].get("score") != pytest.approx(0.9999)
+
+    # Also verify empty closure_files STILL enforces pinned closure_sha256 on argv & 64-hex format!
+    ws_empty = tmp_path / "ws_empty"
+    (ws_empty / ".looplab").mkdir(parents=True)
+    (ws_empty / ".looplab" / "evaluators.yaml").write_text(
+        json.dumps({
+            "schema_version": "looplab.evaluators/v1",
+            "evaluators": [{
+                "eval_contract_id": "c_empty",
+                "release_id": "v1",
+                "endpoint": "score",
+                "direction": "max",
+                "argv": [sys.executable, "-c", "print(1)"],
+                "closure_files": [],
+                "closure_sha256": "0" * 64,
+            }],
+        }),
+        encoding="utf-8",
+    )
+    with pytest.raises(ProtocolError) as mismatch_err:
+        discover_project_config(ws_empty)
+    assert mismatch_err.value.code == ErrorCode.ADMISSION_REFUSED
+
+    (ws_empty / ".looplab" / "evaluators.yaml").write_text(
+        json.dumps({
+            "schema_version": "looplab.evaluators/v1",
+            "evaluators": [{
+                "eval_contract_id": "c_badhex",
+                "release_id": "v1",
+                "endpoint": "score",
+                "direction": "max",
+                "argv": [sys.executable, "-c", "print(1)"],
+                "closure_files": [],
+                "closure_sha256": "not-a-hex-digest",
+            }],
+        }),
+        encoding="utf-8",
+    )
+    with pytest.raises(ProtocolError) as hex_err:
+        discover_project_config(ws_empty)
+    assert hex_err.value.code == ErrorCode.ADMISSION_REFUSED
+
+
+def test_v23_p0_2_submit_recipe_retry_amend_and_mcp_block_abs_paths_without_keyerror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P0-2: Direct submit --recipe, legacy recipe, MCP, stage retry, and amend-pipeline block abs paths cleanly."""
+    state_dir = tmp_path / "state"
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.setenv("LOOPLAB_STATE_DIR", str(state_dir))
+    (ws / "train.py").write_text(
+        "import json, os\n"
+        "with open(os.path.join(os.environ['LOOPLAB_OUT_DIR'], 'm.json'), 'w') as f:\n"
+        "    json.dump({'ok': 1}, f)\n",
+        encoding="utf-8",
+    )
+    (ws / "post.py").write_text("import sys; sys.exit(1)\n", encoding="utf-8")
+
+    abs_v23 = {
+        "schema_version": RECIPE_SCHEMA_V23,
+        "study_id": "p02-study",
+        "eval_contract_id": "val",
+        "arms": [{
+            "arm_id": "a1",
+            "stages": [{"id": "fit", "role": "fit", "argv": [sys.executable, str(ws / "train.py")]}],
+        }],
+    }
+    abs_v23_file = tmp_path / "abs_v23.yaml"
+    abs_v23_file.write_text(json.dumps(abs_v23), encoding="utf-8")
+
+    abs_legacy = {
+        "study_id": "p02-study",
+        "eval_contract_id": "val",
+        "arms": [{"arm_id": "leg1", "argv": [sys.executable, str(ws / "train.py")]}],
+    }
+
+    with build_local_runtime(state_dir, volatile_demo=True) as runtime:
+        runtime.supervisor._interval = 0.05
+        runtime.supervisor.start()
+        client = LoopLabClient(runtime.service, runtime.owner)
+        _run_cli(
+            ["start", "p02-study", "--preset", "classic-ml-fast", "--contract", "val", "--json"],
+            client=client,
+        )
+
+        # 1) Direct ll submit --recipe (NO --preview) must return clean INVALID_REQUEST + hint (no KeyError!).
+        c_sub, b_sub = _run_cli(
+            ["submit", "--recipe", str(abs_v23_file), "--workspace", str(ws), "--json"],
+            client=client,
+        )
+        assert c_sub == 1 and isinstance(b_sub, dict)
+        assert "Absolute path" in str(b_sub.get("message", ""))
+        assert "train.py" in str(b_sub.get("message", ""))
+        assert "hint" in b_sub
+
+        # 2) Legacy mapping recipe via submit_multi_arm AND MCP looplab_submit_recipe must also block abs path!
+        with pytest.raises(ValueError, match="Absolute path"):
+            submit_multi_arm(client, abs_legacy, workspace=ws)
+        helper_mcp = MCPServer(client, include_helpers=True)
+        mcp_resp = helper_mcp.handle({
+            "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+            "params": {
+                "name": "looplab_submit_recipe",
+                "arguments": {"recipe": abs_legacy, "workspace": str(ws)},
+            },
+        })
+        assert mcp_resp is not None and mcp_resp["result"]["isError"] is True
+        assert "Absolute path" in str(mcp_resp["result"]["structuredContent"])
+
+        # 3) ll study amend-pipeline with --workspace must block absolute path in --argv!
+        c_ap, b_ap = _run_cli(
+            ["study", "amend-pipeline", "p02-study", "--stage", "post",
+             "--argv", json.dumps([sys.executable, str(ws / "post.py")]),
+             "--workspace", str(ws), "--json"],
+            client=client,
+        )
+        assert c_ap == 1 and isinstance(b_ap, dict) and "Absolute path" in str(b_ap.get("message", ""))
+
+        # 4) ll stage retry --with-snapshot with absolute path in --with-spec must fail cleanly (no KeyError!).
+        good_replies = submit_multi_arm(client, {
+            "schema_version": RECIPE_SCHEMA_V23,
+            "study_id": "p02-study",
+            "eval_contract_id": "val",
+            "arms": [{
+                "arm_id": "ok1",
+                "stages": [
+                    {"id": "fit", "role": "fit", "argv": [sys.executable, "train.py"], "outputs": {"m": "m.json"}},
+                    {"id": "post", "role": "postprocess", "needs": ["fit"], "inputs": {"m": "stage:fit/m"},
+                     "argv": [sys.executable, "post.py"]},
+                ],
+            }],
+        }, workspace=ws)
+        aid = good_replies["ok1"].body["response"]["attempt"]["attempt_id"]
+        client.wait(targets=[aid], timeout_s=15.0)
+        c_ret, b_ret = _run_cli(
+            ["stage", "retry", aid, "--from", "post", "--with-snapshot", "--workspace", str(ws),
+             "--with-spec", json.dumps({"argv": [sys.executable, str(ws / "post.py")]}), "--json"],
+            client=client,
+        )
+        assert c_ret == 1 and isinstance(b_ret, dict)
+        assert "Absolute path" in str(b_ret.get("message", ""))
+
+
+def test_v23_p1_1_queue_inject_high_priority_and_priority_clamping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-1: High queue inject priority and attempt+stage priority sums > 10000 must clamp and run cleanly."""
+    state_dir = tmp_path / "state"
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.setenv("LOOPLAB_STATE_DIR", str(state_dir))
+    (ws / "ok.py").write_text(
+        "import json, os\n"
+        "with open(os.environ['LOOPLAB_METRICS_PATH'], 'w') as f:\n"
+        "    json.dump({'score': 0.77}, f)\n",
+        encoding="utf-8",
+    )
+
+    with build_local_runtime(state_dir, volatile_demo=True) as runtime:
+        runtime.supervisor._interval = 0.05
+        runtime.supervisor.start()
+        client = LoopLabClient(runtime.service, runtime.owner)
+        _run_cli(
+            ["start", "p11-study", "--preset", "classic-ml-fast", "--contract", "val", "--json"],
+            client=client,
+        )
+
+        # 1) ll queue inject --cmd --priority 6000 must not double-add to 12000 or hang in READY!
+        c_inj, b_inj = _run_cli(
+            ["queue", "inject", "--study", "p11-study", "--priority", "6000",
+             "--workspace", str(ws), "--cmd", f"{sys.executable} ok.py", "--json"],
+            client=client,
+        )
+        assert c_inj == 0 and isinstance(b_inj, dict)
+        aid1 = b_inj["response"]["attempt"]["attempt_id"]
+
+        # 2) Explicit attempt.priority=8000 + stage.priority_boost=8000 (sum=16000) must clamp to 10000 and succeed!
+        r2 = submit_multi_arm(client, {
+            "schema_version": RECIPE_SCHEMA_V23,
+            "study_id": "p11-study",
+            "eval_contract_id": "val",
+            "arms": [{
+                "arm_id": "boosted",
+                "priority": 8000,
+                "stages": [{
+                    "id": "fit", "role": "fit",
+                    "argv": [sys.executable, "ok.py"],
+                    "priority_boost": 8000,
+                }],
+            }],
+        }, workspace=ws)
+        aid2 = r2["boosted"].body["response"]["attempt"]["attempt_id"]
+        waited = client.wait(targets=[aid1, aid2], timeout_s=15.0)
+        assert waited["timed_out"] is False
+        snap = client.status(study_id="p11-study", detail="full")
+        by_id = {a["attempt_id"]: a for a in snap["attempts"]}
+        assert by_id[aid1]["state"] == "SUCCEEDED"
+        assert by_id[aid2]["state"] == "SUCCEEDED"
+
+
+def test_v23_p1_2_amend_pipeline_validates_zero_waiting_budget_and_applies_to_future_attempts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-2: amend-pipeline rejects score argv with 0 WAITING, enforces budget, and applies to future/retry runs."""
+    state_dir = tmp_path / "state"
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.setenv("LOOPLAB_STATE_DIR", str(state_dir))
+    (ws / "fit.py").write_text(
+        "import json, os, time\n"
+        "time.sleep(0.5)\n"
+        "with open(os.path.join(os.environ['LOOPLAB_OUT_DIR'], 'out.json'), 'w') as f:\n"
+        "    json.dump({'ok': 1}, f)\n",
+        encoding="utf-8",
+    )
+    (ws / "broken_post.py").write_text("import sys; sys.exit(3)\n", encoding="utf-8")
+    (ws / "fixed_post.py").write_text(
+        "import json, os\n"
+        "with open(os.environ['LOOPLAB_METRICS_PATH'], 'w') as f:\n"
+        "    json.dump({'score': 0.93, 'from_amended': 1.0}, f)\n",
+        encoding="utf-8",
+    )
+
+    sim_2gpu = SimulatedAcceleratorProvider(vendor="nvidia", count=2, cpu_cores=8)
+    with build_local_runtime(state_dir, volatile_demo=True, inventory_provider=sim_2gpu) as runtime:
+        runtime.supervisor._interval = 0.05
+        runtime.supervisor.start()
+        client = LoopLabClient(runtime.service, runtime.owner)
+        _run_cli(
+            ["start", "p12-study", "--preset", "classic-ml-fast", "--contract", "val",
+             "--device-hours-cap", "1.0", "--json"],
+            client=client,
+        )
+
+        # 1) With ZERO active WAITING stages, patching score with user argv MUST fail closed!
+        c_hack, b_hack = _run_cli(
+            ["study", "amend-pipeline", "p12-study", "--stage", "score",
+             "--argv", json.dumps([sys.executable, "fixed_post.py"]), "--json"],
+            client=client,
+        )
+        assert c_hack == 1 and isinstance(b_hack, dict)
+
+        # 2) Submit arm that fails on broken_post.py; wait for it to fail first.
+        base_recipe = {
+            "schema_version": RECIPE_SCHEMA_V23,
+            "study_id": "p12-study",
+            "eval_contract_id": "val",
+            "common": {
+                "stages": [
+                    {"id": "fit", "role": "fit", "argv": [sys.executable, "fit.py"],
+                     "resources": {"cpu_cores": 1, "accelerators": 0}, "outputs": {"out": "out.json"}},
+                    {"id": "post", "role": "postprocess", "needs": ["fit"],
+                     "inputs": {"out": "stage:fit/out"}, "argv": [sys.executable, "broken_post.py"],
+                     "resources": {"cpu_cores": 1, "accelerators": 0}},
+                ],
+            },
+            "arms": [{"arm_id": "early"}],
+        }
+        r_early = submit_multi_arm(client, base_recipe, workspace=ws)
+        early_aid = r_early["early"].body["response"]["attempt"]["attempt_id"]
+        client.wait(targets=[early_aid], timeout_s=15.0)
+
+        # 3) Submit an active arm so 'post' is WAITING, and attempt a budget-busting GPU amendment -> MUST fail!
+        r_live = submit_multi_arm(client, {**base_recipe, "arms": [{"arm_id": "live_cap"}]}, workspace=ws)
+        live_aid = r_live["live_cap"].body["response"]["attempt"]["attempt_id"]
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            snap = client.status(study_id="p12-study", detail="full")
+            st = next(s for s in snap["stages"] if s["attempt_id"] == live_aid and s["stage_id"] == "fit")
+            if st["state"] == "RUNNING":
+                break
+            time.sleep(0.05)
+        c_cap, _ = _run_cli(
+            ["study", "amend-pipeline", "p12-study", "--stage", "post", "--attempt", live_aid,
+             "--spec", json.dumps({
+                 "post": {
+                     "resources": {"cpu_cores": 1, "accelerator_count": 2, "accelerator_vendor": "nvidia"},
+                     "timeout_s": 7200.0,
+                 },
+             }), "--json"],
+            client=client,
+        )
+        assert c_cap == 1
+
+        # 4) Legitimate hot amendment fixing 'post' -> updates revision.pipeline_spec AND live WAITING stage!
+        c_fix, _ = _run_cli(
+            ["study", "amend-pipeline", "p12-study", "--stage", "post",
+             "--argv", json.dumps([sys.executable, "fixed_post.py"]), "--json"],
+            client=client,
+        )
+        assert c_fix == 0
+
+        # 5) Brand-new future attempt submitting the OLD recipe (broken_post.py) inherits fixed_post.py!
+        r_future = submit_multi_arm(client, {**base_recipe, "arms": [{"arm_id": "future_arm"}]}, workspace=ws)
+        future_aid = r_future["future_arm"].body["response"]["attempt"]["attempt_id"]
+
+        # 6) Retrying earlier failed attempt from 'post' WITHOUT --with-spec also inherits fixed_post.py!
+        c_ret, b_ret = _run_cli(["stage", "retry", early_aid, "--from", "post", "--json"], client=client)
+        assert c_ret == 0 and isinstance(b_ret, dict)
+        retry_aid = b_ret["attempt_id"]
+
+        client.wait(targets=[live_aid, future_aid, retry_aid], timeout_s=20.0)
+        snap_end = client.status(study_id="p12-study", detail="full")
+        by_id = {a["attempt_id"]: a for a in snap_end["attempts"]}
+        for aid in (live_aid, future_aid, retry_aid):
+            assert by_id[aid]["state"] == "SUCCEEDED", (aid, by_id[aid])
+            assert by_id[aid]["metrics"]["from_amended"] == pytest.approx(1.0)
+
+
+def test_v23_p1_3_unified_strategy_context_auto_unpark_freehand_wins_and_transitions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-3: auto_unpark shares lineage candidate fields (metric_delta, is_valid); freehand wins & transitions work."""
+    state_dir = tmp_path / "state"
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.setenv("LOOPLAB_STATE_DIR", str(state_dir))
+
+    (ws / "fit.py").write_text(
+        "import argparse, json, os\n"
+        "p = argparse.ArgumentParser()\n"
+        "p.add_argument('--val', type=float, required=True)\n"
+        "a = p.parse_args()\n"
+        "with open(os.path.join(os.environ['LOOPLAB_OUT_DIR'], 'pred.json'), 'w') as f:\n"
+        "    json.dump({'val': a.val}, f)\n",
+        encoding="utf-8",
+    )
+    _write_project_evaluator(
+        ws,
+        contract_id="c_fast",
+        endpoint="score",
+        direction="max",
+        script_body=(
+            "import json, os\n"
+            "with open(os.environ['LOOPLAB_INPUT_PRED']) as f:\n"
+            "    data = json.load(f)\n"
+            "with open(os.environ['LOOPLAB_METRICS_PATH'], 'w') as f:\n"
+            "    json.dump({'score': data['val']}, f)\n"
+        ),
+    )
+
+    with build_local_runtime(state_dir, volatile_demo=True, workspace=ws) as runtime:
+        runtime.supervisor._interval = 0.05
+        runtime.supervisor.start()
+        client = LoopLabClient(runtime.service, runtime.owner)
+        cfg = discover_project_config(ws)
+        client.start(
+            create_spec={"study_id": "p13-study", "task_key": "ml"},
+            domain="ml",
+            protocol={
+                "eval_contracts": [d.to_wire(cfg.contracts[0])],
+                "experiment_strategy": {
+                    "mode": "freehand",
+                    "execution_mode": "auto_unpark",
+                    "promote_if": "metric_delta >= 0.02 and is_valid == True",
+                    "tiers": [{"id": "fast", "contract_id": "c_fast", "promote_if": "metric_delta >= 0.02"}],
+                    "transitions": [{
+                        "from_tier": "fast",
+                        "to_tier": "full",
+                        "when": "metric_delta >= 0.02 and is_valid == True",
+                    }],
+                },
+            },
+        )
+        stage_tpl = [
+            {"id": "fit", "role": "fit", "argv": [sys.executable, "fit.py", "--val", "0.70"],
+             "outputs": {"pred": "pred.json"}},
+            {"id": "score", "role": "score", "needs": ["fit"],
+             "inputs": {"pred": "stage:fit/pred"}, "evaluator_ref": "contract:c_fast"},
+        ]
+        # Submit control (0.70), then treatment (0.75, delta=+0.05) + parked child depending on treatment.
+        r_ctrl = submit_multi_arm(client, {
+            "schema_version": RECIPE_SCHEMA_V23, "study_id": "p13-study", "eval_contract_id": "c_fast",
+            "arms": [{"arm_id": "ctrl", "stages": stage_tpl}],
+        }, workspace=ws)
+        ctrl_id = r_ctrl["ctrl"].body["response"]["attempt"]["attempt_id"]
+        client.wait(targets=[ctrl_id], timeout_s=15.0)
+
+        r_treat = submit_multi_arm(client, {
+            "schema_version": RECIPE_SCHEMA_V23, "study_id": "p13-study", "eval_contract_id": "c_fast",
+            "arms": [{"arm_id": "treat", "control_exp_id": ctrl_id, "stages": stage_tpl,
+                      "overrides": {"--val": 0.75}}],
+        }, workspace=ws)
+        treat_id = r_treat["treat"].body["response"]["attempt"]["attempt_id"]
+        r_child = submit_multi_arm(client, {
+            "schema_version": RECIPE_SCHEMA_V23, "study_id": "p13-study", "eval_contract_id": "c_fast",
+            "arms": [{"arm_id": "child", "parent_attempt_ids": [treat_id], "start_parked": True,
+                      "stages": stage_tpl, "overrides": {"--val": 0.80}}],
+        }, workspace=ws)
+        child_id = r_child["child"].body["response"]["attempt"]["attempt_id"]
+
+        client.wait(targets=[treat_id, child_id], timeout_s=20.0)
+        snap = client.status(study_id="p13-study", detail="full")
+        by_id = {a["attempt_id"]: a for a in snap["attempts"]}
+        # Identical predicate 'metric_delta >= 0.02 and is_valid == True' unparked child!
+        assert by_id[child_id]["state"] == "SUCCEEDED"
+        assert by_id[child_id]["plan"].get("parked") is False
+
+        # Record GO + CLEAN on ctrl and child (freehand without anchor_attempt_id!) -> clean_wins counted!
+        for aid in (ctrl_id, child_id):
+            vc, _ = _run_cli(
+                ["verdict", aid, "--study", "p13-study", "--decision", "GO",
+                 "--impl", "CLEAN", "--summary", "Verified win", "--json"],
+                client=client,
+            )
+            assert vc == 0
+        _, lin = _run_cli(["lineage", "--study", "p13-study", "--json"], client=client)
+        assert isinstance(lin, dict)
+        summary = lin["strategy_summary"]
+        assert summary["clean_wins_since_anchor"] == 2
+        assert any(t["attempt_id"] == treat_id and t["to_tier"] == "full" for t in summary["transitions"])
+
+
+def test_v23_p1_4_local_process_expands_embedded_looplab_env_vars(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-4: LocalProcessBackend expands $LOOPLAB_* and ${LOOPLAB_*} inside path suffixes and --flag= values."""
+    from looplab.adapters.compute.local_process import LocalProcessBackend
+
+    env = {
+        "LOOPLAB_OUT_DIR": "/work/out",
+        "LOOPLAB_INPUT_PREDICTIONS": "/work/in/pred.json",
+        "LOOPLAB_METRICS_PATH": "/work/metrics.json",
+    }
+    argv = (
+        "python3",
+        "script.py",
+        "$LOOPLAB_OUT_DIR/weights.receipt.json",
+        "${LOOPLAB_OUT_DIR}/x.json",
+        "--pred=$LOOPLAB_INPUT_PREDICTIONS",
+        "--metrics=${LOOPLAB_METRICS_PATH}",
+        "$HOME/unchanged",
+        "$LOOPLAB_UNKNOWN_VAR/keep",
+    )
+    expanded = LocalProcessBackend._expand_prepared_argv(argv, env)
+    assert expanded == (
+        "python3",
+        "script.py",
+        "/work/out/weights.receipt.json",
+        "/work/out/x.json",
+        "--pred=/work/in/pred.json",
+        "--metrics=/work/metrics.json",
+        "$HOME/unchanged",
+        "$LOOPLAB_UNKNOWN_VAR/keep",
+    )
+
+    # Also verify end-to-end execution using embedded $LOOPLAB_OUT_DIR/out.json without bash -c!
+    state_dir = tmp_path / "state"
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.setenv("LOOPLAB_STATE_DIR", str(state_dir))
+    (ws / "embed.py").write_text(
+        "import argparse, json\n"
+        "p = argparse.ArgumentParser()\n"
+        "p.add_argument('--out-file', required=True)\n"
+        "p.add_argument('--metrics-file', required=True)\n"
+        "a = p.parse_args()\n"
+        "with open(a.out_file, 'w') as f:\n"
+        "    json.dump({'ok': True}, f)\n"
+        "with open(a.metrics_file, 'w') as f:\n"
+        "    json.dump({'score': 0.66}, f)\n",
+        encoding="utf-8",
+    )
+    with build_local_runtime(state_dir, volatile_demo=True) as runtime:
+        runtime.supervisor._interval = 0.05
+        runtime.supervisor.start()
+        client = LoopLabClient(runtime.service, runtime.owner)
+        _run_cli(
+            ["start", "p14-study", "--preset", "classic-ml-fast", "--contract", "val", "--json"],
+            client=client,
+        )
+        replies = submit_multi_arm(client, {
+            "schema_version": RECIPE_SCHEMA_V23,
+            "study_id": "p14-study",
+            "eval_contract_id": "val",
+            "arms": [{
+                "arm_id": "a1",
+                "stages": [{
+                    "id": "fit", "role": "fit",
+                    "argv": [
+                        sys.executable, "embed.py",
+                        "--out-file=$LOOPLAB_OUT_DIR/out.json",
+                        "--metrics-file=${LOOPLAB_METRICS_PATH}",
+                    ],
+                    "outputs": {"out": "out.json"},
+                }],
+            }],
+        }, workspace=ws)
+        aid = replies["a1"].body["response"]["attempt"]["attempt_id"]
+        client.wait(targets=[aid], timeout_s=15.0)
+        att = next(a for a in client.status(study_id="p14-study", detail="full")["attempts"]
+                   if a["attempt_id"] == aid)
+        assert att["state"] == "SUCCEEDED"
+        assert att["metrics"]["score"] == pytest.approx(0.66)
+
+
+def test_v23_p1_5_report_bundle_resolves_control_submiteval_and_parent_verdict() -> None:
+    """P1-5: build_report_bundle resolves child SubmitEval for BOTH control & treatment and keeps parent verdict."""
+    contract = {
+        "eval_contract_id": "open_v2",
+        "closure_sha256": "a" * 64,
+        "release_id": "v2",
+        "endpoint": "ndcg",
+        "direction": "max",
+    }
+    snapshot = {
+        "experiments": [
+            {"experiment_id": "exp_ctrl", "study_id": "s1", "arm_name": "ctrl", "eval_contract": contract},
+            {"experiment_id": "exp_ctrl_ev", "study_id": "s1", "arm_name": "ctrl-eval", "eval_contract": contract},
+            {
+                "experiment_id": "exp_treat", "study_id": "s1", "arm_name": "treat",
+                "eval_contract": contract, "control_exp_id": "exp_ctrl",
+            },
+            {"experiment_id": "exp_treat_ev", "study_id": "s1", "arm_name": "treat-eval", "eval_contract": contract},
+        ],
+        "attempts": [
+            {
+                "attempt_id": "att_ctrl", "experiment_id": "exp_ctrl", "study_id": "s1", "attempt_no": 1,
+                "attempt_kind": "experiment", "state": "SUCCEEDED",
+                "measurement_validity": "UNVERIFIED_SELF_REPORTED", "metrics": {"ndcg": 0.10},
+                "protocol_rev": 1,
+            },
+            {
+                "attempt_id": "att_ctrl_ev", "experiment_id": "exp_ctrl_ev", "study_id": "s1", "attempt_no": 1,
+                "attempt_kind": "eval", "parent_attempt_id": "att_ctrl", "state": "SUCCEEDED",
+                "measurement_validity": "VALID_OBSERVED", "metrics": {"ndcg": 0.50},
+                "protocol_rev": 1,
+            },
+            {
+                "attempt_id": "att_treat", "experiment_id": "exp_treat", "study_id": "s1", "attempt_no": 1,
+                "attempt_kind": "experiment", "state": "SUCCEEDED",
+                "measurement_validity": "UNVERIFIED_SELF_REPORTED", "metrics": {"ndcg": 0.20},
+                "scientific_assessment": "GO", "implementation_assessment": "CLEAN",
+                "protocol_rev": 1,
+            },
+            {
+                "attempt_id": "att_treat_ev", "experiment_id": "exp_treat_ev", "study_id": "s1", "attempt_no": 1,
+                "attempt_kind": "eval", "parent_attempt_id": "att_treat", "state": "SUCCEEDED",
+                "measurement_validity": "VALID_OBSERVED", "metrics": {"ndcg": 0.65},
+                "scientific_assessment": "PENDING", "implementation_assessment": "NOT_CHECKED",
+                "protocol_rev": 1,
+            },
+        ],
+        "stages": [],
+    }
+    bundle = build_report_bundle(snapshot, "att_treat")
+    assert bundle["measurement_validity"] == "VALID_OBSERVED"
+    assert bundle["eval_attempt_id"] == "att_treat_ev"
+    assert bundle["metrics_summary"]["ndcg"]["value"] == pytest.approx(0.65)
+    assert bundle["metrics_summary"]["ndcg"]["delta_vs_ctrl"] == pytest.approx(0.15)
+    assert not any(item.startswith("control_baseline:") for item in bundle["missing_evidence"])
+    assert bundle["scientific_assessment"] == "GO"
+    assert bundle["implementation_assessment"] == "CLEAN"
+
+
+def test_v23_p2_1_p2_2_p2_3_empty_request_guard_bool_in_ast_multi_receipt_and_pyproject(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P2-1..P2-3: empty --request guard, strict bool vs int in AST `in`, multi-receipt stage, pyproject v2.3.0."""
+    # P2-2: Strict bool vs int/float in AST `in` and `not in`!
+    assert compile_strategy_predicate("0.0 in (False,)")({}) is False
+    assert compile_strategy_predicate("1 in (True,)")({}) is False
+    assert compile_strategy_predicate("0.0 not in (False,)")({}) is True
+    assert compile_strategy_predicate("False in (False,)")({}) is True
+
+    # P2-3: pyproject.toml version == 2.3.0 and markdown publisher entry point present!
+    pyproject_text = (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version = "2.3.0"' in pyproject_text
+    assert 'markdown = "looplab.adapters.delivery.markdown_publisher:MarkdownReportPublisher"' in pyproject_text
+
+    state_dir = tmp_path / "state"
+    ws = tmp_path / "ws"
+    ext_dir = tmp_path / "ext"
+    ws.mkdir()
+    ext_dir.mkdir()
+    monkeypatch.setenv("LOOPLAB_STATE_DIR", str(state_dir))
+
+    (ws / "multi_rec.py").write_text(
+        "import hashlib, json, os\n"
+        "ext = os.environ['EXT_DIR']\n"
+        "out = os.environ['LOOPLAB_OUT_DIR']\n"
+        "for name, fname in (('weights', 'w.receipt.json'), ('preds', 'p.receipt.json')):\n"
+        "    blob = f'data:{name}'.encode()\n"
+        "    target = os.path.join(ext, f'{name}.bin')\n"
+        "    with open(target, 'wb') as f:\n"
+        "        f.write(blob)\n"
+        "    rec = {\n"
+        "        'schema': 'looplab.output-receipt/v1',\n"
+        "        'output_name': name,\n"
+        "        'local_uri': 'local://' + target,\n"
+        "        'bytes': len(blob),\n"
+        "        'sha256': hashlib.sha256(blob).hexdigest(),\n"
+        "    }\n"
+        "    with open(os.path.join(out, fname), 'w') as f:\n"
+        "        json.dump(rec, f)\n"
+        "with open(os.environ['LOOPLAB_METRICS_PATH'], 'w') as f:\n"
+        "    json.dump({'score': 0.80}, f)\n",
+        encoding="utf-8",
+    )
+
+    with build_local_runtime(state_dir, volatile_demo=True) as runtime:
+        runtime.supervisor._interval = 0.05
+        runtime.supervisor.start()
+        client = LoopLabClient(runtime.service, runtime.owner)
+
+        # P2-1: ll start --request with eval_contracts=[] MUST fail closed without --no-contract!
+        empty_req = json.dumps({
+            "create_spec": {"study_id": "zombie-blocked", "task_key": "ml"},
+            "domain": "ml",
+            "protocol": {"eval_contracts": []},
+        })
+        c_bad, b_bad = _run_cli(["start", "--request", empty_req, "--json"], client=client)
+        assert c_bad == 1 and isinstance(b_bad, dict)
+        assert "eval_contracts" in str(b_bad.get("message", ""))
+
+        # Explicit --no-contract allows it when intentionally requested!
+        c_ok_empty, _ = _run_cli(["start", "--request", empty_req, "--no-contract", "--json"], client=client)
+        assert c_ok_empty == 0
+
+        # MCP `start` with eval_contracts=[] MUST also fail closed unless allow_empty_contracts=True!
+        mcp_srv = MCPServer(client)
+        mcp_bad = mcp_srv.handle({
+            "jsonrpc": "2.0", "id": 31, "method": "tools/call",
+            "params": {
+                "name": "start",
+                "arguments": {
+                    "create_spec": {"study_id": "mcp-zombie-blocked", "task_key": "ml"},
+                    "domain": "ml",
+                    "protocol": {"eval_contracts": []},
+                },
+            },
+        })
+        assert mcp_bad is not None and mcp_bad["result"]["isError"] is True
+        assert "eval_contracts" in str(mcp_bad["result"]["structuredContent"])
+        mcp_bad_omitted = mcp_srv.handle({
+            "jsonrpc": "2.0", "id": 310, "method": "tools/call",
+            "params": {
+                "name": "start",
+                "arguments": {
+                    "create_spec": {"study_id": "mcp-zombie-omitted", "task_key": "ml"},
+                    "domain": "ml",
+                    "protocol": {},
+                },
+            },
+        })
+        assert mcp_bad_omitted is not None and mcp_bad_omitted["result"]["isError"] is True
+        assert "eval_contracts" in str(mcp_bad_omitted["result"]["structuredContent"])
+        mcp_ok = mcp_srv.handle({
+            "jsonrpc": "2.0", "id": 32, "method": "tools/call",
+            "params": {
+                "name": "start",
+                "arguments": {
+                    "create_spec": {"study_id": "mcp-zombie-explicit", "task_key": "ml"},
+                    "domain": "ml",
+                    "protocol": {"eval_contracts": []},
+                    "allow_empty_contracts": True,
+                },
+            },
+        })
+        assert mcp_ok is not None and mcp_ok["result"]["isError"] is False
+
+        # P2-3: Multiple looplab.output-receipt/v1 outputs on one stage preserved in receipts_by_output & bundle!
+        _run_cli(
+            ["start", "p23-study", "--preset", "classic-ml-fast", "--contract", "val", "--json"],
+            client=client,
+        )
+        replies = submit_multi_arm(client, {
+            "schema_version": RECIPE_SCHEMA_V23,
+            "study_id": "p23-study",
+            "eval_contract_id": "val",
+            "arms": [{
+                "arm_id": "two_receipts",
+                "env": {"EXT_DIR": str(ext_dir)},
+                "stages": [{
+                    "id": "fit", "role": "fit",
+                    "argv": [sys.executable, "multi_rec.py"],
+                    "outputs": {"weights": "w.receipt.json", "preds": "p.receipt.json"},
+                }],
+            }],
+        }, workspace=ws)
+        aid = replies["two_receipts"].body["response"]["attempt"]["attempt_id"]
+        client.wait(targets=[aid], timeout_s=15.0)
+        snap = client.status(study_id="p23-study", detail="full")
+        stage = next(s for s in snap["stages"] if s["attempt_id"] == aid and s["stage_id"] == "fit")
+        by_out = stage["external_checkpoint"].get("receipts_by_output", {})
+        assert set(by_out) == {"weights", "preds"}
+        bundle = build_report_bundle(snap, aid)
+        assert "weights" in bundle["receipt_refs"] and "preds" in bundle["receipt_refs"]

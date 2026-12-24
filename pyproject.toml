@@ -1,6 +1,6 @@
 [project]
 name = "looplab"
-version = "2.1.0"
+version = "2.3.0"
 description = "LoopLab scientific execution and evidence authority"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -64,6 +64,7 @@ mlflow = "looplab.adapters.delivery.mlflow_sink:MLflowSink"
 [project.entry-points."looplab.publisher"]
 outbox = "looplab.adapters.delivery.outbox_publisher:FencedPublisher"
 confluence = "looplab.adapters.delivery.confluence_plugin:ConfluencePublisher"
+markdown = "looplab.adapters.delivery.markdown_publisher:MarkdownReportPublisher"
 
 [project.entry-points."looplab.blade_registry"]
 sqlite = "looplab.blades.registry:SQLiteBladeRegistry"

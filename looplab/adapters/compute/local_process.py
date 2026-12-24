@@ -6,6 +6,7 @@ import ctypes
 import fcntl
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -644,20 +645,16 @@ class LocalProcessBackend:
     def _expand_prepared_argv(
         argv: tuple[str, ...], prepared_env: Mapping[str, str] | None,
     ) -> tuple[str, ...]:
-        """Resolve exact $LOOPLAB_* token references from the stage's prepared environment."""
+        """Resolve $LOOPLAB_* and ${LOOPLAB_*} references inside stage argv tokens from prepared_env."""
         if not prepared_env:
             return argv
-        expanded: list[str] = []
-        for token in argv:
-            if token.startswith("$LOOPLAB_"):
-                key = token[1:]
-                expanded.append(prepared_env.get(key, token))
-            elif token.startswith("${LOOPLAB_") and token.endswith("}"):
-                key = token[2:-1]
-                expanded.append(prepared_env.get(key, token))
-            else:
-                expanded.append(token)
-        return tuple(expanded)
+        pattern = re.compile(r"\$\{(LOOPLAB_[A-Z0-9_]+)\}|\$(LOOPLAB_[A-Z0-9_]+)")
+
+        def replace_token(match: re.Match[str]) -> str:
+            key = match.group(1) or match.group(2)
+            return prepared_env.get(key, match.group(0))
+
+        return tuple(pattern.sub(replace_token, token) for token in argv)
 
     def _open_launch_gate(
         self, runner: subprocess.Popen[bytes], path: Path, record: dict[str, object], grant: ExecutionGrant,

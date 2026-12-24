@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
+import re
 from typing import Any
 
 import yaml
@@ -17,6 +18,7 @@ from looplab.runtime.workspace import contained_path, secure_regular
 EVALUATORS_SCHEMA_ID = "looplab.evaluators/v1"
 REPORTING_SCHEMA_ID = "looplab.reporting/v1"
 _MAX_YAML_BYTES = 256 * 1024
+_HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,6 +44,10 @@ class ProjectConfig:
     @property
     def open_evaluators(self) -> dict[str, tuple[str, ...]]:
         return {f"contract:{item.contract.eval_contract_id}": item.argv for item in self.evaluators}
+
+    @property
+    def evaluator_specs(self) -> dict[str, LoadedEvaluator]:
+        return {f"contract:{item.contract.eval_contract_id}": item for item in self.evaluators}
 
 
 def _read_yaml_object(path: Path) -> dict[str, Any]:
@@ -149,7 +155,12 @@ def load_project_evaluators(workspace: Path) -> tuple[LoadedEvaluator, ...]:
             closure_sha = computed
         else:
             pinned = str(raw_sha).strip().lower()
-            if closure_files and pinned != computed:
+            if not _HEX64.fullmatch(pinned):
+                raise ProtocolError(
+                    ErrorCode.ADMISSION_REFUSED,
+                    f"Evaluator {contract_id!r} closure_sha256 must be a 64-character lowercase hex digest",
+                )
+            if pinned != computed:
                 raise ProtocolError(
                     ErrorCode.ADMISSION_REFUSED,
                     f"Evaluator {contract_id!r} closure_sha256 mismatch (expected {pinned}, got {computed})",
