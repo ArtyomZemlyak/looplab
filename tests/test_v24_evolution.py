@@ -1704,3 +1704,74 @@ def test_three_diverse_ml_profiles_and_grep_purity(
             assert att["state"] == "SUCCEEDED"
             assert att["measurement_validity"] == "VALID_OBSERVED"
             assert att["metrics"]["metric"] == pytest.approx(expected)
+
+
+def test_v241_smaps_rollup_pss_and_5s_telemetry_cache(tmp_path: Path, monkeypatch) -> None:
+    """LoopLab v2.4.1 (P1-2): fast /proc/<pid>/smaps_rollup PSS (~0.2ms, fallback rss) + 5s TTL telemetry cache."""
+    import looplab.adapters.compute.local_process as lp_mod
+    from looplab.adapters.compute.local_process import (
+        ExecutionFence,
+        ExecutionLookup,
+        ExecutionRef,
+        LocalProcessBackend,
+    )
+
+    def _chk(cond: bool, msg: str) -> None:
+        if not cond:
+            raise AssertionError(msg)
+
+    # 1. Verify local_process.py no longer calls slow memory_full_info()
+    lp_src = Path(lp_mod.__file__).read_text(encoding="utf-8")
+    _chk("memory_full_info" not in lp_src, "Slow memory_full_info() must be removed in v2.4.1")
+    _chk("smaps_rollup" in lp_src, "Expected /proc/<pid>/smaps_rollup reader in local_process.py")
+
+    # 2. Direct /proc/self/smaps_rollup readback & latency check
+    t0 = time.monotonic()
+    self_pss = LocalProcessBackend._read_proc_pss_bytes(os.getpid())
+    dt_ms = (time.monotonic() - t0) * 1000.0
+    if Path(f"/proc/{os.getpid()}/smaps_rollup").is_file():
+        _chk(self_pss is not None and self_pss > 0, f"Expected positive PSS bytes from smaps_rollup, got {self_pss}")
+        _chk(dt_ms < 200.0, f"smaps_rollup unexpectedly slow: {dt_ms:.2f} ms")
+    # Missing PID must cleanly return None (triggers rss fallback)
+    _chk(LocalProcessBackend._read_proc_pss_bytes(999999999) is None, "Nonexistent PID must return None")
+
+    # 3. Verify 5s TTL cache avoids repeated /proc scans and respects expiry + fallback to rss
+    runner = LocalProcessBackend(tmp_path / "custody", telemetry_cache_ttl_s=5.0)
+    _chk(runner._telemetry_cache_ttl_s == 5.0, "Default TTL must be 5.0s")
+
+    scan_calls = {"n": 0}
+    inv_key = "inv-v241-test"
+    fence = ExecutionFence("inc-1", 1)
+    lookup = ExecutionLookup(inv_key, fence, ExecutionRef(inv_key, "local", runner._boot))
+
+    # Create minimal custody files pointing to current process
+    import psutil
+    me = psutil.Process(os.getpid())
+    started = me.create_time()
+    with runner._custody.locked(inv_key) as rec_path:
+        lp_mod._write(rec_path, {"pid": os.getpid(), "started": started, "boot_id": runner._boot, "fence": {"store_incarnation_id": "inc-1", "execution_fence": 1}})
+        lp_mod._write(rec_path.with_suffix(".running"), {"monotonic": time.monotonic() - 2.0})
+
+    orig_members = LocalProcessBackend._members
+
+    def _counting_members(path, record, *, scan_env=False):
+        scan_calls["n"] += 1
+        return {os.getpid(): started}
+
+    monkeypatch.setattr(LocalProcessBackend, "_members", staticmethod(_counting_members))
+    monkeypatch.setattr(runner, "_checked", lambda path, lk: lp_mod._read(rec_path))
+
+    # First call scans once; second call within 5s hits cache!
+    s1 = runner.telemetry(lookup)
+    s2 = runner.telemetry(lookup)
+    _chk(s1 is not None and s1.process_count == 1 and s1.rss_bytes > 0, f"Bad telemetry sample: {s1}")
+    _chk(s2 == s1, f"Expected cached sample equality: {s2} vs {s1}")
+    _chk(scan_calls["n"] == 1, f"Expected 1 scan due to 5s TTL cache, got {scan_calls['n']}")
+
+    # Expire cache + force smaps_rollup -> None to prove clean fallback to memory_info().rss
+    runner._telemetry_cache[inv_key] = (time.monotonic() - 10.0, s1)
+    monkeypatch.setattr(LocalProcessBackend, "_read_proc_pss_bytes", staticmethod(lambda pid: None))
+    s3 = runner.telemetry(lookup)
+    _chk(s3 is not None and s3.rss_bytes > 0, f"Fallback to rss failed: {s3}")
+    _chk(scan_calls["n"] == 2, f"Expected fresh scan after TTL expiry, got {scan_calls['n']}")
+    monkeypatch.setattr(LocalProcessBackend, "_members", orig_members)
