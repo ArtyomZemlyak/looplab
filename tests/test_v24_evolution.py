@@ -81,12 +81,13 @@ def _add_eval_script(
     endpoint: str,
     direction: str = "max",
     script_body: str,
+    extra_argv: tuple[str, ...] = (),
     inferential_tier: str = "EXPLORATORY",
     protected_release_digest: str | None = None,
 ) -> dict[str, Any]:
     script = workspace / filename
     script.write_text(script_body, encoding="utf-8")
-    argv = [sys.executable, filename]
+    argv = [sys.executable, filename, *extra_argv]
     digest = compute_closure_digest(workspace, tuple(argv), (filename,))
     entry: dict[str, Any] = {
         "eval_contract_id": contract_id,
@@ -383,15 +384,18 @@ def test_hot_reload_evaluators_and_frozen_snapshot_fallback(
         }, workspace=ws)
         aid1 = rep1["arm_v1"].body["response"]["attempt"]["attempt_id"]
 
-        # WITHOUT restarting runtime, update eval_script.py and evaluators.yaml to v2!
+        # WITHOUT restarting runtime, update evaluators.yaml to v2 with BOTH a new filename AND a new argv flag!
         time.sleep(0.05)
         e_v2 = _add_eval_script(
             ws,
-            filename="eval_script.py",
+            filename="eval_script_v2.py",
             contract_id="rec_eval",
             endpoint="score",
+            extra_argv=("--mode=v2",),
             script_body=(
-                "import json, os\n"
+                "import json, os, sys\n"
+                "if '--mode=v2' not in sys.argv:\n"
+                "    raise SystemExit(2)\n"
                 "with open(os.environ['LOOPLAB_INPUT_PRED']) as f:\n"
                 "    d = json.load(f)\n"
                 "with open(os.environ['LOOPLAB_METRICS_PATH'], 'w') as f:\n"
@@ -431,8 +435,25 @@ def test_hot_reload_evaluators_and_frozen_snapshot_fallback(
         assert att2["state"] == "SUCCEEDED" and att2["measurement_validity"] == "VALID_OBSERVED"
         assert att2["metrics"]["score"] == pytest.approx(0.85)
 
-        # Now tamper eval_script.py WITHOUT updating evaluators.yaml / protocol -> must fail visibly!
-        (ws / "eval_script.py").write_text("import json, os\nopen(os.environ['LOOPLAB_METRICS_PATH'],'w').write('{\"score\":9.9}')\n")
+        # Verify true frozen snapshot fallback (work/.looplab/evaluators.yaml) even with empty _evaluator_history!
+        snap_dto = runtime.service.status(StatusCommand("reload-study", "full"), runtime.owner)
+        att1_dto = next(a for a in snap_dto.attempts if a.attempt_id == aid1)
+        score1_dto = next(s for s in snap_dto.stages if s.attempt_id == aid1 and s.stage_id == "score")
+        work1 = runtime.stage_files.root / score1_dto.invocation_key / "work"
+        assert (work1 / ".looplab" / "evaluators.yaml").is_file()
+        saved_hist = dict(runtime.stage_files._evaluator_history)
+        try:
+            runtime.stage_files._evaluator_history.clear()
+            resolved_c, resolved_argv = runtime.stage_files.resolve_score_evaluator(
+                snap_dto, att1_dto, score1_dto, work1,
+            )
+            assert resolved_c.closure_sha256 == e_v1["closure_sha256"]
+            assert resolved_argv == tuple(e_v1["argv"])
+        finally:
+            runtime.stage_files._evaluator_history.update(saved_hist)
+
+        # Now tamper eval_script_v2.py WITHOUT updating evaluators.yaml / protocol -> must fail visibly!
+        (ws / "eval_script_v2.py").write_text("import json, os\nopen(os.environ['LOOPLAB_METRICS_PATH'],'w').write('{\"score\":9.9}')\n")
         rep3 = submit_multi_arm(client, {
             "schema_version": RECIPE_SCHEMA_V23,
             "study_id": "reload-study",
@@ -1052,6 +1073,20 @@ def test_score_stage_fail_closed_on_empty_or_missing_endpoint(
             assert att["measurement_validity"] != "VALID_OBSERVED"
             assert st["external_checkpoint"].get("settlement_error")
 
+        # Verify P1-C: supervisor._expected_score_endpoint resolves 'ndcg' even with cleared in-memory cache!
+        snap_dto = runtime.service.status(StatusCommand("fc-study", "full"), runtime.owner)
+        score2_dto = next(s for s in snap_dto.stages if s.attempt_id == a2 and s.stage_id == "score")
+        runtime.stage_files._prepared_score_endpoints.clear()
+        expected_ep = runtime.supervisor._expected_score_endpoint(score2_dto)
+        assert expected_ep == "ndcg"
+        failed_obs, _ = runtime.stage_files.settle(
+            score2_dto,
+            d.ExecutionObservation(score2_dto.invocation_key, score2_dto.execution_fence, d.StageState.SUCCEEDED),
+            runtime.owner,
+            expected_endpoint=expected_ep,
+        )
+        assert failed_obs.state == d.StageState.FAILED
+
 
 # ---------------------------------------------------------------------------
 # 8. P0-6: Active study selection, topological DAG, PSS, Bearer/healthz/readonly, global --socket
@@ -1186,7 +1221,7 @@ def test_batch_cpu_eval_anchors_and_leaderboard(
         )
         assert rc == 0
 
-        # Submit ctrl_anchor first so cand_b and cand_c bind its exact experiment_id as control_exp_id.
+        # Submit ctrl_anchor first (using role="postprocess" for predictions, matching multi-stage prod DAGs!).
         rep_ctrl = submit_multi_arm(client, {
             "schema_version": RECIPE_SCHEMA_V23,
             "study_id": "anchor-study",
@@ -1194,10 +1229,10 @@ def test_batch_cpu_eval_anchors_and_leaderboard(
             "arms": [{
                 "arm_id": "ctrl_anchor",
                 "stages": [
-                    {"id": "predict", "role": "predict", "argv": [sys.executable, "predict.py"],
+                    {"id": "predict_lc", "role": "postprocess", "argv": [sys.executable, "predict.py"],
                      "env": {"PRED_VAL": "0.70"}, "outputs": {"predictions": "predictions.json"}},
-                    {"id": "score", "role": "score", "needs": ["predict"],
-                     "inputs": {"predictions": "stage:predict/predictions"}, "evaluator_ref": "contract:eval_v1"},
+                    {"id": "score", "role": "score", "needs": ["predict_lc"],
+                     "inputs": {"predictions": "stage:predict_lc/predictions"}, "evaluator_ref": "contract:eval_v1"},
                 ],
             }],
         }, workspace=ws)
@@ -1282,6 +1317,34 @@ def test_batch_cpu_eval_anchors_and_leaderboard(
             assert v2_rows[a_ctrl]["is_anchor"] is True
             assert v2_rows[a_c]["value"] == pytest.approx(0.85)
             assert v2_rows[a_c]["delta_vs_ctrl"] == pytest.approx(0.10)
+
+        # P1-B: update eval_v2 via `ll amend --add-contract eval_v2` and re-run `ll eval` -> 0 409 collisions!
+        e2_updated = _add_eval_script(
+            ws, filename="eval_v2.py", contract_id="eval_v2", endpoint="acc_v2", direction="max",
+            script_body="import json, os\nd=json.load(open(os.environ['LOOPLAB_INPUT_PREDICTIONS']))\nopen(os.environ['LOOPLAB_METRICS_PATH'],'w').write(json.dumps({'acc_v2': round(d['v'] + 0.08, 4)}))\n",
+        )
+        _write_evaluators_yaml(ws, [e1, e2_updated])
+        rc_am2, _ = _run_cli(
+            ["amend", "anchor-study", "--add-contract", "eval_v2", "--workspace", str(ws), "--json"],
+            client=client,
+        )
+        assert rc_am2 == 0
+        rc_ev2, ev_body2 = _run_cli(
+            ["eval", "--study", "anchor-study", "--contract", "eval_v2",
+             "--attempts", f"{a_ctrl},{a_c}", "--json"],
+            client=client,
+        )
+        assert rc_ev2 == 0 and len(ev_body2["eval_attempt_ids"]) == 2
+        client.wait(targets=ev_body2["eval_attempt_ids"], timeout_s=15.0)
+        snap2 = client.status(study_id="anchor-study", detail="full")
+        updated_vals = {}
+        for eaid in ev_body2["eval_attempt_ids"]:
+            eatt = next(a for a in snap2["attempts"] if a["attempt_id"] == eaid)
+            assert eatt["state"] == "SUCCEEDED"
+            assert eatt["measurement_validity"] == "VALID_OBSERVED"
+            updated_vals[eatt["parent_attempt_id"]] = eatt["metrics"]["acc_v2"]
+        assert updated_vals[a_ctrl] == pytest.approx(0.78)
+        assert updated_vals[a_c] == pytest.approx(0.88)
 
 
 # ---------------------------------------------------------------------------

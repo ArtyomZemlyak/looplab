@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 import errno
 import json
 from math import isfinite
+import os
 import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -71,10 +72,12 @@ class ManagedStageFiles:
         self._prepared_evaluators: dict[str, tuple[str, ...]] = {}
         self._prepared_score_endpoints: dict[str, str] = {}
         self._settlement_errors: dict[str, str] = {}
+        self._evaluator_history: dict[tuple[str, str], LoadedEvaluator] = {}
         self.open_evaluator_specs = dict(open_evaluator_specs or {})
         self.open_evaluators = dict(self._static_open_evaluators)
         for ref, eval_spec in self.open_evaluator_specs.items():
             self.open_evaluators[ref] = eval_spec.argv
+            self._evaluator_history[(ref, eval_spec.contract.closure_sha256)] = eval_spec
         if self._workspace is not None:
             eval_file = self._workspace / ".looplab" / "evaluators.yaml"
             try:
@@ -115,6 +118,7 @@ class ManagedStageFiles:
         new_open = dict(self._static_open_evaluators)
         for ref, spec in new_specs.items():
             new_open[ref] = spec.argv
+            self._evaluator_history[(ref, spec.contract.closure_sha256)] = spec
         self.open_evaluator_specs = new_specs
         self.open_evaluators = new_open
         self._eval_yaml_stamp = stamp
@@ -167,6 +171,17 @@ class ManagedStageFiles:
                 return target_contract, live_spec.argv
         elif ref in self._static_open_evaluators:
             return target_contract, self._static_open_evaluators[ref]
+        # Check append-only in-memory evaluator history verified cryptographically against frozen work.
+        hist_spec = self._evaluator_history.get((ref, target_contract.closure_sha256))
+        if hist_spec is not None:
+            try:
+                hist_digest = compute_closure_digest(work, hist_spec.argv, hist_spec.closure_files)
+            except (OSError, ValueError, ProtocolError):
+                hist_digest = None
+            if hist_digest == target_contract.closure_sha256:
+                return target_contract, hist_spec.argv
+            if hist_digest is not None:
+                actual_digest = hist_digest
         # Fallback to frozen snapshot .looplab/evaluators.yaml verified cryptographically against signed contract.
         if (work / ".looplab" / "evaluators.yaml").is_file():
             try:
@@ -194,6 +209,53 @@ class ManagedStageFiles:
             f"Evaluator {target_contract.eval_contract_id!r} closure_sha256 mismatch: "
             f"expected {target_contract.closure_sha256}, got {actual_digest}",
         )
+
+    def _materialize_eval_closure(
+        self, snapshot: d.AuthoritySnapshot, attempt: d.Attempt, stage: d.StageRun, work: Path,
+    ) -> bool:
+        """Overlay signed closure files from live workspace for eval attempts whose parent predates the contract."""
+        spec = stage.spec
+        if (
+            self._workspace is None
+            or spec is None
+            or attempt.attempt_kind != "eval"
+            or spec.source_ref is not None
+            or attempt.source_ref is not None
+        ):
+            return False
+        self._refresh_workspace_evaluators()
+        ref = spec.evaluator_ref or ""
+        live_spec = self.open_evaluator_specs.get(ref)
+        if live_spec is None:
+            return False
+        experiment = next(row for row in snapshot.experiments if row.experiment_id == attempt.experiment_id)
+        revision = next(
+            row for row in snapshot.revisions
+            if (row.study_id, row.protocol_rev) == (attempt.study_id, attempt.protocol_rev)
+        )
+        contracts_by_ref = {f"contract:{c.eval_contract_id}": c for c in revision.eval_contracts}
+        contracts_by_ref.setdefault(f"contract:{experiment.eval_contract.eval_contract_id}", experiment.eval_contract)
+        target_contract = contracts_by_ref.get(ref)
+        if target_contract is None:
+            return False
+        try:
+            live_digest = compute_closure_digest(self._workspace, live_spec.argv, live_spec.closure_files)
+        except (OSError, ValueError, ProtocolError):
+            return False
+        if live_digest != target_contract.closure_sha256:
+            return False
+        for rel_file in live_spec.closure_files:
+            src = contained_path(self._workspace, rel_file)
+            dst = contained_path(work, rel_file)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if dst.exists() or dst.is_symlink():
+                dst.unlink()
+            with secure_regular(src) as reader, dst.open("xb") as writer:
+                executable = bool(os.fstat(reader.fileno()).st_mode & 0o111)
+                while chunk := reader.read(65536):
+                    writer.write(chunk)
+            dst.chmod(0o555 if executable else 0o444)
+        return True
 
     def _tree(self, ref: d.ArtifactRef, access: d.AccessContext) -> OutputTree:
         row = _read_manifest(self.store, access, ref)
@@ -394,11 +456,17 @@ class ManagedStageFiles:
             _project(self._tree(source_ref, access), work, self.store, access)
         else:
             work.mkdir(parents=True, exist_ok=True)
-        target_contract, resolved_argv = self.resolve_score_evaluator(snapshot, attempt, stage, work)
+        try:
+            target_contract, resolved_argv = self.resolve_score_evaluator(snapshot, attempt, stage, work)
+        except ProtocolError as err:
+            if err.code != ErrorCode.ADMISSION_REFUSED or not self._materialize_eval_closure(
+                snapshot, attempt, stage, work,
+            ):
+                raise
+            target_contract, resolved_argv = self.resolve_score_evaluator(snapshot, attempt, stage, work)
         self._prepared_evaluators[stage.invocation_key] = resolved_argv
         self._prepared_score_endpoints[stage.invocation_key] = target_contract.endpoint
         inputs: dict[str, str] = {}
-        pred_binding = spec.inputs.get("predictions")
         is_in_attempt = attempt.attempt_kind != "eval" or any(
             isinstance(val, str) and val.startswith("stage:") for val in spec.inputs.values()
         )
@@ -427,23 +495,52 @@ class ManagedStageFiles:
                     "Open scoring requires verified stage or artifact inputs",
                 )
         else:
-            digest = str(pred_binding or "").removeprefix("artifact:")
             parent = next((row for row in snapshot.attempts if row.attempt_id == attempt.parent_attempt_id), None)
-            if parent is None or not digest or d.ArtifactRef(digest) not in parent.artifact_refs:
+            if (
+                parent is None
+                or parent.state not in {d.AttemptState.SUCCEEDED, d.AttemptState.REUSED}
+                or not spec.inputs
+            ):
                 raise ProtocolError(
                     ErrorCode.INVALID_REQUEST, "Open scoring requires a settled public prediction manifest",
                 )
-            producers = tuple(item for item in snapshot.stages if item.attempt_id == parent.attempt_id
-                              and item.output_manifest_ref == digest and item.role == "predict")
-            manifest = _read_manifest(self.store, access, d.ArtifactRef(digest))
-            outputs = manifest.get("outputs", {})
-            if len(producers) != 1 or manifest.get("invocation") != producers[0].invocation_key or (
-                not isinstance(outputs, Mapping) or "predictions" not in outputs
-            ):
-                raise ProtocolError(ErrorCode.INVALID_REQUEST, "Predictions are not bound to the settled parent")
-            predictions = root / "inputs" / "predictions"
-            _project(OutputTree.from_wire(outputs["predictions"]), predictions, self.store, access)
-            inputs["predictions"] = str(predictions)
+            for label, raw_binding in spec.inputs.items():
+                if not isinstance(raw_binding, str) or not raw_binding.startswith("artifact:"):
+                    raise ProtocolError(ErrorCode.INVALID_REQUEST, "Unsupported eval stage input binding")
+                digest = raw_binding.removeprefix("artifact:")
+                if not digest or d.ArtifactRef(digest) not in parent.artifact_refs:
+                    raise ProtocolError(
+                        ErrorCode.INVALID_REQUEST, "Open scoring requires a settled public prediction manifest",
+                    )
+                producers = tuple(
+                    item for item in snapshot.stages
+                    if item.attempt_id == parent.attempt_id
+                    and item.output_manifest_ref == digest
+                    and item.state in {d.StageState.SUCCEEDED, d.StageState.REUSED}
+                    and item.role in {"predict", "postprocess", "fit"}
+                )
+                manifest = _read_manifest(self.store, access, d.ArtifactRef(digest))
+                outputs = manifest.get("outputs", {})
+                if len(producers) != 1 or not isinstance(outputs, Mapping):
+                    raise ProtocolError(ErrorCode.INVALID_REQUEST, "Predictions are not bound to the settled parent")
+                producer = producers[0]
+                invocation_ok = manifest.get("invocation") == producer.invocation_key
+                if not invocation_ok and producer.state == d.StageState.REUSED and producer.reused_from_attempt:
+                    invocation_ok = (
+                        manifest.get("attempt_id") == producer.reused_from_attempt
+                        and manifest.get("stage_id") == producer.stage_id
+                    )
+                out_tree = outputs.get(label) if label in outputs else (
+                    outputs.get("predictions") if len(spec.inputs) == 1 else None
+                )
+                if not invocation_ok or out_tree is None:
+                    raise ProtocolError(ErrorCode.INVALID_REQUEST, "Predictions are not bound to the settled parent")
+                target_path = root / "inputs" / label
+                _project(OutputTree.from_wire(out_tree), target_path, self.store, access)
+                inputs[label] = str(target_path)
+        input_env = self._input_env_vars(inputs)
+        if len(inputs) == 1 and "predictions" not in inputs:
+            input_env.setdefault("LOOPLAB_INPUT_PREDICTIONS", next(iter(inputs.values())))
         return work, {
             "LOOPLAB_ATTEMPT_ID": stage.attempt_id,
             "LOOPLAB_RUN_DIR": str(root),
@@ -453,7 +550,7 @@ class ManagedStageFiles:
             "LOOPLAB_METRICS_PATH": str(work / "metrics.json"),
             "LOOPLAB_PROGRESS_PATH": str(work / "PROGRESS.json"),
             "LOOPLAB_STAGE_INPUTS": d.canonical_json(inputs).decode(),
-            **self._input_env_vars(inputs),
+            **input_env,
         }
 
     def _extract_output_receipts(

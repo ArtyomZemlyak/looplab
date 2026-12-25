@@ -299,6 +299,29 @@ def project_skill_files(root: Path) -> dict[str, bytes]:
     return result
 
 
+def project_evaluators_file(source: Path) -> dict[str, bytes]:
+    """Read optional declarative .looplab/evaluators.yaml safely without capturing runtime state dirs."""
+    root = Path(source)
+    cfg_dir = root / ".looplab"
+    eval_path = cfg_dir / "evaluators.yaml"
+    try:
+        with directory_fd(root):
+            pass
+        with directory_fd(cfg_dir):
+            pass
+        if not eval_path.exists():
+            return {}
+        with secure_regular(eval_path) as stream:
+            data = stream.read(SKILL_TREE_LIMIT + 1)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, ProtocolError):
+        return {}
+    if len(data) > SKILL_TREE_LIMIT:
+        raise ProtocolError(ErrorCode.INVALID_REQUEST, ".looplab/evaluators.yaml exceeds 256 KiB snapshot limit")
+    return {".looplab/evaluators.yaml": data}
+
+
 def _copy_skills(destination: Path, files: dict[str, bytes]) -> list[tuple[str, str, bool]]:
     entries = []
     directories = set()
@@ -376,7 +399,7 @@ def snapshot_workspace(
     """Capture working bytes and optional Git provenance without changing the source."""
     source, destination = Path(source), Path(destination)
     provenance = checked_git_provenance(source, forbid_dirty_git=forbid_dirty_git)
-    skills = project_skill_files(source)
+    skills = {**project_skill_files(source), **project_evaluators_file(source)}
     source_root = source.resolve()
     destination_root = destination.resolve()
     if destination_root.is_relative_to(source_root):
@@ -452,7 +475,7 @@ def _index_tree(root: Path, index: Path) -> str:
     rows: list[bytes] = []
     from itertools import chain
 
-    skills = project_skill_files(root)
+    skills = {**project_skill_files(root), **project_evaluators_file(root)}
     paths = chain(
         tree_entries(root, excluded=frozenset({root / ".git", root / ".looplab"})),
         ((root / name, False) for name in sorted(skills)),
@@ -514,7 +537,7 @@ def materialize_workspace(
         if not ignored:
             raise ProtocolError(ErrorCode.INVALID_REQUEST, "In-repository workspace path must be ignored")
     provenance = checked_git_provenance(source, forbid_dirty_git=forbid_dirty_git)
-    skills = project_skill_files(source)
+    skills = {**project_skill_files(source), **project_evaluators_file(source)}
     listed = _git(source, "ls-files", "--cached", "--others", "--exclude-standard", "-z", read_only=True)
     tracked_raw = _git(source, "ls-files", "--cached", "-z", read_only=True)
     git_tracked = {PurePosixPath(os.fsdecode(row)).as_posix() for row in tracked_raw.split(b"\0") if row}

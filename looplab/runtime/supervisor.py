@@ -948,8 +948,8 @@ class RuntimeSupervisor:
         if stage.role != "score" or stage.spec is None:
             return None
         try:
-            snapshot = self._snapshot(stage.study_id)
-        except Exception:  # noqa: BLE001 — fallback to prepared in-memory endpoint
+            snapshot = self._snapshot()
+        except (OSError, ProtocolError):
             return None
         attempt = next((row for row in snapshot.attempts if row.attempt_id == stage.attempt_id), None)
         if attempt is None:

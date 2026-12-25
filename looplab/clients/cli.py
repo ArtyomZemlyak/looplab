@@ -2438,7 +2438,15 @@ def _serve(options: argparse.Namespace) -> int:
         return 0
     finally:
         if runtime is not None:
-            runtime.close()
+            try:
+                runtime.close()
+            except TimeoutError as exc:
+                from contextlib import closing, suppress
+
+                print(f"WARNING: {exc}; forcing passive WAL checkpoint before exit", file=sys.stderr)
+                with suppress(Exception):
+                    with closing(runtime.authority._connect()) as conn:
+                        conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
 
 
 def _recover_local(options: argparse.Namespace) -> Reply:
@@ -3219,7 +3227,9 @@ def batch_eval_cmd(
                 f"Attempt {aid!r} has no settled stage producing output {output_key!r}; "
                 "pass --from-manifest <attempt=sha256> or verify the predict stage output."
             )
-        eval_aid = f"eval-{aid[:24]}-{eval_contract_id[:16]}-{content_digest((aid, eval_contract_id, manifest_sha))[:8]}"
+        contract_sha = str(active_contracts[eval_contract_id].get("closure_sha256") or "")
+        eval_suffix = content_digest((aid, eval_contract_id, contract_sha, manifest_sha))[:10]
+        eval_aid = f"eval-{aid[:24]}-{eval_contract_id[:16]}-{eval_suffix[:8]}"
         stage_spec = StageSpec(
             "score", "score", (),
             inputs={output_key: f"artifact:{manifest_sha}"},
@@ -3233,17 +3243,21 @@ def batch_eval_cmd(
             "eval_contract_id": eval_contract_id,
             "stages": [to_wire(stage_spec)],
         }
+        parent_contract = parent_exp.get("eval_contract") if isinstance(parent_exp, Mapping) else None
         if (
             isinstance(parent_exp, Mapping)
-            and isinstance(parent_exp.get("eval_contract"), Mapping)
-            and parent_exp["eval_contract"].get("eval_contract_id") != eval_contract_id
+            and isinstance(parent_contract, Mapping)
+            and (
+                parent_contract.get("eval_contract_id") != eval_contract_id
+                or parent_contract.get("closure_sha256") != contract_sha
+            )
         ):
-            eval_payload["experiment_id"] = f"{parent_exp['experiment_id']}:eval:{eval_contract_id}"
+            eval_payload["experiment_id"] = f"{parent_exp['experiment_id']}:eval:{eval_contract_id}:{eval_suffix}"
         req: dict[str, Any] = {
             "kind": "eval",
             "study_id": study_id,
             **_fences(study),
-            "idempotency_key": "batch-eval-" + content_digest((study_id, aid, eval_contract_id, manifest_sha)),
+            "idempotency_key": "batch-eval-" + content_digest((study_id, aid, eval_contract_id, contract_sha, manifest_sha)),
             "payload": eval_payload,
         }
         plans.append({
