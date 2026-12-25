@@ -36,16 +36,44 @@ if TYPE_CHECKING:
     from looplab.core.service import KernelService
 
 
+_READONLY_EXACT_PATHS = frozenset({
+    "/api/overview", "/api/pipeline", "/api/health", "/api/approvals", "/api/knowledge",
+})
+_READONLY_PREFIX_PATHS = ("/api/attempts/", "/api/knowledge/")
+
+
+def _is_loopback_client(request: Request) -> bool:
+    client = request.client
+    if client is None or not client.host:
+        return False
+    host = client.host
+    if host == "testclient":
+        return True
+    try:
+        return ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _is_readonly_route(request: Request) -> bool:
+    if request.method not in {"GET", "HEAD"}:
+        return False
+    path = request.url.path
+    return path in _READONLY_EXACT_PATHS or path.startswith(_READONLY_PREFIX_PATHS)
+
+
 class HeaderAuth:
     """Resolve server-configured credentials to immutable, scoped principals."""
 
     def __init__(
         self, *, owners: Mapping[str, AccessContext] | None = None, workers: Mapping[str, AccessContext] | None = None,
         unix_owners: Mapping[int, AccessContext] | None = None,
+        readonly_loopback_access: AccessContext | None = None,
     ) -> None:
         self.owners = tuple((token.encode(), access) for token, access in (owners or {}).items())
         self.workers = tuple((token.encode(), access) for token, access in (workers or {}).items())
         self.unix_owners = dict(unix_owners or {})
+        self.readonly_loopback_access = readonly_loopback_access
         if set(owners or {}) & set(workers or {}) or any(
             not token or not access.principal_id or not access.namespace_id or not access.session_id
             or ((access.role == "owner") != owner)
@@ -61,18 +89,41 @@ class HeaderAuth:
     def __call__(self, request: Request) -> AccessContext:
         owner = request.headers.getlist(OWNER_HEADER)
         worker = request.headers.getlist(WORKER_HEADER)
-        if not owner and not worker:
+        auth_headers = request.headers.getlist("authorization")
+        bearer_tokens: list[str] = []
+        for header_val in auth_headers:
+            parts = header_val.strip().split(None, 1)
+            if len(parts) == 2 and parts[0].lower() == "bearer" and parts[1].strip():
+                bearer_tokens.append(parts[1].strip())
+            else:
+                raise ProtocolError(ErrorCode.UNAUTHENTICATED, "Unsupported Authorization header format")
+        if not owner and not worker and not bearer_tokens:
             peer_uid = request.scope.get("looplab.peer_uid")
             if type(peer_uid) is int and peer_uid in self.unix_owners:
                 return self.unix_owners[peer_uid]
-        if len(owner) + len(worker) == 1:
-            token = (owner or worker)[0].encode()
-            matched = None
-            for expected, access in (self.owners if owner else self.workers):
-                if compare_digest(expected, token):
-                    matched = access
-            if matched is not None:
-                return matched
+            if (
+                self.readonly_loopback_access is not None
+                and _is_loopback_client(request)
+                and _is_readonly_route(request)
+            ):
+                return self.readonly_loopback_access
+        if len(owner) + len(worker) + len(bearer_tokens) == 1:
+            if bearer_tokens:
+                token = bearer_tokens[0].encode()
+                matched = None
+                for expected, access in (*self.owners, *self.workers):
+                    if compare_digest(expected, token):
+                        matched = access
+                if matched is not None:
+                    return matched
+            else:
+                token = (owner or worker)[0].encode()
+                matched = None
+                for expected, access in (self.owners if owner else self.workers):
+                    if compare_digest(expected, token):
+                        matched = access
+                if matched is not None:
+                    return matched
         raise ProtocolError(ErrorCode.UNAUTHENTICATED, "A valid control-plane credential is required")
 
 
@@ -119,16 +170,31 @@ def create_app(service: KernelService, *, auth: HeaderAuth | None = None) -> Fas
     for verb in COMMANDS:
         app.add_api_route(f"/v1/{verb}", bind(verb), methods=["POST"], name=verb)
 
+    @app.get("/healthz", include_in_schema=False)
+    def healthz() -> Response:
+        return json_response({"ok": True})
+
     @app.get("/api/health", include_in_schema=False)
     def health(request: Request) -> Response:
         app.state.auth(request)
         pack_errors = list(getattr(app.state, "external_pack_errors", ()))
         store_health = service.authority.health()
-        return json_response({
+        try:
+            from importlib.metadata import version as pkg_version
+            ll_version = pkg_version("looplab")
+        except Exception:  # noqa: BLE001
+            ll_version = "2.4.0"
+        body: dict[str, object] = {
             "ok": not pack_errors,
+            "version": ll_version,
+            "publisher_configured": service.publisher is not None,
             "store_incarnation_id": store_health.store_incarnation_id,
             "external_pack_errors": pack_errors,
-        })
+        }
+        state_dir = getattr(app.state, "state_dir", None)
+        if state_dir is not None:
+            body["state_dir"] = str(state_dir)
+        return json_response(body)
 
     @app.get("/api/events", include_in_schema=False)
     def events(request: Request, after: int = 0, limit: int = 100) -> Response:

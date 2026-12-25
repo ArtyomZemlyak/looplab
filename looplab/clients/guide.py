@@ -443,6 +443,7 @@ def render_compact(
     reachable: bool,
     workspace: Path | None = None,
     active_studies: list[str] | tuple[str, ...] = (),
+    version: str = "2.4.0",
 ) -> str:
     """Return a concise (<= 1.5 KiB) agent onboarding card with live server and .looplab/ state."""
     from looplab.runtime.project_config import discover_project_config
@@ -461,7 +462,7 @@ def render_compact(
     contracts_str = ", ".join(contracts[:6]) if contracts else "none"
     templates_str = ", ".join(templates[:6]) if templates else "none"
     lines = [
-        "# LoopLab v2.3 Quick Card",
+        f"# LoopLab v{version} Quick Card",
         f"Server: {'ONLINE' if reachable else 'OFFLINE'} ({endpoint}) | state={state_dir}",
         f"Studies: {studies_str} | .looplab contracts: {contracts_str} | templates: {templates_str}",
     ]

@@ -87,6 +87,70 @@ _HELPER_TOOLS: tuple[dict[str, Any], ...] = (
             "additionalProperties": False,
         },
     },
+    {
+        "name": "looplab_report_bundle",
+        "description": "Build and store a deterministic looplab.report-bundle/v1 JSON in CAS for an attempt.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "attempt_id": {"type": "string"},
+                "study_id": {"type": "string"},
+                "state_dir": {"type": "string"},
+            },
+            "required": ["attempt_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "looplab_eval",
+        "description": "Batch 0-GPU CPU re-evaluation of settled attempts under an active evaluation contract.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "study_id": {"type": "string"},
+                "eval_contract_id": {"type": "string"},
+                "attempts": {"type": "array", "items": {"type": "string"}},
+                "output_key": {"type": "string"},
+                "from_manifest": {"type": "object"},
+                "cpus": {"type": "integer"},
+                "preview": {"type": "boolean"},
+                "workspace": {"type": "string"},
+            },
+            "required": ["study_id", "eval_contract_id", "attempts"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "looplab_review_open",
+        "description": "Create a review_cycle obligation bound to frozen attempt evidence and bundles.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "study_id": {"type": "string"},
+                "attempts": {"type": "array", "items": {"type": "string"}},
+                "role": {"type": "string"},
+                "cycle_id": {"type": "string"},
+                "round": {"type": "integer"},
+                "state_dir": {"type": "string"},
+            },
+            "required": ["study_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "looplab_review_ack",
+        "description": "Acknowledge a review_cycle obligation with looplab-review/v1 JSON and optionally record knowledge.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "obligation_id": {"type": "string"},
+                "review": {"type": "object"},
+                "record_knowledge": {"type": "boolean"},
+            },
+            "required": ["obligation_id", "review"],
+            "additionalProperties": False,
+        },
+    },
 )
 _HELPER_TOOL_NAMES = frozenset(tool["name"] for tool in _HELPER_TOOLS)
 
@@ -166,6 +230,45 @@ class MCPServer:
                 state_dir = Path(arguments["state_dir"]).resolve() if arguments.get("state_dir") else cli._state_dir()
                 ws = Path(arguments["workspace"]).resolve() if arguments.get("workspace") else Path.cwd()
                 return cli.run_doctor(state_dir=state_dir, workspace=ws, client=self.client)
+            if name == "looplab_report_bundle":
+                sdir = Path(arguments["state_dir"]).resolve() if arguments.get("state_dir") else None
+                return cli.build_and_store_bundle_cmd(
+                    self.client,
+                    str(arguments["attempt_id"]),
+                    study_id=arguments.get("study_id"),
+                    state_dir=sdir,
+                )
+            if name == "looplab_eval":
+                ws = Path(arguments["workspace"]).resolve() if arguments.get("workspace") else None
+                return cli.batch_eval_cmd(
+                    self.client,
+                    study_id=str(arguments["study_id"]),
+                    eval_contract_id=str(arguments["eval_contract_id"]),
+                    attempts_raw=arguments["attempts"],
+                    output_key=str(arguments.get("output_key", "predictions")),
+                    from_manifest_raw=arguments.get("from_manifest"),
+                    cpus=int(arguments.get("cpus", 2)),
+                    preview=bool(arguments.get("preview", False)),
+                    workspace=ws,
+                )
+            if name == "looplab_review_open":
+                sdir = Path(arguments["state_dir"]).resolve() if arguments.get("state_dir") else None
+                return cli.review_open_cmd(
+                    self.client,
+                    study_id=str(arguments["study_id"]),
+                    attempts_raw=arguments.get("attempts"),
+                    role=str(arguments.get("role", "arbiter")),
+                    cycle_id=arguments.get("cycle_id"),
+                    review_round=int(arguments.get("round", 1)),
+                    state_dir=sdir,
+                )
+            if name == "looplab_review_ack":
+                return cli.review_ack_cmd(
+                    self.client,
+                    obligation_id=str(arguments["obligation_id"]),
+                    review_payload=arguments["review"],
+                    record_knowledge=bool(arguments.get("record_knowledge", True)),
+                )
         except Exception as exc:  # noqa: BLE001 — return structured error to MCP caller
             return Reply(422, {"error": {"code": "INVALID_REQUEST", "message": str(exc), "retryable": False}})
         return Reply(404, {"error": {"code": "INVALID_REQUEST", "message": f"Unknown helper {name!r}"}})

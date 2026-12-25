@@ -128,6 +128,7 @@ class PanelConfig:
     arbiter: RoleProfile
     rounds: int = 2
     require_diverse_providers: bool = True
+    require_diverse_models: bool = False
     schema_version: str = SCHEMA_VERSION
     prompts: Mapping[str, str] = field(default_factory=dict)
 
@@ -218,6 +219,11 @@ class ReviewPanel:
         if config.require_diverse_providers and len(config.reviewers) >= 2:
             if len({p.provider for p in config.reviewers.values()}) < 2:
                 raise ValueError("Diverse panel requires at least two distinct model providers")
+            if config.arbiter.model in {p.model for p in config.reviewers.values()}:
+                raise ValueError("Arbiter must use a model distinct from the review panel")
+        elif config.require_diverse_models and len(config.reviewers) >= 2:
+            if len({p.model for p in config.reviewers.values()}) < 2:
+                raise ValueError("Diverse panel requires at least two distinct reviewer models")
             if config.arbiter.model in {p.model for p in config.reviewers.values()}:
                 raise ValueError("Arbiter must use a model distinct from the review panel")
         self.waves = waves

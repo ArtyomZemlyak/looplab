@@ -4,11 +4,16 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from collections.abc import Callable, Mapping
-from contextlib import ExitStack
-from dataclasses import dataclass
+from contextlib import ExitStack, closing, suppress
+from dataclasses import dataclass, field
 from functools import cache
+from hashlib import sha256
+import json
 from pathlib import Path
 import os
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
 from looplab import create_kernel
@@ -20,8 +25,10 @@ from looplab.adapters.authority.sqlite_store import SQLiteAuthorityStore, check_
 from looplab.adapters.compute.accelerators import InventoryProvider, LocalInventoryProvider
 from looplab.adapters.compute.allocator import GangResourceAllocator
 from looplab.adapters.compute.local_process import LocalProcessBackend
+from looplab.adapters.delivery.confluence_plugin import ConfluenceDataCenterREST, ConfluencePublisher
+from looplab.adapters.delivery.markdown_publisher import MarkdownReportPublisher
 from looplab.adapters.delivery.mlflow_sink import MLflowSink
-from looplab.adapters.delivery.outbox_publisher import PublicationOutbox
+from looplab.adapters.delivery.outbox_publisher import FencedPublisher, PublicationOutbox
 from looplab.adapters.isolation.backends import L0CooperativeBoundary, L1SupervisedBoundary
 from looplab.adapters.isolation.profiles import BoundaryBackend, ProfileIsolationProvider
 from looplab.adapters.knowledge.sqlite_kg import SQLiteKnowledgeStore
@@ -37,7 +44,9 @@ from looplab.runtime.acceptance import SchemaReadbackVerifier, WaveManifestVerif
 from looplab.runtime.managed_stage import ManagedStageFiles
 from looplab.runtime.paired_comparison import LocalComparison
 from looplab.runtime.project_config import ProjectConfig, discover_project_config
+from looplab.runtime.receipts import build_report_bundle
 from looplab.runtime.supervisor import RuntimeSupervisor, SupervisorTickReport
+from looplab.runtime.workspace import contained_path
 from looplab.web.approval_controls import human_acceptance
 
 if TYPE_CHECKING:
@@ -72,6 +81,17 @@ class LocalRuntime:
     stage_files: ManagedStageFiles | None = None
     project_config: ProjectConfig | None = None
     external_pack_errors: tuple[dict[str, str], ...] = ()
+    bundle_extensions: list[Callable[[d.AuthoritySnapshot, str, d.AccessContext], Mapping[str, object]]] = field(
+        default_factory=list,
+    )
+
+    def register_bundle_extension(
+        self, extension: Callable[[d.AuthoritySnapshot, str, d.AccessContext], Mapping[str, object]],
+    ) -> None:
+        """Register an extension hook merged into looplab.report-bundle/v1 domain_extensions."""
+        if not callable(extension):
+            raise ValueError("Bundle extension must be callable")
+        self.bundle_extensions.append(extension)
 
     def register_schema(self, schema_ref: str, schema: Mapping[str, object]) -> None:
         """Register a named JSON Schema on the local SCHEMA_READBACK acceptance verifier."""
@@ -120,6 +140,7 @@ class LocalRuntime:
 
         app = create_app(self.service, auth=auth)
         app.state.external_pack_errors = self.external_pack_errors
+        app.state.state_dir = str(self.state_dir)
         return app
 
     def create_web_app(
@@ -134,17 +155,24 @@ class LocalRuntime:
             attempt_detail=attempt_detail, approve_obligation=approve_obligation, run_blade=self.supervisor.run_blade,
         )
         app.state.external_pack_errors = self.external_pack_errors
+        app.state.state_dir = str(self.state_dir)
         return app
 
     def close(self) -> None:
         """Stop background work before closing every persistent adapter handle."""
-        if not self.supervisor.stop(timeout_s=2.0):
+        timeout_s = float(os.getenv("LOOPLAB_SHUTDOWN_TIMEOUT_S", "15.0"))
+        if not self.supervisor.stop(timeout_s=timeout_s):
             raise TimeoutError("The runtime supervisor is still draining; call close again after it stops")
-        with ExitStack() as cleanup:
-            cleanup.callback(self.blades.close)
-            cleanup.callback(self.allocator.close)
-            cleanup.callback(self.knowledge.close)
-            cleanup.callback(self.knowledge_sync.close)
+        try:
+            with ExitStack() as cleanup:
+                cleanup.callback(self.blades.close)
+                cleanup.callback(self.allocator.close)
+                cleanup.callback(self.knowledge.close)
+                cleanup.callback(self.knowledge_sync.close)
+        finally:
+            with suppress(Exception):
+                with closing(self.authority._connect()) as conn:
+                    conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
 
     def __enter__(self) -> LocalRuntime:
         """Return the constructed runtime for use in a context manager."""
@@ -191,6 +219,191 @@ def _install_external_packs(runtime: LocalRuntime) -> tuple[dict[str, str], ...]
         except Exception as exc:  # noqa: BLE001 — broken external pack must not break runtime bootstrap
             errors.append({"pack": ep.name, "entry_point": ep.value, "error": f"{type(exc).__name__}: {exc}"})
     return tuple(errors)
+
+
+def _make_reporting_subprocess_validator(
+    reporting: Mapping[str, object], workspace: Path, artifacts: LocalCASArtifactStore, access: d.AccessContext,
+) -> Callable[[d.Obligation, Mapping[str, object]], d.AcceptanceReceipt] | None:
+    raw_cmd = reporting.get("validator_cmd")
+    raw_script = reporting.get("validator_script")
+    if not raw_cmd and not raw_script:
+        return None
+    timeout_s = float(reporting.get("validator_timeout_s", 20.0))
+    if timeout_s <= 0:
+        timeout_s = 20.0
+
+    def _validate(_obligation: d.Obligation, target: Mapping[str, object]) -> d.AcceptanceReceipt:
+        with TemporaryDirectory(prefix="looplab-report-val-") as tmp:
+            tmp_dir = Path(tmp)
+            draft_json = tmp_dir / "report_card.json"
+            content_path = tmp_dir / "content.body"
+            attachments_dir = tmp_dir / "attachments"
+            attachments_dir.mkdir(parents=True, exist_ok=True)
+            output_json = tmp_dir / "validator_output.json"
+            draft_json.write_bytes(d.canonical_json(target))
+
+            content_sha = target.get("content_ref")
+            if not content_sha and isinstance(target.get("publication_draft"), Mapping):
+                cref = target["publication_draft"].get("content_ref")
+                content_sha = cref.get("sha256") if isinstance(cref, Mapping) else cref
+            if isinstance(content_sha, str) and len(content_sha) == 64:
+                try:
+                    with artifacts.open(d.ArtifactRef(content_sha), None, access) as stream:
+                        raw_content = stream.read()
+                    if sha256(raw_content).hexdigest() != content_sha:
+                        return d.AcceptanceReceipt(False, reason="Report content_ref failed SHA-256 verification")
+                    content_path.write_bytes(raw_content)
+                except Exception as exc:  # noqa: BLE001
+                    return d.AcceptanceReceipt(False, reason=f"Unable to materialize report content_ref: {exc}")
+
+            raw_attachments = (
+                target.get("attachments")
+                or (target.get("target", {}).get("attachments") if isinstance(target.get("target"), Mapping) else None)
+                or (
+                    target.get("publication_draft", {}).get("attachments")
+                    if isinstance(target.get("publication_draft"), Mapping) else None
+                )
+                or ()
+            )
+            if isinstance(raw_attachments, (list, tuple)):
+                for item in raw_attachments:
+                    if not isinstance(item, Mapping):
+                        return d.AcceptanceReceipt(False, reason="Report attachment entry must be an object")
+                    fname = item.get("filename")
+                    if (
+                        not isinstance(fname, str) or not fname or fname in {".", ".."}
+                        or any(ch in fname for ch in ("/", "\\", '"', "\r", "\n", "\0"))
+                    ):
+                        return d.AcceptanceReceipt(False, reason=f"Unsafe report attachment filename {fname!r}")
+                    att_sha = str(item.get("artifact_ref") or item.get("sha256") or "").strip().lower()
+                    exp_sha = str(item.get("sha256") or att_sha).strip().lower()
+                    if len(att_sha) != 64 or att_sha != exp_sha:
+                        return d.AcceptanceReceipt(False, reason=f"Report attachment {fname!r} lacks a 64-hex SHA-256")
+                    try:
+                        with artifacts.open(d.ArtifactRef(att_sha), None, access) as stream:
+                            att_bytes = stream.read()
+                        if sha256(att_bytes).hexdigest() != exp_sha:
+                            return d.AcceptanceReceipt(False, reason=f"Report attachment {fname!r} failed SHA-256 check")
+                        (attachments_dir / fname).write_bytes(att_bytes)
+                    except Exception as exc:  # noqa: BLE001
+                        return d.AcceptanceReceipt(False, reason=f"Unable to materialize attachment {fname!r}: {exc}")
+
+            page_id = ""
+            if isinstance(target.get("publication_draft"), Mapping):
+                prev = target["publication_draft"].get("preview")
+                if isinstance(prev, Mapping) and prev.get("page_id"):
+                    page_id = str(prev["page_id"])
+            subs = {
+                "draft_json": str(draft_json),
+                "content_path": str(content_path),
+                "attachments_dir": str(attachments_dir),
+                "output_json": str(output_json),
+                "page_id": page_id,
+            }
+            if isinstance(raw_cmd, (list, tuple)) and raw_cmd:
+                argv = [str(tok).format(**subs) for tok in raw_cmd]
+            else:
+                script_p = Path(str(raw_script))
+                if not script_p.is_absolute():
+                    script_p = contained_path(workspace, str(raw_script))
+                argv = [sys.executable, str(script_p), str(draft_json)]
+            env = {
+                **os.environ,
+                "CUDA_VISIBLE_DEVICES": "",
+                "LOOPLAB_REPORT_CARD_JSON": str(draft_json),
+                "LOOPLAB_REPORT_CONTENT_PATH": str(content_path),
+                "LOOPLAB_REPORT_ATTACHMENTS_DIR": str(attachments_dir),
+                "LOOPLAB_REPORT_OUTPUT_JSON": str(output_json),
+            }
+            try:
+                proc = subprocess.run(
+                    argv, capture_output=True, text=True, timeout=timeout_s, cwd=str(workspace), env=env,
+                )
+            except subprocess.TimeoutExpired:
+                return d.AcceptanceReceipt(False, retryable=True, reason="Project report validator timed out")
+            except OSError as exc:
+                return d.AcceptanceReceipt(False, reason=f"Project report validator failed to execute: {exc}")
+
+            parsed: dict[str, object] = {}
+            for raw_src in (
+                output_json.read_text(encoding="utf-8") if output_json.is_file() else "",
+                proc.stdout.strip(),
+            ):
+                if raw_src:
+                    try:
+                        val = json.loads(raw_src)
+                        if isinstance(val, Mapping):
+                            parsed = dict(val)
+                            break
+                    except ValueError:
+                        continue
+            errors_val = parsed.get("errors")
+            errors_cnt = parsed.get("errors_count")
+            has_errors = (
+                (isinstance(errors_val, int) and errors_val > 0)
+                or (isinstance(errors_val, list) and len(errors_val) > 0)
+                or (isinstance(errors_cnt, int) and errors_cnt > 0)
+                or parsed.get("overall_ok") is False
+            )
+            if proc.returncode != 0 or has_errors:
+                reason = str(
+                    parsed.get("reason")
+                    or proc.stderr.strip()
+                    or f"Project report validator rejected draft (exit={proc.returncode})"
+                )
+                return d.AcceptanceReceipt(False, reason=reason, payload=parsed)
+            return d.AcceptanceReceipt(True, payload=parsed)
+
+    return _validate
+
+
+def _auto_build_publisher(
+    root: Path, publications: PublicationOutbox, artifacts: LocalCASArtifactStore,
+    default_owner: d.AccessContext, namespace_id: str, project_config: ProjectConfig | None,
+) -> Publisher | None:
+    reporting = project_config.reporting if project_config is not None else {}
+    env_mode = os.getenv("LOOPLAB_PUBLISHER", "").strip().lower()
+    raw_pub = reporting.get("publisher")
+    pub_mode = env_mode
+    connector_id = "markdown"
+    reports_dir_raw: object = None
+    if not pub_mode:
+        if isinstance(raw_pub, str):
+            pub_mode = raw_pub.strip().lower()
+        elif isinstance(raw_pub, Mapping):
+            pub_mode = str(raw_pub.get("mode") or raw_pub.get("type") or "").strip().lower()
+            connector_id = str(raw_pub.get("connector_id") or connector_id)
+            reports_dir_raw = raw_pub.get("reports_dir")
+        elif isinstance(reporting.get("confluence"), Mapping):
+            pub_mode = "confluence_dc"
+    if isinstance(raw_pub, Mapping) and raw_pub.get("connector_id"):
+        connector_id = str(raw_pub["connector_id"])
+    if pub_mode == "markdown":
+        reports_dir = Path(str(reports_dir_raw or reporting.get("reports_dir") or (root / "reports")))
+        if not reports_dir.is_absolute():
+            reports_dir = root / reports_dir
+        inner = MarkdownReportPublisher(reports_dir, artifacts, default_owner, connector_id=connector_id)
+        return FencedPublisher(publications, inner)
+    if pub_mode in {"confluence", "confluence_dc"}:
+        url = os.getenv("CONFLUENCE_URL", "").strip()
+        token = os.getenv("CONFLUENCE_TOKEN", "").strip()
+        if not url or not token:
+            return None
+        auth_header = token if token.lower().startswith(("bearer ", "basic ")) else f"Bearer {token}"
+        conf_cfg = reporting.get("confluence") if isinstance(reporting.get("confluence"), Mapping) else {}
+        conf_connector = str(conf_cfg.get("connector_id") or (connector_id if connector_id != "markdown" else "confluence"))
+
+        def _read_blob(ref: d.ArtifactRef, ns: str) -> bytes:
+            access = d.AccessContext(default_owner.principal_id, ns, default_owner.session_id, default_owner.role)
+            with artifacts.open(ref, None, access) as stream:
+                return stream.read()
+
+        remote = ConfluenceDataCenterREST(url, auth_header)
+        inner = ConfluencePublisher(
+            publications, remote, read_blob=_read_blob, connector_id=conf_connector, namespace_id=namespace_id,
+        )
+        return FencedPublisher(publications, inner)
+    return None
 
 
 def _build_isolation(
@@ -282,8 +495,6 @@ def build_local_runtime(
         waves = WorkerPool(agent, provider_limits=provider_limits, state_path=root / "waves.sqlite")
         event_sink = MLflowSink(root / "mlflow_spool")
         publications = PublicationOutbox(root / "publications.sqlite")
-        if publisher_factory is not None:
-            publisher = publisher_factory(publications, artifacts, default_owner)
         blades = SQLiteBladeRegistry(root / "blades.sqlite", fixture_loader=fixture_loader)
         cleanup.callback(blades.close)
         if install_packs and preset is not None:
@@ -295,15 +506,17 @@ def build_local_runtime(
             if project_dir_raw is not None and str(project_dir_raw).strip()
             else None
         )
-        merged_open_evaluators: dict[str, tuple[str, ...]] = {}
-        if project_config is not None:
-            merged_open_evaluators.update(project_config.open_evaluators)
-        if open_evaluators:
-            merged_open_evaluators.update(open_evaluators)
+        if publisher_factory is not None:
+            publisher = publisher_factory(publications, artifacts, default_owner)
+        elif publisher is None:
+            publisher = _auto_build_publisher(
+                root, publications, artifacts, default_owner, namespace_id, project_config,
+            )
         stage_files = ManagedStageFiles(
             root / "stage-work", artifacts, protected_execution=protected_execution,
-            open_evaluators=merged_open_evaluators or None,
+            open_evaluators=open_evaluators,
             open_evaluator_specs=project_config.evaluator_specs if project_config is not None else None,
+            workspace=project_config.workspace if project_config is not None else None,
         )
         resolve_blades = (
             (lambda study: apply_preset(blades, study.preset_id if study.preset_id in PRESETS else "classic-ml-fast",
@@ -315,6 +528,12 @@ def build_local_runtime(
             resolve_blades = configure_blades(blades, d.OwnerGrant(default_owner))
 
         schema_verifier = SchemaReadbackVerifier(artifacts, default_owner)
+        if project_config is not None and project_config.reporting:
+            report_validator = _make_reporting_subprocess_validator(
+                project_config.reporting, project_config.workspace, artifacts, default_owner,
+            )
+            if report_validator is not None:
+                schema_verifier.register_validator("looplab.report-card/v1", report_validator)
         wave_verifier = WaveManifestVerifier(waves, artifacts, default_owner)
         verifiers = {
             d.AcceptanceMode.HUMAN_APPROVAL: human_acceptance,
@@ -323,6 +542,31 @@ def build_local_runtime(
             d.AcceptanceMode.WAVE_MANIFEST: wave_verifier,
             **(accept or {}),
         }
+        bundle_extensions: list[Callable[[d.AuthoritySnapshot, str, d.AccessContext], Mapping[str, object]]] = []
+
+        def _build_and_store_report_bundle(
+            snapshot: d.AuthoritySnapshot, attempt_id: str, access: d.AccessContext,
+        ) -> tuple[str, d.JSONMap]:
+            merged_ext: dict[str, object] = {}
+            for ext_fn in bundle_extensions:
+                extra = ext_fn(snapshot, attempt_id, access)
+                if isinstance(extra, Mapping):
+                    merged_ext.update(extra)
+            bundle = build_report_bundle(
+                snapshot, attempt_id, artifacts=artifacts, access=access, extensions=merged_ext or None,
+            )
+            raw = d.canonical_json(bundle)
+            receipt = artifacts.put(
+                d.BlobPut(
+                    media_type="application/json",
+                    size_bytes=len(raw),
+                    expected_sha256=sha256(raw).hexdigest(),
+                ),
+                (raw,),
+                access,
+            )
+            return receipt.ref.sha256, bundle
+
         service = create_kernel(
             authority, knowledge=knowledge, knowledge_sync=knowledge_sync, artifacts=artifacts, compute=compute,
             allocator=allocator, isolation=isolation, agent=agent, waves=waves, event_sink=event_sink,
@@ -330,6 +574,8 @@ def build_local_runtime(
             validate_execution=stage_files.validate, validate_admission=validate_admission,
             verify_fidelity=stage_files.verify_fidelity,
             resolve_blades=resolve_blades, verify_protected=verify_protected,
+            build_report_bundle=_build_and_store_report_bundle,
+            reporting_config=project_config.reporting if project_config is not None else None,
         )
         supervisor = RuntimeSupervisor(
             service, default_owner, state_path=root / "supervisor.sqlite",
@@ -351,6 +597,7 @@ def build_local_runtime(
             isolation=isolation, agent=agent, waves=waves, event_sink=event_sink, publications=publications,
             blades=blades, dispatcher=dispatcher, supervisor=supervisor, service=service,
             schema_verifier=schema_verifier, stage_files=stage_files, project_config=project_config,
+            bundle_extensions=bundle_extensions,
         )
         if install_packs:
             runtime.external_pack_errors = _install_external_packs(runtime)

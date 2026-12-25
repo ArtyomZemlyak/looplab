@@ -17,6 +17,7 @@ from looplab.runtime.workspace import contained_path, secure_regular
 
 EVALUATORS_SCHEMA_ID = "looplab.evaluators/v1"
 REPORTING_SCHEMA_ID = "looplab.reporting/v1"
+DOCTOR_SCHEMA_ID = "looplab.doctor/v1"
 _MAX_YAML_BYTES = 256 * 1024
 _HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 
@@ -36,6 +37,8 @@ class ProjectConfig:
     evaluators: tuple[LoadedEvaluator, ...] = ()
     templates: Mapping[str, Path] = field(default_factory=dict)
     reporting: Mapping[str, object] = field(default_factory=dict)
+    doctor: Mapping[str, object] = field(default_factory=dict)
+    warnings: tuple[str, ...] = ()
 
     @property
     def contracts(self) -> tuple[d.EvalContract, ...]:
@@ -43,11 +46,19 @@ class ProjectConfig:
 
     @property
     def open_evaluators(self) -> dict[str, tuple[str, ...]]:
-        return {f"contract:{item.contract.eval_contract_id}": item.argv for item in self.evaluators}
+        return {
+            f"contract:{item.contract.eval_contract_id}": item.argv
+            for item in self.evaluators
+            if item.contract.protected_release_digest is None
+        }
 
     @property
     def evaluator_specs(self) -> dict[str, LoadedEvaluator]:
-        return {f"contract:{item.contract.eval_contract_id}": item for item in self.evaluators}
+        return {
+            f"contract:{item.contract.eval_contract_id}": item
+            for item in self.evaluators
+            if item.contract.protected_release_digest is None
+        }
 
 
 def _read_yaml_object(path: Path) -> dict[str, Any]:
@@ -89,7 +100,9 @@ def locate_project_config_dir(workspace: Path) -> Path | None:
     return None
 
 
-def load_project_evaluators(workspace: Path) -> tuple[LoadedEvaluator, ...]:
+def load_project_evaluators(
+    workspace: Path, *, warnings: list[str] | None = None,
+) -> tuple[LoadedEvaluator, ...]:
     """Load and cryptographically verify pinned evaluators from .looplab/evaluators.yaml."""
     root = Path(workspace).resolve()
     cfg_dir = locate_project_config_dir(root)
@@ -110,8 +123,8 @@ def load_project_evaluators(workspace: Path) -> tuple[LoadedEvaluator, ...]:
         raise ProtocolError(ErrorCode.INVALID_REQUEST, "evaluators.yaml requires an 'evaluators' list")
     allowed_fields = {
         "eval_contract_id", "release_id", "endpoint", "direction", "comparator",
-        "statistical_family", "inferential_tier", "argv", "closure_files",
-        "closure_sha256", "description",
+        "statistical_family", "inferential_tier", "protected_release_digest",
+        "argv", "closure_files", "closure_sha256", "description",
     }
     loaded: list[LoadedEvaluator] = []
     seen: set[str] = set()
@@ -166,7 +179,40 @@ def load_project_evaluators(workspace: Path) -> tuple[LoadedEvaluator, ...]:
                     f"Evaluator {contract_id!r} closure_sha256 mismatch (expected {pinned}, got {computed})",
                 )
             closure_sha = pinned
-        tier = d.InferentialTier(str(entry.get("inferential_tier", "EXPLORATORY")))
+        raw_tier = str(entry.get("inferential_tier", "EXPLORATORY")).strip()
+        try:
+            tier = d.InferentialTier(raw_tier)
+        except ValueError as exc:
+            raise ProtocolError(
+                ErrorCode.INVALID_REQUEST,
+                f"Evaluator {contract_id!r} has invalid inferential_tier {raw_tier!r}. "
+                "Hint: use EXPLORATORY, CONFIRMATORY_WAVE, or FINAL_LOCKBOX.",
+            ) from exc
+        raw_protected = entry.get("protected_release_digest")
+        protected_digest: str | None = None
+        if raw_protected is not None and str(raw_protected).strip():
+            protected_digest = str(raw_protected).strip().lower()
+            if not _HEX64.fullmatch(protected_digest):
+                raise ProtocolError(
+                    ErrorCode.INVALID_REQUEST,
+                    f"Evaluator {contract_id!r} protected_release_digest must be a 64-character lowercase hex digest. "
+                    "Hint: provide a 64-hex SHA-256 digest for blind-vault scoring or omit protected_release_digest.",
+                )
+            if tier == d.InferentialTier.EXPLORATORY:
+                raise ProtocolError(
+                    ErrorCode.INVALID_REQUEST,
+                    "Protected release digest requires inferential_tier CONFIRMATORY_WAVE or FINAL_LOCKBOX. "
+                    "Hint: set inferential_tier to CONFIRMATORY_WAVE or FINAL_LOCKBOX when using protected_release_digest.",
+                )
+        elif tier != d.InferentialTier.EXPLORATORY:
+            if warnings is not None:
+                warnings.append(
+                    f"Evaluator '{contract_id}' declared inferential_tier='{raw_tier}' without "
+                    "protected_release_digest; normalized to EXPLORATORY (produces VALID_OBSERVED). "
+                    "Hint: set inferential_tier: EXPLORATORY in .looplab/evaluators.yaml or add a "
+                    "64-hex protected_release_digest for blind-vault scoring."
+                )
+            tier = d.InferentialTier.EXPLORATORY
         contract = d.EvalContract(
             eval_contract_id=contract_id,
             closure_sha256=closure_sha,
@@ -176,6 +222,7 @@ def load_project_evaluators(workspace: Path) -> tuple[LoadedEvaluator, ...]:
             comparator=str(entry.get("comparator", "paired")),
             statistical_family=str(entry.get("statistical_family", "default")),
             inferential_tier=tier,
+            protected_release_digest=protected_digest,
         )
         loaded.append(LoadedEvaluator(
             contract=contract,
@@ -221,28 +268,51 @@ def load_project_reporting(workspace: Path) -> dict[str, object]:
     return dict(doc)
 
 
+def load_project_doctor(workspace: Path) -> dict[str, object]:
+    """Load optional .looplab/doctor.yaml disk thresholds and subprocess path probes."""
+    cfg_dir = locate_project_config_dir(workspace)
+    if cfg_dir is None:
+        return {}
+    doctor_file = cfg_dir / "doctor.yaml"
+    if not doctor_file.exists():
+        return {}
+    doc = _read_yaml_object(doctor_file)
+    schema = doc.get("schema_version", DOCTOR_SCHEMA_ID)
+    if schema != DOCTOR_SCHEMA_ID:
+        raise ProtocolError(
+            ErrorCode.INVALID_REQUEST,
+            f"Unsupported doctor schema_version {schema!r}; expected {DOCTOR_SCHEMA_ID!r}",
+        )
+    return dict(doc)
+
+
 def discover_project_config(workspace: Path) -> ProjectConfig:
-    """Auto-discover evaluators, templates, and reporting config from <workspace>/.looplab/."""
+    """Auto-discover evaluators, templates, reporting, and doctor config from <workspace>/.looplab/."""
     root = Path(workspace).resolve()
     cfg_dir = locate_project_config_dir(root)
     if cfg_dir is None:
-        return ProjectConfig(root, None, (), {}, {})
+        return ProjectConfig(root, None, (), {}, {}, {}, ())
+    warnings: list[str] = []
     return ProjectConfig(
         workspace=root,
         config_dir=cfg_dir,
-        evaluators=load_project_evaluators(root),
+        evaluators=load_project_evaluators(root, warnings=warnings),
         templates=load_project_templates(root),
         reporting=load_project_reporting(root),
+        doctor=load_project_doctor(root),
+        warnings=tuple(warnings),
     )
 
 
 __all__ = [
+    "DOCTOR_SCHEMA_ID",
     "EVALUATORS_SCHEMA_ID",
     "LoadedEvaluator",
     "ProjectConfig",
     "REPORTING_SCHEMA_ID",
     "compute_closure_digest",
     "discover_project_config",
+    "load_project_doctor",
     "load_project_evaluators",
     "load_project_reporting",
     "load_project_templates",

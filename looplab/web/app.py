@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Callable, Mapping
 from graphlib import CycleError, TopologicalSorter
+from math import isfinite
 from string import hexdigits
 from typing import Protocol
 
@@ -266,6 +267,212 @@ def _mount_screens(app: FastAPI) -> None:
         app.add_api_route(path, _index, methods=["GET"], include_in_schema=False)
 
 
+def _cluster_active_slots(snapshot: d.AuthoritySnapshot) -> int:
+    open_studies = {row.study_id for row in snapshot.studies if row.state == d.StudyState.OPEN}
+    open_attempts = {row.attempt_id for row in snapshot.attempts if row.study_id in open_studies}
+    active_states = {
+        d.StageState.RUNNING, d.StageState.STARTING, d.StageState.GRANTED, d.StageState.READY,
+    }
+    return sum(
+        1 for st in snapshot.stages
+        if st.attempt_id in open_attempts and st.state in active_states
+    )
+
+
+def _is_finite_num(value: object) -> bool:
+    return type(value) is int or (type(value) is float and isfinite(value))
+
+
+def _build_leaderboard(snapshot: d.AuthoritySnapshot, study_id: str | None) -> list[dict[str, object]]:
+    if not study_id:
+        return []
+    study = next((row for row in snapshot.studies if row.study_id == study_id), None)
+    if study is None:
+        return []
+    revision = next(
+        (row for row in snapshot.revisions if (row.study_id, row.protocol_rev) == (study.study_id, study.protocol_rev)),
+        None,
+    )
+    contracts = list(revision.eval_contracts) if revision is not None else []
+    exps = {row.experiment_id: row for row in snapshot.experiments if row.study_id == study_id}
+    for exp in exps.values():
+        if not any(c.eval_contract_id == exp.eval_contract.eval_contract_id for c in contracts):
+            contracts.append(exp.eval_contract)
+    attempts = [row for row in snapshot.attempts if row.study_id == study_id and row.state != d.AttemptState.SUPERSEDED]
+    stages_by_attempt: dict[str, list[d.StageRun]] = defaultdict(list)
+    for st in snapshot.stages:
+        stages_by_attempt[st.attempt_id].append(st)
+    valid_vals = {d.MeasurementValidity.VALID_OBSERVED, d.MeasurementValidity.VALID_PROTECTED}
+    success_states = {d.AttemptState.SUCCEEDED, d.AttemptState.REUSED}
+    stage_success = {d.StageState.SUCCEEDED, d.StageState.REUSED}
+    anchor_id = revision.experiment_strategy.get("anchor_attempt_id") if revision is not None else None
+    control_exp_ids = {exp.control_exp_id for exp in exps.values() if exp.control_exp_id}
+
+    def _measure_for_contract(att: d.Attempt, contract: d.EvalContract) -> tuple[dict[str, object], str, str] | None:
+        cid = contract.eval_contract_id
+        ref = f"contract:{cid}"
+        direct = [
+            st for st in stages_by_attempt.get(att.attempt_id, ())
+            if st.role == "score" and st.state in stage_success and st.spec is not None
+            and st.spec.evaluator_ref == ref and st.metrics
+        ]
+        if direct:
+            chosen = max(direct, key=lambda s: (s.run_no, s.stage_id))
+            return dict(chosen.metrics), d.MeasurementValidity.VALID_OBSERVED.value, att.scientific_assessment.value
+        children = [
+            row for row in attempts
+            if row.attempt_kind == "eval" and row.parent_attempt_id == att.attempt_id
+            and row.state in success_states and row.measurement_validity in valid_vals
+            and row.experiment_id in exps
+            and exps[row.experiment_id].eval_contract.eval_contract_id == cid
+        ]
+        if children:
+            best_child = max(children, key=lambda r: (r.attempt_no, r.attempt_id))
+            sci = (
+                best_child.scientific_assessment.value
+                if best_child.scientific_assessment != d.ScientificAssessment.PENDING
+                else att.scientific_assessment.value
+            )
+            return dict(best_child.metrics), best_child.measurement_validity.value, sci
+        exp = exps.get(att.experiment_id)
+        if exp is not None and exp.eval_contract.eval_contract_id == cid:
+            return dict(att.metrics), att.measurement_validity.value, att.scientific_assessment.value
+        return None
+
+    primary_attempts = [row for row in attempts if row.attempt_kind != "eval"]
+    # Index latest control measurement per (control_exp_id, contract_id).
+    ctrl_values: dict[tuple[str, str], float | int] = {}
+    for cid_exp in control_exp_ids:
+        ctrl_atts = [r for r in primary_attempts if r.experiment_id == cid_exp and r.state in success_states]
+        if not ctrl_atts:
+            continue
+        latest_ctrl = max(ctrl_atts, key=lambda r: (r.attempt_no, r.attempt_id))
+        for contract in contracts:
+            measured = _measure_for_contract(latest_ctrl, contract)
+            if measured is not None:
+                val = measured[0].get(contract.endpoint)
+                if _is_finite_num(val):
+                    ctrl_values[(cid_exp, contract.eval_contract_id)] = val
+
+    rows: list[dict[str, object]] = []
+    for att in primary_attempts:
+        exp = exps.get(att.experiment_id)
+        if exp is None:
+            continue
+        is_anchor = bool(
+            att.attempt_id == anchor_id
+            or att.plan.get("is_anchor") is True
+            or att.experiment_id in control_exp_ids
+        )
+        for contract in contracts:
+            measured = _measure_for_contract(att, contract)
+            if measured is None:
+                continue
+            metrics_map, validity, sci = measured
+            raw_val = metrics_map.get(contract.endpoint)
+            val = raw_val if _is_finite_num(raw_val) else None
+            delta = None
+            if val is not None and exp.control_exp_id:
+                ctrl_val = ctrl_values.get((exp.control_exp_id, contract.eval_contract_id))
+                if ctrl_val is not None:
+                    diff = val - ctrl_val
+                    if _is_finite_num(diff):
+                        delta = -diff if contract.direction == "min" else diff
+            rows.append({
+                "attempt_id": att.attempt_id,
+                "arm": exp.arm_name,
+                "wave_id": exp.wave_id,
+                "is_anchor": is_anchor,
+                "eval_contract_id": contract.eval_contract_id,
+                "endpoint": contract.endpoint,
+                "direction": contract.direction,
+                "value": val,
+                "delta_vs_ctrl": delta,
+                "measurement_validity": validity,
+                "scientific_assessment": sci,
+                "metrics": {k: v for k, v in metrics_map.items() if _is_finite_num(v)},
+            })
+
+    def _sort_key(row: dict[str, object]) -> tuple[object, ...]:
+        valid_rank = 0 if row["measurement_validity"] in {"VALID_OBSERVED", "VALID_PROTECTED"} else 1
+        val = row["value"]
+        score_rank = (
+            (val if row["direction"] == "min" else -val)
+            if _is_finite_num(val) else float("inf")
+        )
+        return (0 if row["is_anchor"] else 1, valid_rank, str(row["eval_contract_id"]), score_rank, str(row["attempt_id"]))
+
+    rows.sort(key=_sort_key)
+    return rows
+
+
+def _format_resource_summary(stage: d.StageRun) -> str:
+    if stage.spec is None:
+        return "—"
+    res = stage.spec.resources
+    cpu = res.cpu_cores
+    accel = res.accelerator_count
+    vendor = res.accelerator_vendor or "accel"
+    if accel > 0:
+        base = f"{accel}×{vendor} · {cpu} CPU"
+    else:
+        base = f"0 accel · {cpu} CPU"
+    if stage.reserved_resource_ids:
+        accel_ids = [rid for rid in stage.reserved_resource_ids if not rid.startswith(("cpu:", "ram:"))]
+        if accel_ids:
+            base += f" [{', '.join(accel_ids)}]"
+    return base
+
+
+def _build_stage_views(
+    service: KernelService, stages: list[d.StageRun], telemetry_map: Mapping[str, object],
+) -> tuple[list[d.StageRun], list[dict[str, object]]]:
+    specs = tuple(st.spec for st in stages if st.spec is not None)
+    order_index: dict[str, int] = {}
+    levels: dict[str, int] = {}
+    if specs:
+        try:
+            topo = service._rules.state_machine.stage_order(specs)
+            order_index = {sid: idx for idx, sid in enumerate(topo)}
+            spec_by_id = {sp.stage_id: sp for sp in specs}
+            for sid in topo:
+                sp = spec_by_id.get(sid)
+                levels[sid] = (
+                    0 if sp is None or not sp.needs
+                    else 1 + max((levels.get(n, 0) for n in sp.needs), default=0)
+                )
+        except Exception:  # noqa: BLE001
+            pass
+    ordered = sorted(
+        stages,
+        key=lambda st: (order_index.get(st.stage_id, len(order_index) + 1), st.stage_id, st.run_no),
+    )
+    views: list[dict[str, object]] = []
+    for st in ordered:
+        duration_s: float | None = None
+        if st.started_at_utc is not None and st.finished_at_utc is not None:
+            duration_s = round(max(0.0, (st.finished_at_utc - st.started_at_utc).total_seconds()), 2)
+        elif st.stage_id in telemetry_map and telemetry_map[st.stage_id] is not None:
+            elapsed = getattr(telemetry_map[st.stage_id], "elapsed_s", None)
+            if _is_finite_num(elapsed):
+                duration_s = round(float(elapsed), 2)
+        ext = st.external_checkpoint if isinstance(st.external_checkpoint, Mapping) else {}
+        err = ext.get("preparation_error") or ext.get("settlement_error")
+        views.append({
+            "stage_id": st.stage_id,
+            "role": st.role,
+            "state": st.state.value,
+            "needs": list(st.spec.needs) if st.spec is not None else [],
+            "level": levels.get(st.stage_id, 0),
+            "duration_s": duration_s,
+            "resource_summary": _format_resource_summary(st),
+            "exit_code": st.exit_code,
+            "evaluator_ref": st.spec.evaluator_ref if st.spec is not None else None,
+            "error": str(err) if err else None,
+        })
+    return ordered, views
+
+
 def _mount_overview(
     app: FastAPI, service: KernelService,
     attempt_detail: Callable[[d.Attempt, d.AccessContext], Mapping] | None,
@@ -278,9 +485,16 @@ def _mount_overview(
         actor = _access(request)
         full = _snapshot(service, actor, study_id)
         meter = build_meter(full, study_id, scope_key=scope)
-        return http_server.json_response({"meter": meter, "studies": full.studies,
-                                         "graph": graph_projection(full, meter, collapse=collapse),
-                                         "cursor": full.cursor})
+        cluster_snap = full if study_id is None else _snapshot(service, actor, None)
+        selected_study = study_id or (meter.get("study") if isinstance(meter.get("study"), str) else None)
+        return http_server.json_response({
+            "meter": meter,
+            "cluster_active_slots": _cluster_active_slots(cluster_snap),
+            "studies": full.studies,
+            "leaderboard": _build_leaderboard(full, selected_study),
+            "graph": graph_projection(full, meter, collapse=collapse),
+            "cursor": full.cursor,
+        })
 
     @app.get("/api/attempts/{attempt_id:path}", include_in_schema=False)
     def attempt(request: Request, attempt_id: str) -> Response:
@@ -290,26 +504,29 @@ def _mount_overview(
         if row is None:
             raise _refuse("Attempt is unavailable")
         experiment = next((item for item in full.experiments if item.experiment_id == row.experiment_id), None)
-        stages = [stage for stage in full.stages if stage.attempt_id == attempt_id]
-        response = {
-            "attempt": row, "experiment": experiment, "badges": _badges(row),
-            "stages": stages,
-            "parent": row.parent_attempt_id,
-            "parents": row.parent_attempt_ids or ((row.parent_attempt_id,) if row.parent_attempt_id else ()),
-            **read_evidence(service, full, row, experiment, stages, actor),
-        }
+        raw_stages = [stage for stage in full.stages if stage.attempt_id == attempt_id]
         telemetry = getattr(service.compute, "telemetry", None)
-        response["telemetry"] = {}
+        telemetry_map: dict[str, object] = {}
         if callable(telemetry):
-            for stage in stages:
+            for stage in raw_stages:
                 if stage.state != d.StageState.RUNNING or not stage.execution_fence:
                     continue
                 try:
                     native = d.ExecutionRef(**stage.native_handle) if stage.native_handle else None
                     lookup = d.ExecutionLookup(stage.invocation_key, stage.execution_fence, native)
-                    response["telemetry"][stage.stage_id] = telemetry(lookup)
+                    telemetry_map[stage.stage_id] = telemetry(lookup)
                 except (OSError, ValueError, ProtocolError):
-                    response["telemetry"][stage.stage_id] = None
+                    telemetry_map[stage.stage_id] = None
+        stages, stage_views = _build_stage_views(service, raw_stages, telemetry_map)
+        response = {
+            "attempt": row, "experiment": experiment, "badges": _badges(row),
+            "stages": stages,
+            "stage_views": stage_views,
+            "parent": row.parent_attempt_id,
+            "parents": row.parent_attempt_ids or ((row.parent_attempt_id,) if row.parent_attempt_id else ()),
+            "telemetry": telemetry_map,
+            **read_evidence(service, full, row, experiment, stages, actor),
+        }
         if attempt_detail is not None:
             detail = attempt_detail(row, actor)
             response.update({key: detail[key] for key in ("diff", "logs", "cohorts") if key in detail})

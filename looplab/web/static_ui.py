@@ -105,6 +105,7 @@ dialog h2 { margin:0; }
 <label>Credential role<select id="role"><option>Owner</option><option>Worker</option></select></label>
 <label>Access token<input id="token" type="password" autocomplete="off"></label>
 <button class="primary" type="submit">Connect</button>
+<button type="button" id="logout" hidden>Logout</button>
 </form>
 <div class="controls" id="filters" hidden>
 <label>Study<select id="study"><option value="">All studies</option></select></label>
@@ -128,7 +129,8 @@ const sections = {'/overview':'Overview / Graph / Attempt','/pipeline':'Pipeline
 let path = location.pathname in sections ? location.pathname : '/overview';
 let auth, selected = '', knowledgeKind = 'Problem', domain = '', knowledgeAfter = 0, renderId = 0;
 let lastPainting = '', detailId = 0, knowledgeScope = '', provenOnly = false;
-let affectedBy = '', defectStage = '';
+let affectedBy = '', defectStage = '', validOnlyLeaderboard = false;
+const AUTH_STORE_KEY = 'looplab.ui.auth.v1';
 const openGroups = new Map();
 const screen = byId('screen');
 const node = (tag, text, cls) => {
@@ -143,6 +145,38 @@ const button = (label, action) => {
 const panel = title => {
   const item = node('section', undefined, 'panel'); item.append(node('h2', title)); return item;
 };
+function fmtDuration(sec) {
+  if (sec == null || !Number.isFinite(Number(sec))) return '—';
+  const s = Math.max(0, Math.floor(Number(sec)));
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
+  return [h, m, r].map(v => String(v).padStart(2, '0')).join(':');
+}
+function fmtBytes(bytes) {
+  if (bytes == null || !Number.isFinite(Number(bytes))) return '—';
+  const b = Number(bytes);
+  if (b >= 1073741824) return (b / 1073741824).toFixed(2) + ' GiB';
+  if (b >= 1048576) return (b / 1048576).toFixed(1) + ' MiB';
+  return b + ' B';
+}
+function formatTelemetry(telemetry) {
+  if (!telemetry || typeof telemetry !== 'object') return telemetry;
+  const out = {};
+  for (const [sid, info] of Object.entries(telemetry)) {
+    if (!info || typeof info !== 'object') { out[sid] = info; continue; }
+    out[sid] = {
+      ...info,
+      memory_human: fmtBytes(info.rss_bytes),
+      elapsed_human: fmtDuration(info.elapsed_s),
+    };
+  }
+  return out;
+}
+function saveSessionAuth(role, token) {
+  try { window.sessionStorage.setItem(AUTH_STORE_KEY, JSON.stringify({role, token})); } catch (_) {}
+}
+function clearSessionAuth() {
+  try { window.sessionStorage.removeItem(AUTH_STORE_KEY); } catch (_) {}
+}
 function message(text, error = false) {
   const item = byId('status'); item.textContent = text; item.classList.toggle('error', error);
 }
@@ -150,6 +184,10 @@ async function api(url, method='GET', value) {
   const response = await fetch(url, {method, headers:{...auth, 'Content-Type':'application/json'},
     signal:method === 'GET' ? AbortSignal.timeout(30000) : undefined,
     body:value === undefined ? undefined : JSON.stringify(value)});
+  if (response.status === 401) {
+    clearSessionAuth();
+    byId('logout').hidden = true;
+  }
   const data = await response.json();
   if (!response.ok) throw Error(data.error?.message || data.message || 'Request could not be completed.');
   return data;
@@ -173,6 +211,51 @@ function paintBadges(badges) {
   }
   return group;
 }
+function dagTable(stageViews, stages) {
+  const rows = stageViews && stageViews.length ? stageViews : (stages || []).map(s => ({
+    stage_id: s.stage_id, role: s.role, state: s.state, needs: s.spec?.needs || [],
+    level: 0, duration_s: null, resource_summary: '—', exit_code: s.exit_code, error: null,
+  }));
+  const wrap = node('div', undefined, 'table-wrap');
+  wrap.dataset.dagTable = '';
+  const table = node('table'), head = table.createTHead().insertRow();
+  for (const label of ['Level', 'Stage', 'Role', 'Needs', 'Resources', 'State', 'Time']) {
+    const th = node('th', label); th.scope = 'col'; head.append(th);
+  }
+  const tbody = table.createTBody();
+  for (const row of rows) {
+    const tr = tbody.insertRow();
+    tr.insertCell().textContent = 'L' + (row.level ?? 0);
+    tr.insertCell().textContent = row.stage_id;
+    tr.insertCell().textContent = row.role || '—';
+    tr.insertCell().textContent = (row.needs || []).join(', ') || '—';
+    tr.insertCell().textContent = row.resource_summary || '—';
+    const stateText = [row.state, row.exit_code == null ? '' : 'rc=' + row.exit_code, row.error ? 'ERR' : '']
+      .filter(Boolean).join(' · ');
+    const stateCell = tr.insertCell();
+    stateCell.textContent = stateText;
+    if (row.error) stateCell.title = row.error;
+    tr.insertCell().textContent = fmtDuration(row.duration_s);
+  }
+  wrap.append(table);
+  return wrap;
+}
+function renderLogsBody(section, logs) {
+  const prevScroll = Array.from(section.querySelectorAll('pre')).map(p => p.scrollTop);
+  const summary = section.querySelector('summary');
+  section.replaceChildren(summary);
+  if (logs && logs.length) {
+    logs.forEach((log, idx) => {
+      const label = [log.stage_id, log.name || log.stream, log.truncated ? 'tail' : null]
+        .filter(Boolean).join(' · ');
+      const pre = node('pre', log.text ?? JSON.stringify(log));
+      section.append(node('h3', label || 'Output'), pre);
+      if (prevScroll[idx] != null) pre.scrollTop = prevScroll[idx];
+    });
+  } else {
+    section.append(node('pre', 'No evidence available.'));
+  }
+}
 let activeDetail, detailBusy = false, refreshBusy = false;
 async function detail(id, polling = false) {
   activeDetail = id; detailBusy = true;
@@ -182,39 +265,35 @@ async function detail(id, polling = false) {
   try {
     const data = await api('/api/attempts/' + encodeURIComponent(id));
     if (requestId !== detailId || !drawer.open) return;
-    const steps = data.stages.map(s => [s.stage_id, s.state,
-      s.exit_code == null ? '' : 'rc=' + s.exit_code,
-      s.spec?.resources?.gpu_indices?.join(',')].filter(Boolean).join(' · ')).join(' → ');
+    const formattedTelemetry = formatTelemetry(data.telemetry);
     if (polling && body.querySelectorAll('details').length) {
-      const stepLine = body.querySelector('[data-steps]');
-      if (stepLine) stepLine.textContent = steps;
+      const oldTable = body.querySelector('[data-dag-table]');
+      if (oldTable) oldTable.replaceWith(dagTable(data.stage_views, data.stages));
       const sections = body.querySelectorAll('details');
-      [data.attempt.progress, data.telemetry, data.attempt.metrics, data.stages].forEach((value, i) => {
+      [data.attempt.progress, formattedTelemetry, data.attempt.metrics, data.stages].forEach((value, i) => {
         const pre = sections[i]?.querySelector('pre');
         const present = value != null && (typeof value !== 'object' || Object.keys(value).length > 0);
         if (pre) pre.textContent = present ? JSON.stringify(value, null, 2) : 'No evidence available.';
       });
+      const logsSection = Array.from(sections).find(s => s.dataset.section === 'Logs');
+      if (logsSection) renderLogsBody(logsSection, data.logs);
       return;
     }
-    const line = node('p', steps);
-    line.dataset.steps = '';
-    body.replaceChildren(node('h3', id), paintBadges(data.badges), line);
+    body.replaceChildren(node('h3', id), paintBadges(data.badges), dagTable(data.stage_views, data.stages));
     for (const [title, value] of Object.entries({
-        'Progress':data.attempt.progress, 'Telemetry':data.telemetry,
+        'Progress':data.attempt.progress, 'Telemetry':formattedTelemetry,
         'Metrics':data.attempt.metrics, 'Stages':data.stages,
         'Plan & runtime':{eval_contract_id:data.experiment?.eval_contract?.eval_contract_id,
           plan:data.attempt.plan, launch_overrides:data.attempt.launch_overrides,
           runtime_gate:data.attempt.runtime_gate, git_provenance:data.attempt.git_provenance},
         'Artifacts':data.attempt.artifact_refs,
         'Diff':data.diff, 'Logs':data.logs, 'Parquet cohorts':data.cohorts})) {
-      const section = node('details'); section.append(node('summary', title));
+      const section = node('details');
+      section.dataset.section = title;
+      section.append(node('summary', title));
       const present = value != null && (typeof value !== 'object' || Object.keys(value).length > 0);
-      if (present && title === 'Logs') {
-        for (const log of value) {
-          const label = [log.stage_id, log.name || log.stream, log.truncated ? 'tail' : null]
-            .filter(Boolean).join(' · ');
-          section.append(node('h3', label || 'Output'), node('pre', log.text ?? JSON.stringify(log)));
-        }
+      if (title === 'Logs') {
+        renderLogsBody(section, present ? value : []);
       } else if (present && title === 'Parquet cohorts') {
         section.append(cohortTable(value));
       } else if (present && title === 'Diff' && value.patch != null) {
@@ -304,6 +383,43 @@ function graph(data) {
   }
   return section;
 }
+function leaderboardPanel(rows) {
+  const section = panel('Anchor & Contract Leaderboard');
+  const filterWrap = node('div', undefined, 'controls');
+  const cb = node('input'), lbl = node('label', undefined, 'check');
+  cb.type = 'checkbox'; cb.checked = validOnlyLeaderboard;
+  cb.onchange = () => { validOnlyLeaderboard = cb.checked; lastPainting = ''; refresh(); };
+  lbl.append(cb, node('span', 'VALID_OBSERVED / VALID_PROTECTED only'));
+  filterWrap.append(lbl);
+  section.append(filterWrap);
+  const filtered = (rows || []).filter(r => !validOnlyLeaderboard ||
+    r.measurement_validity === 'VALID_OBSERVED' || r.measurement_validity === 'VALID_PROTECTED');
+  if (!filtered.length) {
+    section.append(node('p', 'No evaluated rows yet.', 'empty'));
+    return section;
+  }
+  const wrap = node('div', undefined, 'table-wrap'), table = node('table');
+  const head = table.createTHead().insertRow();
+  for (const label of ['Attempt', 'Arm', 'Contract', 'Endpoint', 'Value', 'Δ vs ctrl', 'Validity', 'Verdict']) {
+    const th = node('th', label); th.scope = 'col'; head.append(th);
+  }
+  const tbody = table.createTBody();
+  for (const row of filtered) {
+    const tr = tbody.insertRow();
+    const idCell = tr.insertCell();
+    idCell.append(button((row.is_anchor ? '⚓ ' : '') + row.attempt_id, () => detail(row.attempt_id)));
+    tr.insertCell().textContent = row.arm || '—';
+    tr.insertCell().textContent = row.eval_contract_id || '—';
+    tr.insertCell().textContent = row.endpoint || '—';
+    tr.insertCell().textContent = row.value == null ? '—' : String(row.value);
+    tr.insertCell().textContent = row.delta_vs_ctrl == null ? '—' : (row.delta_vs_ctrl >= 0 ? '+' : '') + row.delta_vs_ctrl;
+    tr.insertCell().textContent = row.measurement_validity || '—';
+    tr.insertCell().textContent = row.scientific_assessment || '—';
+  }
+  wrap.append(table);
+  section.append(wrap);
+  return section;
+}
 function overview(data) {
   updateStudies(data.studies);
   const meter = data.meter, tiles = node('div', undefined, 'tiles');
@@ -311,6 +427,7 @@ function overview(data) {
   const metrics = {'Study':meter.study, 'State':meter.state, 'Attempts':meter.science?.attempts,
     'Best metric':meter.science?.best?.metric, 'Delta vs control':meter.science?.best?.delta_vs_ctrl,
     'Active slots':meter.resources?.active_slots,
+    'Cluster active slots':data.cluster_active_slots,
     'Reserved device hours':meter.resources?.gpu_h_reserved,
     'Observed devices':meter.resources?.observed_accelerators,
     'Step':budget(meter.resources?.step, meter.resources?.total_steps),
@@ -324,7 +441,10 @@ function overview(data) {
   }
   const compact = node('details', undefined, 'meter-details');
   compact.append(node('summary', 'Scientific & resource meter'), node('pre', JSON.stringify(meter, null, 2)));
-  screen.replaceChildren(tiles, compact, graph(data.graph));
+  const nodes = [tiles, compact];
+  if (data.leaderboard && data.leaderboard.length) nodes.push(leaderboardPanel(data.leaderboard));
+  nodes.push(graph(data.graph));
+  screen.replaceChildren(...nodes);
 }
 function pipeline(data) {
   screen.replaceChildren();
@@ -663,7 +783,7 @@ async function refresh() {
     if (path === '/overview') {
       query.set('collapse', String(byId('collapse').checked));
       const data = await api('/api/overview?' + query); paint = () => overview(data);
-      signature = JSON.stringify([data.meter, data.graph, data.studies]);
+      signature = JSON.stringify([data.meter, data.cluster_active_slots, data.leaderboard, data.graph, data.studies]);
     } else if (path === '/pipeline') {
       const data = await api('/api/pipeline?' + query); paint = () => pipeline(data);
       signature = JSON.stringify(data);
@@ -706,27 +826,61 @@ byId('connect').onsubmit = async event => {
   event.preventDefault();
   const token = byId('token').value;
   if (!token) { message('Enter an access token.', true); return; }
-  auth = {['X-LoopLab-' + byId('role').value]:token};
+  const role = byId('role').value;
+  auth = {['X-LoopLab-' + role]:token};
   selected = ''; lastPainting = ''; openGroups.clear();
   try {
     const data = await api('/api/overview');
-    byId('token').value = ''; byId('filters').hidden = false; updateStudies(data.studies); refresh();
+    saveSessionAuth(role, token);
+    byId('token').value = ''; byId('filters').hidden = false; byId('logout').hidden = false;
+    updateStudies(data.studies); refresh();
   } catch (error) {
     auth = undefined;
+    clearSessionAuth();
     ++renderId;
     screen.replaceChildren();
     byId('filters').hidden = true;
+    byId('logout').hidden = true;
     message(error.message, true);
   }
+};
+byId('logout').onclick = () => {
+  auth = undefined;
+  clearSessionAuth();
+  selected = ''; lastPainting = ''; openGroups.clear();
+  ++renderId;
+  screen.replaceChildren();
+  byId('filters').hidden = true;
+  byId('logout').hidden = true;
+  message('Signed out.');
 };
 byId('study').onchange = event => { selected = event.target.value; refresh(); };
 byId('collapse').onchange = () => { openGroups.clear(); refresh(); };
 byId('refresh').onclick = () => { lastPainting = ''; refresh(); };
 navigate(path);
-fetch('/api/overview').then(response => response.ok ? response.json() : null).then(data => {
-  if (!data || auth) return;
-  auth = {}; byId('filters').hidden = false; updateStudies(data.studies); refresh();
-}).catch(() => {});
+(() => {
+  try {
+    const raw = window.sessionStorage.getItem(AUTH_STORE_KEY);
+    if (raw) {
+      const saved = JSON.parse(raw);
+      if (saved && saved.role && saved.token) {
+        byId('role').value = saved.role;
+        auth = {['X-LoopLab-' + saved.role]: saved.token};
+        api('/api/overview').then(data => {
+          byId('filters').hidden = false; byId('logout').hidden = false;
+          updateStudies(data.studies); refresh();
+        }).catch(() => {
+          auth = undefined; clearSessionAuth(); byId('logout').hidden = true;
+        });
+        return;
+      }
+    }
+  } catch (_) {}
+  fetch('/api/overview').then(response => response.ok ? response.json() : null).then(data => {
+    if (!data || auth) return;
+    auth = {}; byId('filters').hidden = false; updateStudies(data.studies); refresh();
+  }).catch(() => {});
+})();
 async function poll() {
   try {
     if (document.hidden || !auth || refreshBusy || detailBusy || byId('approval-drawer').open) return;

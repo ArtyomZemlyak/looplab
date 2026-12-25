@@ -59,6 +59,8 @@ class KernelService:
         verify_fidelity: Callable[[d.Attempt, d.StageRun, d.AccessContext], d.JSONMap] | None = None,
         verify_protected: Callable[[d.ProtectedAdmission | d.ProtectedDisclosure], bool] | None = None,
         resolve_blades: Callable[[d.Study], tuple[d.FrozenManifest, ...]] | None = None,
+        build_report_bundle: Callable[[d.AuthoritySnapshot, str, d.AccessContext], tuple[str, d.JSONMap]] | None = None,
+        reporting_config: Mapping[str, object] | None = None,
     ) -> None:
         # The composition root types injected adapters against the ports to keep this module independent.
         self._rules = rules
@@ -82,6 +84,8 @@ class KernelService:
         self._resolve_blades = resolve_blades
         self._verify_protected = verify_protected
         self._verify_fidelity = verify_fidelity
+        self._build_report_bundle = build_report_bundle
+        self._reporting_config = dict(reporting_config or {})
         self._condition = Condition()
         self._latest: dict[str, int] = {}
 
@@ -437,7 +441,7 @@ class KernelService:
             allowed_study = study.state == d.StudyState.OPEN or (
                 cancel_only and study.state in {d.StudyState.DRAINING, d.StudyState.ABORTING}
             )
-            allowed_plan_keys = {"attempts", "cards", "stages", "runtime_gate", "strategy", "pipeline"}
+            allowed_plan_keys = {"attempts", "cards", "stages", "runtime_gate", "strategy", "pipeline", "obligations"}
             if (not isinstance(plan, Mapping) or set(plan) - allowed_plan_keys
                     or not payload.reason.strip() or len(payload.reason) > 256 or len(d.canonical_json(plan)) > 65536
                     or not allowed_study or not isinstance(plan.get("strategy", {}), Mapping)):
@@ -473,9 +477,10 @@ class KernelService:
         merged_pipeline = dict(current.pipeline_spec)
         pipeline_stages: tuple[d.StageRun, ...] = ()
         pipeline_attempts: tuple[d.Attempt, ...] = ()
+        pipeline_outbox: tuple[d.OutboxItem, ...] = ()
         if "pipeline" in plan:
-            merged_pipeline, pipeline_stages, pipeline_attempts = self._apply_pipeline_patch(
-                snapshot, study, revision, plan["pipeline"], current.pipeline_spec, access,
+            merged_pipeline, pipeline_stages, pipeline_attempts, pipeline_outbox = self._apply_pipeline_patch(
+                snapshot, study, revision, plan["pipeline"], current.pipeline_spec, access, key,
             )
         revision = replace(revision, runtime_gate=gate, pipeline_spec=merged_pipeline)
         cards = self._rules.state_machine.stale_cards(snapshot.cards, revision)
@@ -492,6 +497,8 @@ class KernelService:
             for row in stages:
                 by_inv[row.invocation_key] = row
             stages = tuple(by_inv.values())
+        if pipeline_outbox:
+            outbox = (*outbox, *pipeline_outbox)
         merged_cards = tuple({card.card_id: card for card in (*cards, *changed_cards)}.values())
         affected = {card.card_id for card in merged_cards
                     if card.state in {d.CardState.STALE, d.CardState.SUPERSEDED}}
@@ -501,31 +508,166 @@ class KernelService:
             and ob.state not in self._rules.state_machine.TERMINAL_OBLIGATIONS
             and ob.kind == "prepare_card" and ob.envelope.context.get("card_id") in affected
         )
+        plan_obligations: tuple[d.Obligation, ...] = ()
+        plan_ob_outbox: tuple[d.OutboxItem, ...] = ()
+        if "obligations" in plan:
+            plan_obligations, plan_ob_outbox = self._build_plan_obligations(
+                snapshot, study, revision, plan["obligations"], key, access,
+            )
+            obligations = (*obligations, *plan_obligations)
+            outbox = (*outbox, *plan_ob_outbox)
         event = self._event(key, access, time, study, "protocol_amended",
                             {"reason": payload.reason, "measurement_digest": revision.measurement_digest,
                              "admission_digest": revision.admission_digest, "stale_cards": sorted(affected),
                              "experiment_strategy": revision.experiment_strategy,
                              "pipeline_spec": merged_pipeline,
                              "plan": plan, "runtime_gate": gate, "previous_revision": current.protocol_rev})
-        return {"protocol": revision, "patched_stages": [s.invocation_key for s in pipeline_stages]}, (event,), (
+        resp_body: dict[str, object] = {
+            "protocol": revision, "patched_stages": [s.invocation_key for s in pipeline_stages],
+        }
+        if plan_obligations:
+            resp_body["created_obligations"] = [ob.obligation_id for ob in plan_obligations]
+        return resp_body, (event,), (
             d.AuthorityChanges(
                 studies=(study,), revisions=(revision,), cards=merged_cards, obligations=obligations,
                 attempts=attempts, stages=stages,
             )
         ), outbox
 
+    def _make_report_obligation(
+        self, snapshot: d.AuthoritySnapshot, study: d.Study, attempt: d.Attempt,
+        experiment: d.Experiment, access: d.AccessContext | None = None,
+    ) -> d.Obligation | None:
+        report_ctx: dict[str, object] = {
+            "attempt_id": attempt.attempt_id,
+            "experiment_id": attempt.experiment_id,
+            "study_id": study.study_id,
+            "eval_contract_id": experiment.eval_contract.eval_contract_id,
+            "measurement_validity": attempt.measurement_validity.value,
+            "protocol_rev": attempt.protocol_rev,
+        }
+        if self._build_report_bundle is not None and access is not None:
+            bundle_ref, _ = self._build_report_bundle(snapshot, attempt.attempt_id, access)
+            report_ctx["bundle_ref"] = bundle_ref
+        renderer = self._reporting_config.get("renderer_script")
+        if isinstance(renderer, str) and renderer.strip():
+            report_ctx["renderer_script"] = renderer.strip()
+        report_digest = d.content_digest(("report-card", {
+            "attempt_id": attempt.attempt_id,
+            "experiment_id": attempt.experiment_id,
+            "study_id": study.study_id,
+            "eval_contract_id": experiment.eval_contract.eval_contract_id,
+            "measurement_validity": attempt.measurement_validity.value,
+            "protocol_rev": attempt.protocol_rev,
+        }))
+        report_ob_id = f"report:{report_digest}"
+        if any(row.obligation_id == report_ob_id for row in snapshot.obligations):
+            return None
+        report_env = d.TaskEnvelope(
+            report_ob_id, report_digest, attempt.protocol_rev,
+            "looplab.report-card/v1", report_ctx,
+        )
+        return d.Obligation(
+            report_ob_id, study.namespace_id, study.study_id, "author_report_card",
+            report_env, d.PriorityClass.SHOULD, acceptance=d.AcceptanceMode.SCHEMA_READBACK,
+        )
+
+    def _build_plan_obligations(
+        self, snapshot: d.AuthoritySnapshot, study: d.Study, revision: d.ProtocolRevision,
+        raw_items: object, key: d.CommandKey, access: d.AccessContext,
+    ) -> tuple[tuple[d.Obligation, ...], tuple[d.OutboxItem, ...]]:
+        if not isinstance(raw_items, (list, tuple)) or not raw_items or len(raw_items) > 20:
+            raise ProtocolError(E.INVALID_REQUEST, "plan.obligations requires a nonempty list of up to 20 items")
+        created: list[d.Obligation] = []
+        outbox: list[d.OutboxItem] = []
+        existing_ids = {row.obligation_id for row in snapshot.obligations}
+        attempts_by_id = {row.attempt_id: row for row in snapshot.attempts if row.study_id == study.study_id}
+        experiments_by_id = {row.experiment_id: row for row in snapshot.experiments if row.study_id == study.study_id}
+        for raw in raw_items:
+            if not isinstance(raw, Mapping):
+                raise ProtocolError(E.INVALID_REQUEST, "Each obligation entry must be a mapping")
+            kind = str(raw.get("kind") or "").strip()
+            if kind == "author_report_card":
+                aid = str(raw.get("attempt_id") or "").strip()
+                attempt = attempts_by_id.get(aid)
+                if attempt is None:
+                    raise ProtocolError(E.INVALID_REQUEST, f"Attempt {aid!r} is unavailable in study {study.study_id!r}")
+                experiment = experiments_by_id.get(attempt.experiment_id)
+                if experiment is None:
+                    raise ProtocolError(E.INVALID_REQUEST, f"Experiment for attempt {aid!r} is unavailable")
+                ob = self._make_report_obligation(snapshot, study, attempt, experiment, access)
+                if ob is not None and ob.obligation_id not in existing_ids:
+                    existing_ids.add(ob.obligation_id)
+                    created.append(ob)
+                    outbox.append(self._outbox(key, study, "obligation_available", ob.obligation_id))
+            elif kind == "review_cycle":
+                role = str(raw.get("role") or "arbiter").strip()
+                attempt_ids = tuple(str(a) for a in (raw.get("attempt_ids") or ()) if str(a).strip())
+                for aid in attempt_ids:
+                    if aid not in attempts_by_id:
+                        raise ProtocolError(E.INVALID_REQUEST, f"Review target attempt {aid!r} is unavailable")
+                raw_refs = raw.get("allowed_evidence_refs") or raw.get("evidence_refs") or ()
+                evidence_refs = tuple(dict.fromkeys(str(r) for r in raw_refs if isinstance(r, str) and r.strip()))
+                bundle_refs = dict(raw.get("bundle_refs") or {}) if isinstance(raw.get("bundle_refs"), Mapping) else {}
+                round_no = int(raw.get("round", 1))
+                if round_no < 1:
+                    raise ProtocolError(E.INVALID_REQUEST, "Review round must be >= 1")
+                cycle_id = str(raw.get("cycle_id") or "").strip()
+                if not cycle_id:
+                    cycle_id = "review-" + d.content_digest(
+                        (study.study_id, revision.protocol_rev, role, attempt_ids, evidence_refs)
+                    )[:12]
+                input_digest = str(raw.get("input_digest") or "").strip().lower()
+                if not input_digest:
+                    input_digest = d.content_digest({
+                        "study_id": study.study_id,
+                        "cycle_id": cycle_id,
+                        "role": role,
+                        "round": round_no,
+                        "attempt_ids": attempt_ids,
+                        "bundle_refs": bundle_refs,
+                        "allowed_evidence_refs": evidence_refs,
+                    })
+                ob_id = f"review:{d.content_digest((study.study_id, cycle_id, role, round_no))}"
+                if ob_id in existing_ids:
+                    continue
+                ctx: dict[str, object] = {
+                    "study_id": study.study_id,
+                    "cycle_id": cycle_id,
+                    "role": role,
+                    "round": round_no,
+                    "input_digest": input_digest,
+                    "attempt_ids": list(attempt_ids),
+                    "bundle_refs": bundle_refs,
+                    "allowed_evidence_refs": list(evidence_refs),
+                }
+                env = d.TaskEnvelope(ob_id, input_digest, revision.protocol_rev, "looplab-review/v1", ctx)
+                ob = d.Obligation(
+                    ob_id, study.namespace_id, study.study_id, "review_cycle",
+                    env, d.PriorityClass.SHOULD, acceptance=d.AcceptanceMode.SCHEMA_READBACK,
+                )
+                existing_ids.add(ob_id)
+                created.append(ob)
+                outbox.append(self._outbox(key, study, "obligation_available", ob_id))
+            else:
+                raise ProtocolError(E.INVALID_REQUEST, f"Unsupported plan obligation kind {kind!r}")
+        return tuple(created), tuple(outbox)
+
     def _apply_pipeline_patch(
         self, snapshot: d.AuthoritySnapshot, study: d.Study, revision: d.ProtocolRevision,
-        patch: object, current_spec: d.JSONMap, access: d.AccessContext,
-    ) -> tuple[dict[str, object], tuple[d.StageRun, ...], tuple[d.Attempt, ...]]:
-        """Hot-amend future and WAITING stages in-flight without touching running stages."""
+        patch: object, current_spec: d.JSONMap, access: d.AccessContext, key: d.CommandKey,
+    ) -> tuple[dict[str, object], tuple[d.StageRun, ...], tuple[d.Attempt, ...], tuple[d.OutboxItem, ...]]:
+        """Hot-amend future and WAITING stages or append new tail stages in-flight without touching running stages."""
         if not isinstance(patch, Mapping) or set(patch) - {
-            "stages", "apply_to_waiting", "attempt_ids", "source_ref", "strict",
+            "stages", "add_stages", "apply_to_waiting", "attempt_ids", "source_ref", "strict",
         }:
             raise ProtocolError(E.INVALID_REQUEST, "Invalid pipeline amendment specification")
-        raw_stages = patch.get("stages")
-        if not isinstance(raw_stages, Mapping) or not raw_stages:
-            raise ProtocolError(E.INVALID_REQUEST, "Pipeline amendment requires a nonempty stages mapping")
+        raw_stages = patch.get("stages") or {}
+        raw_add_stages = patch.get("add_stages") or ()
+        if not isinstance(raw_stages, Mapping) or not isinstance(raw_add_stages, (list, tuple)):
+            raise ProtocolError(E.INVALID_REQUEST, "Pipeline amendment requires stages mapping and/or add_stages list")
+        if not raw_stages and not raw_add_stages:
+            raise ProtocolError(E.INVALID_REQUEST, "Pipeline amendment requires a nonempty stages mapping or add_stages")
         allowed_stage_fields = {
             "argv", "cwd", "inputs", "outputs", "resources", "timeout_s", "cache",
             "evaluator_ref", "env", "argv_overrides", "optional", "priority_boost", "source_ref",
@@ -603,14 +745,36 @@ class KernelService:
             self._probe_isolation(study, revision, res)
             validated_patches[stage_id] = cleaned
             stored_stages[stage_id] = {**dict(stored_stages.get(stage_id, {})), **cleaned}
+        validated_add_stages: list[d.StageSpec] = []
+        seen_added: set[str] = set()
+        for raw_add in raw_add_stages:
+            add_spec = raw_add if isinstance(raw_add, d.StageSpec) else cmd.decode_value(d.StageSpec, raw_add)
+            if add_spec.stage_id in seen_added:
+                raise ProtocolError(E.INVALID_REQUEST, f"Duplicate stage_id {add_spec.stage_id!r} in add_stages")
+            seen_added.add(add_spec.stage_id)
+            if add_spec.source_ref is not None:
+                self._verified_artifacts((add_spec.source_ref,), access)
+            elif source_override is not None:
+                add_spec = replace(add_spec, source_ref=source_override)
+            if not add_spec.cwd or add_spec.cwd.startswith("/") or ".." in add_spec.cwd.split("/"):
+                raise ProtocolError(E.INVALID_REQUEST, "Added stage cwd must be a safe relative path")
+            for out_path in add_spec.outputs.values():
+                if not out_path or out_path.startswith("/") or ".." in out_path.split("/"):
+                    raise ProtocolError(E.INVALID_REQUEST, "Added stage outputs must be safe relative paths")
+            self._probe_isolation(study, revision, add_spec.resources)
+            validated_add_stages.append(add_spec)
         merged_spec["stages"] = stored_stages
+        if validated_add_stages:
+            existing_added = list(merged_spec.get("add_stages", ())) if isinstance(merged_spec.get("add_stages"), list) else []
+            existing_added.extend(d.to_wire(spec) for spec in validated_add_stages)
+            merged_spec["add_stages"] = existing_added
         if source_override is not None:
             merged_spec["source_ref"] = d.to_wire(source_override)
         apply_to_waiting = patch.get("apply_to_waiting", True)
         if type(apply_to_waiting) is not bool:
             raise ProtocolError(E.INVALID_REQUEST, "apply_to_waiting must be a boolean")
         if not apply_to_waiting:
-            return merged_spec, (), ()
+            return merged_spec, (), (), ()
         target_attempts = patch.get("attempt_ids")
         target_set: set[str] | None = None
         if target_attempts is not None:
@@ -631,6 +795,9 @@ class KernelService:
         reserved_delta_total = 0.0
         patched_runs: list[d.StageRun] = []
         patched_attempts: list[d.Attempt] = []
+        pipeline_outbox: list[d.OutboxItem] = []
+        passed_states = {d.StageState.SUCCEEDED, d.StageState.REUSED}
+        failed_terminal = self._rules.state_machine.TERMINAL_STAGES - passed_states
         for attempt_id, attempt_stages in sorted(stages_by_attempt.items()):
             if target_set is not None and attempt_id not in target_set:
                 continue
@@ -642,6 +809,7 @@ class KernelService:
                 continue
             updated_map: dict[str, d.StageRun] = {s.stage_id: s for s in attempt_stages}
             changed_any = False
+            added_ids: list[str] = []
             for stage_id, field_patch in validated_patches.items():
                 existing = updated_map.get(stage_id)
                 if existing is None or existing.spec is None:
@@ -663,6 +831,34 @@ class KernelService:
                         spec_wire[key_name] = val
                 new_spec = cmd.decode_value(d.StageSpec, spec_wire)
                 updated_map[stage_id] = replace(existing, spec=new_spec)
+                changed_any = True
+            for add_spec in validated_add_stages:
+                if add_spec.stage_id in updated_map:
+                    if strict:
+                        raise ProtocolError(
+                            E.PROTOCOL_REV_CONFLICT,
+                            f"Stage {add_spec.stage_id!r} already exists on attempt {attempt_id!r}",
+                        )
+                    continue
+                inv_key = d.content_digest((study.namespace_id, attempt_id, add_spec.stage_id, 1))
+                prereqs = tuple(updated_map[need] for need in add_spec.needs if need in updated_map)
+                all_needs_present = len(prereqs) == len(add_spec.needs)
+                req_failed = all_needs_present and any(
+                    not (p.spec and p.spec.optional) and p.state in failed_terminal for p in prereqs
+                )
+                all_satisfied = all_needs_present and all(
+                    (p.state in self._rules.state_machine.TERMINAL_STAGES)
+                    if (p.spec and p.spec.optional) else (p.state in passed_states)
+                    for p in prereqs
+                )
+                initial_state = (
+                    d.StageState.SKIPPED if req_failed
+                    else (d.StageState.READY if all_satisfied else d.StageState.WAITING)
+                )
+                updated_map[add_spec.stage_id] = d.StageRun(
+                    attempt_id, add_spec.stage_id, 1, add_spec.role, inv_key, initial_state, add_spec,
+                )
+                added_ids.append(add_spec.stage_id)
                 changed_any = True
             if changed_any:
                 specs_tuple = tuple(s.spec for s in updated_map.values() if s.spec is not None)
@@ -708,7 +904,17 @@ class KernelService:
                         orig = next(s for s in attempt_stages if s.stage_id == stage_id)
                         if candidate != orig:
                             patched_runs.append(candidate)
-        return merged_spec, tuple(patched_runs), tuple(patched_attempts)
+                for stage_id in added_ids:
+                    new_run = updated_map[stage_id]
+                    patched_runs.append(new_run)
+                    if new_run.state == d.StageState.READY:
+                        pipeline_outbox.append(
+                            self._outbox(
+                                key, study, "place_stage", new_run.invocation_key,
+                                attempt_id=attempt_id, stage_id=stage_id,
+                            )
+                        )
+        return merged_spec, tuple(patched_runs), tuple(patched_attempts), tuple(pipeline_outbox)
 
     def _runtime_gate(
         self, snapshot: d.AuthoritySnapshot, study: d.Study, identity: object, access: d.AccessContext,
@@ -1790,6 +1996,9 @@ class KernelService:
     ) -> tuple[str, ...]:
         """Validate stage order, protected scoring, and enforceable resource requests."""
         order = self._rules.state_machine.stage_order(stages)
+        allowed_score_refs = {f"contract:{c.eval_contract_id}": c for c in revision.eval_contracts}
+        allowed_score_refs.setdefault(f"contract:{contract.eval_contract_id}", contract)
+        primary_score_ref = f"contract:{contract.eval_contract_id}"
         for stage in stages:
             if stage.argv_overrides:
                 if (stage.role == "score" or not isinstance(stage.argv_overrides, Mapping)
@@ -1814,16 +2023,16 @@ class KernelService:
             if type(stage.priority_boost) is not int or not -10000 <= stage.priority_boost <= 10000:
                 raise ProtocolError(E.INVALID_REQUEST, "Stage priority_boost must be an integer in [-10000, 10000]")
             if stage.role == "score":
-                if stage.evaluator_ref != f"contract:{contract.eval_contract_id}" or stage.argv:
+                if stage.evaluator_ref not in allowed_score_refs or stage.argv:
                     raise refuse_admission(
                         "protected_scorer", contract.eval_contract_id,
-                        "Score stages must bind the authority-owned evaluation contract",
+                        "Score stages must bind an authority-owned evaluation contract in the active revision",
                     )
             elif not stage.argv:
                 raise ProtocolError(E.INVALID_REQUEST, "Non-score stages require an argument vector")
             self._probe_isolation(study, revision, resource)
         if revision.scientific_policy != d.ScientificPolicy.EXPLORATORY and not any(
-            stage.role == "score" for stage in stages
+            stage.role == "score" and stage.evaluator_ref == primary_score_ref for stage in stages
         ):
             raise refuse_admission(
                 "required_score", contract.eval_contract_id, "This protocol requires a protected score stage",
@@ -2008,7 +2217,23 @@ class KernelService:
                 elif receipt.accepted and ob.kind == "author_report_card":
                     draft = receipt.payload.get("publication_draft") or request.payload.get("publication_draft")
                     if isinstance(draft, Mapping):
-                        outbox = (self._outbox(key, study, "publish", ob.obligation_id, draft=draft),)
+                        draft_copy = dict(draft)
+                        if not draft_copy.get("attachments"):
+                            card_attachments = (
+                                receipt.payload.get("attachments")
+                                or (
+                                    receipt.payload.get("target", {}).get("attachments")
+                                    if isinstance(receipt.payload.get("target"), Mapping) else None
+                                )
+                                or request.payload.get("attachments")
+                                or (
+                                    request.payload.get("target", {}).get("attachments")
+                                    if isinstance(request.payload.get("target"), Mapping) else None
+                                )
+                            )
+                            if isinstance(card_attachments, (list, tuple)) and card_attachments:
+                                draft_copy["attachments"] = [dict(row) for row in card_attachments if isinstance(row, Mapping)]
+                        outbox = (self._outbox(key, study, "publish", ob.obligation_id, draft=draft_copy),)
             return {"obligation": ob}, events, changes, outbox
 
         return self._write("ack", request, access, request.obligation_id, apply).receipt
@@ -2199,6 +2424,14 @@ class KernelService:
         deadline = monotonic() + request.timeout_s
         machine = self._rules.state_machine
         stage_filter = set(request.on_stage)
+        ignore_initial_settled = (
+            not request.targets
+            and request.study_id is not None
+            and request.mode == "any"
+            and request.after_cursor is None
+        )
+        baseline_settled: set[str] | None = None
+        active_at_start: int | None = None
         while True:
             snapshot = self.authority.snapshot(d.AuthorityQuery(access.namespace_id), access)
             raw_targets = request.targets
@@ -2247,15 +2480,46 @@ class KernelService:
             visible.update(snapshot.settled_targets)
             visible.update(row.protected_binding.attempt_id for row in snapshot.experiments
                            if row.protected_binding is not None and row.disclosed_artifact is not None)
-            settled = sorted(targets & visible)
+            if ignore_initial_settled and baseline_settled is None:
+                baseline_pending = targets - visible
+                active_at_start = len(baseline_pending)
+                if not baseline_pending:
+                    settled = sorted(targets & visible)
+                    response: dict[str, object] = {
+                        "settled": settled,
+                        "pending": [],
+                        "active_at_start": 0,
+                        "timed_out": False,
+                        "mode": request.mode,
+                        "cursor": snapshot.cursor,
+                        "meter": self._rules.meter.build_meter(snapshot, request.study_id),
+                    }
+                    if stage_filter:
+                        response["settled_stages"] = [
+                            {
+                                "invocation_key": key,
+                                "attempt_id": stages_by_inv[key].attempt_id,
+                                "stage_id": stages_by_inv[key].stage_id,
+                                "role": stages_by_inv[key].role,
+                                "state": stages_by_inv[key].state.value,
+                            }
+                            for key in settled if key in stages_by_inv
+                        ]
+                    return response
+                baseline_settled = set(targets & visible)
             cursor_ok = request.after_cursor is None or snapshot.cursor.seq >= request.after_cursor.seq
-            if request.mode == "any":
+            if baseline_settled is not None:
+                settled = sorted((targets - baseline_settled) & visible)
                 done = bool(settled) and cursor_ok
             else:
-                done = bool(targets) and len(settled) == len(targets) and cursor_ok
+                settled = sorted(targets & visible)
+                if request.mode == "any":
+                    done = bool(settled) and cursor_ok
+                else:
+                    done = bool(targets) and len(settled) == len(targets) and cursor_ok
             remaining = deadline - monotonic()
             if done or remaining <= 0:
-                response: dict[str, object] = {
+                response = {
                     "settled": settled,
                     "pending": sorted(targets - visible),
                     "timed_out": not done,
@@ -2263,6 +2527,8 @@ class KernelService:
                     "cursor": snapshot.cursor,
                     "meter": self._rules.meter.build_meter(snapshot, request.study_id),
                 }
+                if active_at_start is not None:
+                    response["active_at_start"] = active_at_start
                 if stage_filter:
                     response["settled_stages"] = [
                         {
@@ -2560,7 +2826,9 @@ class KernelService:
                 stage = replace(stage, external_checkpoint=merged_ext)
             if observed.progress:
                 attempt = replace(attempt, progress={**attempt.progress, **observed.progress})
-            changes, outbox = self._advance_attempt(snapshot, study, revision, attempt, stage, evidence, key)
+            changes, outbox = self._advance_attempt(
+                snapshot, study, revision, attempt, stage, evidence, key, access=access,
+            )
             settled_attempt = changes.attempts[0]
             fact_ref = evidence.evidence_ref
             if (settled_attempt.state in {
@@ -2681,6 +2949,25 @@ class KernelService:
             return attempt.metrics, attempt.measurement_validity, ()
         if evidence.measurement_validity == d.MeasurementValidity.VALID_PROTECTED:
             return evidence.metrics, evidence.measurement_validity, ()
+        experiment = next((row for row in snapshot.experiments if row.experiment_id == attempt.experiment_id), None)
+        primary_ref = f"contract:{experiment.eval_contract.eval_contract_id}" if experiment is not None else None
+        endpoint = experiment.eval_contract.endpoint if experiment is not None else None
+        has_primary_score = bool(
+            primary_ref and any(
+                row.role == "score" and row.spec is not None and row.spec.evaluator_ref == primary_ref
+                for row in stages.values()
+            )
+        )
+        primary_score_succeeded = bool(
+            primary_ref and any(
+                row.role == "score"
+                and row.spec is not None
+                and row.spec.evaluator_ref == primary_ref
+                and row.state == d.StageState.SUCCEEDED
+                and row.metrics
+                for row in stages.values()
+            )
+        )
         # Monotonic validity lock: a subsequent self-reported stage (e.g. benchmark/postprocess)
         # must NEVER downgrade VALID_OBSERVED back to UNVERIFIED_SELF_REPORTED or overwrite score metrics.
         if (
@@ -2693,14 +2980,31 @@ class KernelService:
             merged_safe: dict[str, object] = dict(evidence.metrics)
             merged_safe.update(attempt.metrics)
             for row in stages.values():
-                if row.role == "score" and row.metrics:
+                if row.role == "score" and row.metrics and (not primary_ref or row.spec is None or row.spec.evaluator_ref != primary_ref):
+                    merged_safe.update(row.metrics)
+            for row in stages.values():
+                if row.role == "score" and row.metrics and primary_ref and row.spec is not None and row.spec.evaluator_ref == primary_ref:
                     merged_safe.update(row.metrics)
             return merged_safe, d.MeasurementValidity.VALID_OBSERVED, ()
-        resolved_validity = (
-            attempt.measurement_validity
-            if validity_rank.get(attempt.measurement_validity, 0) > validity_rank.get(evidence.measurement_validity, 0)
-            else evidence.measurement_validity
-        )
+        if evidence.measurement_validity == d.MeasurementValidity.VALID_OBSERVED:
+            if has_primary_score and not primary_score_succeeded:
+                resolved_validity = (
+                    attempt.measurement_validity
+                    if attempt.measurement_validity != d.MeasurementValidity.NOT_MEASURED
+                    else d.MeasurementValidity.UNVERIFIED_SELF_REPORTED
+                )
+            else:
+                resolved_validity = d.MeasurementValidity.VALID_OBSERVED
+        else:
+            resolved_validity = (
+                d.MeasurementValidity.VALID_OBSERVED
+                if primary_score_succeeded
+                else (
+                    attempt.measurement_validity
+                    if validity_rank.get(attempt.measurement_validity, 0) > validity_rank.get(evidence.measurement_validity, 0)
+                    else evidence.measurement_validity
+                )
+            )
         measured = {sid: row for sid, row in stages.items() if row.metrics}
         if len(measured) <= 1:
             return evidence.metrics, resolved_validity, ()
@@ -2724,8 +3028,6 @@ class KernelService:
                         stack.extend(parent_row.spec.needs)
             return [row for row in subset if row.stage_id not in ancestors] or list(subset)
 
-        experiment = next((row for row in snapshot.experiments if row.experiment_id == attempt.experiment_id), None)
-        endpoint = experiment.eval_contract.endpoint if experiment is not None else None
         ambiguous: tuple[str, ...] = ()
         endpoint_rows = (
             [
@@ -2738,7 +3040,11 @@ class KernelService:
             leaves = _non_ancestors(endpoint_rows)
             score_leaves = [row for row in leaves if row.role == "score"]
             if score_leaves:
-                leaves = score_leaves
+                primary_score_leaves = [
+                    row for row in score_leaves
+                    if primary_ref and row.spec is not None and row.spec.evaluator_ref == primary_ref
+                ]
+                leaves = primary_score_leaves or score_leaves
             else:
                 eval_leaves = [row for row in leaves if row.role == "postprocess"]
                 if eval_leaves:
@@ -2755,16 +3061,27 @@ class KernelService:
         merged: dict[str, object] = {}
         for sid in topo_order:
             merged.update(stages[sid].metrics)
+        for sid in topo_order:
+            row = stages[sid]
+            if row.role == "score" and row.metrics and (not primary_ref or row.spec is None or row.spec.evaluator_ref != primary_ref):
+                merged.update(row.metrics)
         merged.update(primary.metrics)
         if resolved_validity == d.MeasurementValidity.VALID_OBSERVED:
             for sid in topo_order:
-                if stages[sid].role == "score" and stages[sid].metrics:
-                    merged.update(stages[sid].metrics)
+                row = stages[sid]
+                if row.role == "score" and row.metrics and primary_ref and row.spec is not None and row.spec.evaluator_ref == primary_ref:
+                    merged.update(row.metrics)
+            if not primary_score_succeeded:
+                for sid in topo_order:
+                    row = stages[sid]
+                    if row.role == "score" and row.metrics:
+                        merged.update(row.metrics)
         return merged, resolved_validity, ambiguous
 
     def _advance_attempt(
         self, snapshot: d.AuthoritySnapshot, study: d.Study, revision: d.ProtocolRevision, attempt: d.Attempt,
-        current: d.StageRun, evidence: d.StageEvidence, key: d.CommandKey,
+        current: d.StageRun, evidence: d.StageEvidence, key: d.CommandKey, *,
+        access: d.AccessContext | None = None,
     ) -> tuple[d.AuthorityChanges, tuple[d.OutboxItem, ...]]:
         stages = {row.stage_id: row for row in snapshot.stages if row.attempt_id == attempt.attempt_id}
         stages[current.stage_id] = current
@@ -2853,25 +3170,21 @@ class KernelService:
                 attempt.state in {d.AttemptState.SUCCEEDED, d.AttemptState.REUSED}
                 and revision.experiment_strategy.get("auto_report_obligation") is True
             ):
-                report_ctx = {
-                    "attempt_id": attempt.attempt_id,
-                    "experiment_id": attempt.experiment_id,
-                    "study_id": study.study_id,
-                    "eval_contract_id": experiment.eval_contract.eval_contract_id,
-                    "measurement_validity": attempt.measurement_validity.value,
-                    "protocol_rev": attempt.protocol_rev,
-                }
-                report_digest = d.content_digest(("report-card", report_ctx))
-                report_ob_id = f"report:{report_digest}"
-                if not any(row.obligation_id == report_ob_id for row in snapshot.obligations):
-                    report_env = d.TaskEnvelope(
-                        report_ob_id, report_digest, attempt.protocol_rev,
-                        "looplab.report-card/v1", report_ctx,
-                    )
-                    obligations += (d.Obligation(
-                        report_ob_id, study.namespace_id, study.study_id, "author_report_card",
-                        report_env, d.PriorityClass.SHOULD, acceptance=d.AcceptanceMode.SCHEMA_READBACK,
-                    ),)
+                updated_attempts_snap = tuple(
+                    attempt if row.attempt_id == attempt.attempt_id else row
+                    for row in snapshot.attempts
+                )
+                updated_stages_by_inv = {row.invocation_key: row for row in snapshot.stages}
+                for row in updates:
+                    updated_stages_by_inv[row.invocation_key] = row
+                effective_snap = replace(
+                    snapshot,
+                    attempts=updated_attempts_snap,
+                    stages=tuple(updated_stages_by_inv.values()),
+                )
+                report_ob = self._make_report_obligation(effective_snap, study, attempt, experiment, access)
+                if report_ob is not None:
+                    obligations += (report_ob,)
             if (
                 attempt.state in {d.AttemptState.SUCCEEDED, d.AttemptState.REUSED}
                 and revision.experiment_strategy.get("execution_mode") == "auto_unpark"

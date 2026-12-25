@@ -447,6 +447,22 @@ class ConfluenceDataCenterREST(ConfluenceREST):
             raise OSError("Attachment write is unconfirmed. Reconcile before another upload")
         return result
 
+    def verify_attachment(self, page_id: str, filename: str, expected_sha256: str, expected_size: int | None = None) -> bool:
+        """Read back an attachment from Confluence Data Center and verify its SHA-256 digest."""
+        row = self._attachment(page_id, filename)
+        if row is None or not row.get("id"):
+            return False
+        size = expected_size
+        if size is None:
+            ext = row.get("extensions") if isinstance(row.get("extensions"), Mapping) else {}
+            raw_size = ext.get("fileSize")
+            if type(raw_size) is int and raw_size >= 0:
+                size = raw_size
+            else:
+                return False
+        actual = self._attachment_digest(page_id, filename, size, row)
+        return actual == expected_sha256.lower()
+
 
 class ConfluenceSchedule:
     """Create approval-only page drafts from an ordered, scoped authority event feed."""
@@ -545,6 +561,38 @@ class ConfluencePublisher:
         return PublicationReceipt(PublicationTarget(self.connector_id, page.page_id, self.namespace_id),
                                   page.version, page.digest)
 
+    def _prepare_attachments(
+        self, attachments: Sequence[Mapping[str, object]], namespace_id: str,
+    ) -> list[tuple[str, str, bytes]]:
+        prepared: list[tuple[str, str, bytes]] = []
+        seen: set[str] = set()
+        for item in attachments:
+            if not isinstance(item, Mapping):
+                raise ProtocolError(ErrorCode.INVALID_REQUEST, "Each publication attachment must be a mapping")
+            filename = item.get("filename")
+            if (
+                not isinstance(filename, str) or not filename or filename in {".", ".."}
+                or any(ch in filename for ch in ("/", "\\", '"', "\r", "\n", "\0"))
+            ):
+                raise ProtocolError(ErrorCode.INVALID_REQUEST, f"Invalid attachment filename {filename!r}")
+            if filename in seen:
+                raise ProtocolError(ErrorCode.INVALID_REQUEST, f"Duplicate attachment filename {filename!r}")
+            seen.add(filename)
+            art_sha = str(item.get("artifact_ref") or item.get("sha256") or "").strip().lower()
+            expected_sha = str(item.get("sha256") or art_sha).strip().lower()
+            if not art_sha or art_sha != expected_sha:
+                raise ProtocolError(ErrorCode.INVALID_REQUEST, f"Attachment {filename!r} lacks a valid SHA-256 reference")
+            try:
+                data = self.read_blob(ArtifactRef(art_sha), namespace_id)
+            except (OSError, KeyError, ValueError, ProtocolError) as exc:
+                raise ProtocolError(ErrorCode.INVALID_REQUEST, f"Attachment {filename!r} is unavailable") from exc
+            if sha256(data).hexdigest() != expected_sha:
+                raise ProtocolError(
+                    ErrorCode.INVALID_REQUEST, f"Attachment {filename!r} failed SHA-256 verification",
+                )
+            prepared.append((filename, expected_sha, data))
+        return prepared
+
     def publish(self, plan: ApprovedPublication, key: ActionKey) -> PublicationReceipt:
         self._scope(plan.target)
         if not plan.approval_ref:
@@ -589,9 +637,23 @@ class ConfluencePublisher:
             raise ProtocolError(ErrorCode.INVALID_REQUEST, "The approved content is unavailable or invalid") from None
         if sha256(raw).hexdigest() != plan.content_ref.sha256:
             raise ProtocolError(ErrorCode.INVALID_REQUEST, "Publication content failed SHA-256 verification")
+        prepared_attachments = self._prepare_attachments(plan.attachments, plan.target.namespace_id)
+        upload_fn = getattr(self.remote, "upload_attachment", None)
+        if prepared_attachments and not callable(upload_fn):
+            raise ProtocolError(
+                ErrorCode.INVALID_REQUEST, "Confluence remote adapter does not support uploading attachments",
+            )
         self.outbox.record_write_intent(self.namespace_id, key, job.revision)
+        # Phase 1: when updating an existing page, upload attachments BEFORE writing the updated body.
+        if prepared_attachments and preview.page_id is not None:
+            for filename, _, data in prepared_attachments:
+                upload_fn(preview.page_id, filename, data)
         expected_version = str(_next_version(plan.base_version))
         page = self.remote.write(preview, storage, plan.base_version, key)
+        # Phase 2: when creating a new child page, upload attachments right after page creation and before record_write.
+        if prepared_attachments and preview.page_id is None:
+            for filename, _, data in prepared_attachments:
+                upload_fn(page.page_id, filename, data)
         identity_ok = (page.space, page.title) == (preview.space, preview.title) and (
             preview.page_id is None or page.page_id == preview.page_id
         )
@@ -613,6 +675,26 @@ class ConfluencePublisher:
             raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Missing approved write intent")
         return self._readback(target, preview, job)
 
+    def _verify_remote_attachments(self, page_id: str, job: PublicationJob) -> bool:
+        if not job.draft.attachments:
+            return True
+        verify_fn = getattr(self.remote, "verify_attachment", None)
+        get_sha_fn = getattr(self.remote, "get_attachment_sha256", None)
+        for item in job.draft.attachments:
+            filename = str(item.get("filename") or "")
+            expected_sha = str(item.get("sha256") or item.get("artifact_ref") or "").strip().lower()
+            if not filename or not expected_sha:
+                return False
+            if callable(verify_fn):
+                if not verify_fn(page_id, filename, expected_sha):
+                    return False
+            elif callable(get_sha_fn):
+                if get_sha_fn(page_id, filename) != expected_sha:
+                    return False
+            else:
+                return False
+        return True
+
     def _readback(
         self, target: PublicationTarget, preview: PublicationPreview | None, job: PublicationJob | None = None,
     ) -> ReadbackReceipt:
@@ -633,4 +715,6 @@ class ConfluencePublisher:
                 preview.page_id is None or page.page_id == preview.page_id
             )
             matches = matches and self._parent_matches(page, preview)
+        if job is not None and job.draft.attachments:
+            matches = matches and self._verify_remote_attachments(target.remote_id, job)
         return ReadbackReceipt(target, page.version, page.digest, matches)

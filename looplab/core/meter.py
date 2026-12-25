@@ -260,8 +260,31 @@ def build_meter(
     snapshot: AuthoritySnapshot, study_id: str | None = None, *, scope_key: str = "default",
 ) -> dict[str, object]:
     """Return a JSON object bounded when serialized with canonical_json."""
-    study = next((row for row in sorted(snapshot.studies, key=lambda row: row.study_id)
-                  if study_id is None or row.study_id == study_id), None)
+    if study_id is not None:
+        study = next((row for row in snapshot.studies if row.study_id == study_id), None)
+    elif snapshot.studies:
+        active_states = {StageState.RUNNING, StageState.STARTING, StageState.GRANTED, StageState.READY}
+        attempt_study = {row.attempt_id: row.study_id for row in snapshot.attempts}
+        active_by_study: dict[str, int] = {}
+        for st in snapshot.stages:
+            if st.state in active_states:
+                sid = attempt_study.get(st.attempt_id)
+                if sid is not None:
+                    active_by_study[sid] = active_by_study.get(sid, 0) + 1
+        attempts_by_study: dict[str, int] = {}
+        for att in snapshot.attempts:
+            attempts_by_study[att.study_id] = attempts_by_study.get(att.study_id, 0) + 1
+        study = max(
+            enumerate(snapshot.studies),
+            key=lambda pair: (
+                active_by_study.get(pair[1].study_id, 0),
+                1 if pair[1].state == StudyState.OPEN else 0,
+                attempts_by_study.get(pair[1].study_id, 0),
+                pair[0],
+            ),
+        )[1]
+    else:
+        study = None
     if study is None:
         return {"study": None, "overflow": {"fields": 0, "items": 0}}
 

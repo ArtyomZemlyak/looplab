@@ -936,6 +936,38 @@ class RuntimeSupervisor:
             stage.invocation_key, stage.execution_fence, d.StageState.CRASHED, release_proof=proof,
         ))
 
+    def _process_log_path(self, stage: d.StageRun) -> Path:
+        compute = self.service.compute
+        proc_dir = (
+            compute._custody.path if isinstance(compute, LocalProcessBackend)
+            else self._journal.path.parent / "processes"
+        )
+        return proc_dir / (d.content_digest(stage.invocation_key) + ".log")
+
+    def _expected_score_endpoint(self, stage: d.StageRun) -> str | None:
+        if stage.role != "score" or stage.spec is None:
+            return None
+        try:
+            snapshot = self._snapshot(stage.study_id)
+        except Exception:  # noqa: BLE001 — fallback to prepared in-memory endpoint
+            return None
+        attempt = next((row for row in snapshot.attempts if row.attempt_id == stage.attempt_id), None)
+        if attempt is None:
+            return None
+        experiment = next((row for row in snapshot.experiments if row.experiment_id == attempt.experiment_id), None)
+        revision = next(
+            (row for row in snapshot.revisions if (row.study_id, row.protocol_rev) == (attempt.study_id, attempt.protocol_rev)),
+            None,
+        )
+        ref = stage.spec.evaluator_ref or ""
+        if revision is not None:
+            for contract in revision.eval_contracts:
+                if f"contract:{contract.eval_contract_id}" == ref:
+                    return contract.endpoint
+        if experiment is not None and f"contract:{experiment.eval_contract.eval_contract_id}" == ref:
+            return experiment.eval_contract.endpoint
+        return None
+
     def _launch_locked(self, item: d.OutboxItem, snapshot: d.AuthoritySnapshot, stage: d.StageRun) -> bool:
         grant = item.payload.get("grant")
         if not isinstance(grant, d.ExecutionGrant) or (
@@ -953,17 +985,31 @@ class RuntimeSupervisor:
             if self._stage_files is not None:
                 try:
                     prepared = self._stage_files.prepare(snapshot, stage, self.access)
-                except (OSError, ValueError, ProtocolError):
+                except (OSError, ValueError, ProtocolError) as exc:
+                    err_text = f"{type(exc).__name__}: {exc}"
+                    _LOG.warning(
+                        "Stage %s (%s) preparation failed: %s",
+                        stage.stage_id, stage.invocation_key, err_text,
+                    )
+                    self._stage_files._append_stage_log(
+                        self._process_log_path(stage),
+                        f"stage={stage.stage_id} invocation={stage.invocation_key} preparation_error: {err_text}",
+                    )
                     failed = d.ExecutionObservation(
                         stage.invocation_key, grant.fence, d.StageState.FAILED,
                         release_proof=self._no_spawn_proof(stage, grant.fence, "stage-preparation"),
                     )
-                    self._accept_observation(stage, failed)
+                    self._accept_observation(
+                        stage, failed,
+                        evidence=d.StageEvidence(external_checkpoint={"preparation_error": err_text}),
+                    )
                     return True
             self._journal.commit_spawn_intent(stage.invocation_key)
             try:
-                evaluator = (self._stage_files.open_evaluators.get(grant.stage.evaluator_ref)
-                             if self._stage_files is not None and grant.stage.role == "score" else None)
+                evaluator = (
+                    self._stage_files.evaluator_argv_for(stage)
+                    if self._stage_files is not None and grant.stage.role == "score" else None
+                )
                 launch = (compute.launch_prepared(grant, *prepared, evaluator=evaluator)
                           if prepared is not None and isinstance(compute, LocalProcessBackend)
                           else compute.launch(grant))
@@ -1075,14 +1121,31 @@ class RuntimeSupervisor:
         released = allocator.release(reservation, proof)
         return released.ref == reservation and released.released
 
-    def _observe(self, stage: d.StageRun, observed: d.ExecutionObservation) -> d.StageRun:
-        evidence = d.StageEvidence()
+    def _observe(
+        self, stage: d.StageRun, observed: d.ExecutionObservation, *,
+        evidence_override: d.StageEvidence | None = None,
+    ) -> d.StageRun:
+        evidence = evidence_override if evidence_override is not None else d.StageEvidence()
         artifacts = ()
         if self._stage_files is not None:
-            observed, artifacts = self._stage_files.settle(stage, observed, self.access)
+            expected_ep = (
+                self._expected_score_endpoint(stage)
+                if stage.role == "score" and observed.state == d.StageState.SUCCEEDED
+                else None
+            )
+            observed, artifacts = self._stage_files.settle(
+                stage, observed, self.access,
+                expected_endpoint=expected_ep,
+                log_path=self._process_log_path(stage),
+            )
             if stage.state == observed.state == d.StageState.EXITED:
                 return stage
-        if observed.state in TERMINAL_STAGES and self._evidence is not None:
+            settle_err = self._stage_files.pop_settlement_error(stage.invocation_key)
+            if settle_err:
+                merged_ckpt = dict(evidence.external_checkpoint or {})
+                merged_ckpt["settlement_error"] = settle_err
+                evidence = replace(evidence, external_checkpoint=merged_ckpt)
+        if observed.state in TERMINAL_STAGES and self._evidence is not None and evidence_override is None:
             evidence = self._evidence(observed)
         if (observed.state == d.StageState.SUCCEEDED and evidence == d.StageEvidence()
                 and self._stage_files is not None):
@@ -1105,7 +1168,8 @@ class RuntimeSupervisor:
         return receipt.response["stage"]
 
     def _accept_observation(
-        self, stage: d.StageRun, observed: d.ExecutionObservation,
+        self, stage: d.StageRun, observed: d.ExecutionObservation, *,
+        evidence: d.StageEvidence | None = None,
     ) -> tuple[d.StageRun, int]:
         state = d.StageState
         if observed.invocation_key != stage.invocation_key or observed.fence != stage.execution_fence:
@@ -1126,7 +1190,7 @@ class RuntimeSupervisor:
             stage = self._observe(stage, d.ExecutionObservation(observed.invocation_key, observed.fence,
                                                                 intermediate, observed.ref))
             count += 1
-        return self._observe(stage, observed), count + 1
+        return self._observe(stage, observed, evidence_override=evidence), count + 1
 
     def _reconcile(self, stage: d.StageRun) -> tuple[d.StageRun, int]:
         compute = self.service.compute
@@ -1211,7 +1275,9 @@ class RuntimeSupervisor:
                 reconciled_stage, observed = self._reconcile(stage)
                 count += observed
                 if reconciled_stage.state == d.StageState.RUNNING and self._stage_files is not None:
-                    live_progress = self._stage_files.read_live_progress(reconciled_stage)
+                    live_progress = self._stage_files.read_live_progress(
+                        reconciled_stage, log_path=self._process_log_path(reconciled_stage),
+                    )
                     if live_progress:
                         prog_digest = d.content_digest(live_progress)
                         if self._last_progress.get(reconciled_stage.invocation_key) != prog_digest:
@@ -1256,6 +1322,8 @@ class RuntimeSupervisor:
                 fields["preview"] = PublicationPreview(**fields["preview"])
                 fields["content_ref"] = d.ArtifactRef(**fields["content_ref"])
                 fields["phase"] = PublicationPhase(fields["phase"])
+                if "attachments" in fields and fields["attachments"] is not None:
+                    fields["attachments"] = tuple(dict(row) for row in fields["attachments"])
                 draft = PublicationDraft(**fields)
             if draft.target.namespace_id != item.namespace_id or draft.study_id != item.study_id:
                 raise _unknown("Publication draft differs from its authority scope")

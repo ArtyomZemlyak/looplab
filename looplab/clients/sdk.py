@@ -211,6 +211,8 @@ class LoopLabClient:
         if (service is not None) != (access is not None) or service is not None and transport is not None:
             raise ValueError("Provide a kernel and access together, or a transport")
         self.http: HTTPTransport | None = None
+        self._service = service
+        self._access = access
         if service is not None and access is not None:
             self._transport = lambda verb, args: dispatch(service, access, verb, args)
         elif transport is not None:

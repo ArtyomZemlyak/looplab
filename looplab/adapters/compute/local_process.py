@@ -635,7 +635,7 @@ class LocalProcessBackend:
                     )
                     native = self._open_launch_gate(
                         runner, path, record, grant, cwd=prepared[0] if prepared else None, evaluator=evaluator,
-                        prepared_env=prepared[1] if prepared else None,
+                        prepared_env={**slot_env, **(prepared[1] if prepared else {})},
                     )
             except OSError as exc:
                 raise _unknown("The supervisor could not start") from exc
@@ -815,7 +815,14 @@ class LocalProcessBackend:
                         continue
                     with process.oneshot():
                         usage = process.cpu_times()
-                        rss += process.memory_info().rss
+                        mem_bytes = None
+                        try:
+                            mem_bytes = getattr(process.memory_full_info(), "pss", None)
+                        except (AttributeError, psutil.AccessDenied, OSError):
+                            mem_bytes = None
+                        if mem_bytes is None:
+                            mem_bytes = process.memory_info().rss
+                        rss += mem_bytes
                     cpu += usage.user + usage.system
                     count += 1
             return ProcessTelemetry(count, rss, cpu, elapsed)

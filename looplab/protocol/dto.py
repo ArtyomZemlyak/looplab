@@ -1418,6 +1418,7 @@ class ApprovedPublication(FrozenDTO):
     content_ref: ArtifactRef
     approval_ref: str
     base_version: str | None = None
+    attachments: tuple[JSONMap, ...] = field(default=(), metadata={"omit_empty": True})
 
 
 @dataclass(frozen=True, slots=True)

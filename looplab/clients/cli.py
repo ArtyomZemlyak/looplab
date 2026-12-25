@@ -235,6 +235,12 @@ def _branch_options(options) -> dict:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="ll", description="LoopLab study and experiment controls")
     parser.add_argument("--json", action="store_true", dest="as_json")
+    parser.add_argument("--socket", dest="global_socket", default=None,
+                        help="Unix domain socket path for the local LoopLab control plane")
+    parser.add_argument("--url", dest="global_url", default=None,
+                        help="HTTP(S) URL for the LoopLab control plane")
+    parser.add_argument("--state-dir", dest="global_state_dir", type=Path, default=None,
+                        help="LoopLab state directory")
     verbs = parser.add_subparsers(dest="verb", required=True)
     for name in (*COMMANDS, "wait"):
         command = verbs.add_parser(name, help=verb_spec(name).description)
@@ -385,6 +391,8 @@ def _parser() -> argparse.ArgumentParser:
     amend_pipe.add_argument("--argv", help="Replacement argv as a JSON array (used with --stage)")
     amend_pipe.add_argument("--spec", metavar="JSON|YAML|@FILE",
                             help="Stage patch mapping ({stage_id: patch}) or full stage patch object")
+    amend_pipe.add_argument("--add-stage", dest="add_stages", action="append", default=[], metavar="JSON|YAML|@FILE",
+                            help="Append a new StageSpec to the tail of non-terminal attempts")
     amend_pipe.add_argument("--attempt", dest="attempt_ids", action="append", default=[],
                             help="Limit in-flight patch to specific attempt ID(s) or prefixes")
     amend_pipe.add_argument("--with-snapshot", action="store_true", default=False,
@@ -442,6 +450,8 @@ def _parser() -> argparse.ArgumentParser:
         serve.add_argument("--port", type=int)
         serve.add_argument("--no-unix-socket", action="store_true")
         serve.add_argument("--allow-loopback-http", action="store_true")
+        serve.add_argument("--ui-readonly-loopback", action="store_true", default=False,
+                           help="Allow unauthenticated read-only GET/HEAD UI routes strictly from loopback")
         serve.add_argument("--cert")
         serve.add_argument("--key")
         serve.add_argument("--namespace", default=os.getenv("LOOPLAB_NAMESPACE", "local"))
@@ -473,11 +483,15 @@ def _parser() -> argparse.ArgumentParser:
         help="Preview or submit a protocol or queue amendment",
         epilog='Example: ll amend --study s1 --plan \'{"attempts":{"next":{"action":"park"}}}\' --preview',
     )
-    amend.add_argument("--study", "--study-id", dest="study_id", required=True)
+    amend.add_argument("study_pos", nargs="?", help="Optional positional study ID")
+    amend.add_argument("--study", "--study-id", dest="study_id", default=None)
     changes = amend.add_mutually_exclusive_group(required=True)
     changes.add_argument("--protocol-file", type=Path)
     changes.add_argument("--plan", type=json_object, metavar="JSON",
                          help="Patch strategy, cards, attempts, stages, or runtime_gate")
+    changes.add_argument("--add-contract", dest="add_contracts", action="append", default=None,
+                         help="Add or refresh an EvalContract from .looplab/evaluators.yaml")
+    amend.add_argument("--workspace", type=Path, default=None)
     amend.add_argument("--expected-rev", type=int)
     amend.add_argument("--preview", action="store_true")
     amend.add_argument("--reason", help="Audit reason (optional when --preview is set)")
@@ -518,6 +532,51 @@ def _parser() -> argparse.ArgumentParser:
     verdict.add_argument("--summary", required=True)
     for command in (verify, amend, cancel, lineage, verdict):
         command.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
+    report_parser = verbs.add_parser("report", help="Build deterministic report bundles or open report obligations")
+    report_sub = report_parser.add_subparsers(dest="report_action", required=True)
+    rep_bundle = report_sub.add_parser("bundle", help="Build and persist a looplab.report-bundle/v1 JSON in CAS")
+    rep_bundle.add_argument("attempt_id", help="Attempt ID (or unique >=8-char prefix)")
+    rep_bundle.add_argument("--study", "--study-id", dest="study_id", default=None)
+    rep_bundle.add_argument("--out", type=Path, default=None, help="Optional output file path for the JSON bundle")
+    rep_bundle.add_argument("--state-dir", type=Path, default=None)
+    rep_bundle.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
+    rep_open = report_sub.add_parser("open", help="Open an author_report_card obligation with attached bundle_ref")
+    rep_open.add_argument("attempt_id", help="Attempt ID (or unique >=8-char prefix)")
+    rep_open.add_argument("--study", "--study-id", dest="study_id", default=None)
+    rep_open.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
+
+    eval_parser = verbs.add_parser("eval", help="Batch 0-GPU CPU re-evaluation of settled attempts under a contract")
+    eval_parser.add_argument("--study", "--study-id", dest="study_id", required=True)
+    eval_parser.add_argument("--contract", dest="eval_contract_id", required=True)
+    eval_parser.add_argument("--attempts", required=True, help="Comma-separated attempt IDs or prefixes")
+    eval_parser.add_argument("--output-key", default="predictions", help="Prediction output key (default: predictions)")
+    eval_parser.add_argument("--from-manifest", default=None,
+                             help="Explicit comma-separated attempt=sha256 manifest overrides")
+    eval_parser.add_argument("--cpus", type=int, default=2, help="CPU cores per 0-GPU eval stage (default: 2)")
+    eval_parser.add_argument("--workspace", type=Path, default=None)
+    eval_parser.add_argument("--preview", action="store_true", default=False)
+    eval_parser.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
+
+    review_parser = verbs.add_parser("review", help="Open, inspect, and acknowledge external Red-Team review cycles")
+    review_sub = review_parser.add_subparsers(dest="review_action", required=True)
+    rev_open = review_sub.add_parser("open", help="Create a review_cycle obligation bound to frozen attempt evidence")
+    rev_open.add_argument("--study", "--study-id", dest="study_id", required=True)
+    rev_open.add_argument("--attempts", default=None, help="Optional comma-separated attempt IDs or prefixes")
+    rev_open.add_argument("--role", default="arbiter", help="Review role (default: arbiter)")
+    rev_open.add_argument("--cycle-id", default=None, help="Optional deterministic cycle identifier")
+    rev_open.add_argument("--round", dest="review_round", type=int, default=1)
+    rev_open.add_argument("--state-dir", type=Path, default=None)
+    rev_open.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
+    rev_status = review_sub.add_parser("status", help="List open and settled review_cycle obligations for a study")
+    rev_status.add_argument("--study", "--study-id", dest="study_id", required=True)
+    rev_status.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
+    rev_ack = review_sub.add_parser("ack", help="Acknowledge a review_cycle obligation with looplab-review/v1 JSON")
+    rev_ack.add_argument("obligation_id", help="Obligation ID (or unique prefix)")
+    rev_ack.add_argument("--file", dest="review_file", type=Path, required=True, help="Path to looplab-review/v1 JSON")
+    rev_ack.add_argument("--record-knowledge", dest="record_knowledge", action=argparse.BooleanOptionalAction,
+                         default=True, help="Project registry_deltas into SubmitProblem/SubmitLesson (default: true)")
+    rev_ack.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
+
     mcp_parser = verbs.add_parser("mcp", help="Start a stdlib MCP server on stdin and stdout")
     mcp_parser.add_argument("--with-helpers", action="store_true", default=False,
                             help="Also expose high-level LoopLab v2.3 helper tools")
@@ -724,6 +783,8 @@ def _expand_start_shorthand(arguments: dict, options: argparse.Namespace) -> dic
     if (ws / ".looplab" / "evaluators.yaml").is_file():
         cfg = discover_project_config(ws)
         discovered_map = {item.contract.eval_contract_id: to_wire(item.contract) for item in cfg.evaluators}
+        if cfg.warnings:
+            options._config_warnings = cfg.warnings
     protocol = dict(arguments.get("protocol") or {})
     contracts: list[dict[str, Any]] = list(protocol.get("eval_contracts") or [])
     requested_contracts = list(getattr(options, "contract_ids", None) or ())
@@ -764,7 +825,8 @@ def _command_arguments(verb: str, options: argparse.Namespace, source: TextIO, c
                      "gpus", "topology", "vendor", "cpus", "ram_mib", "gpu_indices", "stage_timeout_s",
                      "quiet_host", "override_all", "workspace", "contract_ids", "task_key", "endpoint",
                      "direction", "release_id", "device_hours_cap", "no_contract", "wait_any", "recipe",
-                     "preview", "priority", "allow_gpu_indices", "submission_id"):
+                     "preview", "priority", "allow_gpu_indices", "submission_id",
+                     "global_socket", "global_url", "global_state_dir", "_config_warnings"):
         flags.pop(internal, None)
     arguments = {**_read_request(options.request, source), **flags}
     subject = getattr(options, "subject", None)
@@ -1215,8 +1277,13 @@ def _amend_protocol(options: argparse.Namespace, client: LoopLabClient) -> Reply
     from dataclasses import fields
     from looplab.protocol.commands import ProtocolSpec, decode_value
     from looplab.protocol.dto import experiment_strategy_defaults, to_wire
+    from looplab.runtime.project_config import discover_project_config
     from looplab.runtime.workspace import secure_regular
 
+    study_id = options.study_id or getattr(options, "study_pos", None)
+    if not study_id:
+        raise ValueError("Provide a study ID via --study <id> or positional argument")
+    options.study_id = study_id
     snapshot, study, revision = _study_context(client, options.study_id)
     from looplab.clients import http_server
 
@@ -1224,6 +1291,44 @@ def _amend_protocol(options: argparse.Namespace, client: LoopLabClient) -> Reply
     limit = getattr(http_server, "MAX_COMMAND_BYTES", 1024 * 1024)
     if options.expected_rev is not None and options.expected_rev != study["protocol_rev"]:
         raise ValueError("The study has changed since review")
+    if getattr(options, "add_contracts", None):
+        ws = (
+            Path(options.workspace).resolve(strict=True)
+            if getattr(options, "workspace", None) is not None
+            else Path.cwd().resolve()
+        )
+        cfg = discover_project_config(ws)
+        discovered = {item.contract.eval_contract_id: to_wire(item.contract) for item in cfg.evaluators}
+        allowed = {item.name for item in fields(ProtocolSpec)}
+        current = {key: revision[key] for key in allowed if key in revision}
+        for key in ("device_hours_cap", "usd_cap"):
+            current[key] = revision.get("budget", {}).get(key)
+        old = to_wire(decode_value(ProtocolSpec, current))
+        existing_contracts = list(old.get("eval_contracts") or ())
+        by_cid = {row["eval_contract_id"]: idx for idx, row in enumerate(existing_contracts)}
+        for cid in options.add_contracts:
+            if cid not in discovered:
+                raise ValueError(f"Contract {cid!r} not found in {ws / '.looplab' / 'evaluators.yaml'}")
+            if cid in by_cid:
+                existing_contracts[by_cid[cid]] = discovered[cid]
+            else:
+                by_cid[cid] = len(existing_contracts)
+                existing_contracts.append(discovered[cid])
+        new = to_wire(decode_value(ProtocolSpec, {**old, "eval_contracts": existing_contracts}))
+        request = {
+            "kind": "amend", "study_id": options.study_id, **_fences(study),
+            "payload": {
+                "reason": options.reason or f"Add/update contracts: {', '.join(options.add_contracts)}",
+                "protocol": new,
+            },
+        }
+        request["idempotency_key"] = options.idempotency_key or "amend-contract-" + content_digest(request)
+        if options.preview:
+            return Reply(200, {"preview": True, "study_id": options.study_id, "protocol": new, "warnings": list(cfg.warnings)})
+        reply = _compact_amend_reply(client.invoke("submit", request), full=full)
+        if cfg.warnings and isinstance(reply.body, dict):
+            reply.body["warnings"] = list(cfg.warnings)
+        return reply
     if options.plan is not None:
         reason = (options.reason or "").strip() or ("Plan preview" if options.preview else "")
         if not options.plan or not reason:
@@ -2292,7 +2397,22 @@ def _serve(options: argparse.Namespace) -> int:
                 unix_owners[uid] = AccessContext(owner_principal, namespace, f"unix:{uid}", "owner")
             if not (owners or workers or unix_owners):
                 raise ProtocolError(ErrorCode.UNAUTHENTICATED, "Configure an owner or worker token before serving")
-            auth = HeaderAuth(owners=owners, workers=workers, unix_owners=unix_owners)
+            readonly_loopback = (
+                bool(getattr(options, "ui_readonly_loopback", False))
+                or os.getenv("LOOPLAB_UI_ANONYMOUS", "").strip().lower() == "readonly"
+            )
+            readonly_access = None
+            if readonly_loopback:
+                from ipaddress import ip_address
+                if not ip_address(host).is_loopback:
+                    raise ValueError("--ui-readonly-loopback is only permitted on loopback hosts (127.0.0.1 / ::1)")
+                readonly_access = AccessContext(
+                    "loopback-viewer", namespace, "loopback-ro", "worker", capabilities=("read",),
+                )
+            auth = HeaderAuth(
+                owners=owners, workers=workers, unix_owners=unix_owners,
+                readonly_loopback_access=readonly_access,
+            )
             if options.verb == "ui" and runtime is not None:
                 app = runtime.create_web_app(auth=auth)
             elif options.verb == "ui":
@@ -2434,6 +2554,8 @@ def _submit_recipe(options: argparse.Namespace, client: LoopLabClient) -> Reply:
     resolved_recipe = _resolve_recipe_path(options.recipe, workspace)
     recipe = load_recipe_file(resolved_recipe)
     if options.preview:
+        from looplab.runtime.project_config import discover_project_config
+
         body = preview_multi_arm(
             recipe,
             workspace=workspace,
@@ -2441,6 +2563,12 @@ def _submit_recipe(options: argparse.Namespace, client: LoopLabClient) -> Reply:
             allow_gpu_indices=bool(options.allow_gpu_indices),
             forbid_dirty_git=bool(options.forbid_dirty_git),
         )
+        try:
+            cfg = discover_project_config(workspace)
+            if cfg.warnings:
+                body = {**body, "warnings": [*body.get("warnings", ()), *cfg.warnings]}
+        except Exception:  # noqa: BLE001 — preview already surfaces config errors
+            pass
         return Reply(200 if body["ready"] else 422, body)
     priority_override = parse_priority(options.priority) if options.priority is not None else None
     replies = submit_multi_arm(
@@ -2712,6 +2840,7 @@ def _study_amend_pipeline(options: argparse.Namespace, client: LoopLabClient) ->
         raise ValueError("The study has changed since review")
 
     stage_patches: dict[str, Any] = {}
+    added_stages: list[dict[str, Any]] = []
     if options.spec:
         loaded = _load_spec_input(options.spec)
         if not isinstance(loaded, Mapping):
@@ -2727,8 +2856,18 @@ def _study_amend_pipeline(options: argparse.Namespace, client: LoopLabClient) ->
         if not isinstance(parsed_argv, list) or not all(isinstance(x, str) for x in parsed_argv):
             raise ValueError("--argv must be a JSON array of strings")
         stage_patches[options.stage_id] = {"argv": parsed_argv}
-    else:
-        raise ValueError("Provide either --spec <JSON|YAML|@FILE> or both --stage <ID> and --argv '<JSON>'")
+    for raw_add in getattr(options, "add_stages", ()) or ():
+        parsed_add = _load_spec_input(raw_add)
+        if isinstance(parsed_add, list):
+            added_stages.extend(dict(item) for item in parsed_add if isinstance(item, Mapping))
+        elif isinstance(parsed_add, Mapping):
+            added_stages.append(dict(parsed_add))
+        else:
+            raise ValueError("--add-stage must be a JSON/YAML StageSpec object or list of objects")
+    if not stage_patches and not added_stages:
+        raise ValueError(
+            "Provide --spec <JSON|YAML|@FILE>, --add-stage <JSON|YAML|@FILE>, or both --stage <ID> and --argv '<JSON>'"
+        )
 
     lint_ws: Path | None = None
     if options.workspace is not None:
@@ -2740,6 +2879,10 @@ def _study_amend_pipeline(options: argparse.Namespace, client: LoopLabClient) ->
             StageSpec(str(sid), "postprocess", tuple(patch["argv"]))
             for sid, patch in stage_patches.items()
             if isinstance(patch.get("argv"), (list, tuple)) and patch["argv"]
+        ) + tuple(
+            StageSpec(str(item.get("stage_id", "added")), str(item.get("role", "postprocess")), tuple(item["argv"]))
+            for item in added_stages
+            if isinstance(item.get("argv"), (list, tuple)) and item["argv"]
         )
         if probe_stages:
             findings = lint_stage_argv_paths(probe_stages, lint_ws)
@@ -2747,7 +2890,11 @@ def _study_amend_pipeline(options: argparse.Namespace, client: LoopLabClient) ->
                 first = findings[0]
                 raise ValueError(f"Stage {first['stage_id']!r}: {first['reason']} ({first['hint']})")
 
-    pipeline_patch: dict[str, Any] = {"stages": stage_patches, "apply_to_waiting": True}
+    pipeline_patch: dict[str, Any] = {"apply_to_waiting": True}
+    if stage_patches:
+        pipeline_patch["stages"] = stage_patches
+    if added_stages:
+        pipeline_patch["add_stages"] = added_stages
     if options.attempt_ids:
         attempts = {r["attempt_id"]: r for r in snapshot.get("attempts", ())}
         pipeline_patch["attempt_ids"] = [
@@ -2863,6 +3010,565 @@ def _queue_cmd(options: argparse.Namespace, client: LoopLabClient) -> Reply:
     return client.invoke("submit", staged)
 
 
+_PATH_PROBE_CODE = "import os, sys; os.stat(sys.argv[1])"
+
+
+def _probe_path_subprocess(path: str, timeout_s: float) -> dict[str, Any]:
+    """Run os.stat(path) in an isolated child subprocess with finite timeout (immune to FUSE D-state)."""
+    import subprocess
+
+    env = {
+        "CUDA_VISIBLE_DEVICES": "",
+        "PATH": os.environ.get("PATH", ""),
+    }
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", _PATH_PROBE_CODE, path],
+            capture_output=True, text=True, timeout=timeout_s, env=env,
+        )
+    except subprocess.TimeoutExpired:
+        return {"check": "path_probe", "path": path, "ok": False, "error": "timeout", "timeout_s": timeout_s}
+    except OSError as exc:
+        return {"check": "path_probe", "path": path, "ok": False, "error": str(exc), "timeout_s": timeout_s}
+    if proc.returncode != 0:
+        err = proc.stderr.strip() or f"exit {proc.returncode}"
+        return {"check": "path_probe", "path": path, "ok": False, "error": err, "timeout_s": timeout_s}
+    return {"check": "path_probe", "path": path, "ok": True, "timeout_s": timeout_s}
+
+
+def _probe_health_api(client: LoopLabClient | None) -> dict[str, Any] | None:
+    if client is None:
+        return None
+    if getattr(client, "_service", None) is not None:
+        svc = client._service
+        try:
+            from importlib.metadata import version as pkg_version
+            ll_ver = pkg_version("looplab")
+        except Exception:  # noqa: BLE001
+            ll_ver = "2.4.0"
+        return {
+            "ok": True,
+            "version": ll_ver,
+            "publisher_configured": svc.publisher is not None,
+        }
+    if client.http is not None:
+        try:
+            resp = client.http.request("GET", "/api/health")
+            if resp.status < 400 and isinstance(resp.body, Mapping):
+                return dict(resp.body)
+        except Exception:  # noqa: BLE001
+            return None
+    return None
+
+
+def build_and_store_bundle_cmd(
+    client: LoopLabClient,
+    attempt_id: str,
+    *,
+    study_id: str | None = None,
+    state_dir: Path | None = None,
+    out_path: Path | None = None,
+) -> Reply:
+    from hashlib import sha256
+    import json
+
+    from looplab.adapters.artifacts.local_cas import LocalCASArtifactStore
+    from looplab.protocol.dto import BlobPut
+    from looplab.runtime.receipts import build_report_bundle
+
+    snap = client.status(study_id=study_id, detail="full") if study_id else client.status(detail="full")
+    attempts_map = {r["attempt_id"]: r for r in snap.get("attempts", ())}
+    resolved_aid = _resolve_attempt_id(attempt_id, attempts_map, study_id)
+    artifacts = None
+    access = getattr(client, "_access", None)
+    if getattr(client, "_service", None) is not None and client._service.artifacts is not None:
+        artifacts = client._service.artifacts
+    else:
+        sdir = Path(state_dir).resolve() if state_dir is not None else _state_dir().resolve()
+        art_dir = sdir / "artifacts"
+        if art_dir.is_dir():
+            artifacts = LocalCASArtifactStore(art_dir)
+            if access is None:
+                ns = str(snap.get("namespace_id") or "local")
+                access = AccessContext("local-owner", ns, "local-cli", "owner")
+    bundle = build_report_bundle(snap, resolved_aid, artifacts=artifacts, access=access)
+    raw = canonical_json(bundle)
+    bundle_sha = sha256(raw).hexdigest()
+    if artifacts is not None and access is not None:
+        try:
+            put_rcpt = artifacts.put(
+                BlobPut(media_type="application/json", size_bytes=len(raw), expected_sha256=bundle_sha),
+                (raw,),
+                access,
+            )
+            bundle_sha = put_rcpt.ref.sha256
+        except Exception:  # noqa: BLE001 — read-only CAS still returns deterministic digest
+            pass
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(bundle, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return Reply(200, {"bundle_ref": bundle_sha, "attempt_id": resolved_aid, "bundle": bundle})
+
+
+def _report_cmd(options: argparse.Namespace, client: LoopLabClient) -> Reply:
+    if options.report_action == "bundle":
+        return build_and_store_bundle_cmd(
+            client,
+            options.attempt_id,
+            study_id=options.study_id,
+            state_dir=options.state_dir,
+            out_path=options.out,
+        )
+    # ll report open <attempt_id>
+    snap = client.status(study_id=options.study_id, detail="full") if options.study_id else client.status(detail="full")
+    attempts_map = {r["attempt_id"]: r for r in snap.get("attempts", ())}
+    resolved_aid = _resolve_attempt_id(options.attempt_id, attempts_map, options.study_id)
+    study_id = options.study_id or attempts_map[resolved_aid]["study_id"]
+    _, study, _ = _study_context(client, study_id)
+    request = {
+        "kind": "amend",
+        "study_id": study_id,
+        **_fences(study),
+        "payload": {
+            "reason": f"Open author_report_card obligation for {resolved_aid}",
+            "plan": {"obligations": [{"kind": "author_report_card", "attempt_id": resolved_aid}]},
+        },
+    }
+    request["idempotency_key"] = "report-open-" + content_digest((study_id, resolved_aid, study.get("protocol_rev")))
+    return _compact_amend_reply(client.invoke("submit", request), full=False)
+
+
+def batch_eval_cmd(
+    client: LoopLabClient,
+    *,
+    study_id: str,
+    eval_contract_id: str,
+    attempts_raw: str | Sequence[str],
+    output_key: str = "predictions",
+    from_manifest_raw: str | Mapping[str, str] | None = None,
+    cpus: int = 2,
+    preview: bool = False,
+    workspace: Path | None = None,
+) -> Reply:
+    from looplab.protocol.dto import to_wire
+    from looplab.runtime.project_config import discover_project_config
+
+    snap, study, revision = _study_context(client, study_id)
+    active_contracts = {row["eval_contract_id"]: row for row in revision.get("eval_contracts", ())}
+    if eval_contract_id not in active_contracts:
+        hint = f"ll amend {study_id} --add-contract {eval_contract_id}"
+        msg = f"Contract {eval_contract_id!r} is not registered in active ProtocolRevision of study {study_id!r}"
+        ws = Path(workspace).resolve() if workspace is not None else Path.cwd().resolve()
+        if (ws / ".looplab" / "evaluators.yaml").is_file():
+            try:
+                cfg = discover_project_config(ws)
+                if any(c.eval_contract_id == eval_contract_id for c in cfg.contracts):
+                    msg += " (found locally in .looplab/evaluators.yaml)"
+            except Exception:  # noqa: BLE001
+                pass
+        return Reply(422, {
+            "error": {"code": "INVALID_REQUEST", "message": msg, "retryable": False},
+            "hint": hint,
+        })
+
+    if isinstance(attempts_raw, str):
+        raw_list = [tok.strip() for tok in attempts_raw.split(",") if tok.strip()]
+    else:
+        raw_list = [str(tok).strip() for tok in attempts_raw if str(tok).strip()]
+    if not raw_list:
+        raise ValueError("--attempts requires at least one attempt ID")
+
+    attempts_map = {r["attempt_id"]: r for r in snap.get("attempts", ()) if r.get("study_id") == study_id}
+    manifest_overrides: dict[str, str] = {}
+    if isinstance(from_manifest_raw, Mapping):
+        for k, v in from_manifest_raw.items():
+            manifest_overrides[_resolve_attempt_id(str(k), attempts_map, study_id)] = str(v).strip().lower()
+    elif isinstance(from_manifest_raw, str) and from_manifest_raw.strip():
+        for pair in from_manifest_raw.split(","):
+            if "=" not in pair:
+                raise ValueError("--from-manifest entries must have format attempt_id=sha256")
+            k, v = pair.split("=", 1)
+            manifest_overrides[_resolve_attempt_id(k.strip(), attempts_map, study_id)] = v.strip().lower()
+
+    stages_by_attempt: dict[str, list[dict[str, Any]]] = {}
+    for st in snap.get("stages", ()):
+        stages_by_attempt.setdefault(st["attempt_id"], []).append(st)
+    exps_by_id = {r["experiment_id"]: r for r in snap.get("experiments", ())}
+
+    plans: list[dict[str, Any]] = []
+    requests: list[dict[str, Any]] = []
+    for raw_aid in raw_list:
+        aid = _resolve_attempt_id(raw_aid, attempts_map, study_id)
+        manifest_sha = manifest_overrides.get(aid)
+        if not manifest_sha:
+            att_stages = stages_by_attempt.get(aid, ())
+            predict_stages = [
+                st for st in att_stages
+                if st.get("state") in {"SUCCEEDED", "REUSED"}
+                and st.get("output_manifest_ref")
+                and (
+                    st.get("role") == "predict"
+                    or (isinstance(st.get("spec"), Mapping) and output_key in (st["spec"].get("outputs") or {}))
+                )
+            ]
+            if predict_stages:
+                chosen = max(predict_stages, key=lambda s: (s.get("run_no", 1), s.get("role") == "predict"))
+                manifest_sha = str(chosen["output_manifest_ref"])
+        if not manifest_sha:
+            raise ValueError(
+                f"Attempt {aid!r} has no settled stage producing output {output_key!r}; "
+                "pass --from-manifest <attempt=sha256> or verify the predict stage output."
+            )
+        eval_aid = f"eval-{aid[:24]}-{eval_contract_id[:16]}-{content_digest((aid, eval_contract_id, manifest_sha))[:8]}"
+        stage_spec = StageSpec(
+            "score", "score", (),
+            inputs={output_key: f"artifact:{manifest_sha}"},
+            resources=ResourceSpec(cpu_cores=max(1, int(cpus)), accelerator_count=0),
+            evaluator_ref=f"contract:{eval_contract_id}",
+        )
+        parent_exp = exps_by_id.get(attempts_map[aid]["experiment_id"])
+        eval_payload: dict[str, Any] = {
+            "attempt_id": eval_aid,
+            "parent_attempt_id": aid,
+            "eval_contract_id": eval_contract_id,
+            "stages": [to_wire(stage_spec)],
+        }
+        if (
+            isinstance(parent_exp, Mapping)
+            and isinstance(parent_exp.get("eval_contract"), Mapping)
+            and parent_exp["eval_contract"].get("eval_contract_id") != eval_contract_id
+        ):
+            eval_payload["experiment_id"] = f"{parent_exp['experiment_id']}:eval:{eval_contract_id}"
+        req: dict[str, Any] = {
+            "kind": "eval",
+            "study_id": study_id,
+            **_fences(study),
+            "idempotency_key": "batch-eval-" + content_digest((study_id, aid, eval_contract_id, manifest_sha)),
+            "payload": eval_payload,
+        }
+        plans.append({
+            "parent_attempt_id": aid,
+            "eval_attempt_id": eval_aid,
+            "eval_contract_id": eval_contract_id,
+            "manifest_ref": manifest_sha,
+            "accelerator_count": 0,
+            "cpu_cores": max(1, int(cpus)),
+        })
+        requests.append(req)
+
+    if preview:
+        return Reply(200, {
+            "preview": True,
+            "study_id": study_id,
+            "eval_contract_id": eval_contract_id,
+            "count": len(plans),
+            "plans": plans,
+        })
+
+    eval_attempt_ids: list[str] = []
+    results: list[dict[str, Any]] = []
+    first_err: int | None = None
+    for req in requests:
+        reply = client.invoke("submit", req)
+        if reply.status >= 400 and first_err is None:
+            first_err = reply.status
+        else:
+            aid_out = reply.body.get("response", {}).get("attempt", {}).get("attempt_id")
+            if aid_out:
+                eval_attempt_ids.append(aid_out)
+        results.append(reply.body)
+    return Reply(first_err if first_err is not None else 200, {
+        "study_id": study_id,
+        "eval_contract_id": eval_contract_id,
+        "eval_attempt_ids": eval_attempt_ids,
+        "count": len(eval_attempt_ids),
+        "results": results,
+    })
+
+
+def _eval_cmd(options: argparse.Namespace, client: LoopLabClient) -> Reply:
+    return batch_eval_cmd(
+        client,
+        study_id=options.study_id,
+        eval_contract_id=options.eval_contract_id,
+        attempts_raw=options.attempts,
+        output_key=options.output_key,
+        from_manifest_raw=options.from_manifest,
+        cpus=options.cpus,
+        preview=bool(options.preview),
+        workspace=options.workspace,
+    )
+
+
+def review_open_cmd(
+    client: LoopLabClient,
+    *,
+    study_id: str,
+    attempts_raw: str | Sequence[str] | None = None,
+    role: str = "arbiter",
+    cycle_id: str | None = None,
+    review_round: int = 1,
+    state_dir: Path | None = None,
+) -> Reply:
+    snap, study, _ = _study_context(client, study_id)
+    attempts_map = {r["attempt_id"]: r for r in snap.get("attempts", ()) if r.get("study_id") == study_id}
+    if attempts_raw:
+        raw_list = (
+            [tok.strip() for tok in attempts_raw.split(",") if tok.strip()]
+            if isinstance(attempts_raw, str)
+            else [str(tok).strip() for tok in attempts_raw if str(tok).strip()]
+        )
+        target_aids = [_resolve_attempt_id(raw, attempts_map, study_id) for raw in raw_list]
+    else:
+        target_aids = sorted(
+            r["attempt_id"] for r in attempts_map.values()
+            if r.get("attempt_kind") != "eval" and r.get("state") in {"SUCCEEDED", "REUSED"}
+        )
+
+    bundle_refs: dict[str, str] = {}
+    evidence_refs: list[str] = []
+    for aid in target_aids:
+        att = attempts_map[aid]
+        for ref in att.get("evidence_refs") or ():
+            if isinstance(ref, str) and ref:
+                evidence_refs.append(ref)
+        for st in snap.get("stages", ()):
+            if st.get("attempt_id") == aid and st.get("output_manifest_ref"):
+                evidence_refs.append(str(st["output_manifest_ref"]))
+        b_reply = build_and_store_bundle_cmd(client, aid, study_id=study_id, state_dir=state_dir)
+        if b_reply.status < 400 and b_reply.body.get("bundle_ref"):
+            bref = str(b_reply.body["bundle_ref"])
+            bundle_refs[aid] = bref
+            evidence_refs.append(bref)
+    dedup_refs = sorted(dict.fromkeys(evidence_refs))
+    resolved_cycle = (cycle_id or "").strip() or (
+        "review-" + content_digest((study_id, study.get("protocol_rev"), role, tuple(target_aids), tuple(dedup_refs)))[:12]
+    )
+    input_digest = content_digest({
+        "study_id": study_id,
+        "cycle_id": resolved_cycle,
+        "role": role,
+        "round": int(review_round),
+        "attempt_ids": target_aids,
+        "bundle_refs": bundle_refs,
+        "allowed_evidence_refs": dedup_refs,
+    })
+    request = {
+        "kind": "amend",
+        "study_id": study_id,
+        **_fences(study),
+        "payload": {
+            "reason": f"Open review_cycle {resolved_cycle} ({role})",
+            "plan": {
+                "obligations": [{
+                    "kind": "review_cycle",
+                    "cycle_id": resolved_cycle,
+                    "role": role,
+                    "round": int(review_round),
+                    "attempt_ids": target_aids,
+                    "bundle_refs": bundle_refs,
+                    "allowed_evidence_refs": dedup_refs,
+                    "input_digest": input_digest,
+                }],
+            },
+        },
+    }
+    request["idempotency_key"] = "review-open-" + content_digest((study_id, resolved_cycle, role, review_round))
+    reply = client.invoke("submit", request)
+    if reply.status >= 400:
+        return reply
+    created = reply.body.get("response", {}).get("created_obligations", ())
+    ob_id = created[0] if created else f"review:{content_digest((study_id, resolved_cycle, role, int(review_round)))}"
+    return Reply(200, {
+        "study_id": study_id,
+        "obligation_id": ob_id,
+        "cycle_id": resolved_cycle,
+        "role": role,
+        "round": int(review_round),
+        "input_digest": input_digest,
+        "attempt_ids": target_aids,
+        "bundle_refs": bundle_refs,
+        "allowed_evidence_refs": dedup_refs,
+    })
+
+
+def review_status_cmd(client: LoopLabClient, *, study_id: str) -> Reply:
+    snap = client.status(study_id=study_id, detail="full")
+    rows: list[dict[str, Any]] = []
+    for ob in snap.get("obligations", ()):
+        if ob.get("study_id") != study_id or ob.get("kind") != "review_cycle":
+            continue
+        env = ob.get("envelope") or {}
+        ctx = env.get("context") or {}
+        rcpt = ob.get("receipt") or {}
+        rows.append({
+            "obligation_id": ob["obligation_id"],
+            "state": ob["state"],
+            "cycle_id": ctx.get("cycle_id"),
+            "role": ctx.get("role"),
+            "round": ctx.get("round"),
+            "input_digest": env.get("input_digest"),
+            "evidence_ref": rcpt.get("evidence_ref"),
+            "accepted": rcpt.get("accepted"),
+            "reason": rcpt.get("reason"),
+        })
+    return Reply(200, {"study_id": study_id, "count": len(rows), "reviews": rows})
+
+
+def review_ack_cmd(
+    client: LoopLabClient,
+    *,
+    obligation_id: str,
+    review_payload: Mapping[str, Any],
+    record_knowledge: bool = True,
+) -> Reply:
+    snap = client.status(detail="full")
+    obs = {row["obligation_id"]: row for row in snap.get("obligations", ())}
+    matched_id = obligation_id
+    if matched_id not in obs:
+        prefix_matches = [oid for oid in obs if oid.startswith(obligation_id)]
+        if len(prefix_matches) != 1:
+            raise ValueError(f"Review obligation {obligation_id!r} not found or ambiguous")
+        matched_id = prefix_matches[0]
+    ob = obs[matched_id]
+    study_id = ob["study_id"]
+    claim_rev = (ob.get("claim") or {}).get("claim_rev")
+    if ob.get("state") in {"OPEN", "RETRY_WAIT"} or claim_rev is None:
+        claim_reply = client.invoke("next", {
+            "study_id": study_id,
+            "kinds": ["review_cycle"],
+            "claim": True,
+            "target_obligation_id": matched_id,
+            "idempotency_key": f"review-claim-{matched_id}-{ob.get('claim_rev', 0)}",
+        })
+        if claim_reply.status >= 400:
+            return claim_reply
+        ob = claim_reply.body.get("response", {}).get("obligation", ob)
+        claim_rev = (ob.get("claim") or {}).get("claim_rev")
+    ack_reply = client.invoke("ack", {
+        "obligation_id": matched_id,
+        "claim_rev": int(claim_rev or 1),
+        "status": "ok",
+        "envelope": ob["envelope"],
+        "payload": dict(review_payload),
+        "idempotency_key": "review-ack-" + content_digest((matched_id, claim_rev, review_payload)),
+    })
+    if ack_reply.status >= 400:
+        return ack_reply
+    acked_ob = ack_reply.body.get("response", {}).get("obligation", {})
+    rcpt = acked_ob.get("receipt") or {}
+    if acked_ob.get("state") != "SATISFIED" or not rcpt.get("accepted"):
+        return Reply(422, {
+            "obligation": acked_ob,
+            "accepted": False,
+            "reason": rcpt.get("reason") or "Review obligation failed acceptance verification",
+        })
+    evidence_ref = str(rcpt.get("evidence_ref") or "")
+    recorded_problems: list[str] = []
+    recorded_lessons: list[str] = []
+    deltas = review_payload.get("registry_deltas")
+    if record_knowledge and deltas and study_id:
+        _, study_row, _ = _study_context(client, study_id)
+        problems_in: list[Mapping[str, Any]] = []
+        lessons_in: list[Mapping[str, Any]] = []
+        if isinstance(deltas, Mapping):
+            problems_in = [p for p in (deltas.get("problems") or ()) if isinstance(p, Mapping)]
+            lessons_in = [ls for ls in (deltas.get("lessons") or ()) if isinstance(ls, Mapping)]
+        elif isinstance(deltas, list):
+            for entry in deltas:
+                if not isinstance(entry, Mapping):
+                    continue
+                if entry.get("problem_id") or entry.get("kind") == "problem":
+                    problems_in.append(entry)
+                elif entry.get("lesson_id") or entry.get("kind") == "lesson":
+                    lessons_in.append(entry)
+        for prob in problems_in:
+            pid = str(prob.get("problem_id") or "").strip()
+            if not pid:
+                continue
+            p_payload: dict[str, Any] = {
+                "problem_id": pid,
+                "state": str(prob.get("state") or "SUSPECTED"),
+                "evidence_ref": str(prob.get("evidence_ref") or evidence_ref),
+                "criteria_met": bool(prob.get("criteria_met", False)),
+            }
+            if prob.get("resolution_criteria"):
+                p_payload["resolution_criteria"] = str(prob["resolution_criteria"])
+            if prob.get("severity"):
+                p_payload["severity"] = str(prob["severity"])
+            if prob.get("question_ids"):
+                p_payload["question_ids"] = list(prob["question_ids"])
+            p_req = {
+                "kind": "problem",
+                "study_id": study_id,
+                **_fences(study_row),
+                "payload": p_payload,
+                "idempotency_key": "rev-prob-" + content_digest((study_id, matched_id, pid, p_payload)),
+            }
+            p_rep = client.invoke("submit", p_req)
+            if p_rep.status < 400:
+                recorded_problems.append(pid)
+        for les in lessons_in:
+            lid = str(les.get("lesson_id") or "").strip()
+            if not lid:
+                continue
+            refs = [str(r) for r in (les.get("evidence_refs") or ()) if str(r).strip()]
+            if evidence_ref and evidence_ref not in refs:
+                refs.insert(0, evidence_ref)
+            scope = dict(les.get("applicability_scope") or {"study_id": study_id})
+            l_payload: dict[str, Any] = {
+                "lesson_id": lid,
+                "direction_assessment": str(les.get("direction_assessment") or "INCONCLUSIVE"),
+                "implementation_status": str(les.get("implementation_status") or "VALID_IMPL"),
+                "applicability_scope": scope,
+                "evidence_refs": refs,
+            }
+            l_req = {
+                "kind": "lesson",
+                "study_id": study_id,
+                **_fences(study_row),
+                "payload": l_payload,
+                "idempotency_key": "rev-les-" + content_digest((study_id, matched_id, lid, l_payload)),
+            }
+            l_rep = client.invoke("submit", l_req)
+            if l_rep.status < 400:
+                recorded_lessons.append(lid)
+    return Reply(200, {
+        "obligation": acked_ob,
+        "accepted": True,
+        "evidence_ref": evidence_ref,
+        "recorded_problems": recorded_problems,
+        "recorded_lessons": recorded_lessons,
+    })
+
+
+def _review_cmd(options: argparse.Namespace, client: LoopLabClient) -> Reply:
+    import json
+
+    if options.review_action == "open":
+        return review_open_cmd(
+            client,
+            study_id=options.study_id,
+            attempts_raw=options.attempts,
+            role=options.role,
+            cycle_id=options.cycle_id,
+            review_round=options.review_round,
+            state_dir=options.state_dir,
+        )
+    if options.review_action == "status":
+        return review_status_cmd(client, study_id=options.study_id)
+    raw_text = Path(options.review_file).read_text(encoding="utf-8")
+    parsed = json.loads(raw_text)
+    if not isinstance(parsed, Mapping):
+        raise ValueError("Review file must contain a JSON object")
+    return review_ack_cmd(
+        client,
+        obligation_id=options.obligation_id,
+        review_payload=parsed,
+        record_knowledge=bool(options.record_knowledge),
+    )
+
+
 def run_doctor(
     *,
     state_dir: Path,
@@ -2945,8 +3651,11 @@ def run_doctor(
             retries=0,
         )
     status_reply = probe_client.invoke("status", {"detail": "full"})
-    if status_reply.status < 400:
+    status_body: Mapping[str, Any] | None = None
+    health_info = _probe_health_api(probe_client)
+    if status_reply.status < 400 and isinstance(status_reply.body, Mapping):
         body = status_reply.body
+        status_body = body
         open_studies = [r["study_id"] for r in body.get("studies", ()) if r.get("state") == "OPEN"]
         unknown_stages = [s["invocation_key"] for s in body.get("stages", ()) if s.get("state") == "UNKNOWN"]
         active_stages = [
@@ -2970,12 +3679,48 @@ def run_doctor(
             warnings.append(
                 f"{len(unknown_stages)} stage(s) in UNKNOWN custody state; inspect with 'll recover-local --list'"
             )
+        # Check 2: stale_open_studies
+        if len(open_studies) > 1:
+            att_study = {a["attempt_id"]: a["study_id"] for a in body.get("attempts", ())}
+            active_study_set = {
+                att_study.get(s["attempt_id"]) for s in body.get("stages", ())
+                if s.get("state") in {"READY", "GRANTED", "STARTING", "RUNNING"}
+            }
+            stale_open = [sid for sid in open_studies if sid not in active_study_set]
+            checks.append({"check": "stale_open_studies", "ok": not stale_open, "stale_studies": stale_open})
+            for sid in stale_open:
+                warnings.append(
+                    f"Study {sid!r} is OPEN with 0 active stages (hint: ll finish {sid})"
+                )
+        else:
+            checks.append({"check": "stale_open_studies", "ok": True, "stale_studies": []})
+
+        # Check 3: prefetch_advisory
+        open_study_rows = {r["study_id"]: r for r in body.get("studies", ()) if r.get("state") == "OPEN"}
+        has_accel = any(
+            isinstance(s.get("spec"), Mapping)
+            and (s["spec"].get("resources") or {}).get("accelerator_count", 0) > 0
+            for s in body.get("stages", ())
+        )
+        zero_prefetch: list[str] = []
+        for rev in body.get("revisions", ()):
+            sid = rev.get("study_id")
+            if sid in open_study_rows and rev.get("protocol_rev") == open_study_rows[sid].get("protocol_rev"):
+                if int(rev.get("prefetch_depth", 0) or 0) == 0 and has_accel:
+                    zero_prefetch.append(str(sid))
+        checks.append({"check": "prefetch_advisory", "ok": not zero_prefetch, "studies": zero_prefetch})
+        for sid in zero_prefetch:
+            warnings.append(
+                f"Active accelerator study {sid!r} has prefetch_depth=0; "
+                "consider 'll amend' or '--preset heavy-gpu-ddp' to avoid inter-run idle gaps"
+            )
     else:
         checks.append({"check": "control_plane", "ok": False, "reachable": False})
         warnings.append("Control plane is not reachable (start with 'll serve' or set LOOPLAB_STATE_DIR / LOOPLAB_URL)")
 
     if workspace is not None:
         ws = Path(workspace).resolve()
+        cfg = None
         try:
             cfg = discover_project_config(ws)
             checks.append({
@@ -2985,9 +3730,86 @@ def run_doctor(
                 "contracts": [c.eval_contract_id for c in cfg.contracts],
                 "templates": sorted(cfg.templates),
             })
+            for w in cfg.warnings:
+                warnings.append(w)
         except Exception as exc:  # noqa: BLE001 — doctor surfaces config/closure tampering cleanly
             checks.append({"check": "project_config", "ok": False, "error": str(exc)})
             errors.append(f"Project .looplab/ configuration failed verification: {exc}")
+
+        if cfg is not None:
+            # Check 1: evaluators_sync against active OPEN study ProtocolRevisions
+            if status_body is not None and cfg.contracts:
+                local_sha = {c.eval_contract_id: c.closure_sha256 for c in cfg.contracts}
+                open_map = {r["study_id"]: r for r in status_body.get("studies", ()) if r.get("state") == "OPEN"}
+                drifts: list[dict[str, str]] = []
+                for rev in status_body.get("revisions", ()):
+                    sid = rev.get("study_id")
+                    if sid not in open_map or rev.get("protocol_rev") != open_map[sid].get("protocol_rev"):
+                        continue
+                    for c_row in rev.get("eval_contracts", ()):
+                        cid = str(c_row.get("eval_contract_id") or "")
+                        rev_sha = str(c_row.get("closure_sha256") or "")
+                        if cid in local_sha and local_sha[cid] != rev_sha:
+                            drifts.append({
+                                "study_id": str(sid),
+                                "protocol_rev": str(rev.get("protocol_rev")),
+                                "eval_contract_id": cid,
+                                "revision_sha256": rev_sha,
+                                "workspace_sha256": local_sha[cid],
+                            })
+                            warnings.append(
+                                f"Evaluator {cid!r} drift on OPEN study {sid!r} rev {rev.get('protocol_rev')}: "
+                                f"revision uses frozen {rev_sha[:12]} vs workspace {local_sha[cid][:12]} "
+                                f"(run 'll amend {sid} --add-contract {cid}' to update future runs)"
+                            )
+                checks.append({"check": "evaluators_sync", "ok": not drifts, "drifts": drifts})
+
+            # Check 4: publisher_wiring
+            if cfg.reporting:
+                pub_ok = bool(health_info.get("publisher_configured")) if health_info is not None else False
+                checks.append({"check": "publisher_wiring", "ok": pub_ok, "publisher_configured": pub_ok})
+                if health_info is not None and not pub_ok:
+                    warnings.append(
+                        "publisher_unconfigured: .looplab/reporting.yaml is present but the live control plane "
+                        "has no publisher wired (check LOOPLAB_PUBLISHER or CONFLUENCE_URL/CONFLUENCE_TOKEN)"
+                    )
+
+            # Declarative .looplab/doctor.yaml checks (disk_paths & subprocess probe_paths)
+            doctor_cfg = cfg.doctor if isinstance(cfg.doctor, Mapping) else {}
+            for d_entry in doctor_cfg.get("disk_paths", ()) or ():
+                if not isinstance(d_entry, Mapping) or not d_entry.get("path"):
+                    continue
+                d_path = str(d_entry["path"])
+                req_gib = float(d_entry.get("min_free_gib", 1.0))
+                sev = str(d_entry.get("severity", "warning")).lower()
+                try:
+                    du = shutil.disk_usage(d_path)
+                    fgib = round(du.free / (1024**3), 2)
+                    dok = fgib >= req_gib
+                    checks.append({
+                        "check": "disk_path", "path": d_path, "ok": dok,
+                        "free_gib": fgib, "min_free_gib": req_gib, "severity": sev,
+                    })
+                    if not dok:
+                        msg = f"Low disk space at {d_path}: {fgib} GiB free (< {req_gib} GiB)"
+                        (errors if sev == "error" else warnings).append(msg)
+                except OSError as exc:
+                    checks.append({"check": "disk_path", "path": d_path, "ok": False, "error": str(exc), "severity": sev})
+                    (errors if sev == "error" else warnings).append(f"Disk check failed for {d_path}: {exc}")
+
+            for p_entry in doctor_cfg.get("probe_paths", ()) or ():
+                if not isinstance(p_entry, Mapping) or not p_entry.get("path"):
+                    continue
+                p_path = str(p_entry["path"])
+                p_timeout = float(p_entry.get("timeout_s", 2.0))
+                sev = str(p_entry.get("severity", "warning")).lower()
+                probe_res = _probe_path_subprocess(p_path, p_timeout)
+                probe_res["severity"] = sev
+                checks.append(probe_res)
+                if not probe_res["ok"]:
+                    msg = f"Path probe failed for {p_path}: {probe_res.get('error')}"
+                    (errors if sev == "error" else warnings).append(msg)
+
         prov = git_provenance(ws)
         checks.append({"check": "git_workspace", "ok": True, **prov})
         if prov.get("git_dirty"):
@@ -3009,12 +3831,27 @@ def run_doctor(
     })
 
 
+def _strip_leading_global_flags(args: list[str]) -> list[str]:
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok == "--json":
+            idx += 1
+        elif tok in {"--socket", "--url", "--state-dir"}:
+            idx += 2
+        elif tok.startswith(("--socket=", "--url=", "--state-dir=")):
+            idx += 1
+        else:
+            break
+    return args[idx:]
+
+
 def main(
     argv: Sequence[str] | None = None, *, client: LoopLabClient | None = None,
     stdin: TextIO | None = None, stdout: TextIO | None = None,
 ) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
-    local = args[1:] if args[:1] == ["--json"] else args
+    local = _strip_leading_global_flags(args)
     if local[:1] == ["stage"] and local[1:2] != ["retry"]:
         from looplab.runtime.bash_reconcile import runtime_cli
 
@@ -3031,6 +3868,20 @@ def main(
         inferred_verb = local[0] if local else ""
         return _print_reply(inferred_verb, Reply.refusal(error), as_json=as_json, out=target)
     verb = options.verb
+    env_overrides: dict[str, str | None] = {}
+    if getattr(options, "global_socket", None):
+        env_overrides["LOOPLAB_SOCKET"] = os.environ.get("LOOPLAB_SOCKET")
+        os.environ["LOOPLAB_SOCKET"] = str(options.global_socket)
+    if getattr(options, "global_url", None):
+        env_overrides["LOOPLAB_URL"] = os.environ.get("LOOPLAB_URL")
+        os.environ["LOOPLAB_URL"] = str(options.global_url)
+    if getattr(options, "global_state_dir", None) is not None:
+        env_overrides["LOOPLAB_STATE_DIR"] = os.environ.get("LOOPLAB_STATE_DIR")
+        os.environ["LOOPLAB_STATE_DIR"] = str(options.global_state_dir)
+        if hasattr(options, "state_dir") and options.state_dir == _state_dir():
+            options.state_dir = options.global_state_dir
+        elif getattr(options, "state_dir", None) is None:
+            options.state_dir = options.global_state_dir
     try:
         if verb == "guide":
             dial = options.guidance or os.getenv("LOOPLAB_GUIDANCE") or AgentGuidanceDial.FREEHAND
@@ -3046,15 +3897,19 @@ def main(
                     retries=0,
                 )
                 probe_reply = probe_client.invoke("status", {"detail": "full"})
+                health_meta = _probe_health_api(probe_client) or {}
+                live_state = Path(str(health_meta["state_dir"])) if health_meta.get("state_dir") else _state_dir().resolve()
+                live_ver = str(health_meta.get("version") or "2.4.0")
                 active_studies = [
                     r["study_id"] for r in probe_reply.body.get("studies", ()) if r.get("state") == "OPEN"
                 ] if probe_reply.status < 400 else []
                 compact_text = guide.render_compact(
-                    state_dir=_state_dir().resolve(),
+                    state_dir=live_state,
                     endpoint=sock or url or "http://127.0.0.1:8765",
                     reachable=probe_reply.status < 500,
                     workspace=options.workspace or Path.cwd(),
                     active_studies=active_studies,
+                    version=live_ver,
                 )
                 if options.as_json:
                     payload_bytes = canonical_json({"compact": compact_text, "bytes": len(compact_text.encode())})
@@ -3177,6 +4032,12 @@ def main(
             reply = _lineage(options, active)
         elif verb == "verdict":
             reply = _verdict(options, active)
+        elif verb == "report":
+            reply = _report_cmd(options, active)
+        elif verb == "eval":
+            reply = _eval_cmd(options, active)
+        elif verb == "review":
+            reply = _review_cmd(options, active)
         elif verb == "stage" and getattr(options, "stage_action", None) == "retry":
             reply = _stage_retry(options, active)
         elif verb == "study" and getattr(options, "study_action", None) == "amend-pipeline":
@@ -3211,17 +4072,32 @@ def main(
                 reply = active.invoke(verb, arguments)
             if verb == "status" and options.telemetry:
                 reply = _status_telemetry(active, reply)
-            if (verb == "start" and reply.status < 400 and arguments.get("create_spec")
-                and arguments.get("mode", "interactive") == "interactive"
-                and not (arguments.get("protocol") or {}).get("eval_contracts")):
-                print("Study has no eval_contracts. Add one with ll submit --kind amend before run/wrap/adopt.",
-                      file=sys.stderr)
+            if verb == "start" and reply.status < 400:
+                cfg_warnings = getattr(options, "_config_warnings", ())
+                if cfg_warnings:
+                    if isinstance(reply.body, dict):
+                        reply.body["warnings"] = list(cfg_warnings)
+                    for w in cfg_warnings:
+                        print(f"WARNING: {w}", file=sys.stderr)
+                if (
+                    arguments.get("create_spec")
+                    and arguments.get("mode", "interactive") == "interactive"
+                    and not (arguments.get("protocol") or {}).get("eval_contracts")
+                ):
+                    print("Study has no eval_contracts. Add one with ll submit --kind amend before run/wrap/adopt.",
+                          file=sys.stderr)
     except ProtocolError as error:
         reply = Reply.refusal(error)
         if verb == "run" and error.code == ErrorCode.ISOLATION_UNENFORCEABLE:
             reply.body["http_status"] = reply.status
     except (OSError, ValueError, ImportError, AttributeError) as error:
         reply = Reply.refusal(ProtocolError(ErrorCode.INVALID_REQUEST, str(error)))
+    finally:
+        for env_key, prior_val in env_overrides.items():
+            if prior_val is None:
+                os.environ.pop(env_key, None)
+            else:
+                os.environ[env_key] = prior_val
     return _print_reply(verb, reply, as_json=options.as_json, out=target)
 
 

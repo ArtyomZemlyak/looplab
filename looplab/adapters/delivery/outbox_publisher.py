@@ -3,7 +3,7 @@
 from __future__ import annotations
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 import fcntl
 import json
@@ -14,8 +14,8 @@ import sqlite3
 from looplab.adapters.sqlite import connect as connect_journal
 from looplab.core.ports import Publisher
 from looplab.protocol.dto import (
-    AccessContext, ActionKey, ApprovedPublication, ArtifactRef, AuthorityEvent, FrozenDTO, PublicationReceipt,
-    PublicationTarget, ReadbackReceipt, canonical_json, content_digest,
+    AccessContext, ActionKey, ApprovedPublication, ArtifactRef, AuthorityEvent, FrozenDTO, JSONMap,
+    PublicationReceipt, PublicationTarget, ReadbackReceipt, canonical_json, content_digest,
 )
 from looplab.protocol.errors import ErrorCode, ProtocolError
 
@@ -62,6 +62,7 @@ class PublicationDraft(FrozenDTO):
     phase: PublicationPhase
     base_version: str | None = None
     study_id: str | None = None
+    attachments: tuple[JSONMap, ...] = field(default=(), metadata={"omit_empty": True})
 
     @property
     def digest(self) -> str:
@@ -83,6 +84,7 @@ class PublicationJob(FrozenDTO):
             raise ProtocolError(ErrorCode.FORBIDDEN_CAPABILITY, "Publication requires human approval")
         return ApprovedPublication(
             self.draft.target, self.draft.content_ref, self.approval_ref, self.draft.base_version,
+            attachments=self.draft.attachments,
         )
 
 
@@ -142,6 +144,8 @@ class PublicationOutbox:
         draft["preview"] = PublicationPreview(**draft["preview"])
         draft["content_ref"] = ArtifactRef(**draft["content_ref"])
         draft["phase"] = PublicationPhase(draft["phase"])
+        if "attachments" in draft and draft["attachments"] is not None:
+            draft["attachments"] = tuple(dict(item) for item in draft["attachments"])
         receipt = json.loads(row["receipt"]) if row["receipt"] else None
         if receipt:
             receipt["target"] = PublicationTarget(**receipt["target"])

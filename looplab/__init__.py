@@ -13,8 +13,8 @@ from looplab.core.ports import (
 )
 from looplab.core.service import KernelService
 from looplab.protocol.dto import (
-    AcceptanceMode, AcceptanceReceipt, AccessContext, Attempt, Cursor, Experiment, FrozenManifest, JSONMap, Obligation,
-    ProtectedAdmission, ProtectedDisclosure, StageRun, StageSpec, Study,
+    AcceptanceMode, AcceptanceReceipt, AccessContext, Attempt, AuthoritySnapshot, Cursor, Experiment, FrozenManifest,
+    JSONMap, Obligation, ProtectedAdmission, ProtectedDisclosure, StageRun, StageSpec, Study,
 )
 
 if TYPE_CHECKING:
@@ -35,6 +35,8 @@ def create_kernel(
     verify_fidelity: Callable[[Attempt, StageRun, AccessContext], JSONMap] | None = None,
     verify_protected: Callable[[ProtectedAdmission | ProtectedDisclosure], bool] | None = None,
     resolve_blades: Callable[[Study], tuple[FrozenManifest, ...]] | None = None,
+    build_report_bundle: Callable[[AuthoritySnapshot, str, AccessContext], tuple[str, JSONMap]] | None = None,
+    reporting_config: Mapping[str, object] | None = None,
 ) -> KernelService:
     """Compose the kernel with the frozen rules and the application's port adapters."""
     from looplab.core import leases, meter, policy, state_machine
@@ -47,6 +49,7 @@ def create_kernel(
         blades=blades, accept=accept, wait_for_change=wait_for_change,
         validate_execution=validate_execution, validate_admission=validate_admission,
         resolve_blades=resolve_blades, verify_protected=verify_protected, verify_fidelity=verify_fidelity,
+        build_report_bundle=build_report_bundle, reporting_config=reporting_config,
     )
 
 

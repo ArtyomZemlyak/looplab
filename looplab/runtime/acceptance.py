@@ -18,6 +18,11 @@ if TYPE_CHECKING:
     from looplab.core.ports import ArtifactStore
 
 _HEX64 = r"^[0-9a-f]{64}$"
+_REVIEW_SECRET_LEAK = re.compile(
+    r"(?:OPENAI_API_KEY|ANTHROPIC_API_KEY|KIMI_API_KEY|GEMINI_API_KEY|LOOPLAB_OWNER_TOKEN|LOOPLAB_WORKER_TOKEN|"
+    r"CONFLUENCE_TOKEN|AWS_SECRET_ACCESS_KEY)\s*[:=]\s*\S+|Authorization\s*:\s*Bearer\s+\S+",
+    re.IGNORECASE,
+)
 
 def evaluate_gate_receipt(
     receipt: Mapping[str, object], required_check_ids: object = None,
@@ -132,6 +137,7 @@ BUILTIN_SCHEMAS: dict[str, dict[str, object]] = {
             "eval_attempt_id": {"type": ["string", "null"]},
             "measurement_validity": {"type": "string", "minLength": 1},
             "metrics_summary": {"type": "object"},
+            "contracts_summary": {"type": "object"},
             "benchmark_attestation": {"type": ["object", "null"]},
             "receipt_refs": {"type": "object"},
             "missing_evidence": {"type": "array", "items": {"type": "string"}},
@@ -152,6 +158,45 @@ BUILTIN_SCHEMAS: dict[str, dict[str, object]] = {
             "domain_extensions": {"type": "object"},
         },
         "additionalProperties": True,
+    },
+    "looplab-review/v1": {
+        "type": "object",
+        "required": [
+            "schema_version", "role", "cycle_id", "round", "input_digest", "session", "findings", "verification_gaps",
+        ],
+        "properties": {
+            "schema_version": {"const": "looplab-review/v1"},
+            "role": {"type": "string", "minLength": 1},
+            "cycle_id": {"type": "string", "minLength": 1},
+            "round": {"type": "integer", "minimum": 1},
+            "input_digest": {"type": "string", "pattern": _HEX64},
+            "session": {"type": "string", "minLength": 1},
+            "findings": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                    "type": "object",
+                    "required": ["claim", "evidence_refs", "scope", "falsifier", "uncertainty"],
+                    "properties": {
+                        "claim": {"type": "string", "minLength": 1},
+                        "evidence_refs": {
+                            "type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1},
+                        },
+                        "scope": {"type": "string", "minLength": 1},
+                        "falsifier": {"type": "string", "minLength": 1},
+                        "uncertainty": {"type": "string", "minLength": 1},
+                    },
+                    "additionalProperties": False,
+                },
+            },
+            "verification_gaps": {"type": "array", "items": {"type": "string", "minLength": 1}},
+            "accepted_claims": {"type": "array", "items": {"type": "string", "minLength": 1}},
+            "rejected_claims": {"type": "array", "items": {"type": "string", "minLength": 1}},
+            "next_plan": {"type": "object"},
+            "registry_deltas": {"type": ["object", "array"]},
+            "rule_proposals": {"type": "array", "items": {"type": "object"}},
+        },
+        "additionalProperties": False,
     },
 }
 
@@ -390,7 +435,31 @@ class SchemaReadbackVerifier:
                 return d.AcceptanceReceipt(False, reason="Output input_digest does not bind the frozen envelope")
             if "input_digest" in payload and payload["input_digest"] != envelope.input_digest:
                 return d.AcceptanceReceipt(False, reason="Payload input_digest does not bind the frozen envelope")
+            if envelope.output_schema_ref == "looplab-review/v1":
+                raw_review_text = d.canonical_json(target).decode("utf-8", errors="replace")
+                if _REVIEW_SECRET_LEAK.search(raw_review_text):
+                    return d.AcceptanceReceipt(
+                        False, reason="Review output contains forbidden credential or bearer token material",
+                    )
+                allowed_refs = envelope.context.get("allowed_evidence_refs")
+                if isinstance(allowed_refs, (list, tuple)) and allowed_refs:
+                    allowed_set = {str(ref) for ref in allowed_refs}
+                    for finding in target.get("findings", ()):
+                        if isinstance(finding, Mapping):
+                            cited = {str(r) for r in finding.get("evidence_refs", ())}
+                            if not cited <= allowed_set:
+                                return d.AcceptanceReceipt(
+                                    False,
+                                    reason="Review finding cites evidence_refs outside allowed_evidence_refs",
+                                )
             extra_payload: dict[str, object] = {}
+            if envelope.output_schema_ref == "looplab.report-card/v1":
+                if isinstance(target.get("publication_draft"), Mapping):
+                    extra_payload["publication_draft"] = dict(target["publication_draft"])
+                if isinstance(target.get("attachments"), (list, tuple)):
+                    extra_payload["attachments"] = list(target["attachments"])
+                if isinstance(target.get("target"), Mapping) and isinstance(target["target"].get("attachments"), (list, tuple)):
+                    extra_payload.setdefault("attachments", list(target["target"]["attachments"]))
             with self._lock:
                 custom_validator = self._validators.get(envelope.output_schema_ref)
             if custom_validator is not None:

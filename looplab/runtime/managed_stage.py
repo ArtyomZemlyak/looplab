@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from collections.abc import Callable, Mapping
+from datetime import datetime, timezone
 import errno
 import json
 from math import isfinite
@@ -14,14 +15,21 @@ from tempfile import TemporaryDirectory
 from looplab.core.ports import ArtifactStore
 from looplab.protocol import dto as d
 from looplab.protocol.errors import ErrorCode, ProtocolError
-from looplab.runtime.project_config import LoadedEvaluator, compute_closure_digest
+from looplab.runtime.project_config import LoadedEvaluator, compute_closure_digest, load_project_evaluators
 from looplab.runtime.receipts import (
     MAX_OUTPUT_RECEIPT_BYTES, OUTPUT_RECEIPT_SCHEMA_ID, validate_output_receipt,
 )
 from looplab.runtime.stage_dag import (
     OutputTree, _capture, _capture_outputs, _project, _put_json, _read_manifest, _verify_tree,
 )
-from looplab.runtime.workspace import contained_path, relative_path, snapshot_workspace
+from looplab.runtime.workspace import contained_path, relative_path, secure_regular, snapshot_workspace
+
+_LOG_STEP_RE = re.compile(r"\bstep[=\s:]+(?P<step>\d+)\s*/\s*(?P<total_steps>\d+)", re.IGNORECASE)
+_LOG_LOSS_RE = re.compile(r"\bloss[=\s:]+(?P<loss>[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)", re.IGNORECASE)
+_LOG_RATE_RE = re.compile(
+    r"(?:s/step|sec/step|sec_per_step|step_seconds)[=\s:]+(?P<sec_per_step>\d+(?:\.\d+)?)",
+    re.IGNORECASE,
+)
 
 
 def capture_source(
@@ -48,6 +56,7 @@ class ManagedStageFiles:
         open_evaluators: Mapping[str, tuple[str, ...]] | None = None,
         open_evaluator_specs: Mapping[str, LoadedEvaluator] | None = None,
         protected_execution: Callable[[d.Attempt, tuple[d.StageSpec, ...], d.AccessContext], None] | None = None,
+        workspace: Path | None = None,
     ) -> None:
         if type(max_output_bytes) is not int or max_output_bytes < 1:
             raise ValueError("Invalid stage output limit")
@@ -56,10 +65,135 @@ class ManagedStageFiles:
         self.root = root
         self.store = store
         self._protected_execution = protected_execution
+        self._workspace = Path(workspace).resolve() if workspace is not None else None
+        self._static_open_evaluators = dict(open_evaluators or {})
+        self._eval_yaml_stamp: tuple[int, int, int] | None = None
+        self._prepared_evaluators: dict[str, tuple[str, ...]] = {}
+        self._prepared_score_endpoints: dict[str, str] = {}
+        self._settlement_errors: dict[str, str] = {}
         self.open_evaluator_specs = dict(open_evaluator_specs or {})
-        self.open_evaluators = dict(open_evaluators or {})
+        self.open_evaluators = dict(self._static_open_evaluators)
         for ref, eval_spec in self.open_evaluator_specs.items():
-            self.open_evaluators.setdefault(ref, eval_spec.argv)
+            self.open_evaluators[ref] = eval_spec.argv
+        if self._workspace is not None:
+            eval_file = self._workspace / ".looplab" / "evaluators.yaml"
+            try:
+                st = eval_file.stat()
+                self._eval_yaml_stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
+            except OSError:
+                self._eval_yaml_stamp = None
+            if not self.open_evaluator_specs:
+                self._refresh_workspace_evaluators()
+
+    def _refresh_workspace_evaluators(self) -> None:
+        """Hot-reload <workspace>/.looplab/evaluators.yaml when mtime/size changes."""
+        if self._workspace is None:
+            return
+        eval_file = self._workspace / ".looplab" / "evaluators.yaml"
+        try:
+            st = eval_file.stat()
+        except OSError:
+            if self._eval_yaml_stamp is not None:
+                self.open_evaluator_specs = {}
+                self.open_evaluators = dict(self._static_open_evaluators)
+                self._eval_yaml_stamp = None
+            return
+        stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
+        if stamp == self._eval_yaml_stamp:
+            return
+        try:
+            loaded = load_project_evaluators(self._workspace)
+        except (OSError, ValueError, ProtocolError):
+            # Keep the last valid in-memory cache while evaluators.yaml is being edited;
+            # frozen snapshot resolution in resolve_score_evaluator still validates against contract.
+            return
+        new_specs = {
+            f"contract:{item.contract.eval_contract_id}": item
+            for item in loaded
+            if item.contract.protected_release_digest is None
+        }
+        new_open = dict(self._static_open_evaluators)
+        for ref, spec in new_specs.items():
+            new_open[ref] = spec.argv
+        self.open_evaluator_specs = new_specs
+        self.open_evaluators = new_open
+        self._eval_yaml_stamp = stamp
+
+    def evaluator_argv_for(self, stage: d.StageRun) -> tuple[str, ...] | None:
+        """Return the resolved evaluator argv for a prepared score stage."""
+        if stage.invocation_key in self._prepared_evaluators:
+            return self._prepared_evaluators[stage.invocation_key]
+        if stage.spec is not None and stage.spec.evaluator_ref:
+            return self.open_evaluators.get(stage.spec.evaluator_ref)
+        return None
+
+    def pop_settlement_error(self, invocation_key: str) -> str | None:
+        return self._settlement_errors.pop(invocation_key, None)
+
+    def resolve_score_evaluator(
+        self, snapshot: d.AuthoritySnapshot, attempt: d.Attempt, stage: d.StageRun, work: Path,
+    ) -> tuple[d.EvalContract, tuple[str, ...]]:
+        """Resolve an open score evaluator against the signed ProtocolRevision contract."""
+        spec = stage.spec
+        if spec is None:
+            raise ProtocolError(ErrorCode.INVALID_REQUEST, "Open scoring requires a frozen StageSpec")
+        experiment = next(row for row in snapshot.experiments if row.experiment_id == attempt.experiment_id)
+        revision = next(
+            row for row in snapshot.revisions
+            if (row.study_id, row.protocol_rev) == (attempt.study_id, attempt.protocol_rev)
+        )
+        contracts_by_ref = {f"contract:{c.eval_contract_id}": c for c in revision.eval_contracts}
+        contracts_by_ref.setdefault(f"contract:{experiment.eval_contract.eval_contract_id}", experiment.eval_contract)
+        ref = spec.evaluator_ref or ""
+        target_contract = contracts_by_ref.get(ref)
+        if target_contract is None:
+            raise ProtocolError(
+                ErrorCode.ADMISSION_REFUSED,
+                f"Evaluator reference {ref!r} is not registered in ProtocolRevision.eval_contracts",
+            )
+        if (
+            target_contract.inferential_tier != d.InferentialTier.EXPLORATORY
+            or revision.scientific_policy != d.ScientificPolicy.EXPLORATORY
+        ):
+            raise ProtocolError(ErrorCode.INVALID_REQUEST, "Open scoring requires an exploratory evaluation contract")
+        actual_digest: str | None = None
+        live_spec = self.open_evaluator_specs.get(ref)
+        if live_spec is not None:
+            try:
+                actual_digest = compute_closure_digest(work, live_spec.argv, live_spec.closure_files)
+            except (OSError, ValueError, ProtocolError):
+                actual_digest = None
+            if actual_digest == target_contract.closure_sha256:
+                return target_contract, live_spec.argv
+        elif ref in self._static_open_evaluators:
+            return target_contract, self._static_open_evaluators[ref]
+        # Fallback to frozen snapshot .looplab/evaluators.yaml verified cryptographically against signed contract.
+        if (work / ".looplab" / "evaluators.yaml").is_file():
+            try:
+                snap_loaded = load_project_evaluators(work)
+            except (OSError, ValueError, ProtocolError):
+                snap_loaded = ()
+            snap_spec = next(
+                (
+                    item for item in snap_loaded
+                    if f"contract:{item.contract.eval_contract_id}" == ref
+                    and item.contract.protected_release_digest is None
+                ),
+                None,
+            )
+            if snap_spec is not None:
+                try:
+                    snap_digest = compute_closure_digest(work, snap_spec.argv, snap_spec.closure_files)
+                except (OSError, ValueError, ProtocolError):
+                    snap_digest = None
+                if snap_digest == target_contract.closure_sha256:
+                    return target_contract, snap_spec.argv
+                actual_digest = snap_digest
+        raise ProtocolError(
+            ErrorCode.ADMISSION_REFUSED,
+            f"Evaluator {target_contract.eval_contract_id!r} closure_sha256 mismatch: "
+            f"expected {target_contract.closure_sha256}, got {actual_digest}",
+        )
 
     def _tree(self, ref: d.ArtifactRef, access: d.AccessContext) -> OutputTree:
         row = _read_manifest(self.store, access, ref)
@@ -110,6 +244,8 @@ class ManagedStageFiles:
                 "manifest": ref.sha256, "output_digest": digest, "status": "EXACT_MATCH"}
 
     def validate(self, attempt: d.Attempt, stages: tuple[d.StageSpec, ...], access: d.AccessContext) -> None:
+        # Refresh workspace evaluators on the fly before validating score stages.
+        self._refresh_workspace_evaluators()
         # The default local process backend has no separate scorer principal.
         scores = tuple(stage for stage in stages if stage.role == "score")
         if scores and not all(stage.evaluator_ref in self.open_evaluators for stage in scores):
@@ -188,10 +324,13 @@ class ManagedStageFiles:
     def prepare(
         self, snapshot: d.AuthoritySnapshot, stage: d.StageRun, access: d.AccessContext,
     ) -> tuple[Path, dict[str, str]] | None:
+        self._refresh_workspace_evaluators()
         attempt = next(row for row in snapshot.attempts if row.attempt_id == stage.attempt_id)
         if stage.spec is None:
             raise ProtocolError(ErrorCode.INVALID_REQUEST, "Managed stage preparation requires a frozen StageSpec")
-        if stage.role == "score" and stage.spec.evaluator_ref in self.open_evaluators:
+        if stage.role == "score" and (
+            stage.spec.evaluator_ref in self.open_evaluators or self._protected_execution is None
+        ):
             return self._prepare_open_score(snapshot, attempt, stage, access)
         source_ref = stage.spec.source_ref or attempt.source_ref
         if source_ref is None:
@@ -231,6 +370,7 @@ class ManagedStageFiles:
             "LOOPLAB_RUN_DIR": str(root), "LOOPLAB_STAGE_DIR": str(root),
             "LOOPLAB_STAGE_ID": stage.stage_id, "LOOPLAB_OUT_DIR": str(cwd),
             "LOOPLAB_METRICS_PATH": str(cwd / "metrics.json"),
+            "LOOPLAB_PROGRESS_PATH": str(cwd / "PROGRESS.json"),
             "LOOPLAB_STAGE_INPUTS": d.canonical_json(inputs).decode(),
             **self._input_env_vars(inputs),
         }
@@ -241,12 +381,6 @@ class ManagedStageFiles:
         spec = stage.spec
         if spec is None:
             raise ProtocolError(ErrorCode.INVALID_REQUEST, "Open scoring requires a frozen StageSpec")
-        experiment = next(row for row in snapshot.experiments if row.experiment_id == attempt.experiment_id)
-        revision = next(row for row in snapshot.revisions
-                        if (row.study_id, row.protocol_rev) == (attempt.study_id, attempt.protocol_rev))
-        if (experiment.eval_contract.inferential_tier != d.InferentialTier.EXPLORATORY
-                or revision.scientific_policy != d.ScientificPolicy.EXPLORATORY):
-            raise ProtocolError(ErrorCode.INVALID_REQUEST, "Open scoring requires an exploratory evaluation contract")
         root = self.root / stage.invocation_key
         work = root / "work"
         source_ref = spec.source_ref or attempt.source_ref
@@ -260,16 +394,9 @@ class ManagedStageFiles:
             _project(self._tree(source_ref, access), work, self.store, access)
         else:
             work.mkdir(parents=True, exist_ok=True)
-        eval_spec = self.open_evaluator_specs.get(spec.evaluator_ref or "")
-        if eval_spec is not None:
-            actual_digest = compute_closure_digest(work, eval_spec.argv, eval_spec.closure_files)
-            expected_contract = experiment.eval_contract.closure_sha256
-            if actual_digest != eval_spec.contract.closure_sha256 or actual_digest != expected_contract:
-                raise ProtocolError(
-                    ErrorCode.ADMISSION_REFUSED,
-                    f"Evaluator {experiment.eval_contract.eval_contract_id!r} closure_sha256 mismatch "
-                    "against frozen stage workspace",
-                )
+        target_contract, resolved_argv = self.resolve_score_evaluator(snapshot, attempt, stage, work)
+        self._prepared_evaluators[stage.invocation_key] = resolved_argv
+        self._prepared_score_endpoints[stage.invocation_key] = target_contract.endpoint
         inputs: dict[str, str] = {}
         pred_binding = spec.inputs.get("predictions")
         is_in_attempt = attempt.attempt_kind != "eval" or any(
@@ -324,6 +451,7 @@ class ManagedStageFiles:
             "LOOPLAB_OUT_DIR": str(work),
             "LOOPLAB_STAGE_ID": stage.stage_id,
             "LOOPLAB_METRICS_PATH": str(work / "metrics.json"),
+            "LOOPLAB_PROGRESS_PATH": str(work / "PROGRESS.json"),
             "LOOPLAB_STAGE_INPUTS": d.canonical_json(inputs).decode(),
             **self._input_env_vars(inputs),
         }
@@ -377,53 +505,172 @@ class ManagedStageFiles:
             latest_receipt["receipts_by_output"] = receipts_by_output
         return latest_receipt
 
-    def read_live_progress(self, stage: d.StageRun) -> dict[str, object] | None:
-        """Non-blockingly read live PROGRESS.json for a running managed stage to surface step/ETA."""
+    @staticmethod
+    def _finite_number(val: object) -> int | float | None:
+        if type(val) is int:
+            return val
+        if type(val) is float and isfinite(val):
+            return val
+        return None
+
+    @classmethod
+    def _complete_eta(cls, progress: dict[str, object]) -> None:
+        if (
+            "eta_s" not in progress
+            and isinstance(progress.get("step"), (int, float))
+            and isinstance(progress.get("total_steps"), (int, float))
+            and float(progress["total_steps"]) >= float(progress["step"])
+        ):
+            remaining = float(progress["total_steps"]) - float(progress["step"])
+            if isinstance(progress.get("sec_per_step"), (int, float)) and float(progress["sec_per_step"]) > 0:
+                progress["eta_s"] = round(remaining * float(progress["sec_per_step"]), 2)
+            elif isinstance(progress.get("steps_per_sec"), (int, float)) and float(progress["steps_per_sec"]) > 0:
+                progress["eta_s"] = round(remaining / float(progress["steps_per_sec"]), 2)
+
+    @classmethod
+    def _normalize_progress_row(cls, stage_id: str, row: Mapping[str, object]) -> dict[str, object] | None:
+        progress: dict[str, object] = {"stage_id": stage_id}
+        for key in ("step", "total_steps", "eta_s"):
+            num = cls._finite_number(row.get(key))
+            if num is not None:
+                progress[key] = num
+        for alias in ("sec_per_step", "step_seconds", "s_per_step"):
+            num = cls._finite_number(row.get(alias))
+            if num is not None:
+                progress["sec_per_step"] = num
+                break
+        for alias in ("steps_per_sec", "it_per_s"):
+            num = cls._finite_number(row.get(alias))
+            if num is not None:
+                progress["steps_per_sec"] = num
+                break
+        loss_val = None
+        for alias in ("loss", "train_loss"):
+            loss_val = cls._finite_number(row.get(alias))
+            if loss_val is not None:
+                break
+        if loss_val is None:
+            for key in sorted(k for k in row if isinstance(k, str) and k.startswith("loss_")):
+                loss_val = cls._finite_number(row.get(key))
+                if loss_val is not None:
+                    break
+        if loss_val is not None:
+            progress["loss"] = loss_val
+        for alias in ("device_hours", "gpu_hours_cum"):
+            num = cls._finite_number(row.get(alias))
+            if num is not None:
+                progress["device_hours"] = num
+                break
+        cls._complete_eta(progress)
+        return progress if len(progress) > 1 else None
+
+    @classmethod
+    def _parse_progress_from_log_tail(cls, stage_id: str, log_path: Path) -> dict[str, object] | None:
+        try:
+            if not log_path.is_file() or log_path.is_symlink():
+                return None
+            with log_path.open("rb") as stream:
+                stream.seek(0, 2)
+                size = stream.tell()
+                stream.seek(max(0, size - 4096))
+                tail = stream.read(4096).decode("utf-8", errors="replace")
+        except OSError:
+            return None
+        for line in reversed(tail.splitlines()):
+            step_match = _LOG_STEP_RE.search(line)
+            if step_match is None:
+                continue
+            step = int(step_match.group("step"))
+            total_steps = int(step_match.group("total_steps"))
+            progress: dict[str, object] = {
+                "stage_id": stage_id,
+                "step": step,
+                "total_steps": total_steps,
+            }
+            loss_match = _LOG_LOSS_RE.search(line)
+            if loss_match is not None:
+                loss_val = float(loss_match.group("loss"))
+                if isfinite(loss_val):
+                    progress["loss"] = loss_val
+            rate_match = _LOG_RATE_RE.search(line)
+            if rate_match is not None:
+                rate_val = float(rate_match.group("sec_per_step"))
+                if isfinite(rate_val) and rate_val > 0:
+                    progress["sec_per_step"] = rate_val
+            cls._complete_eta(progress)
+            return progress
+        return None
+
+    def read_live_progress(
+        self, stage: d.StageRun, *, log_path: Path | None = None,
+    ) -> dict[str, object] | None:
+        """Non-blockingly read live progress from PROGRESS.json or fallback to the stage log tail."""
         if stage.spec is None:
             return None
         root = self.root / stage.invocation_key
         work = root / "work"
-        if not work.is_dir():
-            return None
-        try:
-            cwd = contained_path(work, stage.spec.cwd)
-        except ProtocolError:
-            cwd = work
-        for folder in (cwd, work, root):
-            candidate = folder / "PROGRESS.json"
-            if not candidate.is_file() or candidate.is_symlink():
-                continue
+        cwd: Path | None = None
+        if work.is_dir():
             try:
-                raw = candidate.read_bytes()
+                cwd = contained_path(work, stage.spec.cwd)
+            except ProtocolError:
+                cwd = work
+        candidates: list[Path] = []
+        custom_pf = stage.spec.checkpoint.get("progress_file") if isinstance(stage.spec.checkpoint, Mapping) else None
+        if isinstance(custom_pf, str) and custom_pf.strip():
+            pf_path = Path(custom_pf.strip())
+            if pf_path.is_absolute():
+                candidates.append(pf_path)
+            elif cwd is not None:
+                try:
+                    candidates.append(contained_path(cwd, custom_pf.strip()))
+                except ProtocolError:
+                    pass
+        if cwd is not None:
+            candidates.append(cwd / "PROGRESS.json")
+        if work.is_dir():
+            candidates.append(work / "PROGRESS.json")
+        if root.is_dir():
+            candidates.append(root / "PROGRESS.json")
+        seen_paths: set[Path] = set()
+        for candidate in candidates:
+            if candidate in seen_paths:
+                continue
+            seen_paths.add(candidate)
+            try:
+                if candidate.is_symlink() or not candidate.is_file():
+                    continue
+                with secure_regular(candidate) as stream:
+                    raw = stream.read(65537)
                 if len(raw) > 65536:
-                    return None
+                    continue
                 row = json.loads(raw.decode("utf-8"))
-            except (OSError, UnicodeDecodeError, ValueError):
+            except (OSError, UnicodeDecodeError, ValueError, ProtocolError):
                 continue
             if not isinstance(row, Mapping):
                 continue
-            progress: dict[str, object] = {"stage_id": stage.stage_id}
-            for key in ("step", "total_steps", "sec_per_step", "steps_per_sec", "eta_s", "loss"):
-                val = row.get(key)
-                if type(val) is int or (type(val) is float and isfinite(val)):
-                    progress[key] = val
-            if (
-                "eta_s" not in progress
-                and isinstance(progress.get("step"), (int, float))
-                and isinstance(progress.get("total_steps"), (int, float))
-                and progress["total_steps"] >= progress["step"]
-            ):
-                remaining = float(progress["total_steps"]) - float(progress["step"])
-                if isinstance(progress.get("sec_per_step"), (int, float)) and progress["sec_per_step"] > 0:
-                    progress["eta_s"] = round(remaining * float(progress["sec_per_step"]), 2)
-                elif isinstance(progress.get("steps_per_sec"), (int, float)) and progress["steps_per_sec"] > 0:
-                    progress["eta_s"] = round(remaining / float(progress["steps_per_sec"]), 2)
-            if len(progress) > 1:
-                return progress
+            normalized = self._normalize_progress_row(stage.stage_id, row)
+            if normalized is not None:
+                return normalized
+        if log_path is not None:
+            return self._parse_progress_from_log_tail(stage.stage_id, log_path)
         return None
 
+    @staticmethod
+    def _append_stage_log(log_path: Path | None, message: str) -> None:
+        if log_path is None:
+            return
+        try:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            with log_path.open("a", encoding="utf-8") as stream:
+                stream.write(f"[{ts}] [looplab] {message}\n")
+        except OSError:
+            pass
+
     def settle(
-        self, stage: d.StageRun, observed: d.ExecutionObservation, access: d.AccessContext,
+        self, stage: d.StageRun, observed: d.ExecutionObservation, access: d.AccessContext, *,
+        expected_endpoint: str | None = None, log_path: Path | None = None,
     ) -> tuple[d.ExecutionObservation, tuple[d.ArtifactRef, ...]]:
         work = self.root / stage.invocation_key / "work"
         if observed.state != d.StageState.SUCCEEDED:
@@ -431,7 +678,41 @@ class ManagedStageFiles:
         if stage.spec is None:
             raise ProtocolError(ErrorCode.INVALID_REQUEST, "Managed stage settlement requires a frozen StageSpec")
         if not work.is_dir():
+            if stage.role == "score" and (
+                self._protected_execution is None
+                or (stage.spec.evaluator_ref or "") in self.open_evaluators
+                or stage.invocation_key in self._prepared_evaluators
+            ):
+                reason = f"Open score stage {stage.stage_id!r} workspace missing; cannot verify score.json"
+                self._settlement_errors[stage.invocation_key] = reason
+                self._append_stage_log(log_path, reason)
+                return replace(observed, state=d.StageState.FAILED), ()
             return (replace(observed, state=d.StageState.FAILED) if stage.spec.outputs else observed), ()
+        is_open_score = stage.role == "score" and (
+            self._protected_execution is None
+            or (stage.spec.evaluator_ref or "") in self.open_evaluators
+            or stage.invocation_key in self._prepared_evaluators
+        )
+        if is_open_score:
+            score_evidence = self._collect_open_score_evidence(stage, access)
+            req_endpoint = expected_endpoint or self._prepared_score_endpoints.get(stage.invocation_key)
+            if not score_evidence.metrics:
+                reason = (
+                    f"Open score stage {stage.stage_id!r} exited 0 without finite metrics in "
+                    "score.json or metrics.json (fail-closed)"
+                )
+                self._settlement_errors[stage.invocation_key] = reason
+                self._append_stage_log(log_path, reason)
+                return replace(observed, state=d.StageState.FAILED), ()
+            if req_endpoint and req_endpoint not in score_evidence.metrics:
+                reason = (
+                    f"Open score stage {stage.stage_id!r} missing required finite endpoint "
+                    f"{req_endpoint!r} in score.json/metrics.json "
+                    f"(found: {sorted(score_evidence.metrics)})"
+                )
+                self._settlement_errors[stage.invocation_key] = reason
+                self._append_stage_log(log_path, reason)
+                return replace(observed, state=d.StageState.FAILED), ()
         try:
             outputs = _capture_outputs(stage.spec.outputs, contained_path(work, stage.spec.cwd), self.store,
                                        access, max_bytes=self.max_output_bytes)
@@ -483,7 +764,7 @@ class ManagedStageFiles:
                 cwd = contained_path(work, stage.spec.cwd)
                 search_roots = (cwd, root) if cwd != root else (cwd,)
                 for folder in search_roots:
-                    for candidate in ("metrics.json", "FIT_COMPLETE.json", "PROGRESS.json"):
+                    for candidate in ("metrics.json", "FIT_COMPLETE.json", "stage_complete.json"):
                         target = contained_path(folder, candidate)
                         if not target.is_file():
                             continue

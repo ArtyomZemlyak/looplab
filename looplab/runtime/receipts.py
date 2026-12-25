@@ -209,6 +209,8 @@ def validate_report_bundle(bundle: object) -> dict[str, Any]:
         raise ProtocolError(ErrorCode.INVALID_REQUEST, "missing_evidence must be a list")
     if not isinstance(bundle["domain_extensions"], Mapping):
         raise ProtocolError(ErrorCode.INVALID_REQUEST, "domain_extensions must be a mapping")
+    if "contracts_summary" in bundle and not isinstance(bundle["contracts_summary"], Mapping):
+        raise ProtocolError(ErrorCode.INVALID_REQUEST, "contracts_summary must be a mapping")
     return json.loads(encoded.decode("utf-8"))
 
 
@@ -382,6 +384,104 @@ def build_report_bundle(
     if impl_assessment == "NOT_CHECKED" and eval_impl != "NOT_CHECKED":
         impl_assessment = eval_impl
 
+    # Build multi-contract contracts_summary across revision.eval_contracts (both in-DAG score stages & child SubmitEval).
+    revisions = wire.get("revisions", ())
+    attempt_rev = int(attempt.get("protocol_rev", 1))
+    rev_obj = next(
+        (
+            row for row in revisions
+            if row.get("study_id") == study_id and int(row.get("protocol_rev", 0)) == attempt_rev
+        ),
+        None,
+    )
+    rev_contracts_list: list[Mapping[str, Any]] = []
+    if isinstance(rev_obj, Mapping) and isinstance(rev_obj.get("eval_contracts"), list):
+        rev_contracts_list.extend(c for c in rev_obj["eval_contracts"] if isinstance(c, Mapping))
+    if contract and not any(c.get("eval_contract_id") == contract_id for c in rev_contracts_list):
+        rev_contracts_list.insert(0, contract)
+
+    all_stages = wire.get("stages", ())
+
+    def _find_contract_score(target_aid: str, target_cid: str) -> tuple[str | None, str, Mapping[str, Any]]:
+        ref = f"contract:{target_cid}"
+        direct_scores = [
+            s for s in all_stages
+            if s.get("attempt_id") == target_aid
+            and s.get("role") == "score"
+            and s.get("state") in _SUCCESS_STATES
+            and isinstance(s.get("spec"), Mapping)
+            and s["spec"].get("evaluator_ref") == ref
+            and isinstance(s.get("metrics"), Mapping)
+            and s["metrics"]
+        ]
+        if direct_scores:
+            chosen = max(direct_scores, key=lambda s: (s.get("run_no", 1), s.get("stage_id", "")))
+            return str(chosen.get("stage_id") or ""), "VALID_OBSERVED", chosen["metrics"]
+        child_evals = [
+            row for row in attempts.values()
+            if row.get("study_id") == study_id
+            and row.get("attempt_kind") == "eval"
+            and row.get("parent_attempt_id") == target_aid
+            and row.get("state") in _SUCCESS_STATES
+            and row.get("measurement_validity") in _VALID_MEASUREMENTS
+            and isinstance(experiments.get(row["experiment_id"], {}).get("eval_contract"), Mapping)
+            and experiments[row["experiment_id"]]["eval_contract"].get("eval_contract_id") == target_cid
+        ]
+        if child_evals:
+            chosen_eval = max(child_evals, key=lambda r: (r.get("attempt_no", 1), r["attempt_id"]))
+            child_score_stage = next(
+                (
+                    s for s in all_stages
+                    if s.get("attempt_id") == chosen_eval["attempt_id"]
+                    and s.get("role") == "score"
+                    and s.get("state") in _SUCCESS_STATES
+                ),
+                None,
+            )
+            sid = str(child_score_stage["stage_id"]) if child_score_stage is not None else chosen_eval["attempt_id"]
+            c_metrics = chosen_eval.get("metrics") if isinstance(chosen_eval.get("metrics"), Mapping) else {}
+            return sid, str(chosen_eval.get("measurement_validity", "VALID_OBSERVED")), c_metrics
+        return None, "NOT_MEASURED", {}
+
+    contracts_summary: dict[str, dict[str, Any]] = {}
+    for c_row in rev_contracts_list:
+        cid = str(c_row.get("eval_contract_id") or "").strip()
+        if not cid:
+            continue
+        c_ep = str(c_row.get("endpoint") or "")
+        c_dir = str(c_row.get("direction") or "max")
+        sid, c_val_status, c_metrics = _find_contract_score(attempt_id, cid)
+        if sid is None:
+            continue
+        ep_raw = c_metrics.get(c_ep) if c_ep else None
+        ep_val = ep_raw if _is_finite_number(ep_raw) else None
+        c_delta: float | int | None = None
+        if ep_val is not None and control_exp_id:
+            ctrl_candidates = [
+                row for row in attempts.values()
+                if row.get("study_id") == study_id
+                and row.get("experiment_id") == control_exp_id
+                and row.get("attempt_kind") != "eval"
+                and row.get("state") in _SUCCESS_STATES
+            ]
+            if ctrl_candidates:
+                latest_ctrl = max(ctrl_candidates, key=lambda r: (r.get("attempt_no", 1), r["attempt_id"]))
+                _, _, ctrl_c_metrics = _find_contract_score(latest_ctrl["attempt_id"], cid)
+                ctrl_ep_raw = ctrl_c_metrics.get(c_ep) if c_ep else None
+                if _is_finite_number(ctrl_ep_raw):
+                    diff = ep_val - ctrl_ep_raw
+                    if _is_finite_number(diff):
+                        c_delta = -diff if c_dir == "min" else diff
+        contracts_summary[cid] = {
+            "stage_id": sid,
+            "endpoint": c_ep,
+            "direction": c_dir,
+            "value": ep_val,
+            "delta_vs_ctrl": c_delta,
+            "measurement_validity": c_val_status,
+            "metrics": {k: v for k, v in c_metrics.items() if _is_finite_number(v)},
+        }
+
     bundle: dict[str, Any] = {
         "schema": REPORT_BUNDLE_SCHEMA_ID,
         "study_id": study_id,
@@ -397,6 +497,7 @@ def build_report_bundle(
         "scientific_assessment": sci_assessment,
         "implementation_assessment": impl_assessment,
         "metrics_summary": metrics_summary,
+        "contracts_summary": contracts_summary,
         "benchmark_attestation": benchmark_attestation,
         "receipt_refs": receipt_refs,
         "missing_evidence": sorted(dict.fromkeys(missing_evidence)),
