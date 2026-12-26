@@ -541,7 +541,7 @@ class LocalProcessBackend:
         self._store_incarnation = store_incarnation
         self._boot = _boot_id()
         self._telemetry_cache_ttl_s = float(telemetry_cache_ttl_s)
-        self._telemetry_cache: dict[str, tuple[float, ProcessTelemetry]] = {}
+        self._telemetry_cache: dict[tuple[str, ExecutionFence, ExecutionRef | None], tuple[float, ProcessTelemetry]] = {}
 
     def capabilities(self) -> ComputeCapabilities:
         features = ("process_session", "durable_custody", "timeout", "telemetry", "same_node_groups")
@@ -731,9 +731,15 @@ class LocalProcessBackend:
             self._allocator.mark_unknown(ReservationRef(**record["reservation"]), lookup.invocation_key,
                                          lookup.fence, unknown)
 
+    def _evict_telemetry_cache(self, invocation_key: str) -> None:
+        stale = [k for k in self._telemetry_cache if k[0] == invocation_key]
+        for k in stale:
+            self._telemetry_cache.pop(k, None)
+
     def _terminal(
         self, path: Path, record: dict, lookup: ExecutionLookup, result: dict, announce_unknown: bool,
     ) -> ExecutionObservation:
+        self._evict_telemetry_cache(lookup.invocation_key)
         absent = bool(result.get("never_spawned"))
         ref = self._native(record)
         state = StageState(result["state"])
@@ -819,21 +825,22 @@ class LocalProcessBackend:
 
     def telemetry(self, lookup: ExecutionLookup) -> ProcessTelemetry | None:
         self._validate_fence(lookup.invocation_key, lookup.fence)
-        now = time.monotonic()
-        if self._telemetry_cache_ttl_s > 0.0:
-            cached = self._telemetry_cache.get(lookup.invocation_key)
-            if cached is not None and (now - cached[0]) < self._telemetry_cache_ttl_s:
-                return cached[1]
+        cache_key = (lookup.invocation_key, lookup.fence, lookup.native_ref)
         with self._custody.locked(lookup.invocation_key) as path:
             record = self._checked(path, lookup)
             if not record or record["boot_id"] != self._boot or not record.get("pid"):
-                self._telemetry_cache.pop(lookup.invocation_key, None)
+                self._evict_telemetry_cache(lookup.invocation_key)
                 return None
             running = _read(path.with_suffix(".running"))
             if running is None or _pid_reused(record["pid"], record["started"]):
-                self._telemetry_cache.pop(lookup.invocation_key, None)
+                self._evict_telemetry_cache(lookup.invocation_key)
                 return None
-            elapsed = max(0.0, time.monotonic() - running["monotonic"])
+            now = time.monotonic()
+            if self._telemetry_cache_ttl_s > 0.0:
+                cached = self._telemetry_cache.get(cache_key)
+                if cached is not None and (now - cached[0]) < self._telemetry_cache_ttl_s:
+                    return cached[1]
+            elapsed = max(0.0, now - running["monotonic"])
             rss, cpu, count = 0, 0.0, 0
             for pid, started in self._members(path, record).items():
                 with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
@@ -849,11 +856,11 @@ class LocalProcessBackend:
                     count += 1
             sample = ProcessTelemetry(count, rss, cpu, elapsed)
             if self._telemetry_cache_ttl_s > 0.0:
-                self._telemetry_cache[lookup.invocation_key] = (time.monotonic(), sample)
+                self._telemetry_cache[cache_key] = (time.monotonic(), sample)
             return sample
 
     def cancel(self, target: ExecutionRef, fence: ExecutionFence) -> CancelReceipt:
-        self._telemetry_cache.pop(target.invocation_key, None)
+        self._evict_telemetry_cache(target.invocation_key)
         lookup = ExecutionLookup(target.invocation_key, fence, target)
         self._validate_fence(lookup.invocation_key, fence)
         with self._custody.locked(target.invocation_key) as path:

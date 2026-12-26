@@ -1769,9 +1769,13 @@ def test_v241_smaps_rollup_pss_and_5s_telemetry_cache(tmp_path: Path, monkeypatc
     _chk(scan_calls["n"] == 1, f"Expected 1 scan due to 5s TTL cache, got {scan_calls['n']}")
 
     # Expire cache + force smaps_rollup -> None to prove clean fallback to memory_info().rss
-    runner._telemetry_cache[inv_key] = (time.monotonic() - 10.0, s1)
+    cache_key = (inv_key, fence, lookup.native_ref)
+    _chk(cache_key in runner._telemetry_cache, "Expected tuple cache key (invocation_key, fence, native_ref)")
+    runner._telemetry_cache[cache_key] = (time.monotonic() - 10.0, s1)
     monkeypatch.setattr(LocalProcessBackend, "_read_proc_pss_bytes", staticmethod(lambda pid: None))
     s3 = runner.telemetry(lookup)
     _chk(s3 is not None and s3.rss_bytes > 0, f"Fallback to rss failed: {s3}")
     _chk(scan_calls["n"] == 2, f"Expected fresh scan after TTL expiry, got {scan_calls['n']}")
+    runner._evict_telemetry_cache(inv_key)
+    _chk(cache_key not in runner._telemetry_cache, "Expected _evict_telemetry_cache to remove key")
     monkeypatch.setattr(LocalProcessBackend, "_members", orig_members)
