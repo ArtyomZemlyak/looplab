@@ -843,7 +843,7 @@ def _command_arguments(verb: str, options: argparse.Namespace, source: TextIO, c
                      "quiet_host", "override_all", "workspace", "contract_ids", "task_key", "endpoint",
                      "direction", "release_id", "device_hours_cap", "no_contract", "wait_any", "recipe",
                      "preview", "priority", "allow_gpu_indices", "submission_id",
-                     "global_socket", "global_url", "global_state_dir", "_config_warnings"):
+                     "global_socket", "global_url", "global_state_dir", "state_dir", "_config_warnings"):
         flags.pop(internal, None)
     arguments = {**_read_request(options.request, source), **flags}
     subject = getattr(options, "subject", None)
@@ -3961,9 +3961,7 @@ def main(
     if getattr(options, "global_state_dir", None) is not None:
         env_overrides["LOOPLAB_STATE_DIR"] = os.environ.get("LOOPLAB_STATE_DIR")
         os.environ["LOOPLAB_STATE_DIR"] = str(options.global_state_dir)
-        if hasattr(options, "state_dir") and options.state_dir == _state_dir():
-            options.state_dir = options.global_state_dir
-        elif getattr(options, "state_dir", None) is None:
+        if hasattr(options, "state_dir") and (options.state_dir is None or options.state_dir == _state_dir()):
             options.state_dir = options.global_state_dir
     try:
         if verb == "guide":

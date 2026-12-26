@@ -613,7 +613,7 @@ class RuntimeSupervisor:
             and self._idle_token == token
             and self._idle_snapshot is not None
             and self._idle_incarnation is not None
-            and (now_mono - self._idle_verified_at) < 5.0
+            and (now_mono - self._idle_verified_at) < 30.0
         ):
             observations = self._observe_active(self._idle_incarnation, errors, snapshot=self._idle_snapshot)
             if observations or errors:
