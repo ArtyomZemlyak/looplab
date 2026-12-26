@@ -409,7 +409,7 @@ class RuntimeSupervisor:
                     report.outbox_acknowledged
                     or report.stage_observations
                     or report.projected_events
-                    or report.sink_events
+                    or report.sink_events_queued
                     or report.blade_events_queued
                 ) and not report.errors
                 had_deferred = bool(report.outbox_deferred)
