@@ -34,7 +34,15 @@ def retry_sqlite_busy(action: Callable[[], T], *, timeout: float = 15.0) -> T:
             delay = min(0.05, delay * 1.5)
 
 
-def connect(database: str | os.PathLike[str], *, timeout: float = 15, **options: object) -> sqlite3.Connection:
+_SYNC_MODES = frozenset({"OFF", "NORMAL", "FULL", "EXTRA"})
+
+
+def connect(
+    database: str | os.PathLike[str], *, timeout: float = 15, synchronous: str = "FULL", **options: object,
+) -> sqlite3.Connection:
+    sync_mode = str(synchronous).upper()
+    if sync_mode not in _SYNC_MODES:
+        raise ValueError(f"Unsupported SQLite synchronous mode: {synchronous!r}")
     busy_ms = max(100, int(float(timeout) * 1000))
     db = sqlite3.connect(database, timeout=timeout, **options)
     try:
@@ -46,7 +54,7 @@ def connect(database: str | os.PathLike[str], *, timeout: float = 15, **options:
                 mode = str(db.execute("PRAGMA journal_mode=WAL").fetchone()[0]).lower()
                 if mode not in {"wal", "memory"}:
                     raise sqlite3.OperationalError("Local journal requires WAL")
-            db.execute("PRAGMA synchronous=FULL")
+            db.execute(f"PRAGMA synchronous={sync_mode}")
 
         retry_sqlite_busy(configure, timeout=timeout)
         return db

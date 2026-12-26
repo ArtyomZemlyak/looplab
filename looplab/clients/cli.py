@@ -375,10 +375,27 @@ def _parser() -> argparse.ArgumentParser:
                              help="Project directory for fresh snapshot when --with-snapshot is set")
     stage_retry.add_argument("--with-snapshot", action="store_true", default=False,
                              help="Snapshot the current workspace for the retried downstream stages")
+    stage_retry.add_argument("--forbid-dirty-git", action="store_true", default=False,
+                             help="Refuse --with-snapshot if the workspace has uncommitted Git changes")
     stage_retry.add_argument("--priority", default=None,
                              help="Priority for the retry attempt (urgent|high|normal|low|<int>)")
     stage_retry.add_argument("--idempotency-key", default=None)
     stage_retry.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
+
+    stage_cleanup = stage_sub.add_parser(
+        "cleanup",
+        help="Safely remove completed stage-work/ directories while preserving all active invocations",
+    )
+    stage_cleanup.add_argument("--state-dir", type=Path, default=_state_dir())
+    stage_cleanup.add_argument("--study", "--study-id", dest="study_id", default=None,
+                               help="Limit cleanup to completed stages of one study")
+    stage_cleanup.add_argument("--keep-last", type=int, default=0,
+                               help="Keep the N most recent completed stage-work directories")
+    stage_cleanup.add_argument("--older-than-hours", type=float, default=0.0,
+                               help="Only remove completed stage-work directories older than this many hours")
+    stage_cleanup.add_argument("--dry-run", action="store_true", default=False,
+                               help="Report what would be removed without deleting files")
+    stage_cleanup.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
 
     study_parser = verbs.add_parser("study", help="Hot-amend study pipeline specs without stopping running fits")
     study_sub = study_parser.add_subparsers(dest="study_action", required=True)
@@ -2431,6 +2448,7 @@ def _serve(options: argparse.Namespace) -> int:
                         file=sys.stderr,
                     )
             app.state.external_pack_errors = runtime.external_pack_errors
+            app.state.on_mutation = runtime.supervisor.wake
             app.router.on_startup.append(runtime.supervisor.start)
         serve(app, host=host, port=port, unix_socket=unix_socket, tcp=tcp,
               allow_loopback_http=options.allow_loopback_http,
@@ -2730,6 +2748,8 @@ def _stage_retry(options: argparse.Namespace, client: LoopLabClient) -> Reply:
             patch_by_stage = {options.from_stage: dict(loaded)}
 
     fresh_source_ref: ArtifactRef | None = None
+    fresh_provenance: dict[str, Any] | None = None
+    fresh_skills: list[dict[str, Any]] | None = None
     fresh_ws: Path | None = None
     if options.with_snapshot:
         fresh_ws = (
@@ -2737,7 +2757,10 @@ def _stage_retry(options: argparse.Namespace, client: LoopLabClient) -> Reply:
             if options.workspace is not None
             else _resolve_workspace(options, strict=True)
         )
-        fresh_source_ref, _, _ = _source_reference(fresh_ws, snapshot["namespace_id"])
+        fresh_source_ref, fresh_provenance, fresh_skills = _source_reference(
+            fresh_ws, snapshot["namespace_id"],
+            forbid_dirty_git=bool(getattr(options, "forbid_dirty_git", False)),
+        )
 
     active_revision = next(
         (
@@ -2796,19 +2819,37 @@ def _stage_retry(options: argparse.Namespace, client: LoopLabClient) -> Reply:
         for s in updated_specs
         if s.stage_id in downstream
     ) / 3600.0
+    effective_source_ref = fresh_source_ref if fresh_source_ref is not None else attempt_row.get("source_ref")
+    effective_source_digest = (
+        fresh_source_ref.sha256 if fresh_source_ref is not None else attempt_row["source_digest"]
+    )
+    effective_provenance = (
+        fresh_provenance
+        if fresh_provenance is not None
+        else dict(attempt_row.get("git_provenance") or {})
+    )
+    effective_skills = (
+        fresh_skills
+        if fresh_skills is not None
+        else list(attempt_row.get("project_skill_index") or ())
+    )
     payload: dict[str, Any] = {
         "experiment_id": attempt_row["experiment_id"],
         "attempt_id": new_attempt_id,
         "arm_name": experiment["arm_name"],
         "eval_contract_id": experiment["eval_contract"]["eval_contract_id"],
-        "source_digest": attempt_row["source_digest"],
+        "source_digest": effective_source_digest,
         "applied_config_digest": content_digest(updated_specs),
         "stages": updated_specs,
         "retry_of_attempt_id": resolved_attempt,
         "reuse_stages": reuse_stages,
     }
-    if attempt_row.get("source_ref"):
-        payload["source_ref"] = attempt_row["source_ref"]
+    if effective_source_ref:
+        payload["source_ref"] = effective_source_ref
+    if effective_provenance:
+        payload["git_provenance"] = effective_provenance
+    if effective_skills:
+        payload["project_skill_index"] = effective_skills
     if experiment.get("control_exp_id"):
         payload["control_exp_id"] = experiment["control_exp_id"]
     if attempt_row.get("parent_attempt_ids"):
@@ -2833,8 +2874,36 @@ def _stage_retry(options: argparse.Namespace, client: LoopLabClient) -> Reply:
             "retried_stages": sorted(downstream),
             "retry_of_attempt_id": resolved_attempt,
             "attempt_id": new_attempt_id,
+            "source_digest": effective_source_digest,
+            "git_provenance": effective_provenance,
         })
     return reply
+
+
+def _stage_cleanup(options: argparse.Namespace, client: LoopLabClient) -> Reply:
+    from looplab.runtime.managed_stage import prune_completed_stage_work
+
+    status_reply = client.invoke("status", {"detail": "full"})
+    if status_reply.status >= 400:
+        return status_reply
+    snapshot = status_reply.body
+    stages = list(snapshot.get("stages") or ())
+    attempts_by_id = {
+        str(row["attempt_id"]): row
+        for row in snapshot.get("attempts") or ()
+        if isinstance(row, Mapping) and row.get("attempt_id")
+    }
+    state_dir = Path(options.state_dir).resolve()
+    report = prune_completed_stage_work(
+        state_dir / "stage-work",
+        stages,
+        attempts_by_id=attempts_by_id,
+        study_id=options.study_id,
+        keep_last=int(options.keep_last),
+        older_than_hours=float(options.older_than_hours),
+        dry_run=bool(options.dry_run),
+    )
+    return Reply(200, report)
 
 
 def _study_amend_pipeline(options: argparse.Namespace, client: LoopLabClient) -> Reply:
@@ -3866,7 +3935,7 @@ def main(
 ) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     local = _strip_leading_global_flags(args)
-    if local[:1] == ["stage"] and local[1:2] != ["retry"]:
+    if local[:1] == ["stage"] and local[1:2] not in (["retry"], ["cleanup"]):
         from looplab.runtime.bash_reconcile import runtime_cli
 
         return runtime_cli(local)
@@ -4054,6 +4123,8 @@ def main(
             reply = _review_cmd(options, active)
         elif verb == "stage" and getattr(options, "stage_action", None) == "retry":
             reply = _stage_retry(options, active)
+        elif verb == "stage" and getattr(options, "stage_action", None) == "cleanup":
+            reply = _stage_cleanup(options, active)
         elif verb == "study" and getattr(options, "study_action", None) == "amend-pipeline":
             reply = _study_amend_pipeline(options, active)
         elif verb == "queue":

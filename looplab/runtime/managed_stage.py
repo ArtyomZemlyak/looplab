@@ -10,6 +10,8 @@ import json
 from math import isfinite
 import os
 import re
+import shutil
+import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -914,3 +916,133 @@ class ManagedStageFiles:
             except (OSError, ValueError, RecursionError, ProtocolError):
                 continue
         return d.StageEvidence()
+
+
+_TERMINAL_STAGE_VALUES = frozenset({
+    "SUCCEEDED", "FAILED", "CRASHED", "CANCELLED", "TIMED_OUT", "SKIPPED", "REUSED",
+})
+
+
+def _dir_size_bytes(directory: Path) -> int:
+    total = 0
+    for root_dir, _dirs, files in os.walk(directory, followlinks=False):
+        for fname in files:
+            try:
+                total += os.lstat(os.path.join(root_dir, fname)).st_size
+            except OSError:
+                continue
+    return total
+
+
+def prune_completed_stage_work(
+    stage_work_root: Path,
+    stages: list[Mapping[str, object]] | tuple[Mapping[str, object], ...],
+    *,
+    attempts_by_id: Mapping[str, Mapping[str, object]] | None = None,
+    study_id: str | None = None,
+    keep_last: int = 0,
+    older_than_hours: float = 0.0,
+    dry_run: bool = False,
+    now_ts: float | None = None,
+) -> dict[str, object]:
+    """
+    Safely prune completed stage-work/<invocation_key> directories without ever touching
+    active, non-terminal, unconfirmed, release-pending, or unrecognized directories.
+    """
+    if type(keep_last) is not int or keep_last < 0:
+        raise ValueError("keep_last must be a non-negative integer")
+    if not isfinite(older_than_hours) or older_than_hours < 0.0:
+        raise ValueError("older_than_hours must be finite and non-negative")
+
+    root = Path(stage_work_root).resolve()
+    now_val = time.time() if now_ts is None else float(now_ts)
+    min_age_s = float(older_than_hours) * 3600.0
+
+    protected: set[str] = set()
+    eligible_meta: dict[str, Mapping[str, object]] = {}
+    for row in stages:
+        inv = str(row.get("invocation_key") or "").strip()
+        if not inv:
+            continue
+        state_val = str(row.get("state") or "")
+        term_ok = bool(row.get("termination_confirmed", False)) or state_val == "REUSED"
+        rel_pending = bool(row.get("release_pending", False))
+        if state_val not in _TERMINAL_STAGE_VALUES or not term_ok or rel_pending:
+            protected.add(inv)
+            continue
+        if study_id is not None and attempts_by_id is not None:
+            att = attempts_by_id.get(str(row.get("attempt_id") or ""))
+            if att is None or str(att.get("study_id") or "") != study_id:
+                protected.add(inv)
+                continue
+        eligible_meta[inv] = row
+
+    # Never prune an invocation if ANY record marks it protected.
+    for inv in protected:
+        eligible_meta.pop(inv, None)
+
+    result: dict[str, object] = {
+        "stage_work_root": str(root),
+        "dry_run": bool(dry_run),
+        "keep_last": keep_last,
+        "older_than_hours": older_than_hours,
+        "removed": [],
+        "kept_active": [],
+        "kept_recent": [],
+        "kept_unknown": [],
+        "errors": [],
+        "freed_bytes": 0,
+    }
+    if not root.is_dir():
+        return result
+
+    candidates: list[tuple[float, str, Path]] = []
+    for entry in sorted(root.iterdir(), key=lambda p: p.name):
+        name = entry.name
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        # Ensure strict containment inside root.
+        try:
+            resolved_entry = entry.resolve()
+            resolved_entry.relative_to(root)
+        except (OSError, ValueError):
+            result["kept_unknown"].append(name)
+            continue
+        if name in protected:
+            result["kept_active"].append(name)
+            continue
+        if name not in eligible_meta:
+            result["kept_unknown"].append(name)
+            continue
+        try:
+            mtime = float(entry.stat().st_mtime)
+        except OSError as exc:
+            result["errors"].append(f"{name}: {exc}")
+            continue
+        candidates.append((mtime, name, entry))
+
+    # Sort newest first so --keep-last retains the most recent completed invocations.
+    candidates.sort(key=lambda item: (-item[0], item[1]))
+    kept_by_count = candidates[:keep_last] if keep_last > 0 else []
+    for _mtime, name, _entry in kept_by_count:
+        result["kept_recent"].append(name)
+
+    freed_total = 0
+    for mtime, name, entry in candidates[keep_last:]:
+        age_s = max(0.0, now_val - mtime)
+        if min_age_s > 0.0 and age_s < min_age_s:
+            result["kept_recent"].append(name)
+            continue
+        sz = _dir_size_bytes(entry)
+        if not dry_run:
+            try:
+                shutil.rmtree(entry)
+            except OSError as exc:
+                result["errors"].append(f"{name}: {exc}")
+                continue
+        freed_total += sz
+        result["removed"].append({"invocation_key": name, "bytes": sz})
+
+    result["freed_bytes"] = freed_total
+    result["removed_count"] = len(result["removed"])
+    return result

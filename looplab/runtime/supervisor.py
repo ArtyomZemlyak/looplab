@@ -14,8 +14,10 @@ import fcntl
 import json
 import logging
 from math import isfinite
+import os
 from pathlib import Path
 import sqlite3
+import time
 
 from threading import Lock, Thread, current_thread
 from typing import TYPE_CHECKING, Protocol, TypedDict, TypeVar, Unpack
@@ -52,6 +54,7 @@ class _RuntimeOptions(TypedDict, total=False):
     publications: PublicationOutbox | None
     page_size: int
     poll_interval_s: float
+    max_idle_interval_s: float | None
     pool: d.PoolRef
     utcnow: Callable[[], datetime]
     stage_evidence: Callable[[d.ExecutionObservation], d.StageEvidence] | None
@@ -92,6 +95,8 @@ class _Journal:
         self.path = Path(path).resolve()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.namespace = namespace
+        self._cache_lock = Lock()
+        self._cache: dict[tuple[str, str], str | None] = {}
         with self.connect() as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("""
@@ -103,24 +108,47 @@ class _Journal:
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
-        with closing(connect_journal(self.path)) as db, db:
-            db.execute("PRAGMA synchronous=FULL")
+        # WAL + NORMAL is crash-safe for local operational consumer state and avoids per-tick fsync storms.
+        with closing(connect_journal(self.path, synchronous="NORMAL")) as db, db:
             yield db
 
     def get(self, kind: str, identity: str = "") -> str | None:
+        key = (kind, identity)
+        with self._cache_lock:
+            if key in self._cache:
+                return self._cache[key]
         with self.connect() as db:
             row = db.execute(
                 "SELECT value FROM consumer_state WHERE namespace=? AND kind=? AND identity=?",
                 (self.namespace, kind, identity),
             ).fetchone()
-        return row[0] if row else None
+        value = row[0] if row else None
+        with self._cache_lock:
+            self._cache[key] = value
+        return value
 
     def remember(self, kind: str, identity: str, value: str) -> bool:
+        key = (kind, identity)
+        with self._cache_lock:
+            cached = self._cache.get(key)
+            if cached is not None:
+                return False
         with self.connect() as db:
-            return db.execute(
+            inserted = db.execute(
                 "INSERT OR IGNORE INTO consumer_state VALUES (?, ?, ?, ?)",
                 (self.namespace, kind, identity, value),
             ).rowcount == 1
+            if inserted:
+                final_val: str | None = value
+            else:
+                row = db.execute(
+                    "SELECT value FROM consumer_state WHERE namespace=? AND kind=? AND identity=?",
+                    (self.namespace, kind, identity),
+                ).fetchone()
+                final_val = row[0] if row else value
+        with self._cache_lock:
+            self._cache[key] = final_val
+        return inserted
 
     def commit_spawn_intent(self, invocation: str) -> None:
         with self.connect() as db:
@@ -128,22 +156,38 @@ class _Journal:
                 "UPDATE consumer_state SET value='SPAWN_INTENT' WHERE namespace=? AND kind='launch' "
                 "AND identity=? AND value='PREPARING'", (self.namespace, invocation),
             ).rowcount:
+                with self._cache_lock:
+                    self._cache.pop(("launch", invocation), None)
                 raise _unknown("Preparation no longer owns launch")
+        with self._cache_lock:
+            self._cache[("launch", invocation)] = "SPAWN_INTENT"
 
     def forget(self, kind: str, identity: str, value: str) -> None:
         with self.connect() as db:
-            db.execute(
+            deleted = db.execute(
                 "DELETE FROM consumer_state WHERE namespace=? AND kind=? AND identity=? AND value=?",
                 (self.namespace, kind, identity, value),
-            )
+            ).rowcount
+        if deleted:
+            with self._cache_lock:
+                self._cache.pop((kind, identity), None)
 
     def advance(self, consumer: str, seq: int) -> None:
+        key = ("cursor", consumer)
+        with self._cache_lock:
+            prev = self._cache.get(key)
+            if prev is not None and int(prev) >= seq:
+                return
         with self.connect() as db:
             db.execute("""
                 INSERT INTO consumer_state VALUES (?, 'cursor', ?, ?)
                 ON CONFLICT(namespace, kind, identity) DO UPDATE SET value=excluded.value
                 WHERE CAST(value AS INTEGER) < CAST(excluded.value AS INTEGER)
             """, (self.namespace, consumer, str(seq)))
+        with self._cache_lock:
+            prev = self._cache.get(key)
+            if prev is None or int(prev) < seq:
+                self._cache[key] = str(seq)
 
     def migrate_feed_cursor(self, translate: Callable[[int], int]) -> None:
         with self.connect() as db:
@@ -153,6 +197,8 @@ class _Journal:
                 db.create_function("feed_position", 1, translate)
                 db.execute("UPDATE consumer_state SET value = feed_position(CAST(value AS INTEGER)) "
                            "WHERE namespace = ? AND kind = 'cursor'", (self.namespace,))
+        with self._cache_lock:
+            self._cache.clear()
 
 
 def _unknown(message: str) -> ProtocolError:
@@ -177,7 +223,8 @@ class RuntimeSupervisor:
     def __init__(
         self, service: KernelService, access: d.AccessContext, *, state_path: str | Path,
         dispatcher: BladeDispatcher | None = None, publications: PublicationOutbox | None = None,
-        page_size: int = 100, poll_interval_s: float = 0.25, pool: d.PoolRef = _LOCAL_POOL,
+        page_size: int = 100, poll_interval_s: float = 0.25,
+        max_idle_interval_s: float | None = None, pool: d.PoolRef = _LOCAL_POOL,
         utcnow: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         stage_evidence: Callable[[d.ExecutionObservation], d.StageEvidence] | None = None,
         stage_files: ManagedStageFiles | None = None,
@@ -186,6 +233,12 @@ class RuntimeSupervisor:
             raise ValueError("Supervisor page size must be a positive integer")
         if not isfinite(poll_interval_s) or poll_interval_s <= 0:
             raise ValueError("Supervisor poll interval must be finite and positive")
+        if max_idle_interval_s is None:
+            resolved_max_idle = min(2.0, max(poll_interval_s, poll_interval_s * 8.0))
+        else:
+            if not isfinite(max_idle_interval_s) or max_idle_interval_s < poll_interval_s:
+                raise ValueError("Supervisor max idle interval must be finite and >= poll_interval_s")
+            resolved_max_idle = max_idle_interval_s
         self.service = service
         self.access = access
         self.authority: _OutboxAuthority = service.authority
@@ -196,6 +249,7 @@ class RuntimeSupervisor:
         self._page_size = page_size
         self._outbox_limit = page_size
         self._interval = poll_interval_s
+        self._max_idle_interval = resolved_max_idle
         self._utcnow = utcnow
         self._evidence = stage_evidence
         self._stage_files = stage_files
@@ -206,10 +260,22 @@ class RuntimeSupervisor:
         self._loop: asyncio.AbstractEventLoop
         self._tick_lock: asyncio.Lock
         self._wake: asyncio.Event
+        self._nudge: asyncio.Event
         self._daemon: asyncio.Task[None] | None = None
         self._blades: asyncio.Task[None] | None = None
         self._publishing: asyncio.Task[tuple[str, ...]] | None = None
         self._last_progress: dict[str, str] = {}
+        self._known_incarnation: str | None = None
+        self._idle_token: object | None = None
+        self._idle_verified_at: float = 0.0
+        self._idle_snapshot: d.AuthoritySnapshot | None = None
+        self._idle_watermark: d.ProjectionWatermark = d.ProjectionWatermark(access.namespace_id)
+        self._idle_incarnation: str | None = None
+        self._pub_idle_sig: tuple[tuple[int, int, int] | None, tuple[int, int, int] | None] | None = None
+        self._pub_dirty: bool = True
+        add_listener = getattr(self.authority, "add_write_listener", None)
+        if callable(add_listener):
+            add_listener(self.wake)
 
     @classmethod
     def from_runtime(
@@ -234,6 +300,7 @@ class RuntimeSupervisor:
         self._loop = asyncio.new_event_loop()
         self._tick_lock = asyncio.Lock()
         self._wake = asyncio.Event()
+        self._nudge = asyncio.Event()
         self._daemon = self._blades = self._publishing = None
         self._thread = Thread(target=self._serve, args=(self._loop,), name="looplab-supervisor", daemon=True)
         try:
@@ -312,27 +379,72 @@ class RuntimeSupervisor:
             self._ensure_loop()
             self._loop.call_soon_threadsafe(self._start_daemon)
 
+    def wake(self) -> None:
+        """Wake a sleeping daemon loop immediately when new authority work arrives."""
+        self._idle_token = None
+        with self._lifecycle:
+            if self._thread is None or not self._thread.is_alive() or self._closing:
+                return
+            loop = self._loop
+            nudge = self._nudge
+        try:
+            loop.call_soon_threadsafe(nudge.set)
+        except RuntimeError:
+            pass
+
     def _start_daemon(self) -> None:
         if self._daemon is None:
             self._daemon = asyncio.create_task(self._run_daemon())
 
     async def _run_daemon(self) -> None:
+        idle_interval = self._interval
         while not self._wake.is_set():
+            self._nudge.clear()
             made_progress = False
+            had_deferred = False
+            had_errors = False
             try:
                 report = await self._tick()
-                made_progress = bool(report.outbox_acknowledged or report.stage_observations) and not report.errors
+                made_progress = bool(
+                    report.outbox_acknowledged
+                    or report.stage_observations
+                    or report.projected_events
+                    or report.sink_events
+                    or report.blade_events_queued
+                ) and not report.errors
+                had_deferred = bool(report.outbox_deferred)
+                had_errors = bool(report.errors)
                 for error in report.errors:
                     _LOG.warning("%s", error)
             except Exception:  # noqa: BLE001 — an adapter outage must leave the daemon available for retry
+                had_errors = True
                 _LOG.exception("Supervisor tick failed")
-            if made_progress:
+            if made_progress or self._nudge.is_set():
+                idle_interval = self._interval
                 await asyncio.sleep(0)
                 continue
+            if had_deferred or had_errors:
+                sleep_s = self._interval
+                idle_interval = self._interval
+            else:
+                sleep_s = idle_interval
+                idle_interval = min(self._max_idle_interval, idle_interval * 1.5)
+            stop_wait = asyncio.create_task(self._wake.wait())
+            nudge_wait = asyncio.create_task(self._nudge.wait())
             try:
-                await asyncio.wait_for(self._wake.wait(), self._interval)
-            except TimeoutError:
-                continue
+                done, pending = await asyncio.wait(
+                    (stop_wait, nudge_wait), timeout=sleep_s, return_when=asyncio.FIRST_COMPLETED,
+                )
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+                if nudge_wait in done and not self._wake.is_set():
+                    idle_interval = self._interval
+            except Exception:  # noqa: BLE001
+                for task in (stop_wait, nudge_wait):
+                    if not task.done():
+                        task.cancel()
 
     def stop(self, timeout_s: float | None = None) -> bool:
         """Drain in-flight work. Return false if shutdown is still running at the deadline."""
@@ -437,6 +549,30 @@ class RuntimeSupervisor:
             finally:
                 _ACTIVE_SUPERVISOR.reset(token)
 
+    @staticmethod
+    def _pub_file_sig(publications: PublicationOutbox | None) -> tuple[tuple[int, int, int] | None, tuple[int, int, int] | None] | None:
+        pub_path = getattr(publications, "path", None)
+        if pub_path is None:
+            return None
+        p = Path(pub_path)
+        def _stat(target: Path) -> tuple[int, int, int] | None:
+            try:
+                st = os.stat(target)
+            except OSError:
+                return None
+            return (int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
+        return (_stat(p), _stat(Path(f"{p}-wal")))
+
+    def _should_drain_publications(self) -> bool:
+        if self.publications is None or self.service.publisher is None:
+            return False
+        if self._pub_dirty:
+            return True
+        sig = self._pub_file_sig(self.publications)
+        if sig is None:
+            return True
+        return sig != self._pub_idle_sig
+
     async def _tick_once(self) -> SupervisorTickReport:
         """Consume authority work, then offer publications and blade deliveries."""
         report, snapshot, blade_events = await asyncio.to_thread(self._step)
@@ -445,7 +581,8 @@ class RuntimeSupervisor:
         if self._publishing is not None and self._publishing.done():
             report = replace(report, errors=(*report.errors, *self._publishing.result()))
             self._publishing = None
-        if self._publishing is None and self.publications is not None and self.service.publisher is not None:
+        if self._publishing is None and self._should_drain_publications():
+            self._pub_dirty = False
             self._publishing = asyncio.create_task(asyncio.to_thread(self._drain_publications))
         if self.dispatcher is None:
             return report
@@ -459,21 +596,48 @@ class RuntimeSupervisor:
             return replace(report, blade_events_queued=offered, errors=(*report.errors, f"Blade timers: {error}"))
         return replace(report, blade_events_queued=offered, timer_dispatches=timers)
 
+    def _authority_change_token(self) -> object | None:
+        fn = getattr(self.authority, "change_token", None)
+        return fn() if callable(fn) else None
+
     def _step(self) -> tuple[SupervisorTickReport, d.AuthoritySnapshot | None, tuple[d.AuthorityEvent, ...]]:
         ns = self.access.namespace_id
         knowledge = self.service.knowledge
         watermark = d.ProjectionWatermark(ns)
         errors: list[str] = []
+
+        token = self._authority_change_token()
+        now_mono = time.monotonic()
+        if (
+            token is not None
+            and self._idle_token == token
+            and self._idle_snapshot is not None
+            and self._idle_incarnation is not None
+            and (now_mono - self._idle_verified_at) < 5.0
+        ):
+            observations = self._observe_active(self._idle_incarnation, errors, snapshot=self._idle_snapshot)
+            if observations or errors:
+                self._idle_token = None
+            report = SupervisorTickReport(
+                self._idle_watermark, 0, 0,
+                outbox_acknowledged=0, outbox_deferred=0, stage_observations=observations, errors=tuple(errors),
+            )
+            return report, self._idle_snapshot, ()
+
         health = self.authority.health()
         incarnation = health.store_incarnation_id
         if not health.healthy or health.reconciliation_required or not incarnation:
+            self._idle_token = None
             report = SupervisorTickReport(watermark, errors=("Authority reconciliation or recovery is required",))
             return report, None, ()
-        self._journal.remember("authority", "", incarnation)
-        if self._journal.get("authority") != incarnation:
-            # Incarnation denotes a committed restore fence. Keep old consumer receipts for audit.
-            self._journal = _Journal(self._journal.path, d.content_digest((ns, incarnation)))
+        if incarnation != self._known_incarnation:
             self._journal.remember("authority", "", incarnation)
+            if self._journal.get("authority") != incarnation:
+                # Incarnation denotes a committed restore fence. Keep old consumer receipts for audit.
+                self._journal = _Journal(self._journal.path, d.content_digest((ns, incarnation)))
+                self._journal.remember("authority", "", incarnation)
+            self._known_incarnation = incarnation
+            self._idle_token = None
 
         projected = queued = 0
         if knowledge is not None:
@@ -492,6 +656,24 @@ class RuntimeSupervisor:
         snapshot = self._snapshot()
         acknowledged, deferred, observations = self._drain(incarnation, snapshot, watermark, errors)
         blade_events = self._blade_events(errors) if self.dispatcher is not None else ()
+        if (
+            token is not None
+            and not errors
+            and projected == 0
+            and queued == 0
+            and acknowledged == 0
+            and deferred == 0
+            and observations == 0
+            and not blade_events
+            and self._authority_change_token() == token
+        ):
+            self._idle_token = token
+            self._idle_verified_at = now_mono
+            self._idle_snapshot = snapshot
+            self._idle_watermark = watermark
+            self._idle_incarnation = incarnation
+        else:
+            self._idle_token = None
         report = SupervisorTickReport(
             watermark, projected, queued, outbox_acknowledged=acknowledged,
             outbox_deferred=deferred, stage_observations=observations, errors=tuple(errors),
@@ -665,7 +847,9 @@ class RuntimeSupervisor:
             self._outbox_limit += self._page_size
         elif len(items) < self._outbox_limit:
             self._outbox_limit = max(self._page_size, len(items) + self._page_size)
-        observations = self._observe_active(incarnation, errors)
+        observations = self._observe_active(
+            incarnation, errors, snapshot=snapshot if acknowledged == 0 else None,
+        )
         return acknowledged, max(0, len(items) - acknowledged), observations
 
     def _consume(
@@ -1256,8 +1440,11 @@ class RuntimeSupervisor:
             recovered = next((row for row in refreshed.stages if row.invocation_key == invocation_key), recovered)
         return recovered
 
-    def _observe_active(self, incarnation: str, errors: list[str]) -> int:
-        snapshot = self._snapshot()
+    def _observe_active(
+        self, incarnation: str, errors: list[str], *, snapshot: d.AuthoritySnapshot | None = None,
+    ) -> int:
+        if snapshot is None:
+            snapshot = self._snapshot()
         if snapshot.store_incarnation_id != incarnation or snapshot.reconciliation_required:
             return 0
         count = 0
@@ -1328,6 +1515,7 @@ class RuntimeSupervisor:
             if draft.target.namespace_id != item.namespace_id or draft.study_id != item.study_id:
                 raise _unknown("Publication draft differs from its authority scope")
             self.publications.enqueue(draft, item.key)
+            self._pub_dirty = True
             return True
         obligation = None
         key = item.payload.get("publication_key")
@@ -1357,8 +1545,14 @@ class RuntimeSupervisor:
                 if Path(publisher.outbox.path).resolve() != Path(self.publications.path).resolve():
                     raise ValueError("The fenced publisher uses a different outbox")
                 publisher = publisher.inner
+            drained = self.publications.drain(self.access.namespace_id, publisher)
+            if not drained:
+                self._pub_idle_sig = self._pub_file_sig(self.publications)
+            else:
+                self._pub_idle_sig = None
             return tuple(f"Publication {job.key.action_id}: {job.reason}"
-                         for job in self.publications.drain(self.access.namespace_id, publisher)
+                         for job in drained
                          if job.reason)
         except Exception as error:  # noqa: BLE001 — preserve publication write fencing and retryable readbacks
+            self._pub_idle_sig = None
             return (f"Publication outbox: {error}",)

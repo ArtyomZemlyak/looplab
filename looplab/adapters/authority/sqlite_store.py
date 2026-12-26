@@ -18,6 +18,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from threading import Lock
 from typing import Any, NoReturn, TypeVar
 from uuid import uuid4
 
@@ -1261,6 +1262,9 @@ class SQLiteAuthorityStore(_SQLAuthorityStore):
         self._reservation_lookup = reservation_lookup
         self._volatile_demo = volatile_demo
         self._busy_timeout = _validate_busy_timeout(busy_timeout)
+        self._write_lock = Lock()
+        self._write_epoch = 0
+        self._write_listeners: list[Callable[[], None]] = []
         self.path.parent.mkdir(parents=True, exist_ok=True)
         descriptor = os.open(self.path, os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW, 0o600)
         os.close(descriptor)
@@ -1268,6 +1272,36 @@ class SQLiteAuthorityStore(_SQLAuthorityStore):
         with closing(self._connect()) as connection, closing(connection.cursor()) as cursor, _sqlite_lock_errors():
             if cursor.execute("PRAGMA journal_mode = WAL").fetchone() != ("wal",):
                 raise ProtocolError(E.EXECUTION_UNKNOWN, "SQLite could not enable WAL for authority")
+
+    def add_write_listener(self, callback: Callable[[], None]) -> None:
+        """Register a lightweight callback invoked after every committed write transaction."""
+        with self._write_lock:
+            if callback not in self._write_listeners:
+                self._write_listeners.append(callback)
+
+    def _notify_write_committed(self) -> None:
+        with self._write_lock:
+            self._write_epoch += 1
+            listeners = tuple(self._write_listeners)
+        for callback in listeners:
+            try:
+                callback()
+            except Exception:  # noqa: BLE001 — listener notifications never fail a committed write
+                pass
+
+    @staticmethod
+    def _stat_sig(target: Path) -> tuple[int, int, int] | None:
+        try:
+            st = os.stat(target)
+        except OSError:
+            return None
+        return (int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
+
+    def change_token(self) -> tuple[int, tuple[int, int, int] | None, tuple[int, int, int] | None]:
+        """Cheap non-opening mutation fingerprint (in-process write epoch + db/wal stat)."""
+        with self._write_lock:
+            epoch = self._write_epoch
+        return (epoch, self._stat_sig(self.path), self._stat_sig(Path(f"{self.path}-wal")))
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.path, isolation_level=None, timeout=self._busy_timeout / 1000)
@@ -1282,6 +1316,7 @@ class SQLiteAuthorityStore(_SQLAuthorityStore):
 
     @contextmanager
     def _transaction(self, *, write: bool, migration: bool = False, dry_run: bool = False) -> Iterator[SQL]:
+        committed_write = False
         with closing(self._connect()) as connection:
             try:
                 with closing(connection.cursor()) as cursor, _sqlite_lock_errors():
@@ -1290,9 +1325,12 @@ class SQLiteAuthorityStore(_SQLAuthorityStore):
                 if not dry_run:
                     with _sqlite_lock_errors():
                         connection.commit()
+                    committed_write = write
             finally:
                 if connection.in_transaction:
                     connection.rollback()
+        if committed_write:
+            self._notify_write_committed()
 
     def capabilities(self) -> dict[str, bool]:
         return {**super().capabilities(), "online_backup": True, "restore_fencing": True,

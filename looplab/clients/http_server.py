@@ -158,11 +158,17 @@ def create_app(service: KernelService, *, auth: HeaderAuth | None = None) -> Fas
     async def invalid_parameters(request: Request, error: RequestValidationError) -> Response:
         return await protocol_error(request, ProtocolError(ErrorCode.INVALID_REQUEST, "Invalid request parameters"))
 
+    _readonly_verbs = frozenset({"status", "inspect", "guide", "explain"})
+
     def bind(verb: str) -> Callable[[Request], Awaitable[Response]]:
         async def route(request: Request) -> Response:
             access = app.state.auth(request)
             arguments = await read_arguments(request)
             reply = await run_in_threadpool(dispatch, service, access, verb, arguments)
+            if verb not in _readonly_verbs and reply.status < 400:
+                on_mutation = getattr(app.state, "on_mutation", None)
+                if callable(on_mutation):
+                    on_mutation()
             return json_response(reply.body, reply.status)
 
         return route

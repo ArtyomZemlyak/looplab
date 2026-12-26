@@ -141,6 +141,7 @@ class LocalRuntime:
         app = create_app(self.service, auth=auth)
         app.state.external_pack_errors = self.external_pack_errors
         app.state.state_dir = str(self.state_dir)
+        app.state.on_mutation = self.supervisor.wake
         return app
 
     def create_web_app(
@@ -156,6 +157,7 @@ class LocalRuntime:
         )
         app.state.external_pack_errors = self.external_pack_errors
         app.state.state_dir = str(self.state_dir)
+        app.state.on_mutation = self.supervisor.wake
         return app
 
     def close(self) -> None:
