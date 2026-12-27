@@ -417,9 +417,9 @@ class GangResourceAllocator:
 
     def plan_for(
         self, request: ResourceSpec, pool: PoolRef, key: ActionKey, *,
-        allow_same_node_groups: bool | None = None,
+        allow_same_node_groups: bool | None = None, priority: int | None = None,
     ) -> AllocationPlan | NoPlacement:
-        """Plan placement while respecting any aged reservation ahead of key in the queue."""
+        """Plan placement while respecting any higher-priority or aged reservation ahead of key in the queue."""
         allow = self.allow_same_node_groups if allow_same_node_groups is None else allow_same_node_groups
         rows = self._rows(pool)
         with self._transaction() as db:
@@ -427,14 +427,24 @@ class GangResourceAllocator:
             active = tuple(plan for plan, _, _ in held)
             own_active = tuple(plan for plan, state, _ in held if state in {"ACTIVE", "UNKNOWN_HELD"})
             inventory = self._project_inventory(pool, rows, active)
-            aged = self._aged(self._queue(db, pool), inventory, own_active, allow_same_node_groups=allow)
-            protected, ram = (
-                self._protection(aged[1], inventory, active)
-                if aged and aged[0]["id"] != key.action_id else (None, None)
+            queue = self._queue(db, pool)
+            req_prio = self._requester_priority(queue, key.action_id, priority)
+            protected, ram = self._blocking_protection(
+                queue, inventory, active, own_active,
+                requester_id=key.action_id, requester_priority=req_prio, allow_same_node_groups=allow,
             )
             return _placement(
                 request, inventory, protected=protected, protected_ram=ram, allow_same_node_groups=allow,
             )
+
+    @staticmethod
+    def _requester_priority(queue: Sequence[sqlite3.Row], action_id: str, explicit: int | None) -> int:
+        if explicit is not None:
+            return int(explicit)
+        for row in queue:
+            if row["id"] == action_id:
+                return int(row["priority"])
+        return 0
 
     @staticmethod
     def _prior(db: sqlite3.Connection, key: ActionKey) -> sqlite3.Row | None:
@@ -456,12 +466,8 @@ class GangResourceAllocator:
         db.execute("DELETE FROM queue WHERE id=?", (key.action_id,))
         return ReservationReceipt(ReservationRef(key.action_id), plan)
 
-    def _aged(
-        self, queue: Sequence[sqlite3.Row], inventory: InventorySnapshot,
-        active: Sequence[AllocationPlan] = (), *, allow_same_node_groups: bool | None = None,
-    ) -> tuple[sqlite3.Row, AllocationPlan] | None:
-        allow = self.allow_same_node_groups if allow_same_node_groups is None else allow_same_node_groups
-        now = self._clock()
+    @staticmethod
+    def _empty_host_inventory(inventory: InventorySnapshot, active: Sequence[AllocationPlan]) -> InventorySnapshot:
         own_occupied = {
             item for plan in active for item in plan.resource_ids
             if not item.startswith("ram:")
@@ -479,14 +485,27 @@ class GangResourceAllocator:
             str(row["node"]) for row in ordered
             if bool(row.get("externally_busy")) and str(row["id"]) not in own_occupied
         }
-        static = InventorySnapshot(inventory.pool, inventory.inventory_rev, tuple({
+        return InventorySnapshot(inventory.pool, inventory.inventory_rev, tuple({
             **row,
             "busy": bool(row.get("externally_busy")) and str(row["id"]) not in own_occupied,
             "node_busy": str(row["node"]) in foreign_busy_nodes,
             "free_ram_mib": row.get("ram_mib", 0),
         } for row in ordered))
+
+    def _aged(
+        self, queue: Sequence[sqlite3.Row], inventory: InventorySnapshot,
+        active: Sequence[AllocationPlan] = (), *, allow_same_node_groups: bool | None = None,
+        requester_id: str | None = None, requester_priority: int | None = None,
+    ) -> tuple[sqlite3.Row, AllocationPlan] | None:
+        allow = self.allow_same_node_groups if allow_same_node_groups is None else allow_same_node_groups
+        now = self._clock()
+        static = self._empty_host_inventory(inventory, active)
         for row in queue:
-            if 0 <= now - row["queued_at"] < self.aging_s:
+            if requester_id is not None and row["id"] == requester_id:
+                continue
+            higher_prio = requester_priority is not None and int(row["priority"]) > requester_priority
+            is_aged = not (0 <= now - row["queued_at"] < self.aging_s)
+            if not higher_prio and not is_aged:
                 continue
             request = ResourceSpec(**json.loads(row["request"]))
             live = _placement(request, inventory, allow_same_node_groups=allow)
@@ -496,6 +515,47 @@ class GangResourceAllocator:
             if isinstance(candidate, AllocationPlan):
                 return row, candidate
         return None
+
+    def _blocking_protection(
+        self, queue: Sequence[sqlite3.Row], inventory: InventorySnapshot,
+        active: Sequence[AllocationPlan], own_active: Sequence[AllocationPlan], *,
+        requester_id: str, requester_priority: int, allow_same_node_groups: bool | None = None,
+    ) -> tuple[set[str] | None, tuple[str, int] | None]:
+        """Accumulate resource protection from all strictly higher-priority or aged queue entries ahead of requester."""
+        allow = self.allow_same_node_groups if allow_same_node_groups is None else allow_same_node_groups
+        now = self._clock()
+        static = self._empty_host_inventory(inventory, own_active)
+        accum_protected: set[str] = set()
+        accum_ram: dict[str, int] = defaultdict(int)
+        for row in queue:
+            if row["id"] == requester_id or int(row["priority"]) < requester_priority:
+                # Queue is ordered by priority DESC, sequence ASC: only entries strictly ahead of requester
+                # (with priority > requester_priority, or equal priority and earlier sequence) can block it.
+                break
+            higher_prio = int(row["priority"]) > requester_priority
+            is_aged = not (0 <= now - row["queued_at"] < self.aging_s)
+            if not higher_prio and not is_aged:
+                continue
+            request = ResourceSpec(**json.loads(row["request"]))
+            hold = _placement(request, inventory, allow_same_node_groups=allow)
+            if not isinstance(hold, AllocationPlan):
+                hold = _placement(request, static, allow_same_node_groups=allow)
+            if isinstance(hold, AllocationPlan):
+                prot, ram = self._protection(hold, inventory, active)
+                accum_protected.update(prot)
+                if ram is not None:
+                    accum_ram[ram[0]] += ram[1]
+                # A single aged/higher-priority blocker is enough unless multiple nodes/GPUs are held;
+                # stop after the first aged blocker to match classic head-of-line aging semantics,
+                # while keeping all strictly higher-priority blockers protected.
+                if is_aged and not higher_prio:
+                    break
+        if not accum_protected and not accum_ram:
+            return None, None
+        ram_tuple = next(iter(accum_ram.items())) if len(accum_ram) == 1 else (
+            max(accum_ram.items(), key=lambda kv: kv[1]) if accum_ram else None
+        )
+        return accum_protected or None, ram_tuple
 
     @staticmethod
     def _protection(
@@ -521,7 +581,9 @@ class GangResourceAllocator:
         needed = max(0, plan.request.ram_mib - reclaimed)
         return protected, (anchor, needed) if needed else None
 
-    def reserve(self, plan: AllocationPlan, key: ActionKey) -> ReservationReceipt:
+    def reserve(
+        self, plan: AllocationPlan, key: ActionKey, *, priority: int | None = None,
+    ) -> ReservationReceipt:
         if not key.action_id:
             raise ProtocolError(ErrorCode.INVALID_REQUEST, "A reservation needs an action key")
         rows = self._rows(plan.pool)
@@ -540,10 +602,12 @@ class GangResourceAllocator:
                 plan.pool.pool_id, canonical_json(plan.request)
             ):
                 raise ProtocolError(ErrorCode.IDEMPOTENCY_PAYLOAD_MISMATCH, "Queued request changed")
-            aged = self._aged(self._queue(db, plan.pool), inventory, own_active)
-            protected, ram = (
-                self._protection(aged[1], inventory, active)
-                if aged and aged[0]["id"] != key.action_id else (None, None)
+            queue = self._queue(db, plan.pool)
+            req_prio = self._requester_priority(queue, key.action_id, priority)
+            protected, ram = self._blocking_protection(
+                queue, inventory, active, own_active,
+                requester_id=key.action_id, requester_priority=req_prio,
+                allow_same_node_groups=self.allow_same_node_groups,
             )
             current = _placement(
                 plan.request, inventory, allowed=set(plan.resource_ids),
@@ -595,14 +659,20 @@ class GangResourceAllocator:
             inventory = self._project_inventory(pool, rows, active)
             queue = self._queue(db, pool)
             aged = self._aged(queue, inventory, own_active)
-            protected, ram = None, None
             if aged:
-                row, hold = aged
-                plan = _placement(hold.request, inventory, allow_same_node_groups=self.allow_same_node_groups)
-                if isinstance(plan, AllocationPlan):
-                    return self._save(db, plan, ActionKey(row["id"]))
-                protected, ram = self._protection(hold, inventory, active)
+                aged_row, aged_hold = aged
+                aged_plan = _placement(
+                    aged_hold.request, inventory, allow_same_node_groups=self.allow_same_node_groups,
+                )
+                if isinstance(aged_plan, AllocationPlan):
+                    return self._save(db, aged_plan, ActionKey(aged_row["id"]))
             for row in queue:
+                req_prio = int(row["priority"])
+                protected, ram = self._blocking_protection(
+                    queue, inventory, active, own_active,
+                    requester_id=str(row["id"]), requester_priority=req_prio,
+                    allow_same_node_groups=self.allow_same_node_groups,
+                )
                 request = ResourceSpec(**json.loads(row["request"]))
                 plan = _placement(
                     request, inventory, protected=protected, protected_ram=ram,

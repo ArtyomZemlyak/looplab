@@ -1,0 +1,247 @@
+"""Human-readable ASCII table formatters for CLI `--table` / `--human` output."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from math import isfinite
+from typing import Any
+
+from looplab.protocol.dto import canonical_json
+from looplab.runtime.compare import format_comparison_table
+
+
+def _is_num(val: object) -> bool:
+    return type(val) is int or (type(val) is float and isfinite(val))
+
+
+def _fmt_duration(sec: object) -> str:
+    if not _is_num(sec):
+        return "—"
+    s = max(0, int(float(sec)))
+    h, rem = divmod(s, 3600)
+    m, r = divmod(rem, 60)
+    return f"{h:02d}:{m:02d}:{r:02d}"
+
+
+def _render_grid(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> str:
+    if not rows:
+        return "(empty)"
+    widths = [len(h) for h in headers]
+    for row in rows:
+        for idx, cell in enumerate(row):
+            if len(cell) > widths[idx]:
+                widths[idx] = len(cell)
+    lines = [
+        "  ".join(h.ljust(widths[i]) for i, h in enumerate(headers)),
+        "  ".join("-" * widths[i] for i in range(len(headers))),
+    ]
+    for row in rows:
+        lines.append("  ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)))
+    return "\n".join(lines)
+
+
+def format_status_table(body: Mapping[str, Any]) -> str:
+    """Format `ll status --table` into concise Studies, Active Stages, and Attempts tables."""
+    if "studies" not in body and "study" in body:
+        res = body.get("resources") if isinstance(body.get("resources"), Mapping) else {}
+        sci = body.get("science") if isinstance(body.get("science"), Mapping) else {}
+        rows = [[
+            str(body.get("study") or "—"),
+            str(body.get("state") or "—"),
+            str(sci.get("attempts") or 0),
+            str(res.get("active_slots") or 0),
+            f"{float(res.get('gpu_h_spent') or 0.0):.2f}h",
+        ]]
+        return "STUDY METER\n" + _render_grid(["STUDY", "STATE", "ATTEMPTS", "ACTIVE_SLOTS", "DEV_HOURS"], rows)
+    sections: list[str] = []
+    studies = [r for r in (body.get("studies") or ()) if isinstance(r, Mapping)]
+    if studies:
+        s_rows = [
+            [
+                str(s.get("study_id") or "—"),
+                str(s.get("state") or "—"),
+                str(s.get("domain_id") or "—"),
+                str(s.get("preset_id") or "—"),
+                str(s.get("protocol_rev") or 1),
+                f"{float(s.get('device_hours_spent', 0.0)):.2f}h",
+            ]
+            for s in studies
+        ]
+        sections.append("STUDIES\n" + _render_grid(["STUDY", "STATE", "DOMAIN", "PRESET", "REV", "DEV_HOURS"], s_rows))
+
+    gpu_tel = body.get("gpu_telemetry")
+    if isinstance(gpu_tel, Mapping) and isinstance(gpu_tel.get("devices"), Sequence) and gpu_tel["devices"]:
+        g_rows = []
+        for dev in gpu_tel["devices"]:
+            if not isinstance(dev, Mapping):
+                continue
+            asg = dev.get("assigned") if isinstance(dev.get("assigned"), Mapping) else {}
+            used = dev.get("memory_used_mib")
+            tot = dev.get("memory_total_mib", dev.get("memory_mib"))
+            vram = (
+                f"{float(used)/1024:.1f}/{float(tot)/1024:.1f} GiB"
+                if _is_num(used) and _is_num(tot)
+                else "—"
+            )
+            util = dev.get("utilization_gpu_pct", dev.get("utilization_pct"))
+            g_rows.append([
+                str(dev.get("id") or dev.get("index") or "?"),
+                str(dev.get("name") or dev.get("model") or "—"),
+                f"{util}%" if _is_num(util) else "—",
+                vram,
+                f"{asg.get('arm')}:{asg.get('stage_id')}" if asg.get("arm") else "IDLE",
+            ])
+        if g_rows:
+            sections.append("ACCELERATORS\n" + _render_grid(["GPU", "MODEL", "SM%", "VRAM", "ASSIGNED"], g_rows))
+
+    attempts = [r for r in (body.get("attempts") or ()) if isinstance(r, Mapping) and r.get("state") != "SUPERSEDED"]
+    exps = {
+        str(e["experiment_id"]): e
+        for e in (body.get("experiments") or ())
+        if isinstance(e, Mapping) and e.get("experiment_id")
+    }
+    if attempts:
+        a_rows = []
+        for att in attempts[-30:]:
+            exp = exps.get(str(att.get("experiment_id") or ""), {})
+            arm = str(att.get("arm_name") or exp.get("arm_name") or att.get("attempt_id") or "—")
+            prog = att.get("progress") if isinstance(att.get("progress"), Mapping) else {}
+            if _is_num(prog.get("step")) and _is_num(prog.get("total_steps")):
+                prog_str = f"{prog['step']}/{prog['total_steps']}"
+                if _is_num(prog.get("loss")):
+                    prog_str += f" loss={float(prog['loss']):.4f}"
+                if _is_num(prog.get("eta_s")):
+                    prog_str += f" ETA={_fmt_duration(prog['eta_s'])}"
+            else:
+                metrics = att.get("metrics") if isinstance(att.get("metrics"), Mapping) else {}
+                ep = (exp.get("eval_contract") or {}).get("endpoint") if isinstance(exp, Mapping) else None
+                if ep and _is_num(metrics.get(ep)):
+                    prog_str = f"{ep}={float(metrics[ep]):.4f}"
+                elif metrics:
+                    mk, mv = next(iter(sorted(metrics.items())))
+                    prog_str = f"{mk}={mv}"
+                else:
+                    prog_str = "—"
+            a_rows.append([
+                str(att.get("study_id") or "—"),
+                arm[:32],
+                str(att.get("state") or "—"),
+                str(att.get("measurement_validity") or "—"),
+                str(att.get("scientific_assessment") or "—"),
+                prog_str,
+            ])
+        sections.append(
+            "ATTEMPTS\n" + _render_grid(["STUDY", "ARM", "STATE", "VALIDITY", "VERDICT", "PROGRESS / METRIC"], a_rows)
+        )
+    return "\n\n".join(sections) if sections else "No studies recorded."
+
+
+def format_doctor_table(body: Mapping[str, Any]) -> str:
+    checks = [c for c in (body.get("checks") or ()) if isinstance(c, Mapping)]
+    rows = []
+    for chk in checks:
+        ok_str = "PASS" if chk.get("ok") else "FAIL"
+        name = str(chk.get("check") or "—")
+        extra = {
+            k: v for k, v in chk.items()
+            if k not in {"check", "ok"} and v not in (None, [], {}, "")
+        }
+        detail = ", ".join(f"{k}={v}" for k, v in list(extra.items())[:4])
+        rows.append([ok_str, name, detail[:88]])
+    out = [f"LoopLab Doctor ({'HEALTHY' if body.get('ok') else 'ISSUES FOUND'}) — state={body.get('state_dir')}"]
+    if rows:
+        out.append(_render_grid(["STATUS", "CHECK", "DETAILS"], rows))
+    for w in body.get("warnings") or ():
+        out.append(f"WARN: {w}")
+    for e in body.get("errors") or ():
+        out.append(f"ERROR: {e}")
+    return "\n".join(out)
+
+
+def format_queue_table(body: Mapping[str, Any]) -> str:
+    items = [r for r in (body.get("queue") or body.get("items") or ()) if isinstance(r, Mapping)]
+    if not items:
+        return "Queue is empty."
+    rows = [
+        [
+            str(it.get("study_id") or "—"),
+            str(it.get("arm_name") or it.get("attempt_id") or "—")[:32],
+            str(it.get("state") or "—"),
+            str(it.get("priority", 0)),
+            "yes" if it.get("parked") else "no",
+            str(it.get("active_stage") or "—"),
+        ]
+        for it in items
+    ]
+    return _render_grid(["STUDY", "ARM / ATTEMPT", "STATE", "PRIORITY", "PARKED", "STAGE"], rows)
+
+
+def format_knowledge_table(body: Mapping[str, Any]) -> str:
+    items = [r for r in (body.get("items") or ()) if isinstance(r, Mapping)]
+    if not items:
+        return "No matching knowledge records."
+    rows = []
+    for it in items:
+        eid = str(it.get("entity_id") or it.get("problem_id") or it.get("lesson_id") or it.get("guard_id") or "—")
+        kind = str(it.get("type_id") or it.get("guard_kind") or body.get("kind") or "—")
+        summary = str(
+            it.get("summary_text")
+            or it.get("canonical_title")
+            or it.get("resolution_criteria")
+            or (it.get("payload", {}).get("resolution_criteria") if isinstance(it.get("payload"), Mapping) else "")
+            or ""
+        )
+        rows.append([kind, eid[:32], summary[:92] or "—"])
+    return _render_grid(["KIND", "ID", "SUMMARY"], rows)
+
+
+def format_verdict_eval_table(body: Mapping[str, Any]) -> str:
+    ge = body.get("gate_evaluation") if isinstance(body.get("gate_evaluation"), Mapping) else body
+    header = (
+        f"Gate {ge.get('gate_id')!r} on {body.get('attempt_id') or 'candidate'}: "
+        f"{ge.get('status')} (pass={ge.get('passed_count')}, fail={ge.get('failed_count')}, "
+        f"missing={ge.get('missing_count')})"
+    )
+    clauses = [c for c in (ge.get("clauses") or ()) if isinstance(c, Mapping)]
+    if not clauses:
+        return header
+    rows = [
+        [
+            str(c.get("id") or "—"),
+            str(c.get("status") or "—"),
+            str(c.get("predicate") or "—")[:56],
+            str(c.get("reason") or "ok")[:48],
+        ]
+        for c in clauses
+    ]
+    lines = [header, _render_grid(["CLAUSE", "STATUS", "PREDICATE", "REASON"], rows)]
+    if body.get("recorded_verdict"):
+        lines.append(f"Recorded verdict: {body.get('decision')} (gate_receipt={str(body.get('gate_receipt_ref'))[:12]})")
+    return "\n".join(lines)
+
+
+def format_reply_table(verb: str, body: Mapping[str, Any]) -> str:
+    """Dispatch human-readable `--table` rendering by verb, falling back to indented JSON."""
+    if body.get("schema") == "looplab.comparison/v1" or verb == "compare":
+        return format_comparison_table(body)
+    if verb == "status":
+        return format_status_table(body)
+    if verb == "doctor":
+        return format_doctor_table(body)
+    if verb == "queue" and ("queue" in body or "items" in body):
+        return format_queue_table(body)
+    if verb == "knowledge" and "items" in body:
+        return format_knowledge_table(body)
+    if verb == "verdict" and ("gate_evaluation" in body or body.get("schema") == "looplab.gate_receipt/v1"):
+        return format_verdict_eval_table(body)
+    return canonical_json(body).decode()
+
+
+__all__ = [
+    "format_doctor_table",
+    "format_knowledge_table",
+    "format_queue_table",
+    "format_reply_table",
+    "format_status_table",
+    "format_verdict_eval_table",
+]

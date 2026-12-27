@@ -520,7 +520,7 @@ def experiment_strategy_defaults(
     }
     optional_keys = {
         "parameters", "tiers", "transitions", "promote_if", "stack_if", "kill_if",
-        "pareto_objectives", "auto_report_obligation",
+        "pareto_objectives", "auto_report_obligation", "gate_spec",
     }
     if set(strategy) - set(result) - optional_keys:
         raise ValueError("Unknown experiment strategy field")
@@ -1110,6 +1110,7 @@ class ByteRange(FrozenDTO):
 class MaterializationTarget(FrozenDTO):
     path: str
     read_only: bool = True
+    ephemeral: bool = field(default=False, metadata={"omit_empty": True})
 
 
 @dataclass(frozen=True, slots=True)
@@ -1330,6 +1331,7 @@ class ExecutionObservation(FrozenDTO):
     release_proof: ReleaseProof | None = None
     elapsed_s: float | None = None
     progress: JSONMap = field(default_factory=dict, metadata={"omit_empty": True})
+    timed_out: bool = field(default=False, metadata={"omit_empty": True})
 
 
 @dataclass(frozen=True, slots=True)

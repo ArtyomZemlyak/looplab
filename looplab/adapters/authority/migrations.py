@@ -127,6 +127,8 @@ CREATE TABLE journal_events (
 );
 CREATE INDEX idx_journal_namespace_seq ON journal_events(namespace_id, seq);
 CREATE INDEX idx_journal_facts ON journal_events(namespace_id, study_id, fact_ref) WHERE fact_ref IS NOT NULL;
+CREATE INDEX idx_journal_facts_normal ON journal_events(namespace_id, study_id, fact_ref)
+    WHERE fact_ref IS NOT NULL AND visibility_class = 'normal';
 CREATE INDEX idx_journal_study_seq ON journal_events(study_id, seq);
 CREATE INDEX idx_journal_type_seq  ON journal_events(event_type, seq);
 

@@ -377,14 +377,24 @@ class KernelService:
                 if request.payload.plan and request.protocol_rev is None:
                     raise ProtocolError(E.PROTOCOL_REV_CONFLICT, "Plan changes require the current protocol_rev")
                 return self._amend(request.payload, snapshot, study, revision, access, time, key)
-            self._rules.leases.require_driver(study, self._driver(snapshot, study), access, time, request.driver_term)
+            post_run_evidence = (
+                study.state in {d.StudyState.DRAINING, d.StudyState.COMPLETED, d.StudyState.ABORTED}
+                and isinstance(
+                    request,
+                    (cmd.SubmitVerdict, cmd.SubmitProblem, cmd.SubmitLesson, cmd.SubmitArtifact),
+                )
+            )
+            if not (post_run_evidence and study.state in self._rules.state_machine.TERMINAL_STUDIES):
+                self._rules.leases.require_driver(
+                    study, self._driver(snapshot, study), access, time, request.driver_term,
+                )
             closing_observation = (
                 study.state in {d.StudyState.DRAINING, d.StudyState.ABORTING}
                 and isinstance(request, cmd.SubmitAdopt) and request.payload.update_existing
                 and any(row.attempt_id == request.payload.attempt_id and row.observed_process
                         for row in snapshot.attempts)
             )
-            if study.state != d.StudyState.OPEN and not closing_observation:
+            if study.state != d.StudyState.OPEN and not closing_observation and not post_run_evidence:
                 raise refuse_admission("study_open", study.study_id, "The study is closed to new submissions")
             if isinstance(request, cmd.SubmitCard):
                 return self._card(request.payload, snapshot, study, revision, access, time, key)
@@ -419,11 +429,32 @@ class KernelService:
             and all(isinstance(v, Mapping) and v.get("action") == "cancel" for v in stages.values())
         )
 
+    @staticmethod
+    def _is_post_run_obligation_amendment(payload: cmd.AmendPayload) -> bool:
+        plan = payload.plan
+        if (
+            not isinstance(plan, Mapping)
+            or set(plan) != {"obligations"}
+            or payload.protocol is not None
+            or payload.preset is not None
+            or payload.guidance is not None
+            or payload.blade_enforcement
+        ):
+            return False
+        raw_obs = plan.get("obligations")
+        if not isinstance(raw_obs, (list, tuple)) or not raw_obs:
+            return False
+        return all(
+            isinstance(item, Mapping) and item.get("kind") in {"author_report_card", "review_cycle"}
+            for item in raw_obs
+        )
+
     def _amend(
         self, payload: cmd.AmendPayload, snapshot: d.AuthoritySnapshot, study: d.Study, current: d.ProtocolRevision,
         access: d.AccessContext, time: d.AuthorityTime, key: d.CommandKey,
     ) -> _WriteResult:
-        if study.state in self._rules.state_machine.TERMINAL_STUDIES:
+        post_run_obs = self._is_post_run_obligation_amendment(payload)
+        if study.state in self._rules.state_machine.TERMINAL_STUDIES and not post_run_obs:
             raise ProtocolError(E.INVALID_REQUEST, "A terminal study cannot take amendments")
         preset = payload.preset or study.preset_id
         if payload.preset and preset not in self._rules.policy.PRESETS and payload.protocol is None:
@@ -438,8 +469,10 @@ class KernelService:
         plan = payload.plan
         cancel_only = self._is_cancel_only_amendment(payload)
         if plan:
-            allowed_study = study.state == d.StudyState.OPEN or (
-                cancel_only and study.state in {d.StudyState.DRAINING, d.StudyState.ABORTING}
+            allowed_study = (
+                study.state == d.StudyState.OPEN
+                or (cancel_only and study.state in {d.StudyState.DRAINING, d.StudyState.ABORTING})
+                or (post_run_obs and study.state in {d.StudyState.DRAINING, *self._rules.state_machine.TERMINAL_STUDIES})
             )
             allowed_plan_keys = {"attempts", "cards", "stages", "runtime_gate", "strategy", "pipeline", "obligations"}
             if (not isinstance(plan, Mapping) or set(plan) - allowed_plan_keys
@@ -1337,7 +1370,19 @@ class KernelService:
         refs = set(payload.evidence_refs)
         accepted = set(attempt.evidence_refs)
         scoped = set(snapshot.study_fact_refs.get(study.study_id, ()))
-        if not refs or not refs <= accepted or not refs <= scoped or attempt.attempt_id in refs:
+        foreign_attempt_refs = {
+            ref
+            for row in snapshot.attempts
+            if row.study_id == study.study_id and row.attempt_id != attempt.attempt_id
+            for ref in (row.attempt_id, *row.evidence_refs)
+        } - accepted
+        if (
+            not refs
+            or not (refs & accepted)
+            or not refs <= (accepted | scoped)
+            or attempt.attempt_id in refs
+            or bool(refs & foreign_attempt_refs)
+        ):
             raise refuse_admission(
                 "verdict_evidence", payload.attempt_id, "Evidence must belong to this measured attempt",
             )
@@ -1371,9 +1416,10 @@ class KernelService:
             updated_plan["tactical_decision"] = payload.tactical_decision
         else:
             updated_plan.pop("tactical_decision", None)
+        merged_evidence_refs = tuple(dict.fromkeys((*attempt.evidence_refs, *payload.evidence_refs)))
         updated = replace(
             attempt, scientific_assessment=verdict, implementation_assessment=implementation,
-            plan=updated_plan,
+            plan=updated_plan, evidence_refs=merged_evidence_refs,
         )
         guards = ()
         if verdict == d.ScientificAssessment.KILL and attempt.scientific_assessment != verdict:
@@ -2005,9 +2051,24 @@ class KernelService:
                         or len(d.canonical_json(stage.argv_overrides)) > 8192):
                     raise ProtocolError(E.INVALID_REQUEST, "Invalid stage overrides")
                 for flag, value in stage.argv_overrides.items():
+                    if not flag.startswith("--"):
+                        raise ProtocolError(E.INVALID_REQUEST, "Override must match the frozen argument vector")
                     matches = [i for i, arg in enumerate(stage.argv) if arg.partition("=")[0] == flag]
-                    if (not flag.startswith("--") or len(matches) != 1
-                            or stage.argv[matches[0]:matches[0]+2] != (flag, value)):
+                    if value in {"false", "null"}:
+                        if matches:
+                            raise ProtocolError(E.INVALID_REQUEST, "Removed override flag is still present in argv")
+                        continue
+                    if len(matches) != 1:
+                        raise ProtocolError(E.INVALID_REQUEST, "Override must match the frozen argument vector")
+                    idx = matches[0]
+                    pair_ok = stage.argv[idx:idx + 2] == (flag, value)
+                    eq_ok = stage.argv[idx] == f"{flag}={value}"
+                    bool_switch_ok = (
+                        value == "true"
+                        and stage.argv[idx] == flag
+                        and (idx + 1 == len(stage.argv) or stage.argv[idx + 1].startswith("-"))
+                    )
+                    if not (pair_ok or eq_ok or bool_switch_ok):
                         raise ProtocolError(E.INVALID_REQUEST, "Override must match the frozen argument vector")
             if not stage.valid_environment():
                 raise ProtocolError(E.INVALID_REQUEST, "Invalid or reserved stage environment")
@@ -2590,6 +2651,21 @@ class KernelService:
                 raise ProtocolError(E.FORBIDDEN_CAPABILITY, "Only the owner can record a force reason")
             revision = self._protocol(snapshot, study)
             abort = request.intent == "abort"
+            pending_verdicts = sorted(
+                row.attempt_id
+                for row in snapshot.attempts
+                if row.study_id == study.study_id
+                and row.attempt_kind != "eval"
+                and row.state in {d.AttemptState.SUCCEEDED, d.AttemptState.REUSED}
+                and row.scientific_assessment == d.ScientificAssessment.PENDING
+            )
+            if not abort and request.require_verdicts and pending_verdicts:
+                raise refuse_admission(
+                    "pending_verdicts",
+                    pending_verdicts[0],
+                    f"{len(pending_verdicts)} settled attempt(s) still have PENDING scientific_assessment: "
+                    f"{', '.join(pending_verdicts[:5])}",
+                )
             if not abort and any(row.study_id == study.study_id and row.state == d.AttemptState.READY
                                  and row.plan.get("parked") for row in snapshot.attempts):
                 raise ProtocolError(E.INVALID_REQUEST, "Resume or supersede parked attempts before draining")
@@ -2633,7 +2709,14 @@ class KernelService:
             blockers = () if terminal else self._rules.state_machine.completion_blockers(
                 self._project(snapshot, changes), study, abort=abort,
             )
-            return {"study": current, "blockers": blockers}, events + terminal, changes, outbox
+            result_body: dict[str, object] = {"study": current, "blockers": blockers}
+            if not abort and pending_verdicts:
+                result_body["pending_verdict_attempts"] = pending_verdicts
+                result_body["warnings"] = [
+                    f"{len(pending_verdicts)} settled attempt(s) still have PENDING scientific_assessment "
+                    f"({', '.join(pending_verdicts[:5])}). Post-run SubmitVerdict remains open on COMPLETED studies."
+                ]
+            return result_body, events + terminal, changes, outbox
 
         return self._write("finish", request, access, request.study_id, apply).receipt
 

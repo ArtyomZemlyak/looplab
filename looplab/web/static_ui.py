@@ -128,7 +128,7 @@ const byId = id => document.getElementById(id);
 const sections = {'/overview':'Overview / Graph / Attempt','/pipeline':'Pipeline','/approvals':'Approvals & Knowledge'};
 let path = location.pathname in sections ? location.pathname : '/overview';
 let auth, selected = '', knowledgeKind = 'Problem', domain = '', knowledgeAfter = 0, renderId = 0;
-let lastPainting = '', detailId = 0, knowledgeScope = '', provenOnly = false;
+let lastPainting = '', detailId = 0, knowledgeScope = '', knowledgeSearch = '', provenOnly = false;
 let affectedBy = '', defectStage = '', validOnlyLeaderboard = false;
 const AUTH_STORE_KEY = 'looplab.ui.auth.v1';
 const openGroups = new Map();
@@ -230,7 +230,8 @@ function dagTable(stageViews, stages) {
     tr.insertCell().textContent = row.role || '—';
     tr.insertCell().textContent = (row.needs || []).join(', ') || '—';
     tr.insertCell().textContent = row.resource_summary || '—';
-    const stateText = [row.state, row.exit_code == null ? '' : 'rc=' + row.exit_code, row.error ? 'ERR' : '']
+    const stateLabel = row.display_state || row.state;
+    const stateText = [stateLabel, row.exit_code == null ? '' : 'rc=' + row.exit_code, row.error ? 'ERR' : '']
       .filter(Boolean).join(' · ');
     const stateCell = tr.insertCell();
     stateCell.textContent = stateText;
@@ -354,6 +355,14 @@ function graph(data) {
           const title = (attempt.is_anchor ? '⚓ ANCHOR · ' : '') + attempt.id;
           card.append(button(title, () => detail(attempt.id)),
             node('small', attempt.arm + ' · ' + attempt.study_id, 'muted'), paintBadges(attempt.badges));
+          if (attempt.progress && (attempt.progress.step != null || attempt.progress.loss != null)) {
+            const p = attempt.progress;
+            const stepTxt = p.step != null && p.total_steps != null
+              ? 'step ' + p.step + '/' + p.total_steps : (p.step != null ? 'step ' + p.step : '');
+            const lossTxt = p.loss != null ? 'loss ' + Number(p.loss).toFixed(4) : '';
+            const etaTxt = p.eta_s != null ? 'ETA ' + fmtDuration(p.eta_s) : '';
+            card.append(node('small', [attempt.active_stage, stepTxt, lossTxt, etaTxt].filter(Boolean).join(' · ')));
+          }
           if (attempt.plan?.action || attempt.git_head_sha || attempt.eval_contract_id ||
               Object.keys(attempt.launch_overrides || {}).length) {
             const overrides = Object.keys(attempt.launch_overrides || {}).length
@@ -420,7 +429,115 @@ function leaderboardPanel(rows) {
   section.append(wrap);
   return section;
 }
-function overview(data) {
+function gpuTelemetryPanel(tel) {
+  if (!tel || tel.status === 'NO_GPU' || !Array.isArray(tel.devices) || !tel.devices.length) return null;
+  const section = panel('Accelerators (' + (tel.status || 'LIVE') + ')');
+  const wrap = node('div', undefined, 'table-wrap'), table = node('table');
+  const head = table.createTHead().insertRow();
+  for (const label of ['Device', 'Model', 'State', 'SM Util', 'VRAM', 'Temp / Power', 'Assigned Run']) {
+    const th = node('th', label); th.scope = 'col'; head.append(th);
+  }
+  const tbody = table.createTBody();
+  for (const dev of tel.devices) {
+    const tr = tbody.insertRow();
+    tr.insertCell().textContent = dev.id ?? ('gpu:' + (dev.index ?? '?'));
+    tr.insertCell().textContent = dev.name || dev.model || '—';
+    tr.insertCell().textContent = dev.occupancy || dev.state || (dev.occupied ? 'OCCUPIED' : (dev.reserved ? 'RESERVED' : 'IDLE'));
+    const util = dev.utilization_gpu_pct ?? dev.utilization_pct ?? dev.sm_pct;
+    tr.insertCell().textContent = util == null ? '—' : util + '%';
+    const usedMib = dev.memory_used_mib ?? dev.vram_used_mib;
+    const totMib = dev.memory_total_mib ?? dev.vram_total_mib ?? dev.memory_mib;
+    tr.insertCell().textContent = (usedMib != null && totMib != null)
+      ? (usedMib / 1024).toFixed(1) + ' / ' + (totMib / 1024).toFixed(1) + ' GiB'
+      : (totMib != null ? (totMib / 1024).toFixed(1) + ' GiB' : '—');
+    const temp = dev.temperature_c != null ? dev.temperature_c + '°C' : '';
+    const pwr = dev.power_w != null ? Math.round(dev.power_w) + 'W' : '';
+    tr.insertCell().textContent = [temp, pwr].filter(Boolean).join(' · ') || '—';
+    const asg = dev.assigned;
+    const asgCell = tr.insertCell();
+    if (asg && asg.attempt_id) {
+      asgCell.append(button(asg.arm + ' · ' + asg.stage_id, () => detail(asg.attempt_id)));
+    } else {
+      asgCell.textContent = '—';
+    }
+  }
+  wrap.append(table);
+  section.append(wrap);
+  return section;
+}
+function activeRunsPanel(runs) {
+  if (!Array.isArray(runs) || !runs.length) return null;
+  const section = panel('Active Runs (' + runs.length + ')');
+  const wrap = node('div', undefined, 'table-wrap'), table = node('table');
+  const head = table.createTHead().insertRow();
+  for (const label of ['Arm', 'Stage', 'State', 'Progress', 'Loss', 'Rate', 'ETA', 'Log Age', 'Resources']) {
+    const th = node('th', label); th.scope = 'col'; head.append(th);
+  }
+  const tbody = table.createTBody();
+  for (const r of runs) {
+    const tr = tbody.insertRow();
+    const armCell = tr.insertCell();
+    armCell.append(button(r.arm || r.attempt_id, () => detail(r.attempt_id)));
+    tr.insertCell().textContent = r.stage_id + ' (' + r.role + ')';
+    tr.insertCell().textContent = r.state || '—';
+    if (r.step != null && r.total_steps != null && r.total_steps > 0) {
+      const pct = ((100 * Number(r.step)) / Number(r.total_steps)).toFixed(1);
+      tr.insertCell().textContent = r.step + ' / ' + r.total_steps + ' (' + pct + '%)';
+    } else {
+      tr.insertCell().textContent = r.step != null ? String(r.step) : '—';
+    }
+    tr.insertCell().textContent = r.loss == null ? '—' : Number(r.loss).toFixed(4);
+    tr.insertCell().textContent = r.sec_per_step == null ? '—' : Number(r.sec_per_step).toFixed(3) + ' s/step';
+    tr.insertCell().textContent = fmtDuration(r.eta_s);
+    const ageTxt = r.last_log_age_s == null ? '—' : r.last_log_age_s + 's' + (r.last_log_age_s > 120 ? ' (STALE)' : '');
+    tr.insertCell().textContent = ageTxt;
+    tr.insertCell().textContent = r.resource_summary || '—';
+  }
+  wrap.append(table);
+  section.append(wrap);
+  return section;
+}
+function comparisonMatrixPanel(matrix) {
+  if (!matrix || !Array.isArray(matrix.rows) || !matrix.rows.length || !Array.isArray(matrix.metrics) || !matrix.metrics.length) {
+    return null;
+  }
+  const metricNames = matrix.metrics.slice(0, 12);
+  const hasAnchor = Boolean(matrix.anchor);
+  const section = panel('Branch Comparison Matrix');
+  const wrap = node('div', undefined, 'table-wrap'), table = node('table');
+  const head = table.createTHead().insertRow();
+  const cols = ['Arm', 'State', 'Validity', 'Verdict'];
+  for (const mk of metricNames) {
+    cols.push(mk);
+    if (hasAnchor) cols.push('Δ ' + mk);
+  }
+  for (const label of cols) {
+    const th = node('th', label); th.scope = 'col'; head.append(th);
+  }
+  const tbody = table.createTBody();
+  for (const row of matrix.rows) {
+    const tr = tbody.insertRow();
+    const idCell = tr.insertCell();
+    idCell.append(button((row.is_anchor ? '⚓ ' : '') + (row.arm_name || row.attempt_id), () => detail(row.attempt_id)));
+    tr.insertCell().textContent = row.state || '—';
+    tr.insertCell().textContent = row.measurement_validity || '—';
+    tr.insertCell().textContent = row.scientific_assessment || '—';
+    const cells = row.metrics || {};
+    for (const mk of metricNames) {
+      const entry = cells[mk] || {};
+      const val = entry.value;
+      tr.insertCell().textContent = val == null ? '—' : (typeof val === 'number' ? Number(val.toPrecision(5)).toString() : String(val));
+      if (hasAnchor) {
+        const d = entry.delta_vs_anchor;
+        tr.insertCell().textContent = d == null ? '—' : ((d >= 0 ? '+' : '') + Number(d.toPrecision(4)).toString());
+      }
+    }
+  }
+  wrap.append(table);
+  section.append(wrap);
+  return section;
+}
+function overview(data, gpuTelemetry) {
   updateStudies(data.studies);
   const meter = data.meter, tiles = node('div', undefined, 'tiles');
   const budget = (spent, cap) => spent == null ? '—' : cap == null ? spent : spent + ' / ' + cap;
@@ -441,8 +558,15 @@ function overview(data) {
   }
   const compact = node('details', undefined, 'meter-details');
   compact.append(node('summary', 'Scientific & resource meter'), node('pre', JSON.stringify(meter, null, 2)));
-  const nodes = [tiles, compact];
+  const nodes = [tiles];
+  const gpuNode = gpuTelemetryPanel(gpuTelemetry);
+  if (gpuNode) nodes.push(gpuNode);
+  const activeNode = activeRunsPanel(data.active_runs);
+  if (activeNode) nodes.push(activeNode);
+  nodes.push(compact);
   if (data.leaderboard && data.leaderboard.length) nodes.push(leaderboardPanel(data.leaderboard));
+  const matrixNode = comparisonMatrixPanel(data.comparison_matrix);
+  if (matrixNode) nodes.push(matrixNode);
   nodes.push(graph(data.graph));
   screen.replaceChildren(...nodes);
 }
@@ -718,7 +842,11 @@ function knowledge(data) {
   select.onchange = () => { knowledgeKind = select.value; knowledgeAfter = 0; refresh(); };
   input.placeholder = 'Filter by domain'; input.value = domain; input.setAttribute('aria-label', 'Filter by domain');
   input.onchange = () => { domain = input.value.trim(); knowledgeAfter = 0; refresh(); };
-  toolbar.append(select, input);
+  const searchBox = node('input');
+  searchBox.placeholder = 'Search knowledge (FTS)'; searchBox.value = knowledgeSearch;
+  searchBox.setAttribute('aria-label', 'Search knowledge');
+  searchBox.onchange = () => { knowledgeSearch = searchBox.value.trim(); knowledgeAfter = 0; refresh(); };
+  toolbar.append(select, input, searchBox);
   if (knowledgeKind === 'Kill-List') {
     const scope = node('input');
     scope.placeholder = 'Filter by scope'; scope.value = knowledgeScope;
@@ -782,15 +910,20 @@ async function refresh() {
     let paint, signature;
     if (path === '/overview') {
       query.set('collapse', String(byId('collapse').checked));
-      const data = await api('/api/overview?' + query); paint = () => overview(data);
-      signature = JSON.stringify([data.meter, data.cluster_active_slots, data.leaderboard, data.graph, data.studies]);
+      const [data, gpuTel] = await Promise.all([
+        api('/api/overview?' + query),
+        api('/api/telemetry').catch(() => null),
+      ]);
+      paint = () => overview(data, gpuTel);
+      signature = JSON.stringify([data.meter, data.cluster_active_slots, data.active_runs,
+        data.leaderboard, data.comparison_matrix, data.graph, data.studies, gpuTel]);
     } else if (path === '/pipeline') {
       const data = await api('/api/pipeline?' + query); paint = () => pipeline(data);
       signature = JSON.stringify(data);
     } else {
       const data = await Promise.all([
         auth['X-LoopLab-Owner'] ? api('/api/approvals?' + query) : Promise.resolve(null),
-        api('/api/knowledge?' + new URLSearchParams({kind:knowledgeKind, domain,
+        api('/api/knowledge?' + new URLSearchParams({kind:knowledgeKind, domain, q:knowledgeSearch,
           scope:knowledgeKind === 'Kill-List' ? knowledgeScope : '', proven:provenOnly, after:knowledgeAfter,
           ...(knowledgeKind === 'Lineage' ? {study_id:selected, affected_by:affectedBy,
             defect_stage:defectStage} : {})})),

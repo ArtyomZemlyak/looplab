@@ -20,6 +20,8 @@ from looplab.protocol.dto import (
 if TYPE_CHECKING:
     from looplab.bootstrap import LocalRuntime
 
+__version__ = "2.5.0"
+
 
 def create_kernel(
     authority: AuthorityStore, *, knowledge: KnowledgeStore | None = None,
@@ -60,4 +62,4 @@ def build_local_runtime(state_dir: str | Path, **kwargs: Any) -> LocalRuntime:
     return _build(state_dir, **kwargs)
 
 
-__all__ = ["build_local_runtime", "create_kernel"]
+__all__ = ["__version__", "build_local_runtime", "create_kernel"]

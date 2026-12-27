@@ -37,7 +37,8 @@ if TYPE_CHECKING:
 
 
 _READONLY_EXACT_PATHS = frozenset({
-    "/api/overview", "/api/pipeline", "/api/health", "/api/approvals", "/api/knowledge",
+    "/api/overview", "/api/pipeline", "/api/health", "/api/approvals",
+    "/api/knowledge", "/api/telemetry", "/api/compare",
 })
 _READONLY_PREFIX_PATHS = ("/api/attempts/", "/api/knowledge/")
 
@@ -185,11 +186,8 @@ def create_app(service: KernelService, *, auth: HeaderAuth | None = None) -> Fas
         app.state.auth(request)
         pack_errors = list(getattr(app.state, "external_pack_errors", ()))
         store_health = service.authority.health()
-        try:
-            from importlib.metadata import version as pkg_version
-            ll_version = pkg_version("looplab")
-        except Exception:  # noqa: BLE001
-            ll_version = "2.4.0"
+        from looplab import __version__ as ll_version
+
         body: dict[str, object] = {
             "ok": not pack_errors,
             "version": ll_version,

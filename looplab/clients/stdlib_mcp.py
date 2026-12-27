@@ -151,6 +151,58 @@ _HELPER_TOOLS: tuple[dict[str, Any], ...] = (
             "additionalProperties": False,
         },
     },
+    {
+        "name": "looplab_compare",
+        "description": "Cross-study attempt comparison with comparability checks and optional multi-metric gate evaluation.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "attempts": {"type": "array", "items": {"type": "string"}},
+                "study_id": {"type": "string"},
+                "vs": {"type": "string"},
+                "metrics": {"type": "array", "items": {"type": "string"}},
+                "gate": {"type": "string"},
+                "workspace": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "looplab_verdict_evaluate",
+        "description": "Evaluate a universal multi-metric gate spec against an attempt (PASS/FAIL/MISSING) and optionally record verdict.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "attempt_id": {"type": "string"},
+                "gate": {"type": "string"},
+                "vs": {"type": "string"},
+                "study_id": {"type": "string"},
+                "workspace": {"type": "string"},
+                "record": {"type": "boolean"},
+                "on_fail": {"type": "string"},
+                "summary": {"type": "string"},
+                "state_dir": {"type": "string"},
+            },
+            "required": ["attempt_id", "gate"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "looplab_knowledge_query",
+        "description": "Full-text search or filter LoopLab Knowledge Base entities (Problem, Lesson, Attempt, Study).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "kind": {"type": "string"},
+                "domain": {"type": "string"},
+                "study_id": {"type": "string"},
+                "proven": {"type": "boolean"},
+                "state_dir": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+    },
 )
 _HELPER_TOOL_NAMES = frozenset(tool["name"] for tool in _HELPER_TOOLS)
 
@@ -268,6 +320,43 @@ class MCPServer:
                     obligation_id=str(arguments["obligation_id"]),
                     review_payload=arguments["review"],
                     record_knowledge=bool(arguments.get("record_knowledge", True)),
+                )
+            if name == "looplab_compare":
+                ws = Path(arguments["workspace"]).resolve() if arguments.get("workspace") else None
+                return cli.compare_cmd(
+                    self.client,
+                    target_refs=tuple(arguments.get("attempts") or ()),
+                    study_id=arguments.get("study_id"),
+                    vs=arguments.get("vs"),
+                    metrics=tuple(arguments.get("metrics") or ()) or None,
+                    gate_ref=arguments.get("gate"),
+                    workspace=ws,
+                )
+            if name == "looplab_verdict_evaluate":
+                ws = Path(arguments["workspace"]).resolve() if arguments.get("workspace") else None
+                sdir = Path(arguments["state_dir"]).resolve() if arguments.get("state_dir") else None
+                return cli.verdict_evaluate_cmd(
+                    self.client,
+                    attempt_ref=str(arguments["attempt_id"]),
+                    gate_ref=str(arguments["gate"]),
+                    study_id=arguments.get("study_id"),
+                    vs=arguments.get("vs"),
+                    workspace=ws,
+                    record=bool(arguments.get("record", False)),
+                    on_fail=str(arguments.get("on_fail", "INCONCLUSIVE")),
+                    summary=arguments.get("summary"),
+                    state_dir=sdir,
+                )
+            if name == "looplab_knowledge_query":
+                sdir = Path(arguments["state_dir"]).resolve() if arguments.get("state_dir") else None
+                return cli.knowledge_query_cmd(
+                    self.client,
+                    query_text=arguments.get("query"),
+                    kind=str(arguments.get("kind", "Lesson")),
+                    domain=arguments.get("domain"),
+                    study_id=arguments.get("study_id"),
+                    proven=bool(arguments.get("proven", False)),
+                    state_dir=sdir,
                 )
         except Exception as exc:  # noqa: BLE001 — return structured error to MCP caller
             return Reply(422, {"error": {"code": "INVALID_REQUEST", "message": str(exc), "retryable": False}})

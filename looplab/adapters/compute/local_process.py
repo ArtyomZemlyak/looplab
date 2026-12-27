@@ -755,9 +755,11 @@ class LocalProcessBackend:
         evidence = "local:" + content_digest((lookup.invocation_key, lookup.fence, ref, result))
         proof = ReleaseProof(lookup.invocation_key, lookup.fence, evidence,
                              tree_terminated=not absent, never_spawned=absent)
-        return ExecutionObservation(lookup.invocation_key, lookup.fence, state, ref,
-                                    exit_code=result.get("exit_code"), release_proof=proof,
-                                    elapsed_s=result.get("elapsed_s"))
+        return ExecutionObservation(
+            lookup.invocation_key, lookup.fence, state, ref,
+            exit_code=result.get("exit_code"), release_proof=proof,
+            elapsed_s=result.get("elapsed_s"), timed_out=bool(result.get("timed_out")),
+        )
 
     def _observe(
         self, path: Path, lookup: ExecutionLookup, record: dict | None, *, announce_unknown: bool = True,
@@ -823,10 +825,45 @@ class LocalProcessBackend:
             return None
         return None
 
+    @staticmethod
+    def _read_proc_status_mem_bytes(pid: int) -> tuple[int, int] | None:
+        """Read lock-free O(1) RssAnon and shared (RssFile + RssShmem) bytes from /proc/<pid>/status."""
+        anon_kb: int | None = None
+        file_kb = 0
+        shmem_kb = 0
+        vm_rss_kb: int | None = None
+        try:
+            with open(f"/proc/{int(pid)}/status", "r", encoding="ascii", errors="ignore") as f:
+                for line in f:
+                    if line.startswith("VmRSS:"):
+                        parts = line.split()
+                        if len(parts) >= 2:
+                            vm_rss_kb = int(parts[1])
+                    elif line.startswith("RssAnon:"):
+                        parts = line.split()
+                        if len(parts) >= 2:
+                            anon_kb = int(parts[1])
+                    elif line.startswith("RssFile:"):
+                        parts = line.split()
+                        if len(parts) >= 2:
+                            file_kb = int(parts[1])
+                    elif line.startswith("RssShmem:"):
+                        parts = line.split()
+                        if len(parts) >= 2:
+                            shmem_kb = int(parts[1])
+        except (OSError, ValueError):
+            return None
+        if anon_kb is not None:
+            return anon_kb * 1024, (file_kb + shmem_kb) * 1024
+        if vm_rss_kb is not None:
+            return vm_rss_kb * 1024, 0
+        return None
+
     def telemetry(self, lookup: ExecutionLookup) -> ProcessTelemetry | None:
         self._validate_fence(lookup.invocation_key, lookup.fence)
         cache_key = (lookup.invocation_key, lookup.fence, lookup.native_ref)
         with self._custody.locked(lookup.invocation_key) as path:
+            custody_path = path
             record = self._checked(path, lookup)
             if not record or record["boot_id"] != self._boot or not record.get("pid"):
                 self._evict_telemetry_cache(lookup.invocation_key)
@@ -840,24 +877,33 @@ class LocalProcessBackend:
                 cached = self._telemetry_cache.get(cache_key)
                 if cached is not None and (now - cached[0]) < self._telemetry_cache_ttl_s:
                     return cached[1]
-            elapsed = max(0.0, now - running["monotonic"])
-            rss, cpu, count = 0, 0.0, 0
-            for pid, started in self._members(path, record).items():
-                with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
-                    if (process := _process(pid, started)) is None:
-                        continue
-                    with process.oneshot():
-                        usage = process.cpu_times()
+            running_mono = float(running["monotonic"])
+        # Perform /proc enumeration outside the custody flock so reconcile/cancel never block on telemetry.
+        elapsed = max(0.0, time.monotonic() - running_mono)
+        anon_rss, shared_max, fallback_rss, cpu, count = 0, 0, 0, 0.0, 0
+        for pid, started in self._members(custody_path, record).items():
+            with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+                if (process := _process(pid, started)) is None:
+                    continue
+                with process.oneshot():
+                    usage = process.cpu_times()
+                    status_mem = self._read_proc_status_mem_bytes(pid)
+                    if status_mem is not None:
+                        anon_rss += status_mem[0]
+                        if status_mem[1] > shared_max:
+                            shared_max = status_mem[1]
+                    else:
                         mem_bytes = self._read_proc_pss_bytes(pid)
                         if mem_bytes is None:
                             mem_bytes = process.memory_info().rss
-                        rss += mem_bytes
-                    cpu += usage.user + usage.system
-                    count += 1
-            sample = ProcessTelemetry(count, rss, cpu, elapsed)
-            if self._telemetry_cache_ttl_s > 0.0:
-                self._telemetry_cache[cache_key] = (time.monotonic(), sample)
-            return sample
+                        fallback_rss += mem_bytes
+                cpu += usage.user + usage.system
+                count += 1
+        rss = anon_rss + shared_max + fallback_rss
+        sample = ProcessTelemetry(count, rss, cpu, elapsed)
+        if self._telemetry_cache_ttl_s > 0.0:
+            self._telemetry_cache[cache_key] = (time.monotonic(), sample)
+        return sample
 
     def cancel(self, target: ExecutionRef, fence: ExecutionFence) -> CancelReceipt:
         self._evict_telemetry_cache(target.invocation_key)

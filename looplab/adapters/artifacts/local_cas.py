@@ -131,6 +131,30 @@ def publish_file_exclusive(temp: Path, destination: Path, mode: int | None = Non
                 os.close(lock_fd)
 
 
+def ephemeral_file(source: BinaryIO, digest: str, destination: Path, mode: int = 0o444) -> None:
+    """Project a verified private inode into a disposable stage-work tree without per-file fsync."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(destination, flags, 0o600)
+    hashed = sha256()
+    ok = False
+    try:
+        for chunk in file_chunks(source):
+            hashed.update(chunk)
+            view = memoryview(chunk)
+            written = 0
+            while written < len(view):
+                written += os.write(fd, view[written:])
+        if hashed.hexdigest() != digest:
+            raise ArtifactIntegrityError("Projected artifact SHA-256 verification failed")
+        os.fchmod(fd, mode)
+        ok = True
+    finally:
+        os.close(fd)
+        if not ok:
+            destination.unlink(missing_ok=True)
+
+
 def atomic_file(path: Path, chunks: Iterable[bytes], mode: int = 0o444) -> None:
     """Publish a complete file exclusively. A concurrent winner is never replaced."""
     ensure_directory(path.parent)
@@ -231,9 +255,13 @@ class BinaryCAS:
 
     @staticmethod
     def materialize(
-        digest: str, source: BinaryIO, destination: Path, *, executable: bool = False,
+        digest: str, source: BinaryIO, destination: Path, *, executable: bool = False, ephemeral: bool = False,
     ) -> None:
         """Publish a private inode only after checking the exact bytes being copied."""
+        mode = 0o555 if executable else 0o444
+        if ephemeral:
+            ephemeral_file(source, digest, destination, mode)
+            return
         hashed = sha256()
 
         def checked_chunks() -> Iterator[bytes]:
@@ -243,7 +271,7 @@ class BinaryCAS:
             if hashed.hexdigest() != digest:
                 raise ArtifactIntegrityError("Projected artifact SHA-256 verification failed")
 
-        atomic_file(destination, checked_chunks(), 0o555 if executable else 0o444)
+        atomic_file(destination, checked_chunks(), mode)
 
 
 class LocalCASArtifactStore:
@@ -388,7 +416,28 @@ class LocalCASArtifactStore:
         if not target.read_only:
             raise ProtocolError(ErrorCode.INVALID_REQUEST, "Artifact projections must be read-only")
         info = self._metadata(ref, access)
+        executable = info.metadata.get("executable") is True
+        if target.ephemeral:
+            blob_path = self.cas._checked_path(ref.sha256)
+            try:
+                with open_regular(blob_path) as source:
+                    before = os.fstat(source.fileno())
+                    if before.st_mode & 0o222:
+                        raise ArtifactIntegrityError("CAS blob is writable")
+                    if before.st_size != info.size_bytes:
+                        raise ArtifactIntegrityError("Artifact size differs from registered size")
+                    BinaryCAS.materialize(
+                        ref.sha256, source, Path(target.path), executable=executable, ephemeral=True,
+                    )
+                    after = os.fstat(source.fileno())
+                    if (before.st_size, before.st_mtime_ns, before.st_mode) != (
+                        after.st_size, after.st_mtime_ns, after.st_mode
+                    ):
+                        Path(target.path).unlink(missing_ok=True)
+                        raise ArtifactIntegrityError("CAS blob changed during ephemeral projection")
+            except FileNotFoundError as exc:
+                raise ArtifactIntegrityError("Registered artifact bytes are missing") from exc
+            return MaterializationReceipt(ref, target, True)
         with self._verified_blob(info) as source:
-            BinaryCAS.materialize(ref.sha256, source, Path(target.path),
-                                  executable=info.metadata.get("executable") is True)
+            BinaryCAS.materialize(ref.sha256, source, Path(target.path), executable=executable)
         return MaterializationReceipt(ref, target, True)

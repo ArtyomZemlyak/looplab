@@ -318,6 +318,7 @@ class FinishCommand(FrozenDTO):
     protocol_rev: PositiveInt | None = None
     driver_term: PositiveInt | None = None
     idempotency_key: Identifier | None = None
+    require_verdicts: bool = field(default=False, metadata={"omit_empty": True})
 
 
 @dataclass(frozen=True, slots=True)

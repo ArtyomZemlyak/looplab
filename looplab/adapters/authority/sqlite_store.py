@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
-from contextlib import AbstractContextManager, closing, contextmanager
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, closing, contextmanager, suppress
 from dataclasses import dataclass, field as dataclass_field, fields, replace
 from datetime import datetime, timezone
 from enum import StrEnum
 from graphlib import CycleError, TopologicalSorter
 import errno
+import gzip
+from hashlib import sha256
 import json
 from math import isfinite
 import os
@@ -1265,6 +1267,8 @@ class SQLiteAuthorityStore(_SQLAuthorityStore):
         self._write_lock = Lock()
         self._write_epoch = 0
         self._write_listeners: list[Callable[[], None]] = []
+        self._snapshot_cache_lock = Lock()
+        self._snapshot_cache: dict[tuple[object, str, str | None, str | None], d.AuthoritySnapshot] = {}
         self.path.parent.mkdir(parents=True, exist_ok=True)
         descriptor = os.open(self.path, os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW, 0o600)
         os.close(descriptor)
@@ -1272,6 +1276,11 @@ class SQLiteAuthorityStore(_SQLAuthorityStore):
         with closing(self._connect()) as connection, closing(connection.cursor()) as cursor, _sqlite_lock_errors():
             if cursor.execute("PRAGMA journal_mode = WAL").fetchone() != ("wal",):
                 raise ProtocolError(E.EXECUTION_UNKNOWN, "SQLite could not enable WAL for authority")
+            cursor.execute(
+                "CREATE INDEX IF NOT EXISTS idx_journal_facts_normal "
+                "ON journal_events(namespace_id, study_id, fact_ref) "
+                "WHERE fact_ref IS NOT NULL AND visibility_class = 'normal'"
+            )
 
     def add_write_listener(self, callback: Callable[[], None]) -> None:
         """Register a lightweight callback invoked after every committed write transaction."""
@@ -1283,6 +1292,8 @@ class SQLiteAuthorityStore(_SQLAuthorityStore):
         with self._write_lock:
             self._write_epoch += 1
             listeners = tuple(self._write_listeners)
+        with self._snapshot_cache_lock:
+            self._snapshot_cache.clear()
         for callback in listeners:
             try:
                 callback()
@@ -1302,6 +1313,305 @@ class SQLiteAuthorityStore(_SQLAuthorityStore):
         with self._write_lock:
             epoch = self._write_epoch
         return (epoch, self._stat_sig(self.path), self._stat_sig(Path(f"{self.path}-wal")))
+
+    def snapshot(self, query: d.AuthorityQuery, access: d.AccessContext) -> d.AuthoritySnapshot:
+        _authenticated(access)
+        if query.namespace_id != access.namespace_id:
+            return super().snapshot(query, access)
+        token_before = self.change_token()
+        cache_key = (token_before, access.namespace_id, query.study_id, query.obligation_id)
+        with self._snapshot_cache_lock:
+            cached = self._snapshot_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        built = super().snapshot(query, access)
+        token_after = self.change_token()
+        if token_after == token_before and not built.reconciliation_required:
+            with self._snapshot_cache_lock:
+                if len(self._snapshot_cache) >= 8:
+                    self._snapshot_cache.clear()
+                self._snapshot_cache[cache_key] = built
+        return built
+
+    def quick_watermark(self, namespace_id: str) -> dict[str, object]:
+        """Lightweight indexed readback (<16 KiB, 0 DTO deserialization) for idle supervisor verification."""
+        def operation(sql: SQL) -> dict[str, object]:
+            health = self._current_health(sql)
+            max_seq_row = sql.execute(
+                "SELECT COALESCE(MAX(public_seq), 0) FROM journal_events WHERE namespace_id = ?",
+                (namespace_id,),
+            ).fetchone()
+            pending_row = sql.execute(
+                "SELECT EXISTS(SELECT 1 FROM outbox WHERE namespace_id = ? "
+                "AND delivered_at_utc IS NULL AND quarantined_at_utc IS NULL LIMIT 1)",
+                (namespace_id,),
+            ).fetchone()
+            return {
+                "healthy": health.healthy,
+                "store_incarnation_id": health.store_incarnation_id,
+                "reconciliation_required": health.reconciliation_required,
+                "max_public_seq": int(max_seq_row[0]) if max_seq_row else 0,
+                "has_pending_outbox": bool(pending_row[0]) if pending_row else False,
+            }
+
+        try:
+            return self._run(operation)
+        except Exception as error:  # noqa: BLE001 — degrade safely like health()
+            return {
+                "healthy": False,
+                "store_incarnation_id": "",
+                "reconciliation_required": True,
+                "max_public_seq": 0,
+                "has_pending_outbox": False,
+                "failure_type": type(error).__name__,
+            }
+
+    def count_active_stages(self, namespace_id: str) -> int:
+        """Count active/ready stages in OPEN studies without deserializing full AuthoritySnapshot DTOs."""
+        def operation(sql: SQL) -> int:
+            self._current_health(sql)
+            row = sql.execute(
+                "SELECT COUNT(*) FROM stage_runs r "
+                "JOIN attempts a ON a.attempt_id = r.attempt_id "
+                "JOIN studies s ON s.study_id = a.study_id "
+                "WHERE s.namespace_id = ? AND s.state = 'OPEN' "
+                "AND r.state IN ('RUNNING', 'STARTING', 'GRANTED', 'READY')",
+                (namespace_id,),
+            ).fetchone()
+            return int(row[0]) if row is not None else 0
+
+        return self._run(operation)
+
+    def wal_checkpoint(self, mode: str = "PASSIVE") -> tuple[int, int, int] | None:
+        """Run a non-blocking SQLite WAL checkpoint (PASSIVE or TRUNCATE)."""
+        norm = mode.strip().upper()
+        if norm not in {"PASSIVE", "FULL", "RESTART", "TRUNCATE"}:
+            raise ValueError(f"Unsupported WAL checkpoint mode {mode!r}")
+        with suppress(sqlite3.Error, OSError):
+            with closing(self._connect()) as conn, closing(conn.cursor()) as cur:
+                row = cur.execute(f"PRAGMA wal_checkpoint({norm})").fetchone()
+                if row is not None and len(row) == 3:
+                    return (int(row[0]), int(row[1]), int(row[2]))
+        return None
+
+    def compact_completed_studies(
+        self,
+        *,
+        study_ids: Sequence[str] | None = None,
+        older_than_days: float = 0.0,
+        archive_dir: str | os.PathLike[str] | None = None,
+        dry_run: bool = False,
+        vacuum: bool = False,
+    ) -> dict[str, object]:
+        """Safely archive and compact intermediate RUNNING pulse events of COMPLETED/ABORTED studies."""
+        if not isfinite(older_than_days) or older_than_days < 0.0:
+            raise ProtocolError(E.INVALID_REQUEST, "older_than_days must be finite and nonnegative")
+        resolved_archive = Path(archive_dir).resolve() if archive_dir is not None else (self.path.parent / "archives")
+        requested = {str(s).strip() for s in (study_ids or ()) if str(s).strip()}
+        now_dt = (self._clock or _utc_now)().astimezone(timezone.utc)
+        min_age_s = float(older_than_days) * 86400.0
+        size_before = self.path.stat().st_size if self.path.exists() else 0
+
+        def _plan(sql: SQL) -> tuple[list[str], list[str], dict[str, list[tuple[int, str]]], dict[str, list[int]], int, int]:
+            self._current_health(sql)
+            study_rows = sql.execute(
+                "SELECT study_id, state, updated_at_utc FROM studies ORDER BY study_id"
+            ).fetchall()
+            eligible: list[str] = []
+            skipped_open: list[str] = []
+            for sid, st_state, updated_raw in study_rows:
+                if requested and sid not in requested:
+                    continue
+                if st_state not in {"COMPLETED", "ABORTED"}:
+                    skipped_open.append(str(sid))
+                    continue
+                if min_age_s > 0.0 and isinstance(updated_raw, str) and updated_raw:
+                    with suppress(ValueError):
+                        upd_dt = datetime.fromisoformat(updated_raw.replace("Z", "+00:00"))
+                        if (now_dt - upd_dt).total_seconds() < min_age_s:
+                            continue
+                eligible.append(str(sid))
+
+            events_by_study: dict[str, list[tuple[int, str]]] = {}
+            delete_seqs_by_study: dict[str, list[int]] = {}
+            receipts_to_delete = 0
+            outbox_to_delete = 0
+            for sid in eligible:
+                ev_rows = sql.execute(
+                    "SELECT seq, event_type, fact_ref, record_json FROM journal_events "
+                    "WHERE study_id = ? ORDER BY seq",
+                    (sid,),
+                ).fetchall()
+                events_by_study[sid] = [(int(r[0]), str(r[3])) for r in ev_rows]
+                seen_first_running: set[str] = set()
+                del_seqs: list[int] = []
+                for seq_val, ev_type, fact_ref, rec_json in ev_rows:
+                    if ev_type != "stage_observed" or fact_ref is not None:
+                        continue
+                    try:
+                        parsed = json.loads(rec_json)
+                        payload = parsed.get("value", parsed).get("payload", {})
+                        stg = payload.get("stage", {})
+                        stg_val = stg.get("value", stg) if isinstance(stg, Mapping) else {}
+                        stg_state = stg_val.get("state")
+                        inv_key = str(stg_val.get("invocation_key") or "")
+                    except (ValueError, TypeError, AttributeError):
+                        continue
+                    if stg_state == "RUNNING" and inv_key:
+                        if inv_key not in seen_first_running:
+                            seen_first_running.add(inv_key)
+                        else:
+                            del_seqs.append(int(seq_val))
+                delete_seqs_by_study[sid] = del_seqs
+                inv_rows = sql.execute(
+                    "SELECT r.invocation_key FROM stage_runs r "
+                    "JOIN attempts a ON a.attempt_id = r.attempt_id WHERE a.study_id = ?",
+                    (sid,),
+                ).fetchall()
+                for (inv_k,) in inv_rows:
+                    rcpt_cnt = sql.execute(
+                        "SELECT COUNT(*) FROM command_receipts "
+                        "WHERE scope_id = ? AND command_id LIKE 'supervisor:observe:%'",
+                        (inv_k,),
+                    ).fetchone()
+                    if rcpt_cnt and int(rcpt_cnt[0]) > 1:
+                        receipts_to_delete += int(rcpt_cnt[0]) - 1
+                ob_cnt = sql.execute(
+                    "SELECT COUNT(*) FROM outbox WHERE study_id = ? AND delivered_at_utc IS NOT NULL",
+                    (sid,),
+                ).fetchone()
+                if ob_cnt:
+                    outbox_to_delete += int(ob_cnt[0])
+            return eligible, skipped_open, events_by_study, delete_seqs_by_study, receipts_to_delete, outbox_to_delete
+
+        (
+            eligible_studies,
+            skipped_non_terminal,
+            events_by_study,
+            delete_seqs_by_study,
+            est_receipts,
+            est_outbox,
+        ) = self._run(_plan)
+
+        total_del_events = sum(len(v) for v in delete_seqs_by_study.values())
+        archives_written: list[dict[str, object]] = []
+        if not dry_run and eligible_studies:
+            resolved_archive.mkdir(parents=True, exist_ok=True)
+            for sid in eligible_studies:
+                ev_list = events_by_study.get(sid, [])
+                gz_path = resolved_archive / f"{sid}.events.jsonl.gz"
+                sha_path = resolved_archive / f"{sid}.sha256"
+                raw_lines = b"".join(
+                    d.canonical_json(replace(_read_record(d.AuthorityEvent, payload), seq=seq_no)) + b"\n"
+                    for seq_no, payload in ev_list
+                )
+                compressed = gzip.compress(raw_lines, compresslevel=6, mtime=0)
+                expected_sha = sha256(compressed).hexdigest()
+                if gz_path.exists():
+                    existing_bytes = gz_path.read_bytes()
+                    if sha256(existing_bytes).hexdigest() != expected_sha:
+                        gz_path = resolved_archive / f"{sid}.{expected_sha[:12]}.events.jsonl.gz"
+                        sha_path = resolved_archive / f"{sid}.{expected_sha[:12]}.sha256"
+                        gz_path.write_bytes(compressed)
+                        sha_path.write_text(f"{expected_sha}  {gz_path.name}\n", encoding="utf-8")
+                else:
+                    gz_path.write_bytes(compressed)
+                    sha_path.write_text(f"{expected_sha}  {gz_path.name}\n", encoding="utf-8")
+                # Readback SHA-256 + gunzip content verification before deleting a single DB row!
+                readback_bytes = gz_path.read_bytes()
+                if sha256(readback_bytes).hexdigest() != expected_sha or gzip.decompress(readback_bytes) != raw_lines:
+                    raise ProtocolError(
+                        E.EXECUTION_UNKNOWN, f"Archive readback verification failed for study {sid!r}",
+                    )
+                archives_written.append({
+                    "study_id": sid,
+                    "archive_path": str(gz_path),
+                    "sha256": expected_sha,
+                    "events_archived": len(ev_list),
+                    "bytes": len(readback_bytes),
+                })
+
+            def _apply_compact(sql: SQL) -> tuple[int, int, int]:
+                self._current_health(sql)
+                removed_events = 0
+                removed_receipts = 0
+                removed_outbox = 0
+                for sid in eligible_studies:
+                    st_row = sql.execute("SELECT state FROM studies WHERE study_id = ?", (sid,)).fetchone()
+                    if st_row is None or st_row[0] not in {"COMPLETED", "ABORTED"}:
+                        continue
+                    seqs = delete_seqs_by_study.get(sid, [])
+                    for idx in range(0, len(seqs), 200):
+                        chunk = seqs[idx:idx + 200]
+                        placeholders = ", ".join("?" for _ in chunk)
+                        sql.execute(
+                            f"DELETE FROM journal_events WHERE study_id = ? AND seq IN ({placeholders}) "
+                            "AND fact_ref IS NULL",
+                            (sid, *chunk),
+                        )
+                        removed_events += len(chunk)
+                    inv_rows = sql.execute(
+                        "SELECT r.invocation_key FROM stage_runs r "
+                        "JOIN attempts a ON a.attempt_id = r.attempt_id WHERE a.study_id = ?",
+                        (sid,),
+                    ).fetchall()
+                    for (inv_k,) in inv_rows:
+                        keep_row = sql.execute(
+                            "SELECT command_id FROM command_receipts "
+                            "WHERE scope_id = ? AND command_id LIKE 'supervisor:observe:%' "
+                            "ORDER BY committed_seq DESC LIMIT 1",
+                            (inv_k,),
+                        ).fetchone()
+                        if keep_row is not None:
+                            before_cnt = sql.execute(
+                                "SELECT COUNT(*) FROM command_receipts "
+                                "WHERE scope_id = ? AND command_id LIKE 'supervisor:observe:%' AND command_id <> ?",
+                                (inv_k, keep_row[0]),
+                            ).fetchone()
+                            cnt_val = int(before_cnt[0]) if before_cnt else 0
+                            if cnt_val > 0:
+                                sql.execute(
+                                    "DELETE FROM command_receipts "
+                                    "WHERE scope_id = ? AND command_id LIKE 'supervisor:observe:%' AND command_id <> ?",
+                                    (inv_k, keep_row[0]),
+                                )
+                                removed_receipts += cnt_val
+                    ob_before = sql.execute(
+                        "SELECT COUNT(*) FROM outbox WHERE study_id = ? AND delivered_at_utc IS NOT NULL",
+                        (sid,),
+                    ).fetchone()
+                    ob_val = int(ob_before[0]) if ob_before else 0
+                    if ob_val > 0:
+                        sql.execute(
+                            "DELETE FROM outbox WHERE study_id = ? AND delivered_at_utc IS NOT NULL",
+                            (sid,),
+                        )
+                        removed_outbox += ob_val
+                return removed_events, removed_receipts, removed_outbox
+
+            total_del_events, est_receipts, est_outbox = self._run(_apply_compact, write=True)
+            if vacuum:
+                with closing(self._connect()) as conn, closing(conn.cursor()) as cur:
+                    cur.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    cur.execute("VACUUM")
+                    cur.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                self._notify_write_committed()
+
+        size_after = self.path.stat().st_size if self.path.exists() else 0
+        return {
+            "dry_run": bool(dry_run),
+            "vacuum": bool(vacuum),
+            "compacted_studies": eligible_studies,
+            "studies_compacted": eligible_studies,
+            "skipped_non_terminal": skipped_non_terminal,
+            "archives": archives_written,
+            "removed_running_events": total_del_events,
+            "removed_observe_receipts": est_receipts,
+            "removed_delivered_outbox": est_outbox,
+            "bytes_before": size_before,
+            "bytes_after": size_after,
+            "freed_bytes": max(0, size_before - size_after),
+        }
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.path, isolation_level=None, timeout=self._busy_timeout / 1000)

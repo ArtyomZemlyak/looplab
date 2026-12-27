@@ -165,6 +165,16 @@ class LocalRuntime:
         timeout_s = float(os.getenv("LOOPLAB_SHUTDOWN_TIMEOUT_S", "15.0"))
         if not self.supervisor.stop(timeout_s=timeout_s):
             raise TimeoutError("The runtime supervisor is still draining; call close again after it stops")
+        for store_obj in (
+            self.blades, self.allocator, self.publications, self.knowledge, self.knowledge_sync,
+        ):
+            with suppress(Exception):
+                db_handle = getattr(store_obj, "_db", None)
+                if db_handle is not None:
+                    db_handle.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                elif callable(conn_fn := getattr(store_obj, "_connect", None)):
+                    with closing(conn_fn()) as conn:
+                        conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
         try:
             with ExitStack() as cleanup:
                 cleanup.callback(self.blades.close)
@@ -239,10 +249,28 @@ def _make_reporting_subprocess_validator(
             tmp_dir = Path(tmp)
             draft_json = tmp_dir / "report_card.json"
             content_path = tmp_dir / "content.body"
+            bundle_path = tmp_dir / "report_bundle.json"
             attachments_dir = tmp_dir / "attachments"
             attachments_dir.mkdir(parents=True, exist_ok=True)
             output_json = tmp_dir / "validator_output.json"
             draft_json.write_bytes(d.canonical_json(target))
+
+            bundle_sha = (
+                target.get("bundle_ref")
+                or (_obligation.envelope.context.get("bundle_ref") if isinstance(_obligation.envelope.context, Mapping) else None)
+                or (_obligation.envelope.inputs.get("bundle_ref") if isinstance(_obligation.envelope.inputs, Mapping) else None)
+            )
+            if isinstance(bundle_sha, Mapping):
+                bundle_sha = bundle_sha.get("sha256")
+            if isinstance(bundle_sha, str) and len(bundle_sha) == 64:
+                try:
+                    with artifacts.open(d.ArtifactRef(bundle_sha), None, access) as stream:
+                        raw_bundle = stream.read()
+                    if sha256(raw_bundle).hexdigest() != bundle_sha:
+                        return d.AcceptanceReceipt(False, reason="Report bundle_ref failed SHA-256 verification")
+                    bundle_path.write_bytes(raw_bundle)
+                except Exception as exc:  # noqa: BLE001
+                    return d.AcceptanceReceipt(False, reason=f"Unable to materialize report bundle_ref: {exc}")
 
             content_sha = target.get("content_ref")
             if not content_sha and isinstance(target.get("publication_draft"), Mapping):
@@ -298,6 +326,7 @@ def _make_reporting_subprocess_validator(
             subs = {
                 "draft_json": str(draft_json),
                 "content_path": str(content_path),
+                "bundle_path": str(bundle_path),
                 "attachments_dir": str(attachments_dir),
                 "output_json": str(output_json),
                 "page_id": page_id,
@@ -314,6 +343,7 @@ def _make_reporting_subprocess_validator(
                 "CUDA_VISIBLE_DEVICES": "",
                 "LOOPLAB_REPORT_CARD_JSON": str(draft_json),
                 "LOOPLAB_REPORT_CONTENT_PATH": str(content_path),
+                "LOOPLAB_REPORT_BUNDLE_JSON": str(bundle_path),
                 "LOOPLAB_REPORT_ATTACHMENTS_DIR": str(attachments_dir),
                 "LOOPLAB_REPORT_OUTPUT_JSON": str(output_json),
             }

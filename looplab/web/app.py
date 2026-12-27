@@ -6,7 +6,9 @@ from collections import defaultdict
 from collections.abc import Callable, Mapping
 from graphlib import CycleError, TopologicalSorter
 from math import isfinite
+from pathlib import Path
 from string import hexdigits
+import time
 from typing import Protocol
 
 from fastapi import FastAPI, Request
@@ -175,6 +177,10 @@ def graph_projection(snapshot: d.AuthoritySnapshot, meter: Mapping, *, collapse:
         for parent in parents[pending.pop()] - champion:
             champion.add(parent)
             pending.append(parent)
+    running_stage_by_attempt: dict[str, str] = {}
+    for st in snapshot.stages:
+        if st.state in {d.StageState.RUNNING, d.StageState.STARTING}:
+            running_stage_by_attempt[st.attempt_id] = st.stage_id
     for (band, group), members in grouped.items():
         finished = all(row.state in TERMINAL_ATTEMPTS and row.study_id in studies
                        and studies[row.study_id].state in TERMINAL_STUDIES for row in members)
@@ -192,6 +198,8 @@ def graph_projection(snapshot: d.AuthoritySnapshot, meter: Mapping, *, collapse:
                           "git_head_sha": row.git_provenance.get("git_head_sha"),
                           "eval_contract_id": projected[row.attempt_id].get("eval_contract_id"),
                           "launch_overrides": row.launch_overrides,
+                          "progress": dict(row.progress) if row.progress else {},
+                          "active_stage": running_stage_by_attempt.get(row.attempt_id),
                           "is_anchor": projected.get(row.attempt_id, {}).get("is_anchor", False),
                           "role": projected.get(row.attempt_id, {}).get("role", "standalone"),
                           "arm": experiments[row.experiment_id].arm_name if row.experiment_id in experiments
@@ -458,10 +466,13 @@ def _build_stage_views(
                 duration_s = round(float(elapsed), 2)
         ext = st.external_checkpoint if isinstance(st.external_checkpoint, Mapping) else {}
         err = ext.get("preparation_error") or ext.get("settlement_error")
+        is_timed_out = bool(ext.get("timed_out"))
         views.append({
             "stage_id": st.stage_id,
             "role": st.role,
             "state": st.state.value,
+            "display_state": "TIMED_OUT" if is_timed_out else st.state.value,
+            "timed_out": is_timed_out,
             "needs": list(st.spec.needs) if st.spec is not None else [],
             "level": levels.get(st.stage_id, 0),
             "duration_s": duration_s,
@@ -473,11 +484,79 @@ def _build_stage_views(
     return ordered, views
 
 
+def _resolve_stage_log_file(app: FastAPI, service: KernelService, invocation_key: str) -> Path | None:
+    custody = getattr(service.compute, "_custody", None)
+    proc_dir: Path | None = getattr(custody, "path", None)
+    if proc_dir is None:
+        raw_sdir = getattr(app.state, "state_dir", None)
+        if raw_sdir:
+            proc_dir = Path(str(raw_sdir)) / "processes"
+    if proc_dir is None or not Path(proc_dir).is_dir():
+        return None
+    candidate = Path(proc_dir) / (d.content_digest(invocation_key) + ".log")
+    if candidate.is_symlink() or not candidate.is_file():
+        return None
+    return candidate
+
+
+def _build_active_runs(
+    app: FastAPI, service: KernelService, snapshot: d.AuthoritySnapshot,
+) -> list[dict[str, object]]:
+    attempts_by_id = {row.attempt_id: row for row in snapshot.attempts}
+    exps_by_id = {row.experiment_id: row for row in snapshot.experiments}
+    active_states = {d.StageState.RUNNING, d.StageState.STARTING, d.StageState.GRANTED}
+    rows: list[dict[str, object]] = []
+    now_ts = time.time()
+    for st in snapshot.stages:
+        if st.state not in active_states or st.termination_confirmed:
+            continue
+        att = attempts_by_id.get(st.attempt_id)
+        if att is None:
+            continue
+        exp = exps_by_id.get(att.experiment_id)
+        arm_name = exp.arm_name if exp is not None else att.attempt_id
+        prog = dict(att.progress) if isinstance(att.progress, Mapping) else {}
+        log_file = _resolve_stage_log_file(app, service, st.invocation_key)
+        log_age_s: float | None = None
+        if log_file is not None:
+            try:
+                log_age_s = round(max(0.0, now_ts - float(log_file.stat().st_mtime)), 1)
+            except OSError:
+                log_age_s = None
+        if log_age_s is None and _is_finite_num(prog.get("last_log_age_s")):
+            log_age_s = float(prog["last_log_age_s"])
+        elapsed_s: float | None = None
+        if st.started_at_utc is not None:
+            from datetime import datetime, timezone
+
+            elapsed_s = round(max(0.0, (datetime.now(timezone.utc) - st.started_at_utc).total_seconds()), 1)
+        rows.append({
+            "study_id": att.study_id,
+            "attempt_id": att.attempt_id,
+            "arm": arm_name,
+            "stage_id": st.stage_id,
+            "invocation_key": st.invocation_key,
+            "role": st.role,
+            "state": st.state.value,
+            "resource_summary": _format_resource_summary(st),
+            "step": prog.get("step"),
+            "total_steps": prog.get("total_steps"),
+            "loss": prog.get("loss"),
+            "sec_per_step": prog.get("sec_per_step"),
+            "eta_s": prog.get("eta_s"),
+            "elapsed_s": elapsed_s,
+            "last_log_age_s": log_age_s,
+        })
+    rows.sort(key=lambda r: (0 if r["state"] == "RUNNING" else 1, str(r["study_id"]), str(r["arm"])))
+    return rows
+
+
 def _mount_overview(
     app: FastAPI, service: KernelService,
     attempt_detail: Callable[[d.Attempt, d.AccessContext], Mapping] | None,
 ) -> None:
     """Register the study overview and attempt inspector."""
+    from looplab.runtime.compare import compare_attempts
 
     @app.get("/api/overview", include_in_schema=False)
     def overview(request: Request, study_id: str | None = None, collapse: bool = True,
@@ -485,15 +564,122 @@ def _mount_overview(
         actor = _access(request)
         full = _snapshot(service, actor, study_id)
         meter = build_meter(full, study_id, scope_key=scope)
-        cluster_snap = full if study_id is None else _snapshot(service, actor, None)
+        if study_id is None:
+            cluster_slots = _cluster_active_slots(full)
+        else:
+            count_fn = getattr(service.authority, "count_active_stages", None)
+            if callable(count_fn):
+                cluster_slots = int(count_fn(actor.namespace_id))
+            else:
+                cluster_slots = _cluster_active_slots(_snapshot(service, actor, None))
         selected_study = study_id or (meter.get("study") if isinstance(meter.get("study"), str) else None)
+        comparison_matrix: dict[str, object] | None = None
+        if selected_study:
+            try:
+                comp = compare_attempts(full, default_study_id=selected_study)
+                if comp.get("rows") and comp.get("metrics"):
+                    comparison_matrix = comp
+            except Exception:  # noqa: BLE001
+                comparison_matrix = None
         return http_server.json_response({
             "meter": meter,
-            "cluster_active_slots": _cluster_active_slots(cluster_snap),
+            "cluster_active_slots": cluster_slots,
             "studies": full.studies,
+            "active_runs": _build_active_runs(app, service, full),
             "leaderboard": _build_leaderboard(full, selected_study),
+            "comparison_matrix": comparison_matrix,
             "graph": graph_projection(full, meter, collapse=collapse),
             "cursor": full.cursor,
+        })
+
+    @app.get("/api/compare", include_in_schema=False)
+    def compare_route(
+        request: Request,
+        study_id: str | None = None,
+        vs: str | None = None,
+        attempts: str | None = None,
+        metrics: str | None = None,
+    ) -> Response:
+        actor = _access(request)
+        full = _snapshot(service, actor, None if vs and ":" in vs else study_id)
+        if vs and ":" in vs and study_id:
+            # Ensure cross-study anchor and target study are both present via full namespace snapshot
+            full = _snapshot(service, actor, None)
+        target_list = [tok.strip() for tok in (attempts or "").split(",") if tok.strip()]
+        metric_list = [tok.strip() for tok in (metrics or "").split(",") if tok.strip()] or None
+        result = compare_attempts(
+            full, target_list, anchor_ref=vs, default_study_id=study_id, metrics=metric_list,
+        )
+        return http_server.json_response(result)
+
+    @app.get("/api/attempts/{attempt_id}/logs", include_in_schema=False)
+    def attempt_logs(
+        request: Request,
+        attempt_id: str,
+        stage_id: str | None = None,
+        offset: int = 0,
+        tail_bytes: int = 65536,
+    ) -> Response:
+        actor = _access(request)
+        if actor.role != "owner" and "read:attempt_evidence" not in actor.capabilities:
+            raise ProtocolError(
+                ErrorCode.FORBIDDEN_CAPABILITY,
+                "Reading raw stage logs requires owner or read:attempt_evidence capability",
+            )
+        bounded_tail = max(1024, min(262144, int(tail_bytes)))
+        full = _snapshot(service, actor)
+        row = next((item for item in full.attempts if item.attempt_id == attempt_id), None)
+        if row is None:
+            raise _refuse("Attempt is unavailable")
+        att_stages = [st for st in full.stages if st.attempt_id == attempt_id]
+        if stage_id:
+            candidates = [st for st in att_stages if st.stage_id == stage_id]
+        else:
+            running = [st for st in att_stages if st.state in {d.StageState.RUNNING, d.StageState.STARTING}]
+            candidates = running or att_stages
+        if not candidates:
+            return http_server.json_response({
+                "attempt_id": attempt_id, "stage_id": stage_id, "offset": 0, "next_offset": 0,
+                "size_bytes": 0, "truncated": False, "last_log_age_s": None, "text": "",
+            })
+        chosen = max(candidates, key=lambda s: (s.run_no, s.state == d.StageState.RUNNING, s.stage_id))
+        log_file = _resolve_stage_log_file(app, service, chosen.invocation_key)
+        if log_file is None:
+            return http_server.json_response({
+                "attempt_id": attempt_id, "stage_id": chosen.stage_id,
+                "invocation_key": chosen.invocation_key, "offset": 0, "next_offset": 0,
+                "size_bytes": 0, "truncated": False, "last_log_age_s": None, "text": "",
+            })
+        try:
+            st_stat = log_file.stat()
+            size = int(st_stat.st_size)
+            age_s = round(max(0.0, time.time() - float(st_stat.st_mtime)), 1)
+            with log_file.open("rb") as stream:
+                if offset > 0:
+                    start_pos = min(size, max(0, int(offset)))
+                    stream.seek(start_pos)
+                    chunk = stream.read(bounded_tail)
+                    truncated = False
+                else:
+                    start_pos = max(0, size - bounded_tail)
+                    stream.seek(start_pos)
+                    chunk = stream.read(bounded_tail)
+                    truncated = start_pos > 0
+            next_pos = start_pos + len(chunk)
+            text = chunk.decode("utf-8", errors="replace")
+        except OSError as exc:
+            raise _refuse(f"Unable to read stage log: {exc}") from exc
+        return http_server.json_response({
+            "attempt_id": attempt_id,
+            "stage_id": chosen.stage_id,
+            "invocation_key": chosen.invocation_key,
+            "state": chosen.state.value,
+            "offset": start_pos,
+            "next_offset": next_pos,
+            "size_bytes": size,
+            "truncated": truncated,
+            "last_log_age_s": age_s,
+            "text": text,
         })
 
     @app.get("/api/attempts/{attempt_id:path}", include_in_schema=False)
@@ -751,8 +937,11 @@ def _mount_knowledge(app: FastAPI, service: KernelService) -> None:
     def telemetry(request: Request) -> Response:
         actor = _access(request)
         full = _snapshot(service, actor)
+        attempts_by_id = {row.attempt_id: row for row in full.attempts}
+        exps_by_id = {row.experiment_id: row for row in full.experiments}
         reserved = set()
         occupied = set()
+        assigned_by_id: dict[str, dict[str, str]] = {}
         unknown = False
         for stage in full.stages:
             if stage.termination_confirmed and not stage.release_pending:
@@ -764,25 +953,66 @@ def _mount_knowledge(app: FastAPI, service: KernelService) -> None:
                 continue
             if stage.spec is None or not stage.spec.resources.accelerator_count:
                 continue
-            ids = {identity for identity in stage.reserved_resource_ids if not identity.startswith("cpu:")}
+            ids = {
+                identity for identity in stage.reserved_resource_ids
+                if not identity.startswith(("cpu:", "ram:"))
+            }
             if not ids:
                 unknown = True
                 continue
             reserved.update(ids)
+            att = attempts_by_id.get(stage.attempt_id)
+            exp = exps_by_id.get(att.experiment_id) if att is not None else None
+            assignment = {
+                "study_id": att.study_id if att is not None else "",
+                "attempt_id": stage.attempt_id,
+                "arm": exp.arm_name if exp is not None else stage.attempt_id,
+                "stage_id": stage.stage_id,
+                "state": stage.state.value,
+            }
+            for dev_id in ids:
+                assigned_by_id[dev_id] = assignment
             if stage.state in {d.StageState.RUNNING, d.StageState.UNKNOWN, d.StageState.EXITED}:
                 occupied.update(ids)
-        result = sampler.snapshot(reserved=reserved, occupied=occupied, unknown_occupancy=unknown)
+        result = dict(sampler.snapshot(reserved=reserved, occupied=occupied, unknown_occupancy=unknown))
+        raw_devs = result.get("devices")
+        if isinstance(raw_devs, (list, tuple)):
+            enriched_devs = []
+            for dev in raw_devs:
+                if not isinstance(dev, Mapping):
+                    enriched_devs.append(dev)
+                    continue
+                d_copy = dict(dev)
+                dev_key = str(d_copy.get("id") or "")
+                idx_val = d_copy.get("index", d_copy.get("gpu_index"))
+                matched = assigned_by_id.get(dev_key)
+                if matched is None and idx_val is not None:
+                    for cand_key in (f"nvidia:{idx_val}", f"gpu:{idx_val}", f"amd:{idx_val}"):
+                        if cand_key in assigned_by_id:
+                            matched = assigned_by_id[cand_key]
+                            break
+                if matched is None:
+                    for rk, rv in assigned_by_id.items():
+                        if idx_val is not None and rk.endswith(f":{idx_val}"):
+                            matched = rv
+                            break
+                if matched is not None:
+                    d_copy["assigned"] = matched
+                enriched_devs.append(d_copy)
+            result["devices"] = enriched_devs
         return http_server.json_response(result)
 
     @app.get("/api/knowledge", include_in_schema=False)
     def knowledge(request: Request, kind: str = "Problem", domain: str | None = None, after: int = 0,
                   scope: str | None = None, proven: bool = False, study_id: str | None = None,
-                  affected_by: str | None = None, defect_stage: str | None = None) -> Response:
+                  affected_by: str | None = None, defect_stage: str | None = None,
+                  q: str | None = None) -> Response:
         actor = _access(request)
         full = _snapshot(service, actor, study_id or None)
         domain, scope = domain or None, scope or None
+        search_q = (q or "").strip()
         kind = {"Hypotheses": "Hypothesis", "Lessons": "Lesson", "lineage": "Lineage"}.get(kind, kind)
-        if kind not in {"Problem", "Concept", "Kill-List", "Hypothesis", "Lesson", "Lineage"}:
+        if kind not in {"Problem", "Concept", "Kill-List", "Hypothesis", "Lesson", "Lineage", "Attempt", "Study"}:
             raise _refuse("Unsupported knowledge type")
         if kind == "Lineage":
             try:
@@ -796,6 +1026,43 @@ def _mount_knowledge(app: FastAPI, service: KernelService) -> None:
             return http_server.json_response(result)
         if after < 0:
             raise _refuse("Use a nonnegative cursor")
+        if search_q and kind != "Kill-List" and service.knowledge is not None:
+            search_fn = getattr(service.knowledge, "search", None)
+            if callable(search_fn):
+                cursor = d.Cursor(after) if after else None
+                page = search_fn(
+                    d.RetrievalQuery(
+                        actor.namespace_id,
+                        search_q,
+                        domain_ids=(domain,) if domain else (),
+                        limit=100,
+                        cursor=cursor,
+                    ),
+                    actor,
+                )
+                full_by_id = {
+                    str(ent["entity_id"]): ent
+                    for ent in service.knowledge.query(
+                        d.GraphQuery(
+                            actor.namespace_id,
+                            type_ids=(kind,),
+                            domain_ids=(domain,) if domain else (),
+                            limit=100,
+                        ),
+                        actor,
+                    ).entities
+                    if isinstance(ent, Mapping) and ent.get("entity_id")
+                }
+                filtered = []
+                for it in page.items:
+                    if isinstance(it, Mapping) and it.get("type_id") != kind:
+                        continue
+                    if isinstance(it, Mapping):
+                        eid = str(it.get("entity_id") or "")
+                        if eid in full_by_id and isinstance(full_by_id[eid], Mapping):
+                            it = {**dict(full_by_id[eid]), **dict(it)}
+                    filtered.append(it)
+                return http_server.json_response({"items": filtered, "next_cursor": page.next_cursor})
         if kind == "Kill-List":
             rows = [row for row in full.guards if row.guard_kind in {"KILL_LIST_BAN", "EXACT_REPEAT_BLOCK"}
                     and (domain is None or row.domain_id == domain)

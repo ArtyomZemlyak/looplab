@@ -424,6 +424,65 @@ class SQLiteKnowledgeStore:
             yield self._fact_entity(event, field, record)
 
     @staticmethod
+    def _derive_summary_text(field: str, record: Mapping[str, Any], event: d.AuthorityEvent) -> str:
+        explicit = record.get("summary_text") or event.payload.get("summary_text")
+        if isinstance(explicit, str) and explicit.strip():
+            return explicit.strip()
+        parts: list[str] = []
+        if field == "study":
+            for k in ("study_id", "title", "domain_id", "preset_id", "state"):
+                val = record.get(k)
+                if isinstance(val, str) and val.strip():
+                    parts.append(val.strip())
+            summary = event.payload.get("summary")
+            if isinstance(summary, str) and summary.strip():
+                parts.append(summary.strip())
+        elif field == "problem":
+            for k in ("problem_id", "severity", "state", "resolution_criteria"):
+                val = record.get(k)
+                if isinstance(val, str) and val.strip():
+                    parts.append(val.strip())
+        elif field == "lesson":
+            for k in ("lesson_id", "direction_assessment", "implementation_status"):
+                val = record.get(k)
+                if isinstance(val, str) and val.strip():
+                    parts.append(val.strip())
+            scope = record.get("applicability_scope")
+            if isinstance(scope, Mapping):
+                for k in ("summary", "scope_key", "attempt_id", "notes", "tactical_decision"):
+                    val = scope.get(k)
+                    if isinstance(val, str) and val.strip():
+                        parts.append(val.strip())
+        elif field == "attempt":
+            for k in ("attempt_id", "arm_name", "state", "scientific_assessment", "implementation_assessment"):
+                val = record.get(k)
+                if isinstance(val, str) and val.strip():
+                    parts.append(val.strip())
+            verdict_summary = event.payload.get("summary")
+            if isinstance(verdict_summary, str) and verdict_summary.strip():
+                parts.append(verdict_summary.strip())
+            metrics = record.get("metrics")
+            if isinstance(metrics, Mapping) and metrics:
+                metric_tokens = [f"{mk}={mv}" for mk, mv in sorted(metrics.items())[:8]]
+                parts.append(" ".join(metric_tokens))
+        elif field == "experiment":
+            for k in ("experiment_id", "scope_key", "intervention", "contrast", "wave_id"):
+                val = record.get(k)
+                if isinstance(val, str) and val.strip():
+                    parts.append(val.strip())
+        elif field == "card":
+            for k in ("card_id", "title", "hypothesis", "intervention", "contrast"):
+                val = record.get(k)
+                if isinstance(val, str) and val.strip():
+                    parts.append(val.strip())
+        else:
+            for k in ("title", "summary", "description"):
+                val = record.get(k)
+                if isinstance(val, str) and val.strip():
+                    parts.append(val.strip())
+        return " | ".join(dict.fromkeys(parts))
+
+    @staticmethod
     def _fact_entity(event: d.AuthorityEvent, field: str, record: dict[str, Any]) -> dict[str, Any]:
         if field == "study" and event.event_type == "study.started":
             if event.study_id is not None:
@@ -441,6 +500,10 @@ class SQLiteKnowledgeStore:
         routing.update({key: event.payload[key] for key in _PROJECTION_FIELDS if key in event.payload})
         if "title" in record or "arm_name" in record:
             routing.setdefault("canonical_title", record.get("title", record.get("arm_name")))
+        if not str(routing.get("summary_text") or "").strip():
+            derived = SQLiteKnowledgeStore._derive_summary_text(field, record, event)
+            if derived:
+                routing["summary_text"] = derived
         return {"entity_id": entity_id, "type_id": field.title(), "payload": record, **routing}
 
     def _project_entity(self, db: sqlite3.Connection, event: d.AuthorityEvent, data: dict[str, Any]) -> None:

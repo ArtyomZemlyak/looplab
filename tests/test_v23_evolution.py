@@ -1990,7 +1990,11 @@ def test_v23_p2_1_p2_2_p2_3_empty_request_guard_bool_in_ast_multi_receipt_and_py
 
     # P2-3: pyproject.toml version >= 2.3.0 and markdown publisher entry point present!
     pyproject_text = (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "2.4.0"' in pyproject_text or 'version = "2.3.0"' in pyproject_text
+    assert (
+        'version = "2.5.0"' in pyproject_text
+        or 'version = "2.4.0"' in pyproject_text
+        or 'version = "2.3.0"' in pyproject_text
+    )
     assert 'markdown = "looplab.adapters.delivery.markdown_publisher:MarkdownReportPublisher"' in pyproject_text
 
     state_dir = tmp_path / "state"

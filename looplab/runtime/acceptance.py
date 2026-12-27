@@ -46,7 +46,7 @@ def evaluate_gate_receipt(
     statuses = {}
     for key, item in checks.items():
         status = item.get("status") if isinstance(item, Mapping) else item
-        statuses[key] = status if status in ("PASS", "FAIL", "UNKNOWN") else "UNKNOWN"
+        statuses[key] = status if status in ("PASS", "FAIL", "MISSING", "UNKNOWN") else "UNKNOWN"
     return {
         "required_check_ids": list(expected),
         "computed_checks": statuses,

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 import errno
 import json
@@ -27,27 +27,45 @@ from looplab.runtime.stage_dag import (
 )
 from looplab.runtime.workspace import contained_path, relative_path, secure_regular, snapshot_workspace
 
-_LOG_STEP_RE = re.compile(r"\bstep[=\s:]+(?P<step>\d+)\s*/\s*(?P<total_steps>\d+)", re.IGNORECASE)
-_LOG_LOSS_RE = re.compile(r"\bloss[=\s:]+(?P<loss>[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)", re.IGNORECASE)
+_LOG_STEP_RE = re.compile(
+    r"(?:\bstep[=\s:]+(?P<step>\d+)\s*/\s*(?P<total_steps>\d+)"
+    r"|(?:\[|\|\s*)(?P<b_step>\d+)\s*/\s*(?P<b_total>\d+)(?:\]|\s*\[))",
+    re.IGNORECASE,
+)
+_LOG_LOSS_RE = re.compile(
+    r"\b(?:train_)?loss[=\s:]+(?P<loss>[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)",
+    re.IGNORECASE,
+)
 _LOG_RATE_RE = re.compile(
-    r"(?:s/step|sec/step|sec_per_step|step_seconds)[=\s:]+(?P<sec_per_step>\d+(?:\.\d+)?)",
+    r"(?:^|[\s,;|(\[])(?:"
+    r"(?:s/step|sec/step|sec_per_step|step_seconds|s/it)[=\s:]+(?P<sec_per_step>\d+(?:\.\d+)?)"
+    r"|(?P<sec_per_step_inline>\d+(?:\.\d+)?)\s*(?:s/step|sec/step|s/it)\b(?!\s*[=:])"
+    r"|(?:steps/s|steps_per_sec|it/s|it_per_s)[=\s:]+(?P<steps_per_sec>\d+(?:\.\d+)?)"
+    r"|(?P<steps_per_sec_inline>\d+(?:\.\d+)?)\s*(?:steps/s|it/s)\b(?!\s*[=:])"
+    r")",
     re.IGNORECASE,
 )
 
 
 def capture_source(
     source: Path, store: ArtifactStore, access: d.AccessContext, *, excluded: set[Path],
+    snapshot_include: Sequence[str] | None = None,
 ) -> d.ArtifactRef:
-    return capture_source_with_git(source, store, access, excluded=excluded)[0]
+    return capture_source_with_git(
+        source, store, access, excluded=excluded, snapshot_include=snapshot_include,
+    )[0]
 
 
 def capture_source_with_git(
     source: Path, store: ArtifactStore, access: d.AccessContext, *, excluded: set[Path],
+    snapshot_include: Sequence[str] | None = None,
 ) -> tuple[d.ArtifactRef, dict]:
     """Freeze bytes and return the Git diagnostics collected during that same snapshot."""
     with TemporaryDirectory(prefix="looplab-source-") as directory:
         tree = Path(directory) / "source"
-        snapshot = snapshot_workspace(source, tree, excluded=frozenset(excluded))
+        snapshot = snapshot_workspace(
+            source, tree, excluded=frozenset(excluded), snapshot_include=snapshot_include,
+        )
         ref = _put_json(store, access, {"source": _capture(tree, store, access)})
         return ref, {"git_head_sha": snapshot.git_head_sha, "git_branch": snapshot.git_branch,
                      "git_dirty": snapshot.git_dirty}
@@ -401,7 +419,7 @@ class ManagedStageFiles:
             return None
         root = self.root / stage.invocation_key
         work = root / "work"
-        _project(self._tree(source_ref, access), work, self.store, access)
+        _project(self._tree(source_ref, access), work, self.store, access, ephemeral=True)
         cwd = contained_path(work, stage.spec.cwd)
         if not cwd.is_dir() or any(contained_path(cwd, path).exists() for path in stage.spec.outputs.values()):
             raise ProtocolError(ErrorCode.INVALID_REQUEST, "Stage cwd or declared output conflicts with the source")
@@ -427,7 +445,7 @@ class ManagedStageFiles:
                 raise ProtocolError(ErrorCode.INVALID_REQUEST, "Unsupported managed stage input binding")
             if tree is None:
                 continue
-            _project(tree, target, self.store, access)
+            _project(tree, target, self.store, access, ephemeral=True)
             inputs[label] = str(target)
         return cwd, {
             "LOOPLAB_ATTEMPT_ID": stage.attempt_id, "LOOPLAB_CONFIG_DIGEST": attempt.applied_config_digest,
@@ -455,7 +473,7 @@ class ManagedStageFiles:
             if parent_for_src is not None:
                 source_ref = parent_for_src.source_ref
         if source_ref is not None:
-            _project(self._tree(source_ref, access), work, self.store, access)
+            _project(self._tree(source_ref, access), work, self.store, access, ephemeral=True)
         else:
             work.mkdir(parents=True, exist_ok=True)
         try:
@@ -489,7 +507,7 @@ class ManagedStageFiles:
                     raise ProtocolError(ErrorCode.INVALID_REQUEST, "Unsupported score stage input binding")
                 if tree is None:
                     continue
-                _project(tree, target, self.store, access)
+                _project(tree, target, self.store, access, ephemeral=True)
                 inputs[label] = str(target)
             if stage.spec.inputs and not inputs:
                 raise ProtocolError(
@@ -538,7 +556,7 @@ class ManagedStageFiles:
                 if not invocation_ok or out_tree is None:
                     raise ProtocolError(ErrorCode.INVALID_REQUEST, "Predictions are not bound to the settled parent")
                 target_path = root / "inputs" / label
-                _project(OutputTree.from_wire(out_tree), target_path, self.store, access)
+                _project(OutputTree.from_wire(out_tree), target_path, self.store, access, ephemeral=True)
                 inputs[label] = str(target_path)
         input_env = self._input_env_vars(inputs)
         if len(inputs) == 1 and "predictions" not in inputs:
@@ -668,23 +686,32 @@ class ManagedStageFiles:
         try:
             if not log_path.is_file() or log_path.is_symlink():
                 return None
+            st = log_path.stat()
+            size = st.st_size
+            log_age_s = round(max(0.0, time.time() - float(st.st_mtime)), 1)
             with log_path.open("rb") as stream:
-                stream.seek(0, 2)
-                size = stream.tell()
-                stream.seek(max(0, size - 4096))
-                tail = stream.read(4096).decode("utf-8", errors="replace")
+                stream.seek(max(0, size - 16384))
+                tail = stream.read(16384).decode("utf-8", errors="replace")
         except OSError:
             return None
-        for line in reversed(tail.splitlines()):
+        lines = tail.replace("\r", "\n").splitlines()
+        for line in reversed(lines):
             step_match = _LOG_STEP_RE.search(line)
             if step_match is None:
                 continue
-            step = int(step_match.group("step"))
-            total_steps = int(step_match.group("total_steps"))
+            raw_step = step_match.group("step") or step_match.group("b_step")
+            raw_total = step_match.group("total_steps") or step_match.group("b_total")
+            if raw_step is None or raw_total is None:
+                continue
+            step = int(raw_step)
+            total_steps = int(raw_total)
+            if total_steps <= 0 or step > total_steps:
+                continue
             progress: dict[str, object] = {
                 "stage_id": stage_id,
                 "step": step,
                 "total_steps": total_steps,
+                "last_log_age_s": log_age_s,
             }
             loss_match = _LOG_LOSS_RE.search(line)
             if loss_match is not None:
@@ -693,12 +720,31 @@ class ManagedStageFiles:
                     progress["loss"] = loss_val
             rate_match = _LOG_RATE_RE.search(line)
             if rate_match is not None:
-                rate_val = float(rate_match.group("sec_per_step"))
-                if isfinite(rate_val) and rate_val > 0:
-                    progress["sec_per_step"] = rate_val
+                raw_sps = rate_match.group("sec_per_step") or rate_match.group("sec_per_step_inline")
+                raw_ips = rate_match.group("steps_per_sec") or rate_match.group("steps_per_sec_inline")
+                if raw_sps is not None:
+                    rate_val = float(raw_sps)
+                    if isfinite(rate_val) and rate_val > 0:
+                        progress["sec_per_step"] = rate_val
+                elif raw_ips is not None:
+                    ips_val = float(raw_ips)
+                    if isfinite(ips_val) and ips_val > 0:
+                        progress["steps_per_sec"] = ips_val
+                        progress["sec_per_step"] = round(1.0 / ips_val, 4)
             cls._complete_eta(progress)
             return progress
         return None
+
+    @staticmethod
+    def _log_age_seconds(log_path: Path | None) -> float | None:
+        if log_path is None:
+            return None
+        try:
+            if log_path.is_symlink() or not log_path.is_file():
+                return None
+            return round(max(0.0, time.time() - float(log_path.stat().st_mtime)), 1)
+        except OSError:
+            return None
 
     def read_live_progress(
         self, stage: d.StageRun, *, log_path: Path | None = None,
@@ -750,6 +796,14 @@ class ManagedStageFiles:
                 continue
             normalized = self._normalize_progress_row(stage.stage_id, row)
             if normalized is not None:
+                log_age = self._log_age_seconds(log_path)
+                if log_age is not None:
+                    normalized["last_log_age_s"] = log_age
+                else:
+                    try:
+                        normalized["last_log_age_s"] = round(max(0.0, time.time() - float(candidate.stat().st_mtime)), 1)
+                    except OSError:
+                        pass
                 return normalized
         if log_path is not None:
             return self._parse_progress_from_log_tail(stage.stage_id, log_path)
@@ -934,6 +988,9 @@ def _dir_size_bytes(directory: Path) -> int:
     return total
 
 
+_CLEAN_SUCCESS_STAGE_VALUES = frozenset({"SUCCEEDED", "REUSED", "SKIPPED"})
+
+
 def prune_completed_stage_work(
     stage_work_root: Path,
     stages: list[Mapping[str, object]] | tuple[Mapping[str, object], ...],
@@ -941,6 +998,7 @@ def prune_completed_stage_work(
     attempts_by_id: Mapping[str, Mapping[str, object]] | None = None,
     study_id: str | None = None,
     keep_last: int = 0,
+    keep_failed: bool = False,
     older_than_hours: float = 0.0,
     dry_run: bool = False,
     now_ts: float | None = None,
@@ -959,6 +1017,7 @@ def prune_completed_stage_work(
     min_age_s = float(older_than_hours) * 3600.0
 
     protected: set[str] = set()
+    kept_failed_set: set[str] = set()
     eligible_meta: dict[str, Mapping[str, object]] = {}
     for row in stages:
         inv = str(row.get("invocation_key") or "").strip()
@@ -969,6 +1028,10 @@ def prune_completed_stage_work(
         rel_pending = bool(row.get("release_pending", False))
         if state_val not in _TERMINAL_STAGE_VALUES or not term_ok or rel_pending:
             protected.add(inv)
+            continue
+        if keep_failed and state_val not in _CLEAN_SUCCESS_STAGE_VALUES:
+            protected.add(inv)
+            kept_failed_set.add(inv)
             continue
         if study_id is not None and attempts_by_id is not None:
             att = attempts_by_id.get(str(row.get("attempt_id") or ""))
@@ -985,9 +1048,11 @@ def prune_completed_stage_work(
         "stage_work_root": str(root),
         "dry_run": bool(dry_run),
         "keep_last": keep_last,
+        "keep_failed": bool(keep_failed),
         "older_than_hours": older_than_hours,
         "removed": [],
         "kept_active": [],
+        "kept_failed": [],
         "kept_recent": [],
         "kept_unknown": [],
         "errors": [],
@@ -1007,6 +1072,9 @@ def prune_completed_stage_work(
             resolved_entry.relative_to(root)
         except (OSError, ValueError):
             result["kept_unknown"].append(name)
+            continue
+        if name in kept_failed_set:
+            result["kept_failed"].append(name)
             continue
         if name in protected:
             result["kept_active"].append(name)

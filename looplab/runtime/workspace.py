@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
@@ -15,9 +15,14 @@ import stat
 import subprocess
 from tempfile import TemporaryDirectory
 
+import yaml
+
 from looplab.adapters.artifacts.local_cas import atomic_file, file_chunks, open_regular
 from looplab.protocol.dto import WorkspaceSnapshot, content_digest
 from looplab.protocol.errors import ErrorCode, ProtocolError
+
+SNAPSHOT_INCLUDE_FILE_LIMIT = 64 * 1024 * 1024
+SNAPSHOT_INCLUDE_TOTAL_LIMIT = 256 * 1024 * 1024
 
 
 def relative_path(value: str) -> PurePosixPath:
@@ -392,14 +397,141 @@ def _git_snapshot_filters(source: Path) -> tuple[frozenset[Path], frozenset[str]
     return frozenset(ignored_paths), frozenset(tracked_files)
 
 
+def _load_workspace_snapshot_includes(source: Path, explicit: Sequence[str] | None = None) -> tuple[str, ...]:
+    """Load and validate workspace-relative snapshot_include paths from .looplab/snapshot.yaml and explicit args."""
+    raw_items: list[str] = []
+    cfg_dir = source / ".looplab"
+    snap_file = cfg_dir / "snapshot.yaml"
+    if cfg_dir.exists() and not cfg_dir.is_symlink() and snap_file.exists():
+        if snap_file.is_symlink():
+            raise ProtocolError(ErrorCode.INVALID_REQUEST, ".looplab/snapshot.yaml cannot be a symbolic link")
+        with secure_regular(snap_file) as stream:
+            data = stream.read(SKILL_TREE_LIMIT + 1)
+        if len(data) > SKILL_TREE_LIMIT:
+            raise ProtocolError(ErrorCode.INVALID_REQUEST, ".looplab/snapshot.yaml exceeds 256 KiB limit")
+        try:
+            parsed = yaml.safe_load(data.decode("utf-8"))
+        except (UnicodeDecodeError, yaml.YAMLError, RecursionError) as exc:
+            raise ProtocolError(ErrorCode.INVALID_REQUEST, "Malformed YAML in .looplab/snapshot.yaml") from exc
+        if not isinstance(parsed, dict):
+            raise ProtocolError(ErrorCode.INVALID_REQUEST, "Expected a YAML mapping in .looplab/snapshot.yaml")
+        schema = parsed.get("schema_version", "looplab.snapshot/v1")
+        if schema != "looplab.snapshot/v1":
+            raise ProtocolError(
+                ErrorCode.INVALID_REQUEST,
+                f"Unsupported snapshot.yaml schema_version {schema!r}; expected 'looplab.snapshot/v1'",
+            )
+        inc_list = parsed.get("snapshot_include", ())
+        if not isinstance(inc_list, (list, tuple)) or any(not isinstance(p, str) or not p.strip() for p in inc_list):
+            raise ProtocolError(
+                ErrorCode.INVALID_REQUEST, ".looplab/snapshot.yaml snapshot_include must be a list of relative paths",
+            )
+        raw_items.extend(p.strip() for p in inc_list)
+    if explicit:
+        for item in explicit:
+            if not isinstance(item, str) or not item.strip():
+                raise ProtocolError(ErrorCode.INVALID_REQUEST, "snapshot_include entries must be non-empty strings")
+            raw_items.append(item.strip())
+    normalized: list[str] = []
+    for raw_p in raw_items:
+        rel = relative_path(raw_p)
+        if any(part.lower() in {".git", ".looplab"} for part in rel.parts):
+            raise ProtocolError(
+                ErrorCode.INVALID_REQUEST,
+                f"snapshot_include cannot reference .git or .looplab metadata: {raw_p!r}",
+            )
+        normalized.append(rel.as_posix())
+    return tuple(dict.fromkeys(normalized))
+
+
+def _expand_snapshot_include_files(source: Path, include_paths: Sequence[str]) -> list[tuple[str, Path]]:
+    """Resolve and validate explicit snapshot_include entries to regular files within byte caps."""
+    if not include_paths:
+        return []
+    found: dict[str, Path] = {}
+    total_bytes = 0
+
+    def _add_file(file_path: Path, rel_posix: str) -> None:
+        nonlocal total_bytes
+        if rel_posix in found:
+            return
+        if _is_untracked_secret(rel_posix):
+            raise ProtocolError(
+                ErrorCode.INVALID_REQUEST,
+                f"snapshot_include refuses untracked secret file: {rel_posix!r}",
+            )
+        st = file_path.lstat()
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise ProtocolError(
+                ErrorCode.INVALID_REQUEST,
+                f"snapshot_include requires regular non-symlink files: {rel_posix!r}",
+            )
+        if st.st_size > SNAPSHOT_INCLUDE_FILE_LIMIT:
+            raise ProtocolError(
+                ErrorCode.INVALID_REQUEST,
+                f"snapshot_include file {rel_posix!r} ({st.st_size} B) exceeds 64 MiB per-file limit",
+            )
+        if total_bytes + st.st_size > SNAPSHOT_INCLUDE_TOTAL_LIMIT:
+            raise ProtocolError(
+                ErrorCode.INVALID_REQUEST,
+                "snapshot_include total size exceeds 256 MiB snapshot limit",
+            )
+        total_bytes += st.st_size
+        found[rel_posix] = file_path
+
+    def _walk_dir(dir_path: Path) -> None:
+        for child in sorted(dir_path.iterdir()):
+            rel_child = child.relative_to(source).as_posix()
+            if any(part.lower() in {".git", ".looplab"} for part in PurePosixPath(rel_child).parts):
+                continue
+            st = child.lstat()
+            if stat.S_ISLNK(st.st_mode):
+                raise ProtocolError(
+                    ErrorCode.INVALID_REQUEST,
+                    f"snapshot_include directory cannot contain symbolic links: {rel_child!r}",
+                )
+            if stat.S_ISDIR(st.st_mode):
+                _walk_dir(child)
+            elif stat.S_ISREG(st.st_mode):
+                _add_file(child, rel_child)
+            else:
+                raise ProtocolError(
+                    ErrorCode.INVALID_REQUEST,
+                    f"Unsupported snapshot_include entry: {rel_child!r}",
+                )
+
+    for rel_str in include_paths:
+        target = contained_path(source, rel_str)
+        if not target.exists() and not target.is_symlink():
+            raise ProtocolError(
+                ErrorCode.INVALID_REQUEST,
+                f"snapshot_include path does not exist in workspace: {rel_str!r}",
+            )
+        st = target.lstat()
+        if stat.S_ISLNK(st.st_mode):
+            raise ProtocolError(
+                ErrorCode.INVALID_REQUEST,
+                f"snapshot_include path cannot be a symbolic link: {rel_str!r}",
+            )
+        if stat.S_ISDIR(st.st_mode):
+            _walk_dir(target)
+        elif stat.S_ISREG(st.st_mode):
+            _add_file(target, target.relative_to(source).as_posix())
+        else:
+            raise ProtocolError(ErrorCode.INVALID_REQUEST, f"Unsupported snapshot_include path: {rel_str!r}")
+    return sorted(found.items(), key=lambda kv: kv[0])
+
+
 def snapshot_workspace(
     source: Path, destination: Path, *, excluded: frozenset[Path] = frozenset(),
-    forbid_dirty_git: bool = False,
+    forbid_dirty_git: bool = False, snapshot_include: Sequence[str] | None = None,
 ) -> WorkspaceSnapshot:
     """Capture working bytes and optional Git provenance without changing the source."""
     source, destination = Path(source), Path(destination)
     provenance = checked_git_provenance(source, forbid_dirty_git=forbid_dirty_git)
     skills = {**project_skill_files(source), **project_evaluators_file(source)}
+    include_specs = _load_workspace_snapshot_includes(source, snapshot_include)
+    included_files = _expand_snapshot_include_files(source, include_specs)
     source_root = source.resolve()
     destination_root = destination.resolve()
     if destination_root.is_relative_to(source_root):
@@ -421,6 +553,7 @@ def snapshot_workspace(
             continue
     entries = tree_entries(source, excluded=all_excluded)
     identity: list[tuple[str, str, bool]] = []
+    seen_paths: set[str] = set()
     with _new_workspace(destination):
         for path, is_dir in entries:
             name = path.relative_to(source).as_posix()
@@ -432,6 +565,21 @@ def snapshot_workspace(
                 identity.append((name, "directory", False))
             else:
                 identity.append(_snapshot_file(path, target, name))
+            seen_paths.add(name)
+        for inc_rel, inc_src in included_files:
+            if inc_rel in seen_paths:
+                continue
+            rel_obj = PurePosixPath(inc_rel)
+            for parent in reversed(rel_obj.parents):
+                if parent == PurePosixPath("."):
+                    continue
+                p_posix = parent.as_posix()
+                if p_posix not in seen_paths:
+                    (destination / parent).mkdir(parents=True, exist_ok=True)
+                    identity.append((p_posix, "directory", False))
+                    seen_paths.add(p_posix)
+            identity.append(_snapshot_file(inc_src, destination / rel_obj, inc_rel))
+            seen_paths.add(inc_rel)
         identity.extend(_copy_skills(destination, skills))
         if forbid_dirty_git and checked_git_provenance(source, forbid_dirty_git=True) != provenance:
             raise ProtocolError(ErrorCode.ADMISSION_REFUSED, "Git provenance changed during capture")
@@ -440,11 +588,12 @@ def snapshot_workspace(
 
 def snapshot_tree(
     source: Path, destination: Path, *, excluded: frozenset[Path] = frozenset(),
-    forbid_dirty_git: bool = False,
+    forbid_dirty_git: bool = False, snapshot_include: Sequence[str] | None = None,
 ) -> str:
     """Preserve the original digest-only snapshot API."""
     return snapshot_workspace(
         source, destination, excluded=excluded, forbid_dirty_git=forbid_dirty_git,
+        snapshot_include=snapshot_include,
     ).source_digest
 
 
@@ -636,7 +785,7 @@ def _path_inside(candidate: Path, root: Path) -> bool:
 
 
 def lint_stage_argv_paths(stages: object, workspace: Path) -> list[dict[str, str]]:
-    """Detect absolute paths inside the mutable live workspace/Git tree that bypass the frozen snapshot."""
+    """Detect absolute paths inside the mutable live workspace/Git tree in stage argv or env."""
     ws_root = Path(workspace).resolve()
     roots = [ws_root]
     git_root = _git_root(ws_root)
@@ -644,50 +793,78 @@ def lint_stage_argv_paths(stages: object, workspace: Path) -> list[dict[str, str
         roots.append(git_root)
     violations: list[dict[str, str]] = []
     seen: set[tuple[str, str]] = set()
+
+    def _check_string(stage_id: str, raw_str: str, *, env_key: str | None = None) -> None:
+        if not isinstance(raw_str, str) or not raw_str:
+            return
+        candidates: list[str] = []
+        if env_key is not None and ":" in raw_str:
+            for part in raw_str.split(":"):
+                if part.startswith("/"):
+                    candidates.append(part)
+        if raw_str.startswith("/"):
+            candidates.append(raw_str)
+        else:
+            if "=" in raw_str:
+                _, _, rhs = raw_str.partition("=")
+                if rhs.startswith("/"):
+                    candidates.append(rhs)
+            for match in _INLINE_ABS_PATH.finditer(raw_str):
+                candidates.append(match.group(1))
+        for raw_token in candidates:
+            cleaned = raw_token.rstrip(".,;:'\"")
+            if not cleaned.startswith("/"):
+                continue
+            target = Path(cleaned)
+            for root in roots:
+                if _path_inside(target, root):
+                    key = (stage_id, f"env:{env_key}:{cleaned}" if env_key else cleaned)
+                    if key in seen:
+                        break
+                    seen.add(key)
+                    try:
+                        rel = target.resolve().relative_to(ws_root).as_posix()
+                    except ValueError:
+                        rel = target.name or "."
+                    hint_path = rel if rel else "."
+                    if env_key is not None:
+                        reason_text = (
+                            f"Environment variable {env_key!r} contains an absolute path into the mutable live "
+                            "workspace instead of the frozen snapshot"
+                        )
+                    else:
+                        reason_text = (
+                            "Absolute path points into the mutable live workspace instead of the frozen snapshot"
+                        )
+                    entry: dict[str, str] = {
+                        "stage_id": stage_id,
+                        "arg": cleaned,
+                        "reason": reason_text,
+                        "message": reason_text,
+                        "hint": (
+                            f"Replace {cleaned!r} with workspace-relative path {hint_path!r} "
+                            "(runs from snapshot $PWD)"
+                        ),
+                    }
+                    if env_key is not None:
+                        entry["env_key"] = env_key
+                    violations.append(entry)
+                    break
+
     for stage in stages:
         stage_id = getattr(stage, "stage_id", str(stage))
         argv = getattr(stage, "argv", ()) or ()
         for arg in argv:
-            if not isinstance(arg, str) or not arg:
-                continue
-            candidates: list[str] = []
-            if arg.startswith("/"):
-                candidates.append(arg)
-            else:
-                if "=" in arg:
-                    _, _, rhs = arg.partition("=")
-                    if rhs.startswith("/"):
-                        candidates.append(rhs)
-                for match in _INLINE_ABS_PATH.finditer(arg):
-                    candidates.append(match.group(1))
-            for raw_token in candidates:
-                cleaned = raw_token.rstrip(".,;:'\"")
-                if not cleaned.startswith("/"):
-                    continue
-                target = Path(cleaned)
-                for root in roots:
-                    if _path_inside(target, root):
-                        key = (stage_id, cleaned)
-                        if key in seen:
-                            break
-                        seen.add(key)
-                        try:
-                            rel = target.resolve().relative_to(ws_root).as_posix()
-                        except ValueError:
-                            rel = target.name or "."
-                        hint_path = rel if rel else "."
-                        reason_text = (
-                            "Absolute path points into the mutable live workspace instead of the frozen snapshot"
-                        )
-                        violations.append({
-                            "stage_id": stage_id,
-                            "arg": cleaned,
-                            "reason": reason_text,
-                            "message": reason_text,
-                            "hint": (
-                                f"Replace {cleaned!r} with workspace-relative path {hint_path!r} "
-                                "(runs from snapshot $PWD)"
-                            ),
-                        })
-                        break
+            _check_string(stage_id, arg)
+        env_map = getattr(stage, "env", None) or {}
+        if isinstance(env_map, dict):
+            env_items = sorted(env_map.items())
+        else:
+            try:
+                env_items = sorted(dict(env_map).items())
+            except (TypeError, ValueError):
+                env_items = []
+        for k, v in env_items:
+            if isinstance(k, str) and not k.startswith("LOOPLAB_") and isinstance(v, str):
+                _check_string(stage_id, v, env_key=k)
     return violations

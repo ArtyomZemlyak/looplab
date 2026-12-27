@@ -136,7 +136,9 @@ def _verify_tree(tree: OutputTree, store: ArtifactStore, access: AccessContext) 
                 raise ArtifactIntegrityError("Stage output is missing or failed digest verification")
 
 
-def _project(tree: OutputTree, path: Path, store: ArtifactStore, access: AccessContext) -> None:
+def _project(
+    tree: OutputTree, path: Path, store: ArtifactStore, access: AccessContext, *, ephemeral: bool = False,
+) -> None:
     if tree.is_directory:
         path.mkdir(parents=True, exist_ok=False)
     for entry in tree.entries:
@@ -144,7 +146,8 @@ def _project(tree: OutputTree, path: Path, store: ArtifactStore, access: AccessC
         if entry.sha256 is None:
             destination.mkdir()
         else:
-            receipt = store.materialize(ArtifactRef(entry.sha256), MaterializationTarget(str(destination)), access)
+            target = MaterializationTarget(str(destination), ephemeral=ephemeral)
+            receipt = store.materialize(ArtifactRef(entry.sha256), target, access)
             if not receipt.verified or receipt.ref.sha256 != entry.sha256:
                 raise ArtifactIntegrityError("Stage output could not be projected")
             destination.chmod(0o555 if entry.executable else 0o444)

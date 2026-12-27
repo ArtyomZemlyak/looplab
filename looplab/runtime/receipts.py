@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
@@ -16,11 +16,15 @@ from looplab.protocol import dto as d
 from looplab.protocol.errors import ErrorCode, ProtocolError
 
 OUTPUT_RECEIPT_SCHEMA_ID = "looplab.output-receipt/v1"
+DOMAIN_EXTENSION_SCHEMA_ID = "looplab.domain-extension/v1"
 REPORT_BUNDLE_SCHEMA_ID = "looplab.report-bundle/v1"
 REPORT_CARD_SCHEMA_ID = "looplab.report-card/v1"
 MAX_OUTPUT_RECEIPT_BYTES = 5 * 1024
+MAX_DOMAIN_EXTENSION_BYTES = 256 * 1024
+MAX_INLINE_STAGE_OUTPUT_BYTES = 64 * 1024
 
 _HEX64 = re.compile(r"[0-9a-f]{64}\Z")
+_EXT_NAMESPACE_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}\Z")
 _VALID_MEASUREMENTS = frozenset({
     d.MeasurementValidity.VALID_OBSERVED,
     d.MeasurementValidity.VALID_PROTECTED,
@@ -172,6 +176,27 @@ def verify_output_receipt_local(receipt: Mapping[str, object], *, check_hash: bo
     return False
 
 
+def validate_domain_extension(data: object) -> dict[str, Any]:
+    """Validate a bounded (<= 256 KiB) looplab.domain-extension/v1 stage output payload."""
+    if not isinstance(data, Mapping):
+        raise ProtocolError(ErrorCode.INVALID_REQUEST, "Domain extension must be a JSON object")
+    encoded = d.canonical_json(data)
+    if len(encoded) > MAX_DOMAIN_EXTENSION_BYTES:
+        raise ProtocolError(
+            ErrorCode.INVALID_REQUEST,
+            f"Domain extension exceeds {MAX_DOMAIN_EXTENSION_BYTES} byte limit",
+        )
+    if data.get("schema") != DOMAIN_EXTENSION_SCHEMA_ID:
+        raise ProtocolError(ErrorCode.INVALID_REQUEST, f"Expected schema {DOMAIN_EXTENSION_SCHEMA_ID!r}")
+    ns = data.get("namespace")
+    if not isinstance(ns, str) or not _EXT_NAMESPACE_RE.fullmatch(ns):
+        raise ProtocolError(ErrorCode.INVALID_REQUEST, "Domain extension requires a valid namespace identifier")
+    payload = data.get("payload")
+    if not isinstance(payload, Mapping):
+        raise ProtocolError(ErrorCode.INVALID_REQUEST, "Domain extension requires a JSON object payload")
+    return json.loads(encoded.decode("utf-8"))
+
+
 def validate_report_bundle(bundle: object) -> dict[str, Any]:
     """Validate a universal looplab.report-bundle/v1 envelope, enforcing null for unmeasured metrics."""
     if not isinstance(bundle, Mapping):
@@ -211,6 +236,10 @@ def validate_report_bundle(bundle: object) -> dict[str, Any]:
         raise ProtocolError(ErrorCode.INVALID_REQUEST, "domain_extensions must be a mapping")
     if "contracts_summary" in bundle and not isinstance(bundle["contracts_summary"], Mapping):
         raise ProtocolError(ErrorCode.INVALID_REQUEST, "contracts_summary must be a mapping")
+    if "stage_outputs" in bundle and not isinstance(bundle["stage_outputs"], Mapping):
+        raise ProtocolError(ErrorCode.INVALID_REQUEST, "stage_outputs must be a mapping")
+    if "comparability_warnings" in bundle and not isinstance(bundle["comparability_warnings"], (list, tuple)):
+        raise ProtocolError(ErrorCode.INVALID_REQUEST, "comparability_warnings must be a list")
     return json.loads(encoded.decode("utf-8"))
 
 
@@ -222,6 +251,7 @@ def build_report_bundle(
     access: d.AccessContext | None = None,
     extensions: Mapping[str, object] | None = None,
     changed_files: list[str] | tuple[str, ...] = (),
+    control_attempt_id: str | None = None,
 ) -> dict[str, Any]:
     """Deterministically build a universal looplab.report-bundle/v1 from authority state and verified receipts."""
     wire = d.to_wire(snapshot)
@@ -241,33 +271,54 @@ def build_report_bundle(
     endpoint = str(contract.get("endpoint", ""))
     direction = str(contract.get("direction", "max"))
 
-    def resolve_effective_eval(target: Mapping[str, Any]) -> Mapping[str, Any]:
+    def resolve_effective_eval_for(
+        target: Mapping[str, Any], target_contract: Mapping[str, Any] | None = None,
+    ) -> Mapping[str, Any]:
         if target.get("measurement_validity") in _VALID_MEASUREMENTS:
             return target
         target_id = target["attempt_id"]
+        target_study = target.get("study_id")
         eval_children = [
             row for row in attempts.values()
-            if row.get("study_id") == study_id
+            if row.get("study_id") == target_study
             and row.get("attempt_kind") == "eval"
             and row.get("parent_attempt_id") == target_id
             and row.get("state") in _SUCCESS_STATES
             and row.get("measurement_validity") in _VALID_MEASUREMENTS
-            and experiments.get(row["experiment_id"], {}).get("eval_contract") == contract
+            and (
+                target_contract is None
+                or experiments.get(row["experiment_id"], {}).get("eval_contract") == target_contract
+            )
         ]
         if eval_children:
             return max(eval_children, key=lambda r: (r.get("attempt_no", 1), r["attempt_id"]))
         return target
 
     # Resolve best verified evaluation (either on this attempt or on a settled child SubmitEval).
-    eval_attempt = resolve_effective_eval(attempt)
+    eval_attempt = resolve_effective_eval_for(attempt, contract)
     validity = str(eval_attempt.get("measurement_validity", "NOT_MEASURED"))
     raw_metrics = eval_attempt.get("metrics") if isinstance(eval_attempt.get("metrics"), Mapping) else {}
 
-    # Find matching control baseline under the identical contract and validity level (including child SubmitEval).
+    # Find matching control baseline (explicit cross-study control_attempt_id or same-study control_exp_id).
+    comparability_warnings: list[str] = []
     control_exp_id = experiment.get("control_exp_id")
     control_attempt: Mapping[str, Any] | None = None
     control_eval_attempt: Mapping[str, Any] | None = None
-    if control_exp_id:
+    if control_attempt_id is not None and str(control_attempt_id).strip():
+        from looplab.runtime.compare import resolve_cross_study_attempt
+
+        control_attempt = resolve_cross_study_attempt(wire, str(control_attempt_id), default_study_id=study_id)
+        ctrl_exp = experiments.get(str(control_attempt.get("experiment_id") or ""), {})
+        ctrl_contract = ctrl_exp.get("eval_contract") if isinstance(ctrl_exp.get("eval_contract"), Mapping) else {}
+        control_eval_attempt = resolve_effective_eval_for(control_attempt, ctrl_contract or None)
+        if ctrl_contract and contract and ctrl_contract.get("closure_sha256") != contract.get("closure_sha256"):
+            comparability_warnings.append(
+                f"Control baseline {control_attempt.get('study_id')}:{control_attempt.get('attempt_id')} "
+                f"uses contract {ctrl_contract.get('eval_contract_id')!r} "
+                f"(closure {str(ctrl_contract.get('closure_sha256') or '')[:12]}) vs candidate "
+                f"{contract_id!r} (closure {str(contract.get('closure_sha256') or '')[:12]})."
+            )
+    elif control_exp_id:
         control_pairs: list[tuple[Mapping[str, Any], Mapping[str, Any]]] = []
         for row in attempts.values():
             if (
@@ -276,7 +327,7 @@ def build_report_bundle(
                 and row.get("state") in _SUCCESS_STATES
                 and experiments.get(row["experiment_id"], {}).get("eval_contract") == contract
             ):
-                eff_ctrl = resolve_effective_eval(row)
+                eff_ctrl = resolve_effective_eval_for(row, contract)
                 if eff_ctrl.get("measurement_validity") == validity:
                     control_pairs.append((row, eff_ctrl))
         if control_pairs:
@@ -342,25 +393,60 @@ def build_report_bundle(
             if isinstance(ext.get("metadata"), Mapping):
                 benchmark_attestation["metadata"] = dict(ext["metadata"])
 
+    stage_outputs: dict[str, dict[str, Any]] = {}
+    auto_domain_extensions: dict[str, Any] = {}
     if artifacts is not None and access is not None:
-        for stage in own_stages:
+        for stage in sorted(own_stages, key=lambda s: (s.get("run_no", 1), s.get("stage_id", ""))):
+            stage_id = str(stage.get("stage_id") or "")
             mref = stage.get("output_manifest_ref")
-            if not isinstance(mref, str) or not _HEX64.fullmatch(mref):
+            if not stage_id or not isinstance(mref, str) or not _HEX64.fullmatch(mref):
                 continue
             try:
                 with artifacts.open(d.ArtifactRef(mref), None, access) as stream:
                     manifest = json.loads(stream.read(2 * 1024 * 1024))
                 outputs = manifest.get("outputs", {}) if isinstance(manifest, Mapping) else {}
-                for out_name, tree in outputs.items():
-                    entries = tree.get("entries", ()) if isinstance(tree, Mapping) else ()
-                    if len(entries) == 1 and entries[0].get("sha256"):
-                        blob_sha = entries[0]["sha256"]
-                        with artifacts.open(d.ArtifactRef(blob_sha), None, access) as blob_stream:
-                            raw_bytes = blob_stream.read(MAX_OUTPUT_RECEIPT_BYTES)
-                        if len(raw_bytes) < MAX_OUTPUT_RECEIPT_BYTES:
+                for out_name, tree in sorted(outputs.items()):
+                    if not isinstance(tree, Mapping):
+                        continue
+                    out_key = str(out_name)
+                    is_dir = bool(tree.get("is_directory"))
+                    entries = tree.get("entries", ())
+                    if not isinstance(entries, (list, tuple)):
+                        continue
+                    if is_dir or len(entries) != 1 or not entries[0].get("sha256"):
+                        stage_outputs.setdefault(stage_id, {})[out_key] = {
+                            "is_directory": is_dir,
+                            "manifest_ref": mref,
+                            "entry_count": len(entries),
+                        }
+                        receipt_refs.setdefault(f"{stage_id}/{out_key}", mref)
+                        continue
+                    blob_sha = str(entries[0]["sha256"])
+                    receipt_refs.setdefault(f"{stage_id}/{out_key}", blob_sha)
+                    out_entry: dict[str, Any] = {"is_directory": False, "sha256": blob_sha}
+                    with artifacts.open(d.ArtifactRef(blob_sha), None, access) as blob_stream:
+                        raw_bytes = blob_stream.read(MAX_DOMAIN_EXTENSION_BYTES + 1)
+                    out_entry["bytes_sampled"] = len(raw_bytes)
+                    if len(raw_bytes) <= MAX_DOMAIN_EXTENSION_BYTES and raw_bytes.lstrip().startswith(b"{"):
+                        try:
                             parsed = json.loads(raw_bytes.decode("utf-8"))
-                            if isinstance(parsed, Mapping) and parsed.get("schema") == OUTPUT_RECEIPT_SCHEMA_ID:
-                                receipt_refs[str(parsed.get("output_name") or out_name)] = blob_sha
+                        except (UnicodeDecodeError, ValueError):
+                            parsed = None
+                        if isinstance(parsed, Mapping):
+                            schema_tag = parsed.get("schema")
+                            if schema_tag == OUTPUT_RECEIPT_SCHEMA_ID and len(raw_bytes) < MAX_OUTPUT_RECEIPT_BYTES:
+                                receipt_refs[str(parsed.get("output_name") or out_key)] = blob_sha
+                                out_entry["schema"] = OUTPUT_RECEIPT_SCHEMA_ID
+                                out_entry["receipt"] = dict(parsed)
+                            elif schema_tag == DOMAIN_EXTENSION_SCHEMA_ID:
+                                validated_ext = validate_domain_extension(parsed)
+                                ns_key = validated_ext["namespace"]
+                                auto_domain_extensions[ns_key] = validated_ext["payload"]
+                                out_entry["schema"] = DOMAIN_EXTENSION_SCHEMA_ID
+                                out_entry["namespace"] = ns_key
+                            elif len(raw_bytes) <= MAX_INLINE_STAGE_OUTPUT_BYTES:
+                                out_entry["inline_json"] = dict(parsed)
+                    stage_outputs.setdefault(stage_id, {})[out_key] = out_entry
             except (OSError, ValueError, TypeError, ProtocolError):
                 continue
 
@@ -456,7 +542,10 @@ def build_report_bundle(
         ep_raw = c_metrics.get(c_ep) if c_ep else None
         ep_val = ep_raw if _is_finite_number(ep_raw) else None
         c_delta: float | int | None = None
-        if ep_val is not None and control_exp_id:
+        ctrl_aid_for_contract: str | None = (
+            str(control_attempt["attempt_id"]) if control_attempt is not None else None
+        )
+        if ep_val is not None and ctrl_aid_for_contract is None and control_exp_id:
             ctrl_candidates = [
                 row for row in attempts.values()
                 if row.get("study_id") == study_id
@@ -466,12 +555,14 @@ def build_report_bundle(
             ]
             if ctrl_candidates:
                 latest_ctrl = max(ctrl_candidates, key=lambda r: (r.get("attempt_no", 1), r["attempt_id"]))
-                _, _, ctrl_c_metrics = _find_contract_score(latest_ctrl["attempt_id"], cid)
-                ctrl_ep_raw = ctrl_c_metrics.get(c_ep) if c_ep else None
-                if _is_finite_number(ctrl_ep_raw):
-                    diff = ep_val - ctrl_ep_raw
-                    if _is_finite_number(diff):
-                        c_delta = -diff if c_dir == "min" else diff
+                ctrl_aid_for_contract = str(latest_ctrl["attempt_id"])
+        if ep_val is not None and ctrl_aid_for_contract is not None:
+            _, _, ctrl_c_metrics = _find_contract_score(ctrl_aid_for_contract, cid)
+            ctrl_ep_raw = ctrl_c_metrics.get(c_ep) if c_ep else None
+            if _is_finite_number(ctrl_ep_raw):
+                diff = ep_val - ctrl_ep_raw
+                if _is_finite_number(diff):
+                    c_delta = -diff if c_dir == "min" else diff
         contracts_summary[cid] = {
             "stage_id": sid,
             "endpoint": c_ep,
@@ -482,6 +573,7 @@ def build_report_bundle(
             "metrics": {k: v for k, v in c_metrics.items() if _is_finite_number(v)},
         }
 
+    merged_domain_extensions = {**auto_domain_extensions, **dict(extensions or {})}
     bundle: dict[str, Any] = {
         "schema": REPORT_BUNDLE_SCHEMA_ID,
         "study_id": study_id,
@@ -489,6 +581,8 @@ def build_report_bundle(
         "protocol_rev": int(attempt.get("protocol_rev", 1)),
         "eval_contract_id": contract_id,
         "control_exp_id": control_exp_id,
+        "control_attempt_id": control_attempt["attempt_id"] if control_attempt is not None else None,
+        "control_study_id": control_attempt["study_id"] if control_attempt is not None else None,
         "producer_attempt_id": attempt_id,
         "eval_attempt_id": eval_attempt["attempt_id"] if validity in _VALID_MEASUREMENTS else None,
         "parent_attempt_ids": parents,
@@ -499,20 +593,145 @@ def build_report_bundle(
         "metrics_summary": metrics_summary,
         "contracts_summary": contracts_summary,
         "benchmark_attestation": benchmark_attestation,
+        "stage_outputs": stage_outputs,
         "receipt_refs": receipt_refs,
         "missing_evidence": sorted(dict.fromkeys(missing_evidence)),
-        "domain_extensions": dict(extensions or {}),
+        "comparability_warnings": comparability_warnings,
+        "domain_extensions": merged_domain_extensions,
     }
     return validate_report_bundle(bundle)
 
 
+def render_report_bundle_markdown(
+    bundle: Mapping[str, Any], *, gate_evaluation: Mapping[str, Any] | None = None,
+) -> str:
+    """Render a deterministic universal Markdown report export from a looplab.report-bundle/v1."""
+    lines: list[str] = [
+        f"# LoopLab Report — `{bundle.get('study_id')}` / `{bundle.get('producer_attempt_id')}`",
+        "",
+        f"- **Study:** `{bundle.get('study_id')}` (protocol rev `{bundle.get('protocol_rev')}`)",
+        f"- **Primary Contract:** `{bundle.get('eval_contract_id')}`",
+        f"- **Measurement Validity:** `{bundle.get('measurement_validity')}`",
+        f"- **Scientific Assessment:** `{bundle.get('scientific_assessment')}` "
+        f"(implementation: `{bundle.get('implementation_assessment')}`)",
+    ]
+    if bundle.get("control_attempt_id"):
+        ctrl_study = bundle.get("control_study_id") or bundle.get("study_id")
+        lines.append(f"- **Control Baseline:** `{ctrl_study}:{bundle.get('control_attempt_id')}`")
+    git_prov = bundle.get("git_provenance")
+    if isinstance(git_prov, Mapping) and git_prov.get("git_head_sha"):
+        dirty_tag = " (dirty)" if git_prov.get("git_dirty") else ""
+        lines.append(
+            f"- **Git Provenance:** `{git_prov.get('git_branch') or 'detached'}@"
+            f"{str(git_prov['git_head_sha'])[:12]}`{dirty_tag}"
+        )
+    if gate_evaluation is not None:
+        lines.append(
+            f"- **Gate Evaluation (`{gate_evaluation.get('gate_id')}`):** **`{gate_evaluation.get('status')}`** "
+            f"(passed={gate_evaluation.get('passed_count')}, failed={gate_evaluation.get('failed_count')}, "
+            f"missing={gate_evaluation.get('missing_count')})"
+        )
+
+    warns = bundle.get("comparability_warnings") or ()
+    if warns:
+        lines.append("")
+        for w in warns:
+            lines.append(f"> **Comparability Warning:** {w}")
+
+    metrics_sum = bundle.get("metrics_summary")
+    if isinstance(metrics_sum, Mapping) and metrics_sum:
+        lines.extend([
+            "",
+            "## Metrics Summary",
+            "",
+            "| Metric | Value | Delta vs Control |",
+            "| --- | --- | --- |",
+        ])
+        for mk, entry in sorted(metrics_sum.items()):
+            if not isinstance(entry, Mapping):
+                continue
+            val = entry.get("value")
+            delta = entry.get("delta_vs_ctrl")
+            v_str = "—" if val is None else (f"{val:.4f}" if isinstance(val, float) else str(val))
+            d_str = "—" if delta is None else (f"{delta:+.4f}" if isinstance(delta, float) else f"{delta:+d}")
+            lines.append(f"| `{mk}` | {v_str} | {d_str} |")
+
+    contracts_sum = bundle.get("contracts_summary")
+    if isinstance(contracts_sum, Mapping) and len(contracts_sum) > 1:
+        lines.extend([
+            "",
+            "## Multi-Contract Endpoints",
+            "",
+            "| Contract | Stage | Endpoint | Value | Delta vs Control | Validity |",
+            "| --- | --- | --- | --- | --- | --- |",
+        ])
+        for cid, c_entry in sorted(contracts_sum.items()):
+            if not isinstance(c_entry, Mapping):
+                continue
+            val = c_entry.get("value")
+            delta = c_entry.get("delta_vs_ctrl")
+            v_str = "—" if val is None else (f"{val:.4f}" if isinstance(val, float) else str(val))
+            d_str = "—" if delta is None else (f"{delta:+.4f}" if isinstance(delta, float) else f"{delta:+d}")
+            lines.append(
+                f"| `{cid}` | `{c_entry.get('stage_id')}` | `{c_entry.get('endpoint')}` | "
+                f"{v_str} | {d_str} | `{c_entry.get('measurement_validity')}` |"
+            )
+
+    if gate_evaluation is not None and isinstance(gate_evaluation.get("clauses"), Sequence):
+        lines.extend([
+            "",
+            f"## Gate Clauses (`{gate_evaluation.get('gate_id')}`)",
+            "",
+            "| Clause | Predicate | Status | Reason |",
+            "| --- | --- | --- | --- |",
+        ])
+        for cl in gate_evaluation["clauses"]:
+            if not isinstance(cl, Mapping):
+                continue
+            lines.append(
+                f"| `{cl.get('id')}` | `{cl.get('predicate')}` | **`{cl.get('status')}`** | "
+                f"{cl.get('reason') or 'ok'} |"
+            )
+
+    missing = bundle.get("missing_evidence") or ()
+    if missing:
+        lines.extend(["", "## Missing Evidence", ""])
+        for item in missing:
+            lines.append(f"- `{item}`")
+
+    dom_ext = bundle.get("domain_extensions")
+    if isinstance(dom_ext, Mapping) and dom_ext:
+        lines.extend(["", "## Domain Extensions", ""])
+        for ns_key in sorted(dom_ext):
+            lines.append(f"- **`{ns_key}`**: `{json.dumps(dom_ext[ns_key], sort_keys=True)}`")
+
+    refs = bundle.get("receipt_refs")
+    if isinstance(refs, Mapping) and refs:
+        lines.extend([
+            "",
+            "<details>",
+            "<summary>Verified Artifact & Stage Receipt Digests</summary>",
+            "",
+        ])
+        for r_key, r_sha in sorted(refs.items()):
+            lines.append(f"- `{r_key}`: `{r_sha}`")
+        lines.extend(["", "</details>"])
+
+    return "\n".join(lines) + "\n"
+
+
 __all__ = [
+    "DOMAIN_EXTENSION_SCHEMA_ID",
+    "MAX_DOMAIN_EXTENSION_BYTES",
+    "MAX_INLINE_STAGE_OUTPUT_BYTES",
     "MAX_OUTPUT_RECEIPT_BYTES",
     "OUTPUT_RECEIPT_SCHEMA_ID",
     "REPORT_BUNDLE_SCHEMA_ID",
     "REPORT_CARD_SCHEMA_ID",
     "build_output_receipt",
     "build_report_bundle",
+    "render_report_bundle_markdown",
+    "validate_domain_extension",
     "validate_output_receipt",
     "validate_report_bundle",
     "verify_output_receipt_local",

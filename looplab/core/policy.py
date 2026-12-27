@@ -248,6 +248,62 @@ def _compare_strategy_values(op_type: type[ast.cmpop], left: object, right: obje
     return False
 
 
+def _extract_ast_path(node: ast.expr) -> tuple[str, ...] | None:
+    parts: list[str] = []
+    current: ast.expr = node
+    while isinstance(current, (ast.Attribute, ast.Subscript)):
+        if isinstance(current, ast.Attribute):
+            if not _STRATEGY_IDENTIFIER.fullmatch(current.attr) or current.attr in _FORBIDDEN_STRATEGY_NAMES:
+                return None
+            parts.append(current.attr)
+            current = current.value
+        else:
+            sl = current.slice
+            if (
+                not isinstance(sl, ast.Constant)
+                or type(sl.value) is not str
+                or not sl.value.strip()
+                or len(sl.value) > 96
+                or sl.value.startswith("_")
+                or "\0" in sl.value
+                or sl.value in _FORBIDDEN_STRATEGY_NAMES
+            ):
+                return None
+            parts.append(sl.value)
+            current = current.value
+    if isinstance(current, ast.Name):
+        if not _STRATEGY_IDENTIFIER.fullmatch(current.id) or current.id in _FORBIDDEN_STRATEGY_NAMES:
+            return None
+        parts.append(current.id)
+        parts.reverse()
+        if len(parts) > 4:
+            return None
+        return tuple(parts)
+    return None
+
+
+def _extract_predicate_paths(expression: str) -> tuple[tuple[str, ...], ...]:
+    """Extract all distinct referenced context paths in AST order after validating predicate syntax."""
+    compile_strategy_predicate(expression)
+    tree = ast.parse(expression.strip(), mode="eval")
+    found: list[tuple[str, ...]] = []
+    seen: set[tuple[str, ...]] = set()
+
+    def _walk_paths(node: ast.AST) -> None:
+        if isinstance(node, (ast.Name, ast.Attribute, ast.Subscript)):
+            path = _extract_ast_path(node)
+            if path is not None:
+                if path not in seen:
+                    seen.add(path)
+                    found.append(path)
+                return
+        for child in ast.iter_child_nodes(node):
+            _walk_paths(child)
+
+    _walk_paths(tree.body)
+    return tuple(found)
+
+
 def compile_strategy_predicate(expression: str) -> Callable[[Mapping[str, object]], bool]:
     """Compile a declarative strategy predicate using a closed, side-effect-free AST subset."""
     if type(expression) is not str or not expression.strip() or len(expression) > 1024:
@@ -259,30 +315,12 @@ def compile_strategy_predicate(expression: str) -> Callable[[Mapping[str, object
     if sum(1 for _ in ast.walk(tree)) > 160:
         raise ProtocolError(ErrorCode.INVALID_REQUEST, "Strategy predicate exceeds its complexity limit")
 
-    def extract_path(node: ast.expr) -> tuple[str, ...] | None:
-        parts: list[str] = []
-        current: ast.expr = node
-        while isinstance(current, ast.Attribute):
-            if not _STRATEGY_IDENTIFIER.fullmatch(current.attr) or current.attr in _FORBIDDEN_STRATEGY_NAMES:
-                return None
-            parts.append(current.attr)
-            current = current.value
-        if isinstance(current, ast.Name):
-            if not _STRATEGY_IDENTIFIER.fullmatch(current.id) or current.id in _FORBIDDEN_STRATEGY_NAMES:
-                return None
-            parts.append(current.id)
-            parts.reverse()
-            if len(parts) > 4:
-                return None
-            return tuple(parts)
-        return None
-
     def bind(node: ast.expr) -> Callable[[Mapping[str, object]], object]:
         if isinstance(node, ast.Constant) and _safe_strategy_value(node.value):
             const_val = node.value
             return lambda _ctx: const_val
-        if isinstance(node, (ast.Name, ast.Attribute)):
-            path = extract_path(node)
+        if isinstance(node, (ast.Name, ast.Attribute, ast.Subscript)):
+            path = _extract_ast_path(node)
             if path is None:
                 raise ProtocolError(ErrorCode.INVALID_REQUEST, "Forbidden identifier in strategy predicate")
             return lambda ctx, p=path: _resolve_dotted(ctx, p)
@@ -354,6 +392,292 @@ def evaluate_strategy_predicate(expression: str, context: Mapping[str, object]) 
     return compile_strategy_predicate(expression)(context)
 
 
+def _normalize_gate_blocks(gate_spec: Mapping[str, object]) -> tuple[dict[str, object], ...]:
+    if not isinstance(gate_spec, Mapping):
+        raise ProtocolError(ErrorCode.INVALID_REQUEST, "Gate specification must be a mapping")
+    raw_blocks = gate_spec.get("blocks")
+    raw_checks = gate_spec.get("checks") if gate_spec.get("checks") is not None else gate_spec.get("clauses")
+    if raw_blocks is None and raw_checks is not None:
+        raw_blocks = [{"id": "default", "label": str(gate_spec.get("label") or "Default"), "checks": raw_checks}]
+    if not isinstance(raw_blocks, (list, tuple)) or not raw_blocks or len(raw_blocks) > 64:
+        raise ProtocolError(ErrorCode.INVALID_REQUEST, "Gate specification requires 1..64 blocks or clauses")
+    blocks: list[dict[str, object]] = []
+    seen_blocks: set[str] = set()
+    seen_checks: set[str] = set()
+    for b_item in raw_blocks:
+        if not isinstance(b_item, Mapping):
+            raise ProtocolError(ErrorCode.INVALID_REQUEST, "Each gate block must be a mapping")
+        bid = str(b_item.get("id") or "").strip()
+        if not bid or len(bid) > 96 or bid in seen_blocks:
+            raise ProtocolError(ErrorCode.INVALID_REQUEST, f"Invalid or duplicate gate block ID {bid!r}")
+        seen_blocks.add(bid)
+        checks_in = b_item.get("checks") if b_item.get("checks") is not None else b_item.get("clauses")
+        if not isinstance(checks_in, (list, tuple)) or not checks_in or len(checks_in) > 128:
+            raise ProtocolError(ErrorCode.INVALID_REQUEST, f"Gate block {bid!r} requires 1..128 checks")
+        norm_checks: list[dict[str, object]] = []
+        for c_item in checks_in:
+            if not isinstance(c_item, Mapping):
+                raise ProtocolError(ErrorCode.INVALID_REQUEST, f"Check in block {bid!r} must be a mapping")
+            cid = str(c_item.get("id") or "").strip()
+            expr = c_item.get("expr") if c_item.get("expr") is not None else c_item.get("predicate")
+            if not cid or len(cid) > 96 or cid in seen_checks or not isinstance(expr, str) or not expr.strip():
+                raise ProtocolError(ErrorCode.INVALID_REQUEST, f"Invalid or duplicate gate check {cid!r}")
+            seen_checks.add(cid)
+            compile_strategy_predicate(expr)
+            req = c_item.get("required", True)
+            if type(req) is not bool:
+                raise ProtocolError(ErrorCode.INVALID_REQUEST, f"Gate check {cid!r} 'required' must be a boolean")
+            raw_req_metrics = c_item.get("required_metrics", ())
+            if not isinstance(raw_req_metrics, (list, tuple)) or any(
+                not isinstance(m, str) or not m.strip() for m in raw_req_metrics
+            ):
+                raise ProtocolError(ErrorCode.INVALID_REQUEST, f"Gate check {cid!r} invalid required_metrics")
+            req_base = c_item.get("require_baseline", False)
+            if type(req_base) is not bool:
+                raise ProtocolError(ErrorCode.INVALID_REQUEST, f"Gate check {cid!r} 'require_baseline' must be boolean")
+            norm_checks.append({
+                "id": cid,
+                "label": str(c_item.get("label") or cid),
+                "expr": expr.strip(),
+                "required": req,
+                "required_metrics": tuple(m.strip() for m in raw_req_metrics),
+                "require_baseline": req_base,
+            })
+        blocks.append({
+            "id": bid,
+            "label": str(b_item.get("label") or bid),
+            "checks": tuple(norm_checks),
+        })
+    return tuple(blocks)
+
+
+def validate_gate_spec(gate_spec: Mapping[str, object]) -> None:
+    """Validate structure and compile-check every AST expression in a gate specification."""
+    if not isinstance(gate_spec, Mapping):
+        raise ProtocolError(ErrorCode.INVALID_REQUEST, "Gate specification must be a mapping")
+    req_valid = gate_spec.get("require_valid_measurement", True)
+    if type(req_valid) is not bool:
+        raise ProtocolError(ErrorCode.INVALID_REQUEST, "require_valid_measurement must be a boolean")
+    _normalize_gate_blocks(gate_spec)
+
+
+def evaluate_gate_spec(
+    gate_spec: Mapping[str, object],
+    metrics: Mapping[str, object] | None = None,
+    *,
+    candidate_metrics: Mapping[str, object] | None = None,
+    control_metrics: Mapping[str, object] | None = None,
+    baseline_metrics: Mapping[str, object] | None = None,
+    measurement_validity: str = "VALID_OBSERVED",
+    stage_metrics: Mapping[str, Mapping[str, object]] | None = None,
+) -> dict[str, object]:
+    """Deterministically evaluate a multi-block gate into PASS / FAIL / MISSING (None is never coerced to 0.0)."""
+    validate_gate_spec(gate_spec)
+    blocks_spec = _normalize_gate_blocks(gate_spec)
+    gate_id = str(gate_spec.get("id") or gate_spec.get("gate_id") or "default").strip() or "default"
+    require_valid = bool(gate_spec.get("require_valid_measurement", True))
+
+    eff_metrics = candidate_metrics if candidate_metrics is not None else metrics
+    eff_ctrl = baseline_metrics if baseline_metrics is not None else control_metrics
+
+    clean_metrics: dict[str, object] = {}
+    for k, v in (eff_metrics or {}).items():
+        if v is not None and _safe_strategy_value(v):
+            clean_metrics[str(k)] = v
+    clean_ctrl: dict[str, object] = {}
+    for k, v in (eff_ctrl or {}).items():
+        if v is not None and _safe_strategy_value(v):
+            clean_ctrl[str(k)] = v
+    clean_delta: dict[str, float] = {}
+    for k, mv in clean_metrics.items():
+        cv = clean_ctrl.get(k)
+        if _is_finite_num(mv) and _is_finite_num(cv):
+            diff = float(mv) - float(cv)
+            if isfinite(diff):
+                clean_delta[k] = diff
+    clean_stages: dict[str, dict[str, object]] = {}
+    for sid, smap in (stage_metrics or {}).items():
+        if isinstance(smap, Mapping):
+            clean_stages[str(sid)] = {
+                str(mk): mv for mk, mv in smap.items() if mv is not None and _safe_strategy_value(mv)
+            }
+
+    validity_str = str(measurement_validity or "NOT_MEASURED")
+    is_valid = validity_str in {"VALID_OBSERVED", "VALID_PROTECTED"}
+    validity_ok = (not require_valid) or is_valid
+    context: dict[str, object] = {
+        "metrics": clean_metrics,
+        "ctrl": clean_ctrl,
+        "baseline": clean_ctrl,
+        "delta": clean_delta,
+        "deltas": clean_delta,
+        "stages": clean_stages,
+        "measurement_validity": validity_str,
+        "is_valid": is_valid,
+    }
+
+    required_check_ids: list[str] = []
+    computed_checks: dict[str, dict[str, object]] = {}
+    if require_valid:
+        required_check_ids.append("measurement_validity")
+        val_status = "PASS" if is_valid else ("MISSING" if validity_str == "NOT_MEASURED" else "FAIL")
+        computed_checks["measurement_validity"] = {
+            "id": "measurement_validity",
+            "block": "_trust",
+            "expr": "measurement_validity in ('VALID_OBSERVED', 'VALID_PROTECTED')",
+            "predicate": "measurement_validity in ('VALID_OBSERVED', 'VALID_PROTECTED')",
+            "required": True,
+            "status": val_status,
+            "observed": {"measurement_validity": validity_str},
+            "missing_keys": ["measurement_validity"] if val_status == "MISSING" else [],
+            "reason": "ok" if val_status == "PASS" else f"measurement_validity={validity_str}",
+        }
+
+    block_reports: list[dict[str, object]] = []
+    flat_clauses: list[dict[str, object]] = []
+    checks_passed = 0
+    checks_failed = 0
+    checks_missing = 0
+    checks_total = 0
+
+    for block in blocks_spec:
+        bid = str(block["id"])
+        blabel = str(block["label"])
+        b_checks: list[dict[str, object]] = []
+        b_pass = b_fail = b_miss = 0
+        req_fail = req_miss = 0
+        for check in block["checks"]:  # type: ignore[union-attr]
+            cid = str(check["id"])
+            expr = str(check["expr"])
+            req = bool(check["required"])
+            req_metrics: tuple[str, ...] = check.get("required_metrics", ())  # type: ignore[assignment]
+            req_base = bool(check.get("require_baseline", False))
+            if req:
+                required_check_ids.append(cid)
+            paths = _extract_predicate_paths(expr)
+            observed: dict[str, object] = {}
+            missing_keys: list[str] = []
+            if req_base and not clean_ctrl:
+                missing_keys.append("baseline")
+            for rm in req_metrics:
+                if rm not in clean_metrics:
+                    missing_keys.append(f"metrics.{rm}")
+                if req_base and rm not in clean_ctrl:
+                    missing_keys.append(f"baseline.{rm}")
+            for p in paths:
+                key_label = ".".join(p)
+                val = _resolve_dotted(context, p)
+                observed[key_label] = val
+                if val is None and key_label not in missing_keys:
+                    missing_keys.append(key_label)
+            reason_str = "ok"
+            if missing_keys:
+                status = "MISSING"
+                reason_str = f"missing: {', '.join(missing_keys)}"
+                b_miss += 1
+                checks_missing += 1
+                if req:
+                    req_miss += 1
+            else:
+                passed = compile_strategy_predicate(expr)(context)
+                if passed:
+                    status = "PASS"
+                    b_pass += 1
+                    checks_passed += 1
+                else:
+                    status = "FAIL"
+                    reason_str = f"predicate false ({observed})"
+                    b_fail += 1
+                    checks_failed += 1
+                    if req:
+                        req_fail += 1
+            checks_total += 1
+            c_row: dict[str, object] = {
+                "id": cid,
+                "label": str(check["label"]),
+                "block": bid,
+                "expr": expr,
+                "predicate": expr,
+                "required": req,
+                "status": status,
+                "observed": observed,
+                "missing_keys": missing_keys,
+                "reason": reason_str,
+            }
+            b_checks.append(c_row)
+            flat_clauses.append(c_row)
+            computed_checks[cid] = c_row
+        if req_fail > 0:
+            b_status = "FAIL"
+        elif req_miss > 0:
+            b_status = "MISSING"
+        else:
+            b_status = "PASS"
+        block_reports.append({
+            "id": bid,
+            "label": blabel,
+            "status": b_status,
+            "passed_count": b_pass,
+            "failed_count": b_fail,
+            "missing_count": b_miss,
+            "total_count": len(b_checks),
+            "checks": b_checks,
+        })
+
+    blocks_passed = sum(1 for b in block_reports if b["status"] == "PASS")
+    blocks_total = len(block_reports)
+    has_req_fail = any(
+        computed_checks[cid]["status"] == "FAIL" for cid in required_check_ids
+    )
+    has_req_missing = any(
+        computed_checks[cid]["status"] == "MISSING" for cid in required_check_ids
+    )
+    overall_pass = validity_ok and not has_req_fail and not has_req_missing
+    if overall_pass:
+        overall_status = "PASS"
+        recommended = "GO"
+    elif has_req_fail:
+        overall_status = "FAIL"
+        recommended = "REVIEW_FAIL"
+    else:
+        overall_status = "MISSING"
+        recommended = "INCOMPLETE"
+
+    input_digest = content_digest({
+        "gate_id": gate_id,
+        "measurement_validity": validity_str,
+        "metrics": clean_metrics,
+        "ctrl": clean_ctrl,
+        "stages": clean_stages,
+        "required_check_ids": required_check_ids,
+    })
+    return {
+        "schema": "looplab.gate_receipt/v1",
+        "gate_id": gate_id,
+        "status": overall_status,
+        "description": str(gate_spec.get("description") or ""),
+        "input_digest": input_digest,
+        "measurement_validity": validity_str,
+        "require_valid_measurement": require_valid,
+        "validity_ok": validity_ok,
+        "required_check_ids": required_check_ids,
+        "computed_checks": computed_checks,
+        "clauses": flat_clauses,
+        "blocks": block_reports,
+        "blocks_passed": blocks_passed,
+        "blocks_total": blocks_total,
+        "checks_passed": checks_passed,
+        "checks_failed": checks_failed,
+        "checks_missing": checks_missing,
+        "checks_total": checks_total,
+        "passed_count": checks_passed,
+        "failed_count": checks_failed,
+        "missing_count": checks_missing,
+        "overall_pass": overall_pass,
+        "recommended_decision": recommended,
+    }
+
+
 def validate_strategy_predicates(strategy: Mapping[str, object] | None) -> None:
     """Compile-check every AST predicate declared inside an experiment_strategy mapping."""
     if not strategy:
@@ -374,6 +698,11 @@ def validate_strategy_predicates(strategy: Mapping[str, object] | None) -> None:
     for obj in strategy.get("pareto_objectives") or ():
         if isinstance(obj, Mapping) and obj.get("constraint") is not None:
             compile_strategy_predicate(str(obj["constraint"]))
+    if strategy.get("gate_spec") is not None:
+        raw_gate = strategy["gate_spec"]
+        if not isinstance(raw_gate, Mapping):
+            raise ProtocolError(ErrorCode.INVALID_REQUEST, "experiment_strategy.gate_spec must be a mapping")
+        validate_gate_spec(raw_gate)
 
 
 def _pareto_frontier(

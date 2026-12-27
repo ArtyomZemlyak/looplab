@@ -5,19 +5,23 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from hashlib import sha256
+import json
 from pathlib import Path
 import re
 from typing import Any
 
 import yaml
 
+from looplab.core.policy import validate_gate_spec
 from looplab.protocol import dto as d
 from looplab.protocol.errors import ErrorCode, ProtocolError
-from looplab.runtime.workspace import contained_path, secure_regular
+from looplab.runtime.workspace import contained_path, relative_path, secure_regular
 
 EVALUATORS_SCHEMA_ID = "looplab.evaluators/v1"
 REPORTING_SCHEMA_ID = "looplab.reporting/v1"
 DOCTOR_SCHEMA_ID = "looplab.doctor/v1"
+GATES_SCHEMA_ID = "looplab.gates/v1"
+SNAPSHOT_SCHEMA_ID = "looplab.snapshot/v1"
 _MAX_YAML_BYTES = 256 * 1024
 _HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 
@@ -28,6 +32,7 @@ class LoadedEvaluator:
     argv: tuple[str, ...]
     closure_files: tuple[str, ...] = ()
     description: str = ""
+    tags: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +44,8 @@ class ProjectConfig:
     reporting: Mapping[str, object] = field(default_factory=dict)
     doctor: Mapping[str, object] = field(default_factory=dict)
     warnings: tuple[str, ...] = ()
+    gates: Mapping[str, Mapping[str, object]] = field(default_factory=dict)
+    snapshot: Mapping[str, object] = field(default_factory=dict)
 
     @property
     def contracts(self) -> tuple[d.EvalContract, ...]:
@@ -124,7 +131,7 @@ def load_project_evaluators(
     allowed_fields = {
         "eval_contract_id", "release_id", "endpoint", "direction", "comparator",
         "statistical_family", "inferential_tier", "protected_release_digest",
-        "argv", "closure_files", "closure_sha256", "description",
+        "argv", "closure_files", "closure_sha256", "description", "tags",
     }
     loaded: list[LoadedEvaluator] = []
     seen: set[str] = set()
@@ -224,11 +231,16 @@ def load_project_evaluators(
             inferential_tier=tier,
             protected_release_digest=protected_digest,
         )
+        raw_tags = entry.get("tags", ())
+        if not isinstance(raw_tags, (list, tuple)) or any(not isinstance(t, str) or not t.strip() for t in raw_tags):
+            raise ProtocolError(ErrorCode.INVALID_REQUEST, f"Evaluator {contract_id!r} tags must be non-empty strings")
+        tags = tuple(dict.fromkeys(t.strip() for t in raw_tags))
         loaded.append(LoadedEvaluator(
             contract=contract,
             argv=argv,
             closure_files=closure_files,
             description=str(entry.get("description", "")),
+            tags=tags,
         ))
     return tuple(loaded)
 
@@ -286,12 +298,105 @@ def load_project_doctor(workspace: Path) -> dict[str, object]:
     return dict(doc)
 
 
+def load_project_gates(workspace: Path) -> dict[str, dict[str, object]]:
+    """Load and validate universal gate specs from .looplab/gates.yaml and .looplab/gates/*.{yaml,yml,json}."""
+    cfg_dir = locate_project_config_dir(workspace)
+    if cfg_dir is None:
+        return {}
+    found: dict[str, dict[str, object]] = {}
+    gates_file = cfg_dir / "gates.yaml"
+    if gates_file.exists():
+        doc = _read_yaml_object(gates_file)
+        schema = doc.get("schema_version", GATES_SCHEMA_ID)
+        if schema != GATES_SCHEMA_ID:
+            raise ProtocolError(
+                ErrorCode.INVALID_REQUEST,
+                f"Unsupported gates schema_version {schema!r}; expected {GATES_SCHEMA_ID!r}",
+            )
+        raw_gates = doc.get("gates", {})
+        if isinstance(raw_gates, Mapping):
+            for gate_id, spec in raw_gates.items():
+                if not isinstance(spec, Mapping):
+                    raise ProtocolError(ErrorCode.INVALID_REQUEST, f"Gate {gate_id!r} must be a mapping")
+                normalized = dict(spec)
+                normalized.setdefault("gate_id", str(gate_id))
+                validate_gate_spec(normalized)
+                found[str(gate_id)] = normalized
+        elif isinstance(raw_gates, list):
+            for item in raw_gates:
+                if not isinstance(item, Mapping) or not str(item.get("gate_id") or "").strip():
+                    raise ProtocolError(ErrorCode.INVALID_REQUEST, "Each gate entry requires a gate_id")
+                gid = str(item["gate_id"]).strip()
+                normalized = dict(item)
+                validate_gate_spec(normalized)
+                found[gid] = normalized
+        else:
+            raise ProtocolError(ErrorCode.INVALID_REQUEST, "gates.yaml requires a 'gates' mapping or list")
+    gates_dir = cfg_dir / "gates"
+    if gates_dir.is_dir() and not gates_dir.is_symlink():
+        for item in sorted(gates_dir.iterdir()):
+            if item.is_symlink() or not item.is_file():
+                continue
+            if item.suffix.lower() not in {".yaml", ".yml", ".json"}:
+                continue
+            if item.suffix.lower() == ".json":
+                with secure_regular(item) as stream:
+                    raw = stream.read(_MAX_YAML_BYTES + 1)
+                if len(raw) > _MAX_YAML_BYTES:
+                    raise ProtocolError(ErrorCode.INVALID_REQUEST, f"Gate file {item.name} exceeds size limit")
+                parsed = json.loads(raw.decode("utf-8"))
+                if not isinstance(parsed, dict):
+                    raise ProtocolError(ErrorCode.INVALID_REQUEST, f"Gate file {item.name} must contain an object")
+                doc = parsed
+            else:
+                doc = _read_yaml_object(item)
+            gid = str(doc.get("gate_id") or item.stem).strip()
+            normalized = {k: v for k, v in doc.items() if k != "schema_version"}
+            normalized.setdefault("gate_id", gid)
+            validate_gate_spec(normalized)
+            found[gid] = normalized
+    return found
+
+
+def load_project_snapshot_config(workspace: Path) -> dict[str, object]:
+    """Load optional .looplab/snapshot.yaml (explicit snapshot_include allowlist for untracked artifacts)."""
+    cfg_dir = locate_project_config_dir(workspace)
+    if cfg_dir is None:
+        return {}
+    snap_file = cfg_dir / "snapshot.yaml"
+    if not snap_file.exists():
+        return {}
+    doc = _read_yaml_object(snap_file)
+    schema = doc.get("schema_version", SNAPSHOT_SCHEMA_ID)
+    if schema != SNAPSHOT_SCHEMA_ID:
+        raise ProtocolError(
+            ErrorCode.INVALID_REQUEST,
+            f"Unsupported snapshot schema_version {schema!r}; expected {SNAPSHOT_SCHEMA_ID!r}",
+        )
+    raw_inc = doc.get("snapshot_include", ())
+    if not isinstance(raw_inc, (list, tuple)) or any(not isinstance(p, str) or not p.strip() for p in raw_inc):
+        raise ProtocolError(ErrorCode.INVALID_REQUEST, "snapshot.yaml snapshot_include must be a list of paths")
+    normalized_inc: list[str] = []
+    for raw_p in raw_inc:
+        rel = relative_path(raw_p.strip())
+        if any(part.lower() in {".git", ".looplab"} for part in rel.parts):
+            raise ProtocolError(
+                ErrorCode.INVALID_REQUEST,
+                f"snapshot_include cannot reference .git or .looplab metadata: {raw_p!r}",
+            )
+        normalized_inc.append(rel.as_posix())
+    return {
+        "schema_version": SNAPSHOT_SCHEMA_ID,
+        "snapshot_include": tuple(dict.fromkeys(normalized_inc)),
+    }
+
+
 def discover_project_config(workspace: Path) -> ProjectConfig:
-    """Auto-discover evaluators, templates, reporting, and doctor config from <workspace>/.looplab/."""
+    """Auto-discover evaluators, templates, reporting, doctor, gates, and snapshot config from <workspace>/.looplab/."""
     root = Path(workspace).resolve()
     cfg_dir = locate_project_config_dir(root)
     if cfg_dir is None:
-        return ProjectConfig(root, None, (), {}, {}, {}, ())
+        return ProjectConfig(root, None, (), {}, {}, {}, (), {}, {})
     warnings: list[str] = []
     return ProjectConfig(
         workspace=root,
@@ -301,20 +406,26 @@ def discover_project_config(workspace: Path) -> ProjectConfig:
         reporting=load_project_reporting(root),
         doctor=load_project_doctor(root),
         warnings=tuple(warnings),
+        gates=load_project_gates(root),
+        snapshot=load_project_snapshot_config(root),
     )
 
 
 __all__ = [
     "DOCTOR_SCHEMA_ID",
     "EVALUATORS_SCHEMA_ID",
+    "GATES_SCHEMA_ID",
     "LoadedEvaluator",
     "ProjectConfig",
     "REPORTING_SCHEMA_ID",
+    "SNAPSHOT_SCHEMA_ID",
     "compute_closure_digest",
     "discover_project_config",
     "load_project_doctor",
     "load_project_evaluators",
+    "load_project_gates",
     "load_project_reporting",
+    "load_project_snapshot_config",
     "load_project_templates",
     "locate_project_config_dir",
 ]

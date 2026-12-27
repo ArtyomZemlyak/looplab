@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, Protocol, TextIO
 from urllib.parse import quote, urlencode
 from uuid import uuid4
 
+from looplab import __version__ as _LOOPLAB_VERSION
 from looplab.clients import guide
 from looplab.clients.sdk import LoopLabClient, Reply, json_object
 from looplab.protocol.commands import COMMANDS, verb_spec
@@ -181,17 +182,32 @@ def _flag(parser: argparse.ArgumentParser, name: str, schema: dict) -> None:
     if "anyOf" in schema:
         schema = next(option for option in schema["anyOf"] if option.get("type") != "null")
     option = "--" + name.replace("_", "-")
+    opt_names = (option, "--study") if name == "study_id" else (option,)
     options = {"default": argparse.SUPPRESS, "dest": name}
     if schema.get("type") == "boolean":
-        parser.add_argument(option, action=argparse.BooleanOptionalAction, **options)
+        parser.add_argument(*opt_names, action=argparse.BooleanOptionalAction, **options)
     elif schema.get("type") == "array":
         item = schema["items"]
         parser.add_argument(
-            option, action=_ArrayAppendAction, field_name=name, item_type=item.get("type"), **options,
+            *opt_names, action=_ArrayAppendAction, field_name=name, item_type=item.get("type"), **options,
         )
     else:
         convert = {"number": float, "integer": int, "object": json_object}.get(schema.get("type"), str)
-        parser.add_argument(option, type=convert, choices=schema.get("enum"), **options)
+        parser.add_argument(*opt_names, type=convert, choices=schema.get("enum"), **options)
+
+
+def _add_subparser_globals(
+    sub: argparse.ArgumentParser, *, has_state_dir: bool = False, has_socket: bool = False,
+) -> None:
+    sub.add_argument("--table", "--human", action="store_true", dest="as_table", default=argparse.SUPPRESS,
+                     help="Render human-readable ASCII table instead of compact JSON")
+    sub.add_argument("--url", dest="global_url", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    if not has_socket:
+        sub.add_argument("--socket", dest="global_socket", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    if not has_state_dir:
+        sub.add_argument(
+            "--state-dir", dest="global_state_dir", type=Path, default=argparse.SUPPRESS, help=argparse.SUPPRESS,
+        )
 
 
 def _branch_flags(parser: argparse.ArgumentParser) -> None:
@@ -234,7 +250,10 @@ def _branch_options(options) -> dict:
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="ll", description="LoopLab study and experiment controls")
+    parser.add_argument("--version", action="version", version=f"looplab {_LOOPLAB_VERSION}")
     parser.add_argument("--json", action="store_true", dest="as_json")
+    parser.add_argument("--table", "--human", action="store_true", dest="as_table",
+                        help="Render human-readable ASCII table instead of compact JSON")
     parser.add_argument("--socket", dest="global_socket", default=None,
                         help="Unix domain socket path for the local LoopLab control plane")
     parser.add_argument("--url", dest="global_url", default=None,
@@ -245,6 +264,7 @@ def _parser() -> argparse.ArgumentParser:
     for name in (*COMMANDS, "wait"):
         command = verbs.add_parser(name, help=verb_spec(name).description)
         command.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
+        _add_subparser_globals(command)
         command.add_argument("--request", metavar="JSON|@FILE|-", help="Canonical request or JSON input file")
         for field, schema in _properties(command_schema(name)).items():
             _flag(command, field, schema)
@@ -253,6 +273,8 @@ def _parser() -> argparse.ArgumentParser:
         if name == "start":
             command.add_argument("--contract", dest="contract_ids", action="append", default=None,
                                  help="Evaluation contract ID (auto-resolved from .looplab/evaluators.yaml if present)")
+            command.add_argument("--all-contracts", action="store_true", default=False,
+                                 help="Register all contracts discovered in .looplab/evaluators.yaml")
             command.add_argument("--task-key", default=None, help="Task key for shorthand study creation")
             command.add_argument("--endpoint", default=None, help="Primary metric name for shorthand contract")
             command.add_argument("--direction", choices=["max", "min"], default=None,
@@ -266,8 +288,6 @@ def _parser() -> argparse.ArgumentParser:
                                  help="Project workspace directory for .looplab/ auto-discovery")
         if name == "wait":
             command.add_argument("subject", nargs="*", help="Targets to wait for")
-            command.add_argument("--study", dest="study_id", default=argparse.SUPPRESS,
-                                 help="Wait for attempts/stages within this study")
             command.add_argument("--any", dest="wait_any", action="store_true", default=False,
                                  help="Return as soon as any matching attempt or stage settles")
         if name == "status":
@@ -288,12 +308,13 @@ def _parser() -> argparse.ArgumentParser:
             command.add_argument("--submission-id", default=None,
                                  help="Stable idempotency batch ID for multi-arm recipe submission")
     onboarding = verbs.add_parser("guide", help="Read the FreeHand guide or generate onboarding files")
+    _add_subparser_globals(onboarding)
     onboarding.add_argument("--workspace", type=Path)
     onboarding.add_argument("--role")
     onboarding.add_argument("--skill")
     onboarding.add_argument("--skills", action="store_true", help="List available builtin, pack, and project skills")
     onboarding.add_argument("--compact", action="store_true",
-                            help="Print a <= 1.5 KiB one-screen LoopLab v2.3 quick card")
+                            help="Print a <= 1.5 KiB one-screen LoopLab v2.5 quick card")
     onboarding.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
     onboarding.add_argument("--generate", type=Path, metavar="DIRECTORY")
     onboarding.add_argument("--hook", choices=["PreToolUse", "Stop"])
@@ -302,7 +323,8 @@ def _parser() -> argparse.ArgumentParser:
     onboarding.add_argument("--guidance", choices=[dial.value for dial in AgentGuidanceDial])
     pipeline = verbs.add_parser("pipeline", help="View or configure the Director shelves")
     pipeline.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
-    pipeline.add_argument("--study-id")
+    _add_subparser_globals(pipeline)
+    pipeline.add_argument("--study", "--study-id", dest="study_id")
     pipeline.add_argument("operation", choices=["show", "set", "run"], default="show", nargs="?")
     pipeline.add_argument("blade_id", nargs="?")
     pipeline.add_argument("enforcement", choices=["off", "async", "advisory", "blocking"], nargs="?")
@@ -313,10 +335,11 @@ def _parser() -> argparse.ArgumentParser:
         help="Submit and wait for an authority-managed Stage DAG",
         epilog="Example: ll run --study-id s1 --gpus 2 --from parent --vs ctrl --cmd 'python train.py'",
     )
+    _add_subparser_globals(run)
     _stage_flags(run)
     _branch_flags(run)
     run.add_argument("--forbid-dirty-git", action="store_true")
-    run.add_argument("--study-id", required=True)
+    run.add_argument("--study", "--study-id", dest="study_id", required=True)
     run.add_argument("--detached", action="store_true", help="Run a local DAG outside the study ledger")
     run.add_argument("--idempotency-key")
     run.add_argument("--no-wait", action="store_true")
@@ -336,8 +359,9 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--resume-from", metavar="STAGE")
     run.add_argument("--resume-from-checkpoint", type=Path, metavar="FILE")
     wrap = verbs.add_parser("wrap", help="Run and observe a local shell command")
+    _add_subparser_globals(wrap)
     _branch_flags(wrap)
-    wrap.add_argument("--study-id")
+    wrap.add_argument("--study", "--study-id", dest="study_id")
     wrap.add_argument("--eval-contract-id")
     wrap.add_argument("--run-dir", type=Path)
     wrap.add_argument("--cwd", type=Path)
@@ -347,9 +371,10 @@ def _parser() -> argparse.ArgumentParser:
         help="Observe an unmanaged directory or live PID read-only",
         epilog="Example: ll adopt /path/run_dir --study-id s1  (or: ll adopt 12345 --run-dir /path/dir --study-id s1)",
     )
+    _add_subparser_globals(adopt)
     _branch_flags(adopt)
     adopt.add_argument("target", help="Run directory path or live/stopped numeric PID")
-    adopt.add_argument("--study-id")
+    adopt.add_argument("--study", "--study-id", dest="study_id")
     adopt.add_argument("--eval-contract-id")
     adopt.add_argument("--store", type=Path)
     adopt.add_argument("--run-dir", type=Path)
@@ -381,29 +406,34 @@ def _parser() -> argparse.ArgumentParser:
                              help="Priority for the retry attempt (urgent|high|normal|low|<int>)")
     stage_retry.add_argument("--idempotency-key", default=None)
     stage_retry.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
+    _add_subparser_globals(stage_retry)
 
     stage_cleanup = stage_sub.add_parser(
         "cleanup",
         help="Safely remove completed stage-work/ directories while preserving all active invocations",
     )
-    stage_cleanup.add_argument("--state-dir", type=Path, default=_state_dir())
+    stage_cleanup.add_argument("--state-dir", type=Path, default=None)
     stage_cleanup.add_argument("--study", "--study-id", dest="study_id", default=None,
                                help="Limit cleanup to completed stages of one study")
     stage_cleanup.add_argument("--keep-last", type=int, default=0,
                                help="Keep the N most recent completed stage-work directories")
+    stage_cleanup.add_argument("--keep-failed", action="store_true", default=False,
+                               help="Preserve FAILED/CRASHED/TIMED_OUT stage-work directories for post-mortem debug")
     stage_cleanup.add_argument("--older-than-hours", type=float, default=0.0,
                                help="Only remove completed stage-work directories older than this many hours")
     stage_cleanup.add_argument("--dry-run", action="store_true", default=False,
                                help="Report what would be removed without deleting files")
     stage_cleanup.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
+    _add_subparser_globals(stage_cleanup, has_state_dir=True)
 
-    study_parser = verbs.add_parser("study", help="Hot-amend study pipeline specs without stopping running fits")
+    study_parser = verbs.add_parser("study", help="Hot-amend study pipelines or compact completed study journals")
     study_sub = study_parser.add_subparsers(dest="study_action", required=True)
     amend_pipe = study_sub.add_parser(
         "amend-pipeline",
         help="Patch unstarted WAITING stages in-flight without killing running stages",
     )
-    amend_pipe.add_argument("study_id", help="Study ID to amend")
+    amend_pipe.add_argument("study_id", nargs="?", default=None, help="Study ID to amend")
+    amend_pipe.add_argument("--study", "--study-id", dest="study_flag", default=None, help="Study ID to amend")
     amend_pipe.add_argument("--stage", dest="stage_id", help="Single stage ID to patch")
     amend_pipe.add_argument("--argv", help="Replacement argv as a JSON array (used with --stage)")
     amend_pipe.add_argument("--spec", metavar="JSON|YAML|@FILE",
@@ -421,12 +451,32 @@ def _parser() -> argparse.ArgumentParser:
     amend_pipe.add_argument("--preview", action="store_true", default=False)
     amend_pipe.add_argument("--idempotency-key", default=None)
     amend_pipe.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
+    _add_subparser_globals(amend_pipe)
+
+    study_compact = study_sub.add_parser(
+        "compact",
+        help="Archive completed studies' events to .jsonl.gz and compact intermediate RUNNING journal pulses",
+    )
+    study_compact.add_argument("study_pos", nargs="?", default=None, help="Optional single terminal study ID")
+    study_compact.add_argument("--study", "--study-id", dest="study_id", default=None,
+                               help="Optional single terminal study ID")
+    study_compact.add_argument("--state-dir", type=Path, default=None)
+    study_compact.add_argument("--archive-dir", type=Path, default=None,
+                               help="Destination directory for <study>.events.jsonl.gz archives")
+    study_compact.add_argument("--namespace", default=os.getenv("LOOPLAB_NAMESPACE", "local"))
+    study_compact.add_argument("--dry-run", action="store_true", default=False)
+    study_compact.add_argument("--vacuum", action="store_true", default=False,
+                               help="Run SQLite VACUUM when control plane listener is stopped")
+    study_compact.add_argument("--volatile-demo", action="store_true", default=False)
+    study_compact.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
+    _add_subparser_globals(study_compact, has_state_dir=True)
 
     queue_parser = verbs.add_parser("queue", help="Inspect queue order or inject urgent runs")
     queue_sub = queue_parser.add_subparsers(dest="queue_action", required=True)
     q_list = queue_sub.add_parser("list", help="List queued, parked, and running attempts by priority")
     q_list.add_argument("--study", "--study-id", dest="study_id")
     q_list.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
+    _add_subparser_globals(q_list)
     q_inject = queue_sub.add_parser("inject", help="Promote a queued/parked attempt or submit an urgent run")
     q_inject.add_argument("--study", "--study-id", dest="study_id", required=True)
     q_inject.add_argument("--priority", default="urgent",
@@ -443,12 +493,14 @@ def _parser() -> argparse.ArgumentParser:
     q_inject.add_argument("--allow-gpu-indices", action="store_true", default=False)
     q_inject.add_argument("--reason", default="Urgent queue injection")
     q_inject.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
+    _add_subparser_globals(q_inject)
 
     doctor_parser = verbs.add_parser("doctor", help="Run fast read-only local health and config diagnostics")
-    doctor_parser.add_argument("--state-dir", type=Path, default=_state_dir())
+    doctor_parser.add_argument("--state-dir", type=Path, default=None)
     doctor_parser.add_argument("--workspace", type=Path, default=None)
     doctor_parser.add_argument("--min-free-gib", type=float, default=1.0)
     doctor_parser.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
+    _add_subparser_globals(doctor_parser, has_state_dir=True)
 
     verbs.add_parser("port-test", help="Verify an adapter contract")
     for command in (run, wrap, adopt):
@@ -456,13 +508,13 @@ def _parser() -> argparse.ArgumentParser:
     for verb in ("serve", "ui"):
         serve = verbs.add_parser(verb, help=f"Start the local {'web UI' if verb == 'ui' else 'control plane'}")
         serve.add_argument("--factory", default=os.getenv("LOOPLAB_SERVICE_FACTORY"), metavar="MODULE:CALLABLE")
-        serve.add_argument("--state-dir", type=Path, default=_state_dir())
+        serve.add_argument("--state-dir", type=Path, default=None)
         serve.add_argument("--workspace", type=Path, default=None,
                            help="Project workspace directory for .looplab/evaluators.yaml auto-discovery")
         serve.add_argument("--agent-registry", type=Path, action="append", default=[],
                            help="Owner-managed YAML descriptions of trusted agent launchers")
         serve.add_argument("--volatile-demo", action="store_true", help="Use ephemeral local state for a CPU demo")
-        serve.add_argument("--socket", default=os.getenv("LOOPLAB_SOCKET"))
+        serve.add_argument("--socket", default=None)
         serve.add_argument("--host")
         serve.add_argument("--port", type=int)
         serve.add_argument("--no-unix-socket", action="store_true")
@@ -472,29 +524,34 @@ def _parser() -> argparse.ArgumentParser:
         serve.add_argument("--cert")
         serve.add_argument("--key")
         serve.add_argument("--namespace", default=os.getenv("LOOPLAB_NAMESPACE", "local"))
+        _add_subparser_globals(serve, has_state_dir=True, has_socket=True)
     recover = verbs.add_parser("recover-local", help="Reconcile an exact local invocation with the listener stopped")
     recover.add_argument("invocation", nargs="?")
     recover.add_argument("--all", action="store_true")
     recover.add_argument("--list", action="store_true")
     recover.add_argument("--factory", default=os.getenv("LOOPLAB_SERVICE_FACTORY"), metavar="MODULE:CALLABLE")
     recover.add_argument("--cancel", action="store_true", help="Request cancellation before reconciliation")
-    recover.add_argument("--state-dir", type=Path, default=_state_dir())
+    recover.add_argument("--state-dir", type=Path, default=None)
     recover.add_argument("--namespace", default=os.getenv("LOOPLAB_NAMESPACE", "local"))
-    recover.add_argument("--socket", default=os.getenv("LOOPLAB_SOCKET"))
+    recover.add_argument("--socket", default=None)
     recover.add_argument("--volatile-demo", action="store_true")
+    _add_subparser_globals(recover, has_state_dir=True, has_socket=True)
     backup = verbs.add_parser("backup", help="Export closed SQLite snapshots to a durable directory")
-    backup.add_argument("--state-dir", type=Path, default=_state_dir())
+    backup.add_argument("--state-dir", type=Path, default=None)
     destination = os.getenv("LOOPLAB_BACKUP_DIR")
     backup.add_argument("--to", type=Path, default=destination, required=not destination)
     backup.add_argument("--keep-last", type=int, default=5)
+    _add_subparser_globals(backup, has_state_dir=True)
     restore = verbs.add_parser("restore", help="Restore a journal snapshot into a new local directory")
     restore.add_argument("snapshot", type=Path)
     restore.add_argument("--to", required=True, type=Path)
+    _add_subparser_globals(restore)
     for operation in (backup, restore):
         operation.add_argument("--timeout-s", type=float, default=60)
         operation.add_argument("--volatile-demo", action="store_true")
     verify = verbs.add_parser("verify-state", help="Read-only SQLite integrity checks")
-    verify.add_argument("--state-dir", type=Path, default=_state_dir())
+    verify.add_argument("--state-dir", type=Path, default=None)
+    _add_subparser_globals(verify, has_state_dir=True)
     amend = verbs.add_parser(
         "amend",
         help="Preview or submit a protocol or queue amendment",
@@ -535,32 +592,118 @@ def _parser() -> argparse.ArgumentParser:
     ])
     verdict = verbs.add_parser(
         "verdict",
-        help="Record a scoped scientific decision on a settled attempt",
+        help="Record a scoped scientific decision or evaluate a multi-metric gate on a settled attempt",
         epilog="Example: ll verdict <attempt_id> --study s1 --decision GO --impl CLEAN --summary 'Beats control'",
     )
-    verdict.add_argument("attempt_id", help="Attempt ID (or unique >=8-char prefix)")
+    verdict.add_argument("attempt_id", help="Attempt ID (or 'evaluate' to run automated multi-metric gate check)")
+    verdict.add_argument("eval_target", nargs="?", default=None, help="Target attempt ID when first arg is 'evaluate'")
     verdict.add_argument("--study", "--study-id", dest="study_id")
-    verdict.add_argument("--decision", choices=["GO", "PIVOT", "KILL", "INCONCLUSIVE"], required=True)
+    verdict.add_argument("--decision", choices=["GO", "PIVOT", "KILL", "INCONCLUSIVE"], default=None)
     verdict.add_argument("--evidence", action="append", default=[])
     verdict.add_argument("--impl", choices=[
         "CLEAN", "DEFECTIVE_IMPL", "INERT_PATH", "LEAKAGE_DETECTED",
-    ], required=True)
+    ], default=None)
     verdict.add_argument("--scope", choices=["implementation", "hypothesis"])
-    verdict.add_argument("--summary", required=True)
+    verdict.add_argument("--summary", default=None)
+    verdict.add_argument("--gate", default=None, help="Gate ID in .looplab/gates.yaml, @path, or inline JSON/YAML")
+    verdict.add_argument("--vs", dest="vs_anchor", default=None,
+                         help="Baseline anchor (<study:attempt> or <attempt/arm>) for delta gate clauses")
+    verdict.add_argument("--record", action="store_true", default=False,
+                         help="Persist verified gate receipt in CAS and submit formal verdict on PASS/FAIL")
+    verdict.add_argument("--on-fail", choices=["INCONCLUSIVE", "PIVOT", "KILL"], default="INCONCLUSIVE",
+                         help="Scientific decision recorded when --record is used and gate status is FAIL")
+    verdict.add_argument("--workspace", type=Path, default=None)
+    for command in (amend, cancel, lineage, verdict):
+        _add_subparser_globals(command)
     for command in (verify, amend, cancel, lineage, verdict):
         command.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
-    report_parser = verbs.add_parser("report", help="Build deterministic report bundles or open report obligations")
+
+    compare_parser = verbs.add_parser("compare", help="Cross-study attempt comparison table and optional gate check")
+    compare_parser.add_argument("targets", nargs="*", help="Attempt IDs, arm names, or <study:attempt> references")
+    compare_parser.add_argument("--study", "--study-id", dest="study_id", default=None)
+    compare_parser.add_argument("--vs", dest="vs_anchor", default=None,
+                                help="Control anchor (<study:attempt> or <attempt/arm>)")
+    compare_parser.add_argument("--metrics", default=None, help="Comma-separated subset of metric names")
+    compare_parser.add_argument("--gate", default=None, help="Optional gate ID in .looplab/gates.yaml or @file")
+    compare_parser.add_argument("--format", dest="out_format", choices=["json", "table", "markdown"], default=None)
+    compare_parser.add_argument("--workspace", type=Path, default=None)
+    compare_parser.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
+    _add_subparser_globals(compare_parser)
+
+    kg_parser = verbs.add_parser("knowledge", help="Record or full-text search Problems, Lessons, and Attempts")
+    kg_sub = kg_parser.add_subparsers(dest="knowledge_action", required=True)
+    kg_prob = kg_sub.add_parser("problem", help="Record or transition a scientific Problem in a study")
+    kg_prob.add_argument("problem_id", help="Problem identifier")
+    kg_prob.add_argument("--study", "--study-id", dest="study_id", required=True)
+    kg_prob.add_argument("--state", default="SUSPECTED",
+                         choices=["SUSPECTED", "PROVEN", "PARTIALLY_MITIGATED", "RESOLVED", "RETRACTED"])
+    kg_prob.add_argument("--severity", choices=["low", "medium", "high", "critical"], default=None)
+    kg_prob.add_argument("--criteria", dest="resolution_criteria", default=None,
+                         help="Predeclared resolution criteria (required when creating a SUSPECTED problem)")
+    kg_prob.add_argument("--evidence", dest="evidence_ref", default=None)
+    kg_prob.add_argument("--criteria-met", action="store_true", default=False)
+    kg_prob.add_argument("--question", dest="question_ids", action="append", default=[])
+    kg_prob.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
+    _add_subparser_globals(kg_prob)
+
+    kg_les = kg_sub.add_parser("lesson", help="Record a reusable Lesson in a study (including COMPLETED studies)")
+    kg_les.add_argument("lesson_id", help="Lesson identifier")
+    kg_les.add_argument("--study", "--study-id", dest="study_id", required=True)
+    kg_les.add_argument("--direction", default="SUPPORTED",
+                        choices=["SUPPORTED", "REFUTED", "INCONCLUSIVE", "UNTESTED_DUE_TO_IMPL"])
+    kg_les.add_argument("--impl-status", default="VALID_IMPL",
+                        choices=["VALID_IMPL", "INERT_PATH", "REFUTED_DESIGN_INSTANCE", "LEAKY_IMPL"])
+    kg_les.add_argument("--summary", required=True, help="Concise human-readable lesson summary")
+    kg_les.add_argument("--scope-key", default="default")
+    kg_les.add_argument("--attempt", dest="attempt_id", default=None)
+    kg_les.add_argument("--evidence", dest="evidence_refs", action="append", default=[])
+    kg_les.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
+    _add_subparser_globals(kg_les)
+
+    kg_query = kg_sub.add_parser("query", help="Full-text search or filter Knowledge Base entities")
+    kg_query.add_argument("query_text", nargs="?", default=None, help="Optional FTS5 search phrase")
+    kg_query.add_argument("--kind", default="Lesson",
+                          choices=["Lesson", "Problem", "Attempt", "Study", "Experiment", "Card", "Kill-List", "All"])
+    kg_query.add_argument("--domain", default=None)
+    kg_query.add_argument("--study", "--study-id", dest="study_id", default=None)
+    kg_query.add_argument("--proven", action="store_true", default=False)
+    kg_query.add_argument("--state-dir", type=Path, default=None)
+    kg_query.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
+    _add_subparser_globals(kg_query, has_state_dir=True)
+
+    report_parser = verbs.add_parser("report", help="Build deterministic report bundles, export Markdown, or ack cards")
     report_sub = report_parser.add_subparsers(dest="report_action", required=True)
     rep_bundle = report_sub.add_parser("bundle", help="Build and persist a looplab.report-bundle/v1 JSON in CAS")
     rep_bundle.add_argument("attempt_id", help="Attempt ID (or unique >=8-char prefix)")
     rep_bundle.add_argument("--study", "--study-id", dest="study_id", default=None)
+    rep_bundle.add_argument("--vs", dest="vs_anchor", default=None,
+                            help="Optional cross-study control anchor (<study:attempt> or <attempt/arm>)")
     rep_bundle.add_argument("--out", type=Path, default=None, help="Optional output file path for the JSON bundle")
     rep_bundle.add_argument("--state-dir", type=Path, default=None)
     rep_bundle.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
+    _add_subparser_globals(rep_bundle, has_state_dir=True)
     rep_open = report_sub.add_parser("open", help="Open an author_report_card obligation with attached bundle_ref")
     rep_open.add_argument("attempt_id", help="Attempt ID (or unique >=8-char prefix)")
     rep_open.add_argument("--study", "--study-id", dest="study_id", default=None)
     rep_open.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
+    _add_subparser_globals(rep_open)
+    rep_export = report_sub.add_parser("export", help="Export a report bundle as Markdown or JSON (with optional gate)")
+    rep_export.add_argument("attempt_id", help="Attempt ID (or unique >=8-char prefix)")
+    rep_export.add_argument("--study", "--study-id", dest="study_id", default=None)
+    rep_export.add_argument("--vs", dest="vs_anchor", default=None, help="Optional cross-study control anchor")
+    rep_export.add_argument("--gate", default=None, help="Optional gate ID in .looplab/gates.yaml or @file")
+    rep_export.add_argument("--format", dest="export_format", choices=["markdown", "json"], default="markdown")
+    rep_export.add_argument("--out", type=Path, default=None)
+    rep_export.add_argument("--workspace", type=Path, default=None)
+    rep_export.add_argument("--state-dir", type=Path, default=None)
+    rep_export.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
+    _add_subparser_globals(rep_export, has_state_dir=True)
+    rep_ack = report_sub.add_parser("ack", help="Claim and acknowledge an author_report_card obligation")
+    rep_ack.add_argument("obligation_id", help="Obligation ID (or unique prefix)")
+    rep_ack.add_argument("--file", dest="card_file", type=Path, required=True,
+                         help="Path to looplab.report-card/v1 JSON")
+    rep_ack.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
+    _add_subparser_globals(rep_ack)
 
     eval_parser = verbs.add_parser("eval", help="Batch 0-GPU CPU re-evaluation of settled attempts under a contract")
     eval_parser.add_argument("--study", "--study-id", dest="study_id", required=True)
@@ -573,6 +716,7 @@ def _parser() -> argparse.ArgumentParser:
     eval_parser.add_argument("--workspace", type=Path, default=None)
     eval_parser.add_argument("--preview", action="store_true", default=False)
     eval_parser.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
+    _add_subparser_globals(eval_parser)
 
     review_parser = verbs.add_parser("review", help="Open, inspect, and acknowledge external Red-Team review cycles")
     review_sub = review_parser.add_subparsers(dest="review_action", required=True)
@@ -584,19 +728,23 @@ def _parser() -> argparse.ArgumentParser:
     rev_open.add_argument("--round", dest="review_round", type=int, default=1)
     rev_open.add_argument("--state-dir", type=Path, default=None)
     rev_open.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
+    _add_subparser_globals(rev_open, has_state_dir=True)
     rev_status = review_sub.add_parser("status", help="List open and settled review_cycle obligations for a study")
     rev_status.add_argument("--study", "--study-id", dest="study_id", required=True)
     rev_status.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
+    _add_subparser_globals(rev_status)
     rev_ack = review_sub.add_parser("ack", help="Acknowledge a review_cycle obligation with looplab-review/v1 JSON")
     rev_ack.add_argument("obligation_id", help="Obligation ID (or unique prefix)")
     rev_ack.add_argument("--file", dest="review_file", type=Path, required=True, help="Path to looplab-review/v1 JSON")
     rev_ack.add_argument("--record-knowledge", dest="record_knowledge", action=argparse.BooleanOptionalAction,
                          default=True, help="Project registry_deltas into SubmitProblem/SubmitLesson (default: true)")
     rev_ack.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
+    _add_subparser_globals(rev_ack)
 
     mcp_parser = verbs.add_parser("mcp", help="Start a stdlib MCP server on stdin and stdout")
     mcp_parser.add_argument("--with-helpers", action="store_true", default=False,
-                            help="Also expose high-level LoopLab v2.3 helper tools")
+                            help="Also expose high-level LoopLab v2.5 helper tools")
+    _add_subparser_globals(mcp_parser)
     return parser
 
 
@@ -781,6 +929,7 @@ def _expand_start_shorthand(arguments: dict, options: argparse.Namespace) -> dic
 
     shorthand_triggered = any((
         getattr(options, "contract_ids", None),
+        getattr(options, "all_contracts", False),
         getattr(options, "task_key", None) is not None,
         getattr(options, "endpoint", None) is not None,
         getattr(options, "direction", None) is not None,
@@ -797,16 +946,25 @@ def _expand_start_shorthand(arguments: dict, options: argparse.Namespace) -> dic
         raise ValueError("Shorthand study creation requires a study ID: ll start <study_id> --contract <id>")
     ws = getattr(options, "workspace", None) or Path.cwd()
     discovered_map: dict[str, dict[str, Any]] = {}
+    raw_cfg_warnings: tuple[str, ...] = ()
     if (ws / ".looplab" / "evaluators.yaml").is_file():
         cfg = discover_project_config(ws)
         discovered_map = {item.contract.eval_contract_id: to_wire(item.contract) for item in cfg.evaluators}
-        if cfg.warnings:
-            options._config_warnings = cfg.warnings
+        raw_cfg_warnings = cfg.warnings
     protocol = dict(arguments.get("protocol") or {})
     contracts: list[dict[str, Any]] = list(protocol.get("eval_contracts") or [])
     requested_contracts = list(getattr(options, "contract_ids", None) or ())
+    if getattr(options, "all_contracts", False) and discovered_map:
+        existing_ids = {c["eval_contract_id"] for c in contracts}
+        for cid, c_wire in discovered_map.items():
+            if cid not in existing_ids:
+                contracts.append(c_wire)
+                existing_ids.add(cid)
     if requested_contracts:
+        existing_ids = {c["eval_contract_id"] for c in contracts}
         for cid in requested_contracts:
+            if cid in existing_ids:
+                continue
             if cid in discovered_map:
                 contracts.append(discovered_map[cid])
             else:
@@ -817,6 +975,7 @@ def _expand_start_shorthand(arguments: dict, options: argparse.Namespace) -> dic
                     "endpoint": getattr(options, "endpoint", None) or "score",
                     "direction": getattr(options, "direction", None) or "max",
                 })
+            existing_ids.add(cid)
     elif not contracts and not getattr(options, "no_contract", False):
         if discovered_map:
             contracts.extend(discovered_map.values())
@@ -825,6 +984,27 @@ def _expand_start_shorthand(arguments: dict, options: argparse.Namespace) -> dic
                 "Study creation requires at least one --contract <id> or .looplab/evaluators.yaml "
                 "(pass --no-contract to explicitly create a study without eval_contracts)"
             )
+    registered_ids = [str(c["eval_contract_id"]) for c in contracts if c.get("eval_contract_id")]
+    skipped_ids = [cid for cid in discovered_map if cid not in set(registered_ids)]
+    options._registered_contracts = registered_ids
+    options._skipped_project_contracts = skipped_ids
+    if raw_cfg_warnings:
+        # Filter warnings to registered contracts (avoiding irrelevant noise from skipped contracts)
+        # and collapse >2 evaluator normalization notices into one clean summary line.
+        relevant_warnings = [
+            w for w in raw_cfg_warnings
+            if not skipped_ids or not any(f"Evaluator '{scid}'" in w for scid in skipped_ids)
+        ]
+        norm_warns = [w for w in relevant_warnings if "normalized to EXPLORATORY" in w]
+        other_warns = [w for w in relevant_warnings if "normalized to EXPLORATORY" not in w]
+        if len(norm_warns) > 2:
+            collapsed_warn = (
+                f"Normalized {len(norm_warns)} evaluators without protected_release_digest to EXPLORATORY "
+                "(produces VALID_OBSERVED). Hint: set inferential_tier: EXPLORATORY in .looplab/evaluators.yaml."
+            )
+            options._config_warnings = (*other_warns, collapsed_warn)
+        else:
+            options._config_warnings = tuple(relevant_warnings)
     protocol["eval_contracts"] = contracts
     if getattr(options, "device_hours_cap", None) is not None:
         protocol["device_hours_cap"] = float(options.device_hours_cap)
@@ -837,13 +1017,14 @@ def _expand_start_shorthand(arguments: dict, options: argparse.Namespace) -> dic
 
 def _command_arguments(verb: str, options: argparse.Namespace, source: TextIO, client: LoopLabClient) -> dict:
     flags = vars(options).copy()
-    for internal in ("verb", "as_json", "request", "subject", "stages", "cmd", "stage", "eval_contract_id",
+    for internal in ("verb", "as_json", "as_table", "request", "subject", "stages", "cmd", "stage", "eval_contract_id",
                      "branch_parents", "branch_control", "branch_hypothesis", "forbid_dirty_git", "telemetry",
                      "gpus", "topology", "vendor", "cpus", "ram_mib", "gpu_indices", "stage_timeout_s",
-                     "quiet_host", "override_all", "workspace", "contract_ids", "task_key", "endpoint",
-                     "direction", "release_id", "device_hours_cap", "no_contract", "wait_any", "recipe",
+                     "quiet_host", "override_all", "workspace", "contract_ids", "all_contracts", "task_key",
+                     "endpoint", "direction", "release_id", "device_hours_cap", "no_contract", "wait_any", "recipe",
                      "preview", "priority", "allow_gpu_indices", "submission_id",
-                     "global_socket", "global_url", "global_state_dir", "state_dir", "_config_warnings"):
+                     "global_socket", "global_url", "global_state_dir", "state_dir",
+                     "_config_warnings", "_registered_contracts", "_skipped_project_contracts"):
         flags.pop(internal, None)
     arguments = {**_read_request(options.request, source), **flags}
     subject = getattr(options, "subject", None)
@@ -987,6 +1168,7 @@ def _resolve_workspace(options: argparse.Namespace, *, strict: bool = False) -> 
 
 def _source_reference(
     workspace: Path, namespace: str, *, forbid_dirty_git: bool = False,
+    snapshot_include: Sequence[str] | None = None,
 ) -> tuple[ArtifactRef, dict, list[dict]]:
     from looplab.adapters.artifacts.local_cas import LocalCASArtifactStore
     from looplab.runtime.managed_stage import capture_source
@@ -999,6 +1181,7 @@ def _source_reference(
         frozen = Path(directory) / "source"
         snapshot = snapshot_workspace(
             workspace, frozen, excluded=excluded, forbid_dirty_git=forbid_dirty_git,
+            snapshot_include=snapshot_include,
         )
         # capture_source keeps its existing content-only JSON format.
         reference = capture_source(frozen, store, access, excluded=set())
@@ -1512,10 +1695,195 @@ def _submit_with_branch(client: LoopLabClient, arguments: dict, options: argpars
     return client.invoke("submit", _prepare_branch(client, arguments, _branch_options(options)))
 
 
+def _load_gate_spec_arg(gate_ref: str, *, workspace: Path | None = None) -> dict[str, Any]:
+    """Resolve a gate specification from .looplab/gates.yaml, @path, or inline JSON/YAML."""
+    from looplab.core.policy import validate_gate_spec
+    from looplab.runtime.project_config import load_project_gates
+
+    token = str(gate_ref or "").strip()
+    if not token:
+        raise ValueError("--gate requires a gate ID, @file, or JSON/YAML object")
+    ws = Path(workspace).resolve() if workspace is not None else Path.cwd().resolve()
+    if not token.startswith(("@", "{")):
+        discovered = load_project_gates(ws)
+        if token in discovered:
+            return dict(discovered[token])
+        cand_path = Path(token)
+        if cand_path.is_file():
+            loaded = _load_spec_input("@" + str(cand_path))
+            if not isinstance(loaded, Mapping):
+                raise ValueError("Gate file must contain a mapping")
+            validate_gate_spec(loaded)
+            return dict(loaded)
+        raise ValueError(
+            f"Gate {token!r} not found in .looplab/gates.yaml (discovered: {sorted(discovered)})"
+        )
+    loaded_inline = _load_spec_input(token)
+    if not isinstance(loaded_inline, Mapping):
+        raise ValueError("Gate specification must be a JSON/YAML mapping")
+    validate_gate_spec(loaded_inline)
+    return dict(loaded_inline)
+
+
+def verdict_evaluate_cmd(
+    client: LoopLabClient,
+    *,
+    attempt_ref: str,
+    gate_ref: str,
+    study_id: str | None = None,
+    vs: str | None = None,
+    workspace: Path | None = None,
+    record: bool = False,
+    on_fail: str = "INCONCLUSIVE",
+    summary: str | None = None,
+    state_dir: Path | None = None,
+) -> Reply:
+    """Evaluate a multi-metric gate spec against an attempt (PASS/FAIL/MISSING) and optionally record verdict."""
+    from hashlib import sha256
+
+    from looplab.adapters.artifacts.local_cas import LocalCASArtifactStore
+    from looplab.runtime.compare import compare_attempts
+
+    gate_spec = _load_gate_spec_arg(gate_ref, workspace=workspace)
+    need_full = (vs is not None and ":" in vs) or (":" in attempt_ref) or study_id is None
+    snap = client.status(detail="full") if need_full else client.status(study_id=study_id, detail="full")
+    comp = compare_attempts(
+        snap, [attempt_ref], anchor_ref=vs, default_study_id=study_id, gate_spec=gate_spec,
+    )
+    rows = comp.get("rows") or ()
+    if not rows:
+        raise ValueError(f"Attempt {attempt_ref!r} not found for gate evaluation")
+    target_row = rows[0]
+    resolved_aid = str(target_row["attempt_id"])
+    resolved_study = str(target_row["study_id"])
+    gate_eval = dict(target_row["gate_evaluation"])
+    status = str(gate_eval["status"])
+
+    out_body: dict[str, Any] = {
+        "schema": "looplab.gate_receipt/v1",
+        "study_id": resolved_study,
+        "attempt_id": resolved_aid,
+        "arm_name": target_row.get("arm_name"),
+        "anchor": comp.get("anchor"),
+        "gate_evaluation": gate_eval,
+        "comparability_warnings": comp.get("comparability_warnings", []),
+        "recorded_verdict": False,
+    }
+    if not record:
+        return Reply(200, out_body)
+
+    if status == "MISSING":
+        return Reply(422, {
+            **out_body,
+            "error": {
+                "code": "ADMISSION_REFUSED",
+                "message": (
+                    f"Gate {gate_eval.get('gate_id')!r} evaluated to MISSING on {resolved_aid!r}; "
+                    "run missing evaluation contract(s) before recording a scientific verdict."
+                ),
+                "retryable": False,
+            },
+        })
+
+    # Persist gate_receipt in CAS and register via SubmitArtifact so SubmitVerdict cites its digest.
+    raw_receipt = canonical_json(gate_eval)
+    receipt_sha = sha256(raw_receipt).hexdigest()
+    artifacts = None
+    access = getattr(client, "_access", None)
+    if getattr(client, "_service", None) is not None and client._service.artifacts is not None:
+        artifacts = client._service.artifacts
+    else:
+        sdir = Path(state_dir).resolve() if state_dir is not None else _state_dir().resolve()
+        art_dir = sdir / "artifacts"
+        art_dir.mkdir(parents=True, exist_ok=True)
+        artifacts = LocalCASArtifactStore(art_dir)
+        if access is None:
+            ns = str(snap.get("namespace_id") or "local")
+            access = AccessContext("local-owner", ns, "local-cli", "owner")
+    if artifacts is not None and access is not None:
+        artifacts.put(
+            BlobPut(media_type="application/json", size_bytes=len(raw_receipt), expected_sha256=receipt_sha),
+            (raw_receipt,),
+            access,
+        )
+
+    full_study_snap, study_obj, _ = _study_context(client, resolved_study)
+    att_obj = next((a for a in full_study_snap.get("attempts", ()) if a["attempt_id"] == resolved_aid), None)
+    if att_obj is None:
+        raise ValueError(f"Attempt {resolved_aid!r} is unavailable in study {resolved_study!r}")
+
+    art_req = {
+        "study_id": resolved_study,
+        "kind": "artifact",
+        **_fences(study_obj),
+        "idempotency_key": f"gate-art-{resolved_study}-{resolved_aid}-{receipt_sha[:16]}",
+        "payload": {
+            "artifact": {"sha256": receipt_sha},
+            "fact_ref": receipt_sha,
+        },
+    }
+    art_rep = client.invoke("submit", art_req)
+    if art_rep.status >= 400:
+        return art_rep
+
+    raw_decision = "GO" if status == "PASS" else str(on_fail).upper()
+    sci_decision = "INCONCLUSIVE" if raw_decision == "PIVOT" else raw_decision
+    ev_refs = list(dict.fromkeys([*(att_obj.get("evidence_refs") or ()), receipt_sha]))
+    auto_summary = summary or (
+        f"Gate {gate_eval.get('gate_id')} {status} "
+        f"(pass={gate_eval.get('passed_count')}, fail={gate_eval.get('failed_count')})"
+    )
+    v_payload: dict[str, Any] = {
+        "attempt_id": resolved_aid,
+        "scientific_assessment": sci_decision,
+        "implementation_assessment": "CLEAN",
+        "summary": auto_summary,
+        "evidence_refs": ev_refs,
+    }
+    if raw_decision == "PIVOT":
+        v_payload["tactical_decision"] = "PIVOT"
+    v_req = {
+        "study_id": resolved_study,
+        "kind": "verdict",
+        **_fences(study_obj),
+        "payload": v_payload,
+    }
+    v_req["idempotency_key"] = "verdict-gate-" + content_digest(v_req)
+    v_rep = client.invoke("submit", v_req)
+    if v_rep.status >= 400:
+        return v_rep
+    out_body["recorded_verdict"] = True
+    out_body["decision"] = raw_decision
+    out_body["gate_receipt_ref"] = receipt_sha
+    out_body["verdict_response"] = v_rep.body
+    return Reply(200, out_body)
+
+
 def _verdict(options: argparse.Namespace, client: LoopLabClient) -> Reply:
     from looplab.protocol.commands import VerdictPayload, decode_value
 
-    _, study, rows = _branch_context(client, options.study_id, options.attempt_id)
+    if options.attempt_id == "evaluate" or getattr(options, "gate", None):
+        target_ref = options.eval_target if options.attempt_id == "evaluate" else options.attempt_id
+        if not target_ref:
+            raise ValueError("Usage: ll verdict evaluate <attempt_id> --gate <gate_id|@file> [--vs <anchor>] [--record]")
+        if not getattr(options, "gate", None):
+            raise ValueError("'ll verdict evaluate' requires --gate <gate_id|@file|json>")
+        return verdict_evaluate_cmd(
+            client,
+            attempt_ref=target_ref,
+            gate_ref=options.gate,
+            study_id=options.study_id,
+            vs=getattr(options, "vs_anchor", None),
+            workspace=getattr(options, "workspace", None),
+            record=bool(getattr(options, "record", False)),
+            on_fail=str(getattr(options, "on_fail", "INCONCLUSIVE")),
+            summary=options.summary,
+        )
+
+    if not options.decision or not options.impl or not options.summary:
+        raise ValueError("ll verdict requires --decision, --impl, and --summary (or use 'll verdict evaluate --gate')")
+
+    snapshot, study, rows = _branch_context(client, options.study_id, options.attempt_id)
     resolved_id = _resolve_attempt_id(options.attempt_id, rows, study["study_id"])
     attempt = rows[resolved_id]
     decision = "INCONCLUSIVE" if options.decision == "PIVOT" else options.decision
@@ -1555,8 +1923,18 @@ def _verdict(options: argparse.Namespace, client: LoopLabClient) -> Reply:
             f"A verdict requires a settled measured attempt (attempt {resolved_id!r} has "
             f"tier={tier!r}, measurement_validity={validity!r})"
         )
-    evidence = list(options.evidence or attempt.get("evidence_refs", ()))
-    if not evidence or not set(evidence) <= set(attempt.get("evidence_refs", ())):
+    att_refs = set(attempt.get("evidence_refs", ()))
+    study_refs = set((snapshot.get("study_fact_refs") or {}).get(study["study_id"], ())) | set(
+        snapshot.get("fact_refs") or ()
+    )
+    if options.evidence:
+        evidence = list(dict.fromkeys(options.evidence))
+        if not (set(evidence) & att_refs):
+            evidence = [*attempt.get("evidence_refs", ()), *evidence]
+            evidence = list(dict.fromkeys(evidence))
+    else:
+        evidence = list(attempt.get("evidence_refs", ()))
+    if not evidence or not (set(evidence) & att_refs) or not set(evidence) <= (att_refs | study_refs):
         raise ValueError("Supply verified evidence belonging to this attempt")
     payload: dict[str, Any] = {
         "attempt_id": resolved_id, "scientific_assessment": decision,
@@ -1816,11 +2194,24 @@ def _attach_error_hint(verb: str, reply: Reply, *, as_json: bool = False) -> Rep
     return Reply(reply.status, {**reply.body, "hint": hint})
 
 
-def _print_reply(verb: str, reply: Reply, *, as_json: bool, out: TextIO) -> int:
+def _print_reply(verb: str, reply: Reply, *, as_json: bool, out: TextIO, as_table: bool = False) -> int:
     reply = _attach_error_hint(verb, reply, as_json=as_json)
     result = reply.body
+    if not as_json and reply.status < 400 and isinstance(result, Mapping) and "_rendered_text" in result:
+        text = str(result["_rendered_text"])
+        out.write(text if text.endswith("\n") else text + "\n")
+        return 0
+    if as_table and not as_json and reply.status < 400 and isinstance(result, Mapping) and verb != "lineage":
+        from looplab.clients.tables import format_reply_table
+
+        print(format_reply_table(verb, result), file=out)
+        return 0
     if as_json:
-        out.write(canonical_json(result).decode())
+        clean_res = (
+            {k: v for k, v in result.items() if not str(k).startswith("_")}
+            if isinstance(result, Mapping) else result
+        )
+        out.write(canonical_json(clean_res).decode())
     elif verb == "status" or reply.status >= 400:
         raw = canonical_json(result)
         print(raw.decode(), end="" if len(raw) == 2048 else "\n", file=out)
@@ -1854,21 +2245,38 @@ def _print_reply(verb: str, reply: Reply, *, as_json: bool, out: TextIO) -> int:
             delta = row.get("metric_delta")
             difference = "—" if delta is None else f"{delta:+.5g}"
             overrides = canonical_json(row["launch_overrides"]).decode() if row.get("launch_overrides") else ""
+            if len(overrides) > 48:
+                overrides = overrides[:45] + "..."
             stage_metrics = row.get("metrics_by_stage") or {}
             endpoint = row.get("endpoint")
             stages_str = ""
             if len(stage_metrics) > 1:
-                compact_stages = {
-                    sid: (vals.get(endpoint, vals) if endpoint and endpoint in vals else vals)
-                    for sid, vals in stage_metrics.items()
-                }
-                stages_str = "stages=" + canonical_json(compact_stages).decode()
+                parts_st: list[str] = []
+                for sid, vals in stage_metrics.items():
+                    if isinstance(vals, Mapping):
+                        if endpoint and endpoint in vals and isinstance(vals[endpoint], (int, float)):
+                            parts_st.append(f"{sid}:{vals[endpoint]:.4g}")
+                        else:
+                            num_items = [
+                                f"{mk}={mv:.4g}" if isinstance(mv, float) else f"{mk}={mv}"
+                                for mk, mv in list(vals.items())[:2]
+                                if isinstance(mv, (int, float))
+                            ]
+                            parts_st.append(f"{sid}({','.join(num_items)})" if num_items else str(sid))
+                    else:
+                        parts_st.append(f"{sid}:{vals}")
+                joined_st = ",".join(parts_st)
+                if len(joined_st) > 64:
+                    joined_st = joined_st[:61] + "..."
+                stages_str = f"stages=[{joined_st}]"
+            git_short = str(row.get("git_head_sha") or "—")[:12]
+            reason_short = str(row.get("plan", {}).get("reason", ""))[:32]
             print(
                 "⚓" if row.get("is_anchor") else " ", row["id"], row["role"],
                 row.get("eval_contract_id") or "—", row["verdict"], row["implementation_assessment"],
                 metric_str, "Δ", difference, row.get("review") or "", row.get("plan_status"),
-                "priority", row.get("priority"), row.get("git_head_sha") or "—", row.get("fidelity"),
-                row.get("plan", {}).get("reason", ""), overrides, stages_str, file=out,
+                "priority", row.get("priority"), git_short, row.get("fidelity"),
+                reason_short, overrides, stages_str, file=out,
             )
     elif verb == "pipeline" and "shelves" in result:
         from looplab.blades.pipeline_view import format_pipeline
@@ -2424,7 +2832,8 @@ def _serve(options: argparse.Namespace) -> int:
                 if not ip_address(host).is_loopback:
                     raise ValueError("--ui-readonly-loopback is only permitted on loopback hosts (127.0.0.1 / ::1)")
                 readonly_access = AccessContext(
-                    "loopback-viewer", namespace, "loopback-ro", "worker", capabilities=("read",),
+                    "loopback-viewer", namespace, "loopback-ro", "worker",
+                    capabilities=("read", "read:attempt_evidence"),
                 )
             auth = HeaderAuth(
                 owners=owners, workers=workers, unix_owners=unix_owners,
@@ -2636,16 +3045,31 @@ def _stage_retry(options: argparse.Namespace, client: LoopLabClient) -> Reply:
     snapshot, study, rows = _branch_context(client, options.study_id, options.attempt_id)
     resolved_attempt = _resolve_attempt_id(options.attempt_id, rows, study["study_id"])
     attempt_row = rows[resolved_attempt]
+    if attempt_row.get("state") in {"RUNNING", "STARTING", "GRANTED"}:
+        raise ValueError(
+            f"Attempt {resolved_attempt!r} is currently {attempt_row.get('state')!r}; "
+            "wait for it to settle or run 'll cancel' before retrying stages"
+        )
     study_id = study["study_id"]
     experiments = {row["experiment_id"]: row for row in snapshot.get("experiments", ())}
     experiment = experiments.get(attempt_row["experiment_id"])
     if experiment is None:
         raise ValueError(f"Experiment metadata for attempt {resolved_attempt!r} is unavailable")
-    stage_rows = [row for row in snapshot.get("stages", ()) if row["attempt_id"] == resolved_attempt]
-    if not stage_rows:
+    raw_stage_rows = [row for row in snapshot.get("stages", ()) if row["attempt_id"] == resolved_attempt]
+    if not raw_stage_rows:
         raise ValueError(f"Attempt {resolved_attempt!r} has no stage definitions to retry")
 
-    by_stage_id: dict[str, dict[str, Any]] = {row["stage_id"]: row for row in stage_rows}
+    # Deduplicate multiple run_no records per stage_id, keeping max(run_no) in original stage order.
+    by_stage_id: dict[str, dict[str, Any]] = {}
+    stage_order_ids: list[str] = []
+    for row in raw_stage_rows:
+        sid = str(row["stage_id"])
+        if sid not in by_stage_id:
+            stage_order_ids.append(sid)
+            by_stage_id[sid] = row
+        elif int(row.get("run_no", 1)) >= int(by_stage_id[sid].get("run_no", 1)):
+            by_stage_id[sid] = row
+    stage_rows = [by_stage_id[sid] for sid in stage_order_ids]
     if options.from_stage not in by_stage_id:
         raise ValueError(
             f"Unknown stage {options.from_stage!r} in attempt {resolved_attempt!r}; "
@@ -2881,6 +3305,9 @@ def _stage_retry(options: argparse.Namespace, client: LoopLabClient) -> Reply:
 
 
 def _stage_cleanup(options: argparse.Namespace, client: LoopLabClient) -> Reply:
+    import fcntl
+    import re
+
     from looplab.runtime.managed_stage import prune_completed_stage_work
 
     status_reply = client.invoke("status", {"detail": "full"})
@@ -2893,16 +3320,67 @@ def _stage_cleanup(options: argparse.Namespace, client: LoopLabClient) -> Reply:
         for row in snapshot.get("attempts") or ()
         if isinstance(row, Mapping) and row.get("attempt_id")
     }
-    state_dir = Path(options.state_dir).resolve()
+    raw_sdir = getattr(options, "state_dir", None) or getattr(options, "global_state_dir", None) or _state_dir()
+    state_dir = Path(raw_sdir).resolve()
     report = prune_completed_stage_work(
         state_dir / "stage-work",
         stages,
         attempts_by_id=attempts_by_id,
         study_id=options.study_id,
         keep_last=int(options.keep_last),
+        keep_failed=bool(getattr(options, "keep_failed", False)),
         older_than_hours=float(options.older_than_hours),
         dry_run=bool(options.dry_run),
     )
+    # Also prune legacy per-invocation launch-<64hex>.lock files at root of state_dir (never locks/launch-shard-*.lock).
+    legacy_re = re.compile(r"launch-[0-9a-f]{64}\.lock\Z")
+    removed_locks = 0
+    if state_dir.is_dir():
+        for entry in sorted(state_dir.iterdir(), key=lambda p: p.name):
+            if not legacy_re.fullmatch(entry.name) or entry.is_symlink() or not entry.is_file():
+                continue
+            if options.dry_run:
+                removed_locks += 1
+                continue
+            try:
+                with entry.open("a") as lock_fh:
+                    fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    entry.unlink(missing_ok=True)
+                    removed_locks += 1
+            except OSError:
+                continue
+    report["removed_legacy_locks"] = removed_locks
+    return Reply(200, report)
+
+
+def _study_compact(options: argparse.Namespace) -> Reply:
+    from looplab.adapters.authority.sqlite_store import SQLiteAuthorityStore, check_local_filesystem
+    from looplab.clients.http_server import _socket_lock
+
+    raw_sdir = getattr(options, "state_dir", None) or getattr(options, "global_state_dir", None) or _state_dir()
+    state_dir = Path(raw_sdir).resolve()
+    db_path = state_dir / "authority.sqlite"
+    if not db_path.is_file():
+        raise ValueError(f"Authority database not found at {db_path}")
+    # Refuse FUSE/NFS/network mounts while allowing existing local/tmpfs/container-overlay state dirs.
+    check_local_filesystem(db_path, volatile_demo=True, local_demo_only=True)
+    target_study = getattr(options, "study_id", None) or getattr(options, "study_pos", None)
+    study_filter = [str(target_study)] if target_study else None
+    archive_dir = Path(options.archive_dir).resolve() if getattr(options, "archive_dir", None) else (
+        state_dir / "archives"
+    )
+    store = SQLiteAuthorityStore(db_path, volatile_demo=True)
+    if options.vacuum and not options.dry_run:
+        sock_path = Path(os.getenv("LOOPLAB_SOCKET") or (state_dir / "control.sock"))
+        with _socket_lock(sock_path):
+            report = store.compact_completed_studies(
+                archive_dir=archive_dir, study_ids=study_filter, dry_run=False, vacuum=True,
+            )
+    else:
+        report = store.compact_completed_studies(
+            archive_dir=archive_dir, study_ids=study_filter,
+            dry_run=bool(options.dry_run), vacuum=False,
+        )
     return Reply(200, report)
 
 
@@ -2912,7 +3390,11 @@ def _study_amend_pipeline(options: argparse.Namespace, client: LoopLabClient) ->
     from looplab.protocol.dto import to_wire
     from looplab.runtime.workspace import lint_stage_argv_paths
 
-    snapshot, study, _ = _study_context(client, options.study_id)
+    resolved_sid = getattr(options, "study_id", None) or getattr(options, "study_flag", None)
+    if not resolved_sid:
+        raise ValueError("Provide a study ID (positional or --study <id>)")
+    options.study_id = resolved_sid
+    snapshot, study, _ = _study_context(client, resolved_sid)
     if options.expected_rev is not None and options.expected_rev != study["protocol_rev"]:
         raise ValueError("The study has changed since review")
 
@@ -3138,6 +3620,221 @@ def _probe_health_api(client: LoopLabClient | None) -> dict[str, Any] | None:
     return None
 
 
+def compare_cmd(
+    client: LoopLabClient,
+    *,
+    target_refs: Sequence[str] = (),
+    study_id: str | None = None,
+    vs: str | None = None,
+    metrics: Sequence[str] | None = None,
+    gate_ref: str | None = None,
+    workspace: Path | None = None,
+    out_format: str | None = None,
+) -> Reply:
+    from looplab.runtime.compare import compare_attempts, format_comparison_markdown, format_comparison_table
+
+    gate_spec = _load_gate_spec_arg(gate_ref, workspace=workspace) if gate_ref else None
+    need_full = (
+        study_id is None
+        or (vs is not None and ":" in vs)
+        or any(":" in str(t) for t in target_refs)
+    )
+    snap = client.status(detail="full") if need_full else client.status(study_id=study_id, detail="full")
+    report = compare_attempts(
+        snap, target_refs, anchor_ref=vs, default_study_id=study_id, metrics=metrics, gate_spec=gate_spec,
+    )
+    if out_format == "markdown":
+        report = {**report, "_rendered_text": format_comparison_markdown(report)}
+    elif out_format == "table":
+        report = {**report, "_rendered_text": format_comparison_table(report)}
+    return Reply(200, report)
+
+
+def knowledge_query_cmd(
+    client: LoopLabClient,
+    *,
+    query_text: str | None = None,
+    kind: str = "Lesson",
+    domain: str | None = None,
+    study_id: str | None = None,
+    proven: bool = False,
+    state_dir: Path | None = None,
+) -> Reply:
+    from looplab.adapters.knowledge.sqlite_kg import SQLiteKnowledgeStore
+    from looplab.protocol.dto import GraphQuery, RetrievalQuery, to_wire
+
+    q_clean = (query_text or "").strip()
+    snap = client.status(study_id=study_id, detail="full") if study_id else client.status(detail="full")
+    ns = str(snap.get("namespace_id") or "local")
+    incarnation = str(snap.get("store_incarnation_id") or "")
+    if kind == "Kill-List":
+        guards = [
+            g for g in (snap.get("guards") or ())
+            if isinstance(g, Mapping)
+            and g.get("guard_kind") in {"KILL_LIST_BAN", "EXACT_REPEAT_BLOCK"}
+            and (domain is None or g.get("domain_id") == domain)
+            and (not q_clean or q_clean.lower() in canonical_json(g).decode().lower())
+        ]
+        return Reply(200, {"kind": kind, "query": q_clean, "count": len(guards), "items": guards})
+
+    # 1. Use attached in-process knowledge store if available on client._service
+    kg_store = getattr(getattr(client, "_service", None), "knowledge", None)
+    opened_local_kg: SQLiteKnowledgeStore | None = None
+    if kg_store is None:
+        sdir = Path(state_dir).resolve() if state_dir is not None else _state_dir().resolve()
+        if incarnation and (sdir / f"knowledge-{incarnation}.sqlite").is_file():
+            opened_local_kg = SQLiteKnowledgeStore(sdir / f"knowledge-{incarnation}.sqlite")
+            kg_store = opened_local_kg
+        elif sdir.is_dir():
+            kg_files = sorted(sdir.glob("knowledge-*.sqlite"), key=lambda p: p.stat().st_mtime, reverse=True)
+            if kg_files:
+                opened_local_kg = SQLiteKnowledgeStore(kg_files[0])
+                kg_store = opened_local_kg
+    try:
+        if kg_store is not None:
+            actor = getattr(client, "_access", None) or AccessContext("local-owner", ns, "local-kg", "owner")
+            if opened_local_kg is not None:
+                with suppress(Exception):
+                    opened_local_kg.grant_access(ns, actor.principal_id)
+            type_ids = () if kind == "All" else (kind,)
+            domain_ids = (domain,) if domain else ()
+            if q_clean:
+                page = kg_store.search(
+                    RetrievalQuery(ns, q_clean, domain_ids=domain_ids, limit=100), actor,
+                )
+                full_by_id = {
+                    str(ent["entity_id"]): to_wire(ent)
+                    for ent in kg_store.query(
+                        GraphQuery(ns, type_ids=type_ids, domain_ids=domain_ids, limit=100), actor,
+                    ).entities
+                    if isinstance(ent, Mapping) and ent.get("entity_id")
+                }
+                raw_items = []
+                for it in page.items:
+                    w = to_wire(it)
+                    if kind != "All" and isinstance(w, Mapping) and w.get("type_id") != kind:
+                        continue
+                    if isinstance(w, Mapping):
+                        eid = str(w.get("entity_id") or "")
+                        if eid in full_by_id and isinstance(full_by_id[eid], Mapping):
+                            w = {**dict(full_by_id[eid]), **dict(w)}
+                    raw_items.append(w)
+            elif kind == "Problem" and proven:
+                page = kg_store.proven_problems(
+                    GraphQuery(ns, type_ids=("Problem",), domain_ids=domain_ids, limit=100), actor,
+                )
+                raw_items = [to_wire(it) for it in (page.entities or page.items)]
+            else:
+                page = kg_store.query(
+                    GraphQuery(ns, type_ids=type_ids, domain_ids=domain_ids, limit=100), actor,
+                )
+                raw_items = [to_wire(it) for it in (page.entities or page.items)]
+            if study_id:
+                raw_items = [
+                    it for it in raw_items
+                    if not isinstance(it, Mapping)
+                    or it.get("study_id") in (None, study_id)
+                    or (isinstance(it.get("payload"), Mapping) and it["payload"].get("study_id") == study_id)
+                    or study_id in canonical_json(it).decode()
+                ]
+            return Reply(200, {"kind": kind, "query": q_clean, "count": len(raw_items), "items": raw_items})
+    finally:
+        if opened_local_kg is not None:
+            opened_local_kg.close()
+
+    # 2. Fallback over HTTP /api/knowledge or authority snapshot
+    if client.http is not None and kind in {"Problem", "Lesson", "Concept", "Hypothesis", "Attempt", "Study"}:
+        params: dict[str, str] = {"kind": kind}
+        if domain:
+            params["domain"] = domain
+        if study_id:
+            params["study_id"] = study_id
+        if proven:
+            params["proven"] = "true"
+        if q_clean:
+            params["q"] = q_clean
+        http_rep = client.http.request("GET", "/api/knowledge?" + urlencode(params))
+        if http_rep.status < 400 and isinstance(http_rep.body, Mapping):
+            items_list = list(http_rep.body.get("items") or ())
+            return Reply(200, {"kind": kind, "query": q_clean, "count": len(items_list), "items": items_list})
+
+    pool_key = {
+        "Problem": "problems", "Attempt": "attempts", "Study": "studies", "Experiment": "experiments", "Card": "cards",
+    }.get(kind, "")
+    fallback_items = [
+        it for it in (snap.get(pool_key) or ())
+        if not q_clean or q_clean.lower() in canonical_json(it).decode().lower()
+    ]
+    return Reply(200, {"kind": kind, "query": q_clean, "count": len(fallback_items), "items": fallback_items})
+
+
+def _knowledge_cmd(options: argparse.Namespace, client: LoopLabClient) -> Reply:
+    action = options.knowledge_action
+    if action == "query":
+        sdir = getattr(options, "state_dir", None) or getattr(options, "global_state_dir", None)
+        return knowledge_query_cmd(
+            client,
+            query_text=options.query_text,
+            kind=options.kind,
+            domain=options.domain,
+            study_id=options.study_id,
+            proven=bool(options.proven),
+            state_dir=sdir,
+        )
+    _, study, _ = _study_context(client, options.study_id)
+    if action == "problem":
+        payload: dict[str, Any] = {
+            "problem_id": options.problem_id,
+            "state": options.state,
+            "criteria_met": bool(options.criteria_met),
+        }
+        if options.resolution_criteria:
+            payload["resolution_criteria"] = options.resolution_criteria
+        if options.severity:
+            payload["severity"] = options.severity
+        if options.evidence_ref:
+            payload["evidence_ref"] = options.evidence_ref
+        if options.question_ids:
+            payload["question_ids"] = list(options.question_ids)
+        req = {
+            "kind": "problem",
+            "study_id": options.study_id,
+            **_fences(study),
+            "payload": payload,
+        }
+        req["idempotency_key"] = "kg-prob-" + content_digest(req)
+        return client.invoke("submit", req)
+    # action == "lesson"
+    snap = client.status(study_id=options.study_id, detail="full")
+    ev_refs = list(options.evidence_refs or ())
+    scope: dict[str, Any] = {"scope_key": options.scope_key, "summary": options.summary, "study_id": options.study_id}
+    if options.attempt_id:
+        attempts_map = {r["attempt_id"]: r for r in snap.get("attempts", ())}
+        resolved_aid = _resolve_attempt_id(options.attempt_id, attempts_map, options.study_id)
+        scope["attempt_id"] = resolved_aid
+        if not ev_refs:
+            ev_refs = list(attempts_map[resolved_aid].get("evidence_refs") or ())
+    if not ev_refs:
+        study_facts = (snap.get("study_fact_refs") or {}).get(options.study_id) or snap.get("fact_refs") or ()
+        if study_facts:
+            ev_refs = [str(study_facts[-1])]
+    l_payload: dict[str, Any] = {
+        "lesson_id": options.lesson_id,
+        "direction_assessment": options.direction,
+        "implementation_status": options.impl_status,
+        "applicability_scope": scope,
+        "evidence_refs": ev_refs,
+    }
+    l_req = {
+        "kind": "lesson",
+        "study_id": options.study_id,
+        **_fences(study),
+        "payload": l_payload,
+    }
+    l_req["idempotency_key"] = "kg-les-" + content_digest(l_req)
+    return client.invoke("submit", l_req)
+
+
 def build_and_store_bundle_cmd(
     client: LoopLabClient,
     attempt_id: str,
@@ -3145,6 +3842,7 @@ def build_and_store_bundle_cmd(
     study_id: str | None = None,
     state_dir: Path | None = None,
     out_path: Path | None = None,
+    control_attempt_id: str | None = None,
 ) -> Reply:
     from hashlib import sha256
     import json
@@ -3153,7 +3851,8 @@ def build_and_store_bundle_cmd(
     from looplab.protocol.dto import BlobPut
     from looplab.runtime.receipts import build_report_bundle
 
-    snap = client.status(study_id=study_id, detail="full") if study_id else client.status(detail="full")
+    need_full = study_id is None or (control_attempt_id is not None and ":" in control_attempt_id)
+    snap = client.status(detail="full") if need_full else client.status(study_id=study_id, detail="full")
     attempts_map = {r["attempt_id"]: r for r in snap.get("attempts", ())}
     resolved_aid = _resolve_attempt_id(attempt_id, attempts_map, study_id)
     artifacts = None
@@ -3168,7 +3867,9 @@ def build_and_store_bundle_cmd(
             if access is None:
                 ns = str(snap.get("namespace_id") or "local")
                 access = AccessContext("local-owner", ns, "local-cli", "owner")
-    bundle = build_report_bundle(snap, resolved_aid, artifacts=artifacts, access=access)
+    bundle = build_report_bundle(
+        snap, resolved_aid, artifacts=artifacts, access=access, control_attempt_id=control_attempt_id,
+    )
     raw = canonical_json(bundle)
     bundle_sha = sha256(raw).hexdigest()
     if artifacts is not None and access is not None:
@@ -3187,15 +3888,121 @@ def build_and_store_bundle_cmd(
     return Reply(200, {"bundle_ref": bundle_sha, "attempt_id": resolved_aid, "bundle": bundle})
 
 
+def report_ack_cmd(client: LoopLabClient, *, obligation_id: str, card_payload: Mapping[str, Any]) -> Reply:
+    snap = client.status(detail="full")
+    obs = {row["obligation_id"]: row for row in snap.get("obligations", ())}
+    matched_id = obligation_id
+    if matched_id not in obs:
+        prefix_matches = [oid for oid in obs if oid.startswith(obligation_id)]
+        if len(prefix_matches) != 1:
+            raise ValueError(f"Report obligation {obligation_id!r} not found or ambiguous")
+        matched_id = prefix_matches[0]
+    ob = obs[matched_id]
+    study_id = ob["study_id"]
+    claim_rev = (ob.get("claim") or {}).get("claim_rev")
+    if ob.get("state") in {"OPEN", "RETRY_WAIT"} or claim_rev is None:
+        claim_reply = client.invoke("next", {
+            "study_id": study_id,
+            "kinds": [ob["kind"]],
+            "claim": True,
+            "target_obligation_id": matched_id,
+            "idempotency_key": f"report-claim-{matched_id}-{ob.get('claim_rev', 0)}",
+        })
+        if claim_reply.status >= 400:
+            return claim_reply
+        ob = claim_reply.body.get("response", {}).get("obligation", ob)
+        claim_rev = (ob.get("claim") or {}).get("claim_rev")
+    ack_reply = client.invoke("ack", {
+        "obligation_id": matched_id,
+        "claim_rev": int(claim_rev or 1),
+        "status": "ok",
+        "envelope": ob["envelope"],
+        "payload": dict(card_payload),
+        "idempotency_key": "report-ack-" + content_digest((matched_id, claim_rev, card_payload)),
+    })
+    if ack_reply.status >= 400:
+        return ack_reply
+    acked_ob = ack_reply.body.get("response", {}).get("obligation", {})
+    rcpt = acked_ob.get("receipt") or {}
+    if acked_ob.get("state") != "SATISFIED" or not rcpt.get("accepted"):
+        return Reply(422, {
+            "obligation": acked_ob,
+            "accepted": False,
+            "reason": rcpt.get("reason") or "Report card failed acceptance verification",
+        })
+    return Reply(200, {"obligation": acked_ob, "accepted": True, "evidence_ref": rcpt.get("evidence_ref")})
+
+
 def _report_cmd(options: argparse.Namespace, client: LoopLabClient) -> Reply:
+    import json
+
+    from looplab.runtime.receipts import render_report_bundle_markdown
+
+    sdir = getattr(options, "state_dir", None) or getattr(options, "global_state_dir", None)
     if options.report_action == "bundle":
         return build_and_store_bundle_cmd(
             client,
             options.attempt_id,
             study_id=options.study_id,
-            state_dir=options.state_dir,
+            state_dir=sdir,
             out_path=options.out,
+            control_attempt_id=getattr(options, "vs_anchor", None),
         )
+    if options.report_action == "export":
+        b_rep = build_and_store_bundle_cmd(
+            client,
+            options.attempt_id,
+            study_id=options.study_id,
+            state_dir=sdir,
+            control_attempt_id=getattr(options, "vs_anchor", None),
+        )
+        if b_rep.status >= 400:
+            return b_rep
+        bundle = b_rep.body["bundle"]
+        gate_eval: dict[str, Any] | None = None
+        if getattr(options, "gate", None):
+            v_rep = verdict_evaluate_cmd(
+                client,
+                attempt_ref=b_rep.body["attempt_id"],
+                gate_ref=options.gate,
+                study_id=bundle.get("study_id"),
+                vs=getattr(options, "vs_anchor", None) or (
+                    f"{bundle['control_study_id']}:{bundle['control_attempt_id']}"
+                    if bundle.get("control_attempt_id") else None
+                ),
+                workspace=getattr(options, "workspace", None),
+                record=False,
+            )
+            if v_rep.status < 400:
+                gate_eval = v_rep.body.get("gate_evaluation")
+        if options.export_format == "json":
+            export_obj = {
+                "bundle_ref": b_rep.body["bundle_ref"],
+                "bundle": bundle,
+                **({"gate_evaluation": gate_eval} if gate_eval is not None else {}),
+            }
+            if options.out is not None:
+                options.out.parent.mkdir(parents=True, exist_ok=True)
+                options.out.write_text(json.dumps(export_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            return Reply(200, export_obj)
+        md_text = render_report_bundle_markdown(bundle, gate_evaluation=gate_eval)
+        if options.out is not None:
+            options.out.parent.mkdir(parents=True, exist_ok=True)
+            options.out.write_text(md_text, encoding="utf-8")
+        return Reply(200, {
+            "bundle_ref": b_rep.body["bundle_ref"],
+            "attempt_id": b_rep.body["attempt_id"],
+            "format": "markdown",
+            "markdown": md_text,
+            **({"gate_evaluation": gate_eval} if gate_eval is not None else {}),
+            "_rendered_text": md_text,
+        })
+    if options.report_action == "ack":
+        raw_card = Path(options.card_file).read_text(encoding="utf-8")
+        parsed_card = json.loads(raw_card)
+        if not isinstance(parsed_card, Mapping):
+            raise ValueError("Report card file must contain a JSON object")
+        return report_ack_cmd(client, obligation_id=options.obligation_id, card_payload=parsed_card)
     # ll report open <attempt_id>
     snap = client.status(study_id=options.study_id, detail="full") if options.study_id else client.status(detail="full")
     attempts_map = {r["attempt_id"]: r for r in snap.get("attempts", ())}
@@ -3699,9 +4506,22 @@ def run_doctor(
             if not db_path.is_file():
                 continue
             try:
-                with closing(sqlite3.connect(str(db_path), timeout=2.0)) as conn:
-                    conn.execute("PRAGMA query_only=ON")
-                    qres = [r[0] for r in conn.execute("PRAGMA quick_check(10)")]
+                ro_uri = f"file:{quote(str(db_path))}?mode=ro"
+                try:
+                    with closing(sqlite3.connect(ro_uri, uri=True, timeout=2.0)) as conn:
+                        conn.execute("PRAGMA query_only=ON")
+                        qres = [r[0] for r in conn.execute("PRAGMA quick_check(10)")]
+                except sqlite3.OperationalError as ro_err:
+                    # A closed WAL-mode database on a read-only (0o555) directory without -shm needs immutable=1.
+                    has_live_wal = Path(f"{db_path}-wal").exists()
+                    if not has_live_wal and any(
+                        tok in str(ro_err).lower() for tok in ("readonly", "unable to open")
+                    ):
+                        imm_uri = f"file:{quote(str(db_path))}?mode=ro&immutable=1"
+                        with closing(sqlite3.connect(imm_uri, uri=True, timeout=2.0)) as conn:
+                            qres = [r[0] for r in conn.execute("PRAGMA quick_check(10)")]
+                    else:
+                        raise
                 if qres == ["ok"]:
                     ok_count += 1
                 else:
@@ -3773,10 +4593,50 @@ def run_doctor(
             checks.append({"check": "stale_open_studies", "ok": not stale_open, "stale_studies": stale_open})
             for sid in stale_open:
                 warnings.append(
-                    f"Study {sid!r} is OPEN with 0 active stages (hint: ll finish {sid})"
+                    f"Study {sid!r} is OPEN with 0 active stages "
+                    f"(hint: ll finish {sid} --intent complete --summary 'Completed')"
                 )
         else:
             checks.append({"check": "stale_open_studies", "ok": True, "stale_studies": []})
+
+        # Check 2b: state_hygiene (WAL size, stage-work count, legacy launch locks, settled PENDING verdicts)
+        wal_path = resolved_state / "authority.sqlite-wal"
+        wal_mib = round(wal_path.stat().st_size / (1024**2), 2) if wal_path.is_file() else 0.0
+        sw_dir = resolved_state / "stage-work"
+        sw_count = sum(1 for p in sw_dir.iterdir() if p.is_dir()) if sw_dir.is_dir() else 0
+        legacy_locks = (
+            sum(1 for p in resolved_state.iterdir() if p.name.startswith("launch-") and p.name.endswith(".lock"))
+            if resolved_state.is_dir() else 0
+        )
+        pending_verdict_cnt = sum(
+            1 for a in body.get("attempts", ())
+            if isinstance(a, Mapping)
+            and a.get("attempt_kind") != "eval"
+            and a.get("state") in {"SUCCEEDED", "REUSED"}
+            and a.get("scientific_assessment") == "PENDING"
+        )
+        hygiene_ok = wal_mib <= 256.0 and legacy_locks <= 64
+        checks.append({
+            "check": "state_hygiene",
+            "ok": hygiene_ok,
+            "authority_wal_mib": wal_mib,
+            "stage_work_dirs": sw_count,
+            "legacy_launch_locks": legacy_locks,
+            "pending_verdict_attempts": pending_verdict_cnt,
+        })
+        if wal_mib > 256.0:
+            warnings.append(
+                f"authority.sqlite-wal is {wal_mib} MiB; run 'll study compact' to archive and compact journal pulses"
+            )
+        if legacy_locks > 64:
+            warnings.append(
+                f"{legacy_locks} legacy launch-*.lock files in state_dir; run 'll stage cleanup' to remove them"
+            )
+        if pending_verdict_cnt > 0:
+            warnings.append(
+                f"{pending_verdict_cnt} settled attempt(s) still have PENDING scientific_assessment "
+                "(record verdicts via 'll verdict' or 'll verdict evaluate --record')"
+            )
 
         # Check 3: prefetch_advisory
         open_study_rows = {r["study_id"]: r for r in body.get("studies", ()) if r.get("state") == "OPEN"}
@@ -3812,6 +4672,8 @@ def run_doctor(
                 "config_dir": str(cfg.config_dir) if cfg.config_dir else None,
                 "contracts": [c.eval_contract_id for c in cfg.contracts],
                 "templates": sorted(cfg.templates),
+                "gates": sorted(cfg.gates),
+                "snapshot_include": list(cfg.snapshot.get("snapshot_include", ())),
             })
             for w in cfg.warnings:
                 warnings.append(w)
@@ -3918,7 +4780,7 @@ def _strip_leading_global_flags(args: list[str]) -> list[str]:
     idx = 0
     while idx < len(args):
         tok = args[idx]
-        if tok == "--json":
+        if tok in {"--json", "--table", "--human"}:
             idx += 1
         elif tok in {"--socket", "--url", "--state-dir"}:
             idx += 2
@@ -3951,18 +4813,29 @@ def main(
         inferred_verb = local[0] if local else ""
         return _print_reply(inferred_verb, Reply.refusal(error), as_json=as_json, out=target)
     verb = options.verb
+    as_table = bool(getattr(options, "as_table", False))
     env_overrides: dict[str, str | None] = {}
+    prev_default_state = _state_dir()
+    eff_socket = getattr(options, "socket", None) or getattr(options, "global_socket", None)
     if getattr(options, "global_socket", None):
         env_overrides["LOOPLAB_SOCKET"] = os.environ.get("LOOPLAB_SOCKET")
         os.environ["LOOPLAB_SOCKET"] = str(options.global_socket)
+    if hasattr(options, "socket") and options.socket is None and eff_socket is not None:
+        options.socket = str(eff_socket)
     if getattr(options, "global_url", None):
         env_overrides["LOOPLAB_URL"] = os.environ.get("LOOPLAB_URL")
         os.environ["LOOPLAB_URL"] = str(options.global_url)
-    if getattr(options, "global_state_dir", None) is not None:
+    explicit_state_dir = getattr(options, "state_dir", None)
+    global_state_dir = getattr(options, "global_state_dir", None)
+    if explicit_state_dir is not None and global_state_dir is None:
+        global_state_dir = explicit_state_dir
+    if global_state_dir is not None:
         env_overrides["LOOPLAB_STATE_DIR"] = os.environ.get("LOOPLAB_STATE_DIR")
-        os.environ["LOOPLAB_STATE_DIR"] = str(options.global_state_dir)
-        if hasattr(options, "state_dir") and (options.state_dir is None or options.state_dir == _state_dir()):
-            options.state_dir = options.global_state_dir
+        os.environ["LOOPLAB_STATE_DIR"] = str(global_state_dir)
+        if hasattr(options, "state_dir") and (options.state_dir is None or options.state_dir == prev_default_state):
+            options.state_dir = Path(global_state_dir)
+    elif hasattr(options, "state_dir") and options.state_dir is None:
+        options.state_dir = prev_default_state
     try:
         if verb == "guide":
             dial = options.guidance or os.getenv("LOOPLAB_GUIDANCE") or AgentGuidanceDial.FREEHAND
@@ -3980,7 +4853,7 @@ def main(
                 probe_reply = probe_client.invoke("status", {"detail": "full"})
                 health_meta = _probe_health_api(probe_client) or {}
                 live_state = Path(str(health_meta["state_dir"])) if health_meta.get("state_dir") else _state_dir().resolve()
-                live_ver = str(health_meta.get("version") or "2.4.0")
+                live_ver = str(health_meta.get("version") or _LOOPLAB_VERSION)
                 active_studies = [
                     r["study_id"] for r in probe_reply.body.get("studies", ()) if r.get("state") == "OPEN"
                 ] if probe_reply.status < 400 else []
@@ -4063,13 +4936,18 @@ def main(
                     target.write(content)
             return 0
         if verb == "verify-state":
-            return _print_reply(verb, _verify_state(options.state_dir), as_json=options.as_json, out=target)
+            return _print_reply(
+                verb, _verify_state(options.state_dir), as_json=options.as_json, out=target, as_table=as_table,
+            )
         if verb == "doctor":
             ws = options.workspace or Path.cwd()
             reply = run_doctor(
                 state_dir=options.state_dir, workspace=ws, client=client, min_free_gib=options.min_free_gib,
             )
-            return _print_reply(verb, reply, as_json=options.as_json, out=target)
+            return _print_reply(verb, reply, as_json=options.as_json, out=target, as_table=as_table)
+        if verb == "study" and getattr(options, "study_action", None) == "compact":
+            reply = _study_compact(options)
+            return _print_reply(verb, reply, as_json=options.as_json, out=target, as_table=as_table)
         if verb in {"wrap", "adopt"}:
             return _observe_bash(options, client, target)
         if verb in {"serve", "ui", "recover-local"}:
@@ -4081,7 +4959,9 @@ def main(
                 os.environ["LOOPLAB_STATE_DIR"] = str(root)
                 try:
                     if verb == "recover-local":
-                        return _print_reply(verb, _recover_local(options), as_json=options.as_json, out=target)
+                        return _print_reply(
+                            verb, _recover_local(options), as_json=options.as_json, out=target, as_table=as_table,
+                        )
                     return _serve(options)
                 finally:
                     if prior is None:
@@ -4098,7 +4978,7 @@ def main(
             else:
                 restored = restore_state_bundle(options.snapshot, options.to, **params)
                 result = {"health": restored.health(), "next": "Call reconcile_restore with vault and execution proofs"}
-            return _print_reply(verb, Reply(200, result), as_json=options.as_json, out=target)
+            return _print_reply(verb, Reply(200, result), as_json=options.as_json, out=target, as_table=as_table)
         active = client or client_from_environment()
         if verb == "mcp":
             from looplab.clients.stdlib_mcp import MCPServer
@@ -4113,6 +4993,24 @@ def main(
             reply = _lineage(options, active)
         elif verb == "verdict":
             reply = _verdict(options, active)
+        elif verb == "compare":
+            metric_list = (
+                [tok.strip() for tok in str(options.metrics).split(",") if tok.strip()]
+                if options.metrics else None
+            )
+            eff_fmt = options.out_format or ("table" if as_table and not options.as_json else None)
+            reply = compare_cmd(
+                active,
+                target_refs=tuple(options.targets or ()),
+                study_id=options.study_id,
+                vs=options.vs_anchor,
+                metrics=metric_list,
+                gate_ref=options.gate,
+                workspace=options.workspace,
+                out_format=eff_fmt,
+            )
+        elif verb == "knowledge":
+            reply = _knowledge_cmd(options, active)
         elif verb == "report":
             reply = _report_cmd(options, active)
         elif verb == "eval":
@@ -4130,7 +5028,7 @@ def main(
         elif verb == "pipeline":
             reply = _pipeline(options, active, source)
             if options.operation == "run" and reply.status < 400:
-                _print_reply(verb, reply, as_json=options.as_json, out=target)
+                _print_reply(verb, reply, as_json=options.as_json, out=target, as_table=as_table)
                 deliveries = reply.body.get("deliveries", ())
                 return int(not deliveries or any(row["state"] != "SATISFIED" for row in deliveries))
         elif verb == "run":
@@ -4140,13 +5038,15 @@ def main(
                 raise ValueError("Wait options require managed execution")
             reply = _run_stages(options, active) if options.detached else _run_managed(options, active)
             if reply.status < 400:
-                _print_reply(verb, reply, as_json=options.as_json, out=target)
+                _print_reply(verb, reply, as_json=options.as_json, out=target, as_table=as_table)
                 return int(any(row["state"] not in {StageState.SUCCEEDED, StageState.REUSED}
                                for row in reply.body["stages"].values()))
         elif verb == "submit" and getattr(options, "recipe", None) is not None:
             reply = _submit_recipe(options, active)
         else:
             arguments = _command_arguments(verb, options, source, active)
+            if verb == "status" and as_table and not options.as_json and "detail" not in arguments:
+                arguments["detail"] = "full"
             if verb == "submit":
                 if options.forbid_dirty_git and not (options.stages or options.stage or options.cmd is not None):
                     raise ValueError("The dirty Git guard requires a local source snapshot")
@@ -4156,6 +5056,13 @@ def main(
             if verb == "status" and options.telemetry:
                 reply = _status_telemetry(active, reply)
             if verb == "start" and reply.status < 400:
+                reg_cids = getattr(options, "_registered_contracts", None)
+                skip_cids = getattr(options, "_skipped_project_contracts", None)
+                if isinstance(reply.body, dict):
+                    if reg_cids is not None:
+                        reply.body["registered_contracts"] = list(reg_cids)
+                    if skip_cids is not None:
+                        reply.body["skipped_project_contracts"] = list(skip_cids)
                 cfg_warnings = getattr(options, "_config_warnings", ())
                 if cfg_warnings:
                     if isinstance(reply.body, dict):
@@ -4181,7 +5088,7 @@ def main(
                 os.environ.pop(env_key, None)
             else:
                 os.environ[env_key] = prior_val
-    return _print_reply(verb, reply, as_json=options.as_json, out=target)
+    return _print_reply(verb, reply, as_json=options.as_json, out=target, as_table=as_table)
 
 
 if __name__ == "__main__":

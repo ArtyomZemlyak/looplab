@@ -6,7 +6,7 @@ import asyncio
 from collections import Counter
 from collections.abc import Callable, Coroutine, Iterator
 from concurrent.futures import Future
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -19,7 +19,7 @@ from pathlib import Path
 import sqlite3
 import time
 
-from threading import Lock, Thread, current_thread
+from threading import Lock, Thread, current_thread, local as ThreadLocal
 from typing import TYPE_CHECKING, Protocol, TypedDict, TypeVar, Unpack
 
 from looplab.adapters.sqlite import connect as connect_journal
@@ -34,6 +34,7 @@ from looplab.core.ports import AuthorityStore, ComputeBackend, IsolationProvider
 from looplab.core.state_machine import TERMINAL_ATTEMPTS, TERMINAL_STAGES
 from looplab.protocol import commands as c, dto as d
 from looplab.protocol.errors import ErrorCode, ProtocolError
+from looplab.runtime.managed_stage import prune_completed_stage_work
 
 if TYPE_CHECKING:
     from looplab.bootstrap import LocalRuntime
@@ -265,6 +266,11 @@ class RuntimeSupervisor:
         self._blades: asyncio.Task[None] | None = None
         self._publishing: asyncio.Task[tuple[str, ...]] | None = None
         self._last_progress: dict[str, str] = {}
+        self._last_progress_at: dict[str, float] = {}
+        self._progress_interval_s: float = 5.0
+        self._last_wal_checkpoint_at: float = time.monotonic()
+        self._wal_checkpoint_interval_s: float = 600.0
+        self._held_launch_shards = ThreadLocal()
         self._known_incarnation: str | None = None
         self._idle_token: object | None = None
         self._idle_verified_at: float = 0.0
@@ -600,6 +606,25 @@ class RuntimeSupervisor:
         fn = getattr(self.authority, "change_token", None)
         return fn() if callable(fn) else None
 
+    def _passive_wal_checkpoint(self, now_mono: float) -> None:
+        if (now_mono - self._last_wal_checkpoint_at) < self._wal_checkpoint_interval_s:
+            return
+        self._last_wal_checkpoint_at = now_mono
+        wal_fn = getattr(self.authority, "wal_checkpoint", None)
+        if callable(wal_fn):
+            with suppress(Exception):
+                wal_fn("PASSIVE")
+        with suppress(Exception):
+            with self._journal.connect() as db:
+                db.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        for comp in (self.service.knowledge, self.service.allocator, self.publications):
+            if comp is None:
+                continue
+            comp_wal = getattr(comp, "wal_checkpoint", None)
+            if callable(comp_wal):
+                with suppress(Exception):
+                    comp_wal("PASSIVE")
+
     def _step(self) -> tuple[SupervisorTickReport, d.AuthoritySnapshot | None, tuple[d.AuthorityEvent, ...]]:
         ns = self.access.namespace_id
         knowledge = self.service.knowledge
@@ -613,16 +638,33 @@ class RuntimeSupervisor:
             and self._idle_token == token
             and self._idle_snapshot is not None
             and self._idle_incarnation is not None
-            and (now_mono - self._idle_verified_at) < 30.0
         ):
-            observations = self._observe_active(self._idle_incarnation, errors, snapshot=self._idle_snapshot)
-            if observations or errors:
-                self._idle_token = None
-            report = SupervisorTickReport(
-                self._idle_watermark, 0, 0,
-                outbox_acknowledged=0, outbox_deferred=0, stage_observations=observations, errors=tuple(errors),
-            )
-            return report, self._idle_snapshot, ()
+            still_idle = (now_mono - self._idle_verified_at) < 30.0
+            if not still_idle:
+                qw_fn = getattr(self.authority, "quick_watermark", None)
+                if callable(qw_fn):
+                    with suppress(Exception):
+                        qw = qw_fn(ns)
+                        if (
+                            isinstance(qw, dict)
+                            and bool(qw.get("healthy"))
+                            and not bool(qw.get("reconciliation_required"))
+                            and qw.get("store_incarnation_id") == self._idle_incarnation
+                            and not bool(qw.get("has_pending_outbox"))
+                            and int(qw.get("max_public_seq", -1)) == self._idle_snapshot.cursor.seq
+                        ):
+                            self._idle_verified_at = now_mono
+                            still_idle = True
+            if still_idle:
+                self._passive_wal_checkpoint(now_mono)
+                observations = self._observe_active(self._idle_incarnation, errors, snapshot=self._idle_snapshot)
+                if observations or errors:
+                    self._idle_token = None
+                report = SupervisorTickReport(
+                    self._idle_watermark, 0, 0,
+                    outbox_acknowledged=0, outbox_deferred=0, stage_observations=observations, errors=tuple(errors),
+                )
+                return report, self._idle_snapshot, ()
 
         health = self.authority.health()
         incarnation = health.store_incarnation_id
@@ -1038,10 +1080,11 @@ class RuntimeSupervisor:
     ) -> d.ReservationReceipt | None:
         """Persist the allocation plan before asking the allocator for custody."""
         key = action.action_id
+        supports_prio = bool(getattr(allocator, "supports_priority", False))
         if saved is None:
             enqueue = getattr(allocator, "enqueue", None)
             if callable(enqueue):
-                if priority and getattr(allocator, "supports_priority", False):
+                if supports_prio and priority != 0:
                     enqueue(resources, self.pool, action, priority=priority)
                 else:
                     enqueue(resources, self.pool, action)
@@ -1051,10 +1094,12 @@ class RuntimeSupervisor:
             )
             plan_for = getattr(allocator, "plan_for", None)
             if callable(plan_for):
+                pf_kwargs: dict[str, object] = {}
                 if distinct_hosts and hasattr(allocator, "allow_same_node_groups"):
-                    plan = plan_for(resources, self.pool, action, allow_same_node_groups=False)
-                else:
-                    plan = plan_for(resources, self.pool, action)
+                    pf_kwargs["allow_same_node_groups"] = False
+                if supports_prio and priority != 0:
+                    pf_kwargs["priority"] = priority
+                plan = plan_for(resources, self.pool, action, **pf_kwargs)
             else:
                 inv = allocator.inventory(self.pool)
                 if distinct_hosts and hasattr(allocator, "allow_same_node_groups"):
@@ -1078,6 +1123,8 @@ class RuntimeSupervisor:
         except (KeyError, TypeError, ValueError, RecursionError) as error:
             raise _unknown("Placement journal contains an invalid allocation plan") from error
         try:
+            if supports_prio and priority != 0:
+                return allocator.reserve(plan, action, priority=priority)
             return allocator.reserve(plan, action)
         except ProtocolError as error:
             if error.code != ErrorCode.RESOURCE_BUSY:
@@ -1109,10 +1156,26 @@ class RuntimeSupervisor:
 
     @contextmanager
     def _launch_lock(self, stage: d.StageRun) -> Iterator[None]:
-        path = self._journal.path.parent / ("launch-" + d.content_digest(stage.invocation_key) + ".lock")
+        shard = int(d.content_digest(stage.invocation_key)[:2], 16) % 16
+        held: set[int] | None = getattr(self._held_launch_shards, "shards", None)
+        if held is None:
+            held = set()
+            self._held_launch_shards.shards = held
+        if shard in held:
+            yield
+            return
+        locks_dir = self._journal.path.parent / "locks"
+        locks_dir.mkdir(parents=True, exist_ok=True)
+        path = locks_dir / f"launch-shard-{shard:02x}.lock"
         with path.open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            yield
+            held.add(shard)
+            try:
+                yield
+            finally:
+                held.discard(shard)
+                with suppress(OSError):
+                    fcntl.flock(lock, fcntl.LOCK_UN)
 
     def _prepared_exit(self, stage: d.StageRun) -> tuple[d.StageRun, int]:
         proof = self._no_spawn_proof(stage, stage.execution_fence, "interrupted_preparation")
@@ -1273,7 +1336,23 @@ class RuntimeSupervisor:
             _require_receipt(self.service.record_stage_custody(d.StageCustodyUpdate(
                 stage.invocation_key, proof.fence, "supervisor:release:" + item.key.action_id, release=proof,
             ), self.access))
-        # Keep the launch flock file in place to avoid POSIX unlink/recreate inode races.
+        self._last_progress.pop(stage.invocation_key, None)
+        self._last_progress_at.pop(stage.invocation_key, None)
+        if self._stage_files is not None and stage.state in {d.StageState.SUCCEEDED, d.StageState.REUSED}:
+            with suppress(Exception):
+                full_snap = self._snapshot()
+                stage_rows = [
+                    {
+                        "invocation_key": s.invocation_key,
+                        "state": s.state.value,
+                        "termination_confirmed": s.termination_confirmed,
+                        "release_pending": s.release_pending,
+                        "attempt_id": s.attempt_id,
+                    }
+                    for s in full_snap.stages
+                ]
+                prune_completed_stage_work(self._stage_files.root, stage_rows, keep_last=4, keep_failed=True)
+        # Keep the 16 fixed launch shard lock files in place to avoid POSIX unlink/recreate inode races.
         return True
 
     def _teardown(self, plan: d.BoundaryPlan, boundary: d.BoundaryRef) -> bool:
@@ -1339,6 +1418,10 @@ class RuntimeSupervisor:
                 evidence,
                 artifact_refs=tuple(dict.fromkeys((*evidence.artifact_refs, *artifacts))),
             )
+        if observed.timed_out:
+            merged_ckpt = dict(evidence.external_checkpoint or {})
+            merged_ckpt["timed_out"] = True
+            evidence = replace(evidence, external_checkpoint=merged_ckpt)
         if observed.state in TERMINAL_STAGES and observed.elapsed_s is not None and stage.spec is not None:
             hours = observed.elapsed_s * stage.spec.resources.accelerator_count / 3600
             evidence = replace(evidence, device_hours_spent=max(evidence.device_hours_spent, hours))
@@ -1466,19 +1549,31 @@ class RuntimeSupervisor:
                         reconciled_stage, log_path=self._process_log_path(reconciled_stage),
                     )
                     if live_progress:
-                        prog_digest = d.content_digest(live_progress)
-                        if self._last_progress.get(reconciled_stage.invocation_key) != prog_digest:
+                        inv_key = reconciled_stage.invocation_key
+                        stable_progress = {k: v for k, v in live_progress.items() if k != "last_log_age_s"}
+                        prog_digest = d.content_digest(stable_progress)
+                        now_prog = time.monotonic()
+                        prev_at = self._last_progress_at.get(inv_key)
+                        at_end = (
+                            live_progress.get("step") is not None
+                            and live_progress.get("step") == live_progress.get("total_steps")
+                        )
+                        if (
+                            self._last_progress.get(inv_key) != prog_digest
+                            and (prev_at is None or at_end or (now_prog - prev_at) >= self._progress_interval_s)
+                        ):
                             self._observe(
                                 reconciled_stage,
                                 d.ExecutionObservation(
-                                    reconciled_stage.invocation_key,
+                                    inv_key,
                                     reconciled_stage.execution_fence,
                                     d.StageState.RUNNING,
                                     self._lookup(reconciled_stage).native_ref,
                                     progress=live_progress,
                                 ),
                             )
-                            self._last_progress[reconciled_stage.invocation_key] = prog_digest
+                            self._last_progress[inv_key] = prog_digest
+                            self._last_progress_at[inv_key] = now_prog
             except Exception as error:  # noqa: BLE001 — keep unknown execution occupancy available for reconciliation
                 errors.append(f"Observe stage {stage.invocation_key}: {error}")
         return count
