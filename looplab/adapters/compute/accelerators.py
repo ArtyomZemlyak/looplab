@@ -26,6 +26,11 @@ class AcceleratorVendor(StrEnum):
     GOOGLE_TPU = "GOOGLE_TPU"
 
 
+RESERVED_ACCELERATOR_FLAGS = frozenset({
+    "--gpu-indices", "--cuda-visible-devices", "--hip-visible-devices", "--tpu-visible-chips",
+})
+
+
 def normalize_vendor(vendor: str | None) -> AcceleratorVendor | None:
     if vendor is None:
         return None

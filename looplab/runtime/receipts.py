@@ -154,8 +154,9 @@ def _strip_local_uri_scheme(uri: str) -> Path | None:
 def verify_output_receipt_local(receipt: Mapping[str, object], *, check_hash: bool = True) -> bool:
     """Verify that a local or durable filesystem target in an output receipt matches bytes and SHA-256."""
     validated = validate_output_receipt(receipt)
+    # Prefer fast local NVMe/tmpfs local_uri before touching potentially slow FUSE durable_uri.
     candidates = [
-        path for raw in (validated.get("durable_uri"), validated.get("local_uri"))
+        path for raw in (validated.get("local_uri"), validated.get("durable_uri"))
         if isinstance(raw, str) and (path := _strip_local_uri_scheme(raw)) is not None
     ]
     if not candidates:

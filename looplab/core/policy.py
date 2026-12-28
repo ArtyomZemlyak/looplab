@@ -136,9 +136,20 @@ def reserve_budget(budget: Budget, device_hours: float, usd: float, study_id: st
     if budget.device_hours_cap is not None and (
         budget.device_hours_spent + budget.device_hours_reserved + device_hours > budget.device_hours_cap
     ):
-        raise refuse_admission("device_hours_cap", study_id, "Device-hour budget is exhausted")
+        raise refuse_admission(
+            "device_hours_cap",
+            study_id,
+            f"Device-hour budget is exhausted (spent={budget.device_hours_spent:.2f}h + "
+            f"reserved={budget.device_hours_reserved:.2f}h + requested={device_hours:.2f}h > "
+            f"cap={budget.device_hours_cap:.2f}h)",
+        )
     if budget.usd_cap is not None and budget.usd_spent + budget.usd_reserved + usd > budget.usd_cap:
-        raise refuse_admission("usd_cap", study_id, "Spend budget is exhausted")
+        raise refuse_admission(
+            "usd_cap",
+            study_id,
+            f"Spend budget is exhausted (spent={budget.usd_spent:.2f} + "
+            f"reserved={budget.usd_reserved:.2f} + requested={usd:.2f} > cap={budget.usd_cap:.2f})",
+        )
 
 
 class KillList:

@@ -19,8 +19,7 @@ if TYPE_CHECKING:
 
 _HEX64 = r"^[0-9a-f]{64}$"
 _REVIEW_SECRET_LEAK = re.compile(
-    r"(?:OPENAI_API_KEY|ANTHROPIC_API_KEY|KIMI_API_KEY|GEMINI_API_KEY|LOOPLAB_OWNER_TOKEN|LOOPLAB_WORKER_TOKEN|"
-    r"CONFLUENCE_TOKEN|AWS_SECRET_ACCESS_KEY)\s*[:=]\s*\S+|Authorization\s*:\s*Bearer\s+\S+",
+    r"(?:[A-Z][A-Z0-9_]*_(?:API_KEY|SECRET|TOKEN|PAT|ACCESS_KEY))\s*[:=]\s*\S+|Authorization\s*:\s*Bearer\s+\S+",
     re.IGNORECASE,
 )
 

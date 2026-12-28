@@ -35,6 +35,7 @@ _HELPER_TOOLS: tuple[dict[str, Any], ...] = (
                 "recipe_path": {"type": "string"},
                 "workspace": {"type": "string"},
                 "allow_gpu_indices": {"type": "boolean"},
+                "only_arms": {"type": "array", "items": {"type": "string"}},
             },
             "additionalProperties": False,
         },
@@ -50,6 +51,7 @@ _HELPER_TOOLS: tuple[dict[str, Any], ...] = (
                 "workspace": {"type": "string"},
                 "submission_id": {"type": "string"},
                 "allow_gpu_indices": {"type": "boolean"},
+                "only_arms": {"type": "array", "items": {"type": "string"}},
             },
             "required": ["workspace"],
             "additionalProperties": False,
@@ -203,6 +205,24 @@ _HELPER_TOOLS: tuple[dict[str, Any], ...] = (
             "additionalProperties": False,
         },
     },
+    {
+        "name": "looplab_logs",
+        "description": "Read or tail stage stdout/stderr logs for an attempt (exact ID, arm_name, or >=6-char prefix).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "attempt_id": {"type": "string"},
+                "stage_id": {"type": "string"},
+                "study_id": {"type": "string"},
+                "tail_lines": {"type": "integer"},
+                "tail_bytes": {"type": "integer"},
+                "offset": {"type": "integer"},
+                "state_dir": {"type": "string"},
+            },
+            "required": ["attempt_id"],
+            "additionalProperties": False,
+        },
+    },
 )
 _HELPER_TOOL_NAMES = frozenset(tool["name"] for tool in _HELPER_TOOLS)
 
@@ -238,18 +258,21 @@ class MCPServer:
                 )
                 return Reply(200, {"guide": text})
             if name in {"looplab_preview_recipe", "looplab_submit_recipe"}:
+                ws = Path(arguments["workspace"]).resolve() if arguments.get("workspace") else None
                 recipe = arguments.get("recipe")
                 if recipe is None and arguments.get("recipe_path"):
-                    recipe = load_recipe_file(Path(arguments["recipe_path"]))
+                    rpath = cli._resolve_recipe_path(Path(str(arguments["recipe_path"])), ws or Path.cwd())
+                    recipe = load_recipe_file(rpath)
                 if recipe is None:
                     raise ValueError("Provide either recipe or recipe_path")
-                ws = Path(arguments["workspace"]).resolve() if arguments.get("workspace") else None
+                only_arms = tuple(arguments.get("only_arms") or ()) or None
                 if name == "looplab_preview_recipe":
                     body = preview_multi_arm(
                         recipe,
                         workspace=ws,
                         client=self.client,
                         allow_gpu_indices=bool(arguments.get("allow_gpu_indices", False)),
+                        only_arms=only_arms,
                     )
                     return Reply(200 if body["ready"] else 422, body)
                 if ws is None:
@@ -261,6 +284,7 @@ class MCPServer:
                     submission_id=arguments.get("submission_id"),
                     strict_snapshot_paths=True,
                     allow_gpu_indices=bool(arguments.get("allow_gpu_indices", False)),
+                    only_arms=only_arms,
                 )
                 return Reply(200, {"arms": {k: v.body for k, v in replies.items()}})
             if name == "looplab_wait_any":
@@ -356,6 +380,18 @@ class MCPServer:
                     domain=arguments.get("domain"),
                     study_id=arguments.get("study_id"),
                     proven=bool(arguments.get("proven", False)),
+                    state_dir=sdir,
+                )
+            if name == "looplab_logs":
+                sdir = Path(arguments["state_dir"]).resolve() if arguments.get("state_dir") else None
+                return cli.logs_cmd(
+                    self.client,
+                    attempt_ref=str(arguments["attempt_id"]),
+                    stage_id=arguments.get("stage_id"),
+                    study_id=arguments.get("study_id"),
+                    offset=int(arguments.get("offset", 0)),
+                    tail_bytes=int(arguments.get("tail_bytes", 65536)),
+                    tail_lines=int(arguments["tail_lines"]) if arguments.get("tail_lines") is not None else 100,
                     state_dir=sdir,
                 )
         except Exception as exc:  # noqa: BLE001 — return structured error to MCP caller

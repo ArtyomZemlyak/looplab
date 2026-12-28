@@ -25,7 +25,9 @@ from looplab.runtime.receipts import (
 from looplab.runtime.stage_dag import (
     OutputTree, _capture, _capture_outputs, _project, _put_json, _read_manifest, _verify_tree,
 )
-from looplab.runtime.workspace import contained_path, relative_path, secure_regular, snapshot_workspace
+from looplab.runtime.workspace import (
+    _load_workspace_snapshot_includes, contained_path, relative_path, secure_regular, snapshot_workspace,
+)
 
 _LOG_STEP_RE = re.compile(
     r"(?:\bstep[=\s:]+(?P<step>\d+)\s*/\s*(?P<total_steps>\d+)"
@@ -61,14 +63,47 @@ def capture_source_with_git(
     snapshot_include: Sequence[str] | None = None,
 ) -> tuple[d.ArtifactRef, dict]:
     """Freeze bytes and return the Git diagnostics collected during that same snapshot."""
+    effective_includes = _load_workspace_snapshot_includes(Path(source), snapshot_include)
     with TemporaryDirectory(prefix="looplab-source-") as directory:
         tree = Path(directory) / "source"
         snapshot = snapshot_workspace(
             source, tree, excluded=frozenset(excluded), snapshot_include=snapshot_include,
         )
-        ref = _put_json(store, access, {"source": _capture(tree, store, access)})
+        manifest_doc: dict[str, object] = {"source": _capture(tree, store, access)}
+        if effective_includes:
+            manifest_doc["snapshot_include"] = list(effective_includes)
+        ref = _put_json(store, access, manifest_doc)
         return ref, {"git_head_sha": snapshot.git_head_sha, "git_branch": snapshot.git_branch,
                      "git_dirty": snapshot.git_dirty}
+
+
+def read_source_snapshot_includes(
+    store: ArtifactStore,
+    access: d.AccessContext,
+    source_ref: d.ArtifactRef | Mapping[str, object] | str | None,
+) -> tuple[str, ...]:
+    """Recover persisted snapshot_include entries from a CAS source snapshot manifest."""
+    if source_ref is None:
+        return ()
+    if isinstance(source_ref, d.ArtifactRef):
+        ref = source_ref
+    elif isinstance(source_ref, Mapping):
+        sha = source_ref.get("sha256")
+        if not isinstance(sha, str) or len(sha) != 64:
+            return ()
+        ref = d.ArtifactRef(sha)
+    elif isinstance(source_ref, str) and len(source_ref) == 64:
+        ref = d.ArtifactRef(source_ref)
+    else:
+        return ()
+    try:
+        row = _read_manifest(store, access, ref)
+    except (OSError, ValueError, ProtocolError):
+        return ()
+    raw_inc = row.get("snapshot_include")
+    if not isinstance(raw_inc, (list, tuple)):
+        return ()
+    return tuple(dict.fromkeys(str(item).strip() for item in raw_inc if isinstance(item, str) and item.strip()))
 
 
 class ManagedStageFiles:
@@ -386,10 +421,12 @@ class ManagedStageFiles:
         if not candidates:
             raise ProtocolError(ErrorCode.INVALID_REQUEST, "Stage input requires a verified dependency")
         producer = max(candidates, key=lambda row: row.run_no)
+        if producer.state not in {d.StageState.SUCCEEDED, d.StageState.REUSED}:
+            if producer.spec is not None and producer.spec.optional:
+                return None
+            raise ProtocolError(ErrorCode.INVALID_REQUEST, "Stage input requires a verified dependency")
         if not producer.output_manifest_ref:
-            if producer.spec is not None and producer.spec.optional and producer.state not in {
-                d.StageState.SUCCEEDED, d.StageState.REUSED,
-            }:
+            if producer.spec is not None and producer.spec.optional:
                 return None
             raise ProtocolError(ErrorCode.INVALID_REQUEST, "Stage input requires a verified dependency")
         manifest = _read_manifest(self.store, access, d.ArtifactRef(producer.output_manifest_ref))
@@ -491,12 +528,15 @@ class ManagedStageFiles:
             isinstance(val, str) and val.startswith("stage:") for val in spec.inputs.values()
         )
         if is_in_attempt:
+            optional_skipped = 0
             for label, binding in spec.inputs.items():
                 if not isinstance(binding, str):
                     raise ProtocolError(ErrorCode.INVALID_REQUEST, "Invalid score stage input binding")
                 target = root / "inputs" / label
                 if binding.startswith("stage:"):
                     tree = self._resolve_stage_binding(snapshot, stage, binding, access)
+                    if tree is None:
+                        optional_skipped += 1
                 elif binding.startswith("artifact:"):
                     digest = binding.removeprefix("artifact:")
                     ref = d.ArtifactRef(digest)
@@ -509,7 +549,7 @@ class ManagedStageFiles:
                     continue
                 _project(tree, target, self.store, access, ephemeral=True)
                 inputs[label] = str(target)
-            if stage.spec.inputs and not inputs:
+            if stage.spec.inputs and not inputs and not optional_skipped:
                 raise ProtocolError(
                     ErrorCode.INVALID_REQUEST,
                     "Open scoring requires verified stage or artifact inputs",

@@ -467,7 +467,15 @@ def _build_stage_views(
         ext = st.external_checkpoint if isinstance(st.external_checkpoint, Mapping) else {}
         err = ext.get("preparation_error") or ext.get("settlement_error")
         is_timed_out = bool(ext.get("timed_out"))
-        views.append({
+        log_tail: str | None = None
+        logs_cmd: str | None = None
+        if st.state in {d.StageState.FAILED, d.StageState.CRASHED}:
+            logs_cmd = f"ll logs {st.attempt_id} --stage {st.stage_id}"
+            read_tail = getattr(service.compute, "read_log_tail", None)
+            if callable(read_tail):
+                with suppress(Exception):
+                    log_tail = read_tail(st.invocation_key, max_bytes=4096, max_lines=20)
+        view_entry: dict[str, object] = {
             "stage_id": st.stage_id,
             "role": st.role,
             "state": st.state.value,
@@ -480,7 +488,12 @@ def _build_stage_views(
             "exit_code": st.exit_code,
             "evaluator_ref": st.spec.evaluator_ref if st.spec is not None else None,
             "error": str(err) if err else None,
-        })
+        }
+        if logs_cmd:
+            view_entry["logs_cmd"] = logs_cmd
+        if log_tail:
+            view_entry["log_tail"] = log_tail
+        views.append(view_entry)
     return ordered, views
 
 
@@ -611,76 +624,6 @@ def _mount_overview(
             full, target_list, anchor_ref=vs, default_study_id=study_id, metrics=metric_list,
         )
         return http_server.json_response(result)
-
-    @app.get("/api/attempts/{attempt_id}/logs", include_in_schema=False)
-    def attempt_logs(
-        request: Request,
-        attempt_id: str,
-        stage_id: str | None = None,
-        offset: int = 0,
-        tail_bytes: int = 65536,
-    ) -> Response:
-        actor = _access(request)
-        if actor.role != "owner" and "read:attempt_evidence" not in actor.capabilities:
-            raise ProtocolError(
-                ErrorCode.FORBIDDEN_CAPABILITY,
-                "Reading raw stage logs requires owner or read:attempt_evidence capability",
-            )
-        bounded_tail = max(1024, min(262144, int(tail_bytes)))
-        full = _snapshot(service, actor)
-        row = next((item for item in full.attempts if item.attempt_id == attempt_id), None)
-        if row is None:
-            raise _refuse("Attempt is unavailable")
-        att_stages = [st for st in full.stages if st.attempt_id == attempt_id]
-        if stage_id:
-            candidates = [st for st in att_stages if st.stage_id == stage_id]
-        else:
-            running = [st for st in att_stages if st.state in {d.StageState.RUNNING, d.StageState.STARTING}]
-            candidates = running or att_stages
-        if not candidates:
-            return http_server.json_response({
-                "attempt_id": attempt_id, "stage_id": stage_id, "offset": 0, "next_offset": 0,
-                "size_bytes": 0, "truncated": False, "last_log_age_s": None, "text": "",
-            })
-        chosen = max(candidates, key=lambda s: (s.run_no, s.state == d.StageState.RUNNING, s.stage_id))
-        log_file = _resolve_stage_log_file(app, service, chosen.invocation_key)
-        if log_file is None:
-            return http_server.json_response({
-                "attempt_id": attempt_id, "stage_id": chosen.stage_id,
-                "invocation_key": chosen.invocation_key, "offset": 0, "next_offset": 0,
-                "size_bytes": 0, "truncated": False, "last_log_age_s": None, "text": "",
-            })
-        try:
-            st_stat = log_file.stat()
-            size = int(st_stat.st_size)
-            age_s = round(max(0.0, time.time() - float(st_stat.st_mtime)), 1)
-            with log_file.open("rb") as stream:
-                if offset > 0:
-                    start_pos = min(size, max(0, int(offset)))
-                    stream.seek(start_pos)
-                    chunk = stream.read(bounded_tail)
-                    truncated = False
-                else:
-                    start_pos = max(0, size - bounded_tail)
-                    stream.seek(start_pos)
-                    chunk = stream.read(bounded_tail)
-                    truncated = start_pos > 0
-            next_pos = start_pos + len(chunk)
-            text = chunk.decode("utf-8", errors="replace")
-        except OSError as exc:
-            raise _refuse(f"Unable to read stage log: {exc}") from exc
-        return http_server.json_response({
-            "attempt_id": attempt_id,
-            "stage_id": chosen.stage_id,
-            "invocation_key": chosen.invocation_key,
-            "state": chosen.state.value,
-            "offset": start_pos,
-            "next_offset": next_pos,
-            "size_bytes": size,
-            "truncated": truncated,
-            "last_log_age_s": age_s,
-            "text": text,
-        })
 
     @app.get("/api/attempts/{attempt_id:path}", include_in_schema=False)
     def attempt(request: Request, attempt_id: str) -> Response:

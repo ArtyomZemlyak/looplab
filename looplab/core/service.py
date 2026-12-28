@@ -7,6 +7,7 @@ Durable outbox consumers own any effect that can outlive that transaction.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from math import isfinite
 from threading import Condition
@@ -497,6 +498,38 @@ class KernelService:
         revision_reason = current.reason if self._is_cancel_only_amendment(payload) else payload.reason
         revision = self._revision(study, spec, access, revision_reason, manifests)
         self._probe_isolation(study, revision, d.ResourceSpec())
+        study_attempts = tuple(row for row in snapshot.attempts if row.study_id == study.study_id)
+        live_attempts = tuple(
+            row for row in study_attempts
+            if row.pending_cost_invocations or row.state not in self._rules.state_machine.TERMINAL_ATTEMPTS
+        )
+        if (
+            revision.budget.device_hours_cap is not None
+            and revision.budget.device_hours_cap != current.budget.device_hours_cap
+        ):
+            committed_hours = (
+                sum(row.device_hours_spent for row in study_attempts)
+                + sum(max(0.0, row.estimated_device_hours - row.device_hours_spent) for row in live_attempts)
+            )
+            if revision.budget.device_hours_cap + 1e-9 < committed_hours:
+                raise refuse_admission(
+                    "device_hours_cap",
+                    study.study_id,
+                    f"Cannot set device_hours_cap ({revision.budget.device_hours_cap:.2f}h) below already "
+                    f"spent + reserved ({committed_hours:.2f}h)",
+                )
+        if revision.budget.usd_cap is not None and revision.budget.usd_cap != current.budget.usd_cap:
+            committed_usd = (
+                sum(row.usd_spent for row in study_attempts)
+                + sum(max(0.0, row.estimated_usd - row.usd_spent) for row in live_attempts)
+            )
+            if revision.budget.usd_cap + 1e-9 < committed_usd:
+                raise refuse_admission(
+                    "usd_cap",
+                    study.study_id,
+                    f"Cannot set usd_cap ({revision.budget.usd_cap:.2f}) below already "
+                    f"spent + reserved ({committed_usd:.2f})",
+                )
         anchor = revision.experiment_strategy.get("anchor_attempt_id")
         if anchor and not any(
             row.attempt_id == anchor and row.study_id == study.study_id
@@ -1085,6 +1118,12 @@ class KernelService:
             stages_by_key = {
                 stage.invocation_key: stage for stage in snapshot.stages if stage.attempt_id in attempts_by_id
             }
+            study_attempts_all = tuple(attempts_by_id.values())
+            live_attempts_all = [
+                row for row in study_attempts_all
+                if row.pending_cost_invocations or row.state not in machine.TERMINAL_ATTEMPTS
+            ]
+            timeout_delta_total = 0.0
             for invocation_key, change in stage_changes.items():
                 stage = stages_by_key.get(invocation_key)
                 valid_cancel = (
@@ -1093,13 +1132,79 @@ class KernelService:
                     and change.get("action") == "cancel"
                     and isinstance(change.get("reason", ""), str)
                 )
-                if stage is None or not valid_cancel:
+                valid_extend = (
+                    isinstance(change, Mapping)
+                    and set(change) <= {"action", "timeout_s", "reason"}
+                    and change.get("action") == "extend_timeout"
+                    and isinstance(change.get("reason", ""), str)
+                )
+                if stage is None or not (valid_cancel or valid_extend):
                     raise ProtocolError(
-                        E.INVALID_REQUEST, "Stage cancellation requires a live invocation in this study",
+                        E.INVALID_REQUEST,
+                        "Stage plan updates require a live invocation and action 'cancel' or 'extend_timeout'",
                     )
                 owner_attempt = attempts_by_id[stage.attempt_id]
                 if stage.attempt_id in already_attempts or stage.state in machine.TERMINAL_STAGES:
                     raise ProtocolError(E.PROTOCOL_REV_CONFLICT, "Stage is already settled or modified in this plan")
+                if valid_extend:
+                    if stage.cancel_requested or owner_attempt.state in machine.TERMINAL_ATTEMPTS:
+                        raise ProtocolError(E.PROTOCOL_REV_CONFLICT, "Cannot extend timeout of a cancelling stage")
+                    if stage.spec is None:
+                        raise ProtocolError(E.INVALID_REQUEST, "Stage timeout extension requires a frozen StageSpec")
+                    raw_new_t = change.get("timeout_s")
+                    if (
+                        type(raw_new_t) not in (int, float)
+                        or not _finite_float(float(raw_new_t))
+                        or float(raw_new_t) <= 0.0
+                        or float(raw_new_t) > 604800.0
+                    ):
+                        raise ProtocolError(
+                            E.INVALID_REQUEST,
+                            "Stage timeout_s must be a finite number in (0, 604800]",
+                        )
+                    new_timeout_s = float(raw_new_t)
+                    old_timeout_s = stage.spec.timeout_s
+                    if old_timeout_s is None or new_timeout_s <= float(old_timeout_s):
+                        raise ProtocolError(
+                            E.INVALID_REQUEST,
+                            f"Stage timeout extension must strictly exceed current timeout_s ({old_timeout_s})",
+                        )
+                    accel_count = stage.spec.resources.accelerator_count
+                    delta_hours = (
+                        (new_timeout_s - float(old_timeout_s)) * accel_count / 3600.0
+                        if accel_count > 0 else 0.0
+                    )
+                    if delta_hours > 0.0 and revision.budget.device_hours_cap is not None:
+                        budget_view = replace(
+                            revision.budget,
+                            device_hours_spent=sum(row.device_hours_spent for row in study_attempts_all),
+                            usd_spent=sum(row.usd_spent for row in study_attempts_all),
+                            device_hours_reserved=(
+                                sum(max(0.0, row.estimated_device_hours - row.device_hours_spent)
+                                    for row in live_attempts_all)
+                                + timeout_delta_total
+                            ),
+                            usd_reserved=sum(
+                                max(0.0, row.estimated_usd - row.usd_spent) for row in live_attempts_all
+                            ),
+                        )
+                        self._rules.policy.reserve_budget(budget_view, delta_hours, 0.0, study.study_id)
+                        timeout_delta_total += delta_hours
+                    updated_spec = replace(stage.spec, timeout_s=new_timeout_s)
+                    updated_stage = replace(stage, spec=updated_spec)
+                    stages.append(updated_stage)
+                    updated_owner = replace(
+                        owner_attempt,
+                        estimated_device_hours=owner_attempt.estimated_device_hours + delta_hours,
+                    )
+                    attempts.append(updated_owner)
+                    already_attempts.add(stage.attempt_id)
+                    if stage.execution_fence is not None or stage.state in self._rules.leases.OCCUPIED_STAGES:
+                        outbox.append(self._outbox(
+                            key, study, "update_stage_timeout", stage.invocation_key,
+                            fence=stage.execution_fence, timeout_s=new_timeout_s,
+                        ))
+                    continue
                 cancel_spec: dict[str, object] = {"action": "cancel"}
                 if change.get("reason"):
                     cancel_spec["reason"] = change["reason"]
@@ -1608,8 +1713,16 @@ class KernelService:
         if reuse_map and not set(reuse_map) <= set(specs):
             raise ProtocolError(E.INVALID_REQUEST, "Reuse map references an unknown stage_id")
         reused_refs: list[d.ArtifactRef] = []
+        reused_evidence_refs: list[str] = []
         built_stages: list[d.StageRun] = []
-        reused_ids: set[str] = set()
+        satisfied_upstream_ids: set[str] = set()
+        reused_source_attempts: list[d.Attempt] = []
+        attempts_in_study = {
+            row.attempt_id: row for row in snapshot.attempts if row.study_id == study.study_id
+        }
+        experiments_in_study = {
+            row.experiment_id: row for row in snapshot.experiments if row.study_id == study.study_id
+        }
         for stage_id in order:
             spec = specs[stage_id]
             inv_key = d.content_digest((study.namespace_id, attempt.attempt_id, stage_id, 1))
@@ -1618,6 +1731,21 @@ class KernelService:
                 if not isinstance(info, Mapping):
                     raise ProtocolError(E.INVALID_REQUEST, f"Invalid reuse specification for stage {stage_id!r}")
                 from_attempt = info.get("from_attempt_id") or info.get("from_attempt")
+                if info.get("skipped_optional") is True:
+                    if not spec.optional or not isinstance(from_attempt, str) or from_attempt not in attempts_in_study:
+                        raise ProtocolError(
+                            E.INVALID_REQUEST,
+                            f"Optional stage skip reuse for {stage_id!r} requires optional=True and a valid from_attempt_id",
+                        )
+                    base_skip = d.StageRun(
+                        attempt.attempt_id, stage_id, 1, spec.role, inv_key,
+                        d.StageState.READY, spec, finished_at_utc=time.now,
+                    )
+                    built_stages.append(
+                        self._rules.state_machine.transition_stage(base_skip, d.StageState.SKIPPED),
+                    )
+                    satisfied_upstream_ids.add(stage_id)
+                    continue
                 manifest_ref = info.get("output_manifest_ref")
                 if isinstance(manifest_ref, Mapping):
                     manifest_ref = manifest_ref.get("sha256")
@@ -1626,25 +1754,44 @@ class KernelService:
                         E.INVALID_REQUEST,
                         f"Stage reuse for {stage_id!r} requires from_attempt_id and output_manifest_ref",
                     )
-                if not any(
-                    row.attempt_id == from_attempt and row.study_id == study.study_id
-                    for row in snapshot.attempts
-                ):
+                source_attempt = attempts_in_study.get(from_attempt)
+                if source_attempt is None:
                     raise refuse_admission(
                         "stage_reuse", from_attempt, f"Reuse producer attempt {from_attempt!r} is unavailable",
                     )
                 artifact = d.ArtifactRef(manifest_ref)
                 self._verified_artifacts((artifact,), access)
                 reused_refs.append(artifact)
+                source_candidates = [
+                    row for row in snapshot.stages
+                    if row.attempt_id == from_attempt and row.stage_id == stage_id
+                ]
+                source_stage = max(source_candidates, key=lambda r: r.run_no) if source_candidates else None
+                inherited_metrics: dict[str, object] = {}
+                effective_origin = from_attempt
+                if (
+                    source_stage is not None
+                    and source_stage.state in {d.StageState.SUCCEEDED, d.StageState.REUSED}
+                    and source_stage.output_manifest_ref == manifest_ref
+                ):
+                    if source_stage.metrics:
+                        inherited_metrics = dict(source_stage.metrics)
+                    if source_stage.state == d.StageState.REUSED and source_stage.reused_from_attempt:
+                        effective_origin = source_stage.reused_from_attempt
+                    if source_attempt not in reused_source_attempts:
+                        reused_source_attempts.append(source_attempt)
                 ext_ckpt = info.get("external_checkpoint", {})
+                if not ext_ckpt and source_stage is not None and source_stage.external_checkpoint:
+                    ext_ckpt = source_stage.external_checkpoint
                 if not isinstance(ext_ckpt, Mapping):
                     raise ProtocolError(E.INVALID_REQUEST, "Reused stage external_checkpoint must be an object")
                 base_stage = d.StageRun(
                     attempt.attempt_id, stage_id, 1, spec.role, inv_key,
                     d.StageState.READY, spec,
                     cache_key=str(info["cache_key"]) if isinstance(info.get("cache_key"), str) else None,
-                    reused_from_attempt=from_attempt,
+                    reused_from_attempt=effective_origin,
                     output_manifest_ref=manifest_ref,
+                    metrics=inherited_metrics,
                     external_checkpoint=dict(ext_ckpt),
                     finished_at_utc=time.now,
                 )
@@ -1652,18 +1799,64 @@ class KernelService:
                     base_stage, d.StageState.REUSED, producer_verified=True,
                 )
                 built_stages.append(reused_stage)
-                reused_ids.add(stage_id)
+                satisfied_upstream_ids.add(stage_id)
             else:
                 initial_state = (
-                    d.StageState.READY if all(need in reused_ids for need in spec.needs) else d.StageState.WAITING
+                    d.StageState.READY
+                    if all(need in satisfied_upstream_ids for need in spec.needs)
+                    else d.StageState.WAITING
                 )
                 built_stages.append(d.StageRun(
                     attempt.attempt_id, stage_id, 1, spec.role, inv_key, initial_state, spec,
                 ))
-        if reused_refs:
+        for src_att in reused_source_attempts:
+            reused_refs.extend(src_att.artifact_refs)
+            reused_evidence_refs.extend(src_att.evidence_refs)
+        reused_measured_stages = [s for s in built_stages if s.state == d.StageState.REUSED and s.metrics]
+        if reused_measured_stages:
+            primary_ref = f"contract:{contract.eval_contract_id}"
+            has_primary_score = any(
+                s.role == "score" and s.spec is not None and s.spec.evaluator_ref == primary_ref
+                for s in built_stages
+            )
+            reused_primary_score = any(
+                s.role == "score" and s.spec is not None and s.spec.evaluator_ref == primary_ref and s.metrics
+                for s in reused_measured_stages
+            )
+            reused_any_score = any(s.role == "score" and s.metrics for s in reused_measured_stages)
+            merged_reused_metrics: dict[str, object] = {}
+            for s in reused_measured_stages:
+                if s.role != "score":
+                    merged_reused_metrics.update(s.metrics)
+            for s in reused_measured_stages:
+                if s.role == "score" and (s.spec is None or s.spec.evaluator_ref != primary_ref):
+                    merged_reused_metrics.update(s.metrics)
+            for s in reused_measured_stages:
+                if s.role == "score" and s.spec is not None and s.spec.evaluator_ref == primary_ref:
+                    merged_reused_metrics.update(s.metrics)
+            inherited_validity = d.MeasurementValidity.UNVERIFIED_SELF_REPORTED
+            if reused_primary_score or (reused_any_score and not has_primary_score):
+                best_src_validity = d.MeasurementValidity.VALID_OBSERVED
+                for src_att in reused_source_attempts:
+                    src_exp = experiments_in_study.get(src_att.experiment_id)
+                    if (
+                        src_att.measurement_validity == d.MeasurementValidity.VALID_PROTECTED
+                        and src_exp is not None
+                        and src_exp.eval_contract == contract
+                    ):
+                        best_src_validity = d.MeasurementValidity.VALID_PROTECTED
+                        break
+                inherited_validity = best_src_validity
+            attempt = replace(
+                attempt,
+                metrics=merged_reused_metrics,
+                measurement_validity=inherited_validity,
+            )
+        if reused_refs or reused_evidence_refs:
             attempt = replace(
                 attempt,
                 artifact_refs=tuple(dict.fromkeys((*attempt.artifact_refs, *reused_refs))),
+                evidence_refs=tuple(dict.fromkeys((*attempt.evidence_refs, *reused_evidence_refs))),
             )
         stages = tuple(built_stages)
         gates, blocker = self._blocking_gates(snapshot, study, revision, attempt, stages)
@@ -2493,6 +2686,42 @@ class KernelService:
         )
         baseline_settled: set[str] | None = None
         active_at_start: int | None = None
+        def _stage_log_extras(st: d.StageRun) -> dict[str, object]:
+            if st.state not in {d.StageState.FAILED, d.StageState.CRASHED}:
+                return {}
+            extras: dict[str, object] = {
+                "exit_code": st.exit_code,
+                "logs_cmd": f"ll logs {st.attempt_id} --stage {st.stage_id}",
+            }
+            read_tail = getattr(self.compute, "read_log_tail", None)
+            if callable(read_tail):
+                with suppress(Exception):
+                    tail = read_tail(st.invocation_key, max_bytes=4096, max_lines=20)
+                    if tail:
+                        extras["log_tail"] = tail
+            return extras
+
+        def _collect_failed_stages(settled_keys: Sequence[str]) -> list[dict[str, object]]:
+            failed_rows: list[dict[str, object]] = []
+            seen_inv: set[str] = set()
+            settled_set = set(settled_keys)
+            for st in snapshot.stages:
+                if st.state not in {d.StageState.FAILED, d.StageState.CRASHED}:
+                    continue
+                if st.invocation_key in settled_set or st.attempt_id in settled_set:
+                    if st.invocation_key in seen_inv:
+                        continue
+                    seen_inv.add(st.invocation_key)
+                    failed_rows.append({
+                        "invocation_key": st.invocation_key,
+                        "attempt_id": st.attempt_id,
+                        "stage_id": st.stage_id,
+                        "role": st.role,
+                        "state": st.state.value,
+                        **_stage_log_extras(st),
+                    })
+            return failed_rows
+
         while True:
             snapshot = self.authority.snapshot(d.AuthorityQuery(access.namespace_id), access)
             raw_targets = request.targets
@@ -2563,9 +2792,13 @@ class KernelService:
                                 "stage_id": stages_by_inv[key].stage_id,
                                 "role": stages_by_inv[key].role,
                                 "state": stages_by_inv[key].state.value,
+                                **_stage_log_extras(stages_by_inv[key]),
                             }
                             for key in settled if key in stages_by_inv
                         ]
+                    failed_rows = _collect_failed_stages(settled)
+                    if failed_rows:
+                        response["failed_stages"] = failed_rows
                     return response
                 baseline_settled = set(targets & visible)
             cursor_ok = request.after_cursor is None or snapshot.cursor.seq >= request.after_cursor.seq
@@ -2598,9 +2831,13 @@ class KernelService:
                             "stage_id": stages_by_inv[key].stage_id,
                             "role": stages_by_inv[key].role,
                             "state": stages_by_inv[key].state.value,
+                            **_stage_log_extras(stages_by_inv[key]),
                         }
                         for key in settled if key in stages_by_inv
                     ]
+                failed_rows = _collect_failed_stages(settled)
+                if failed_rows:
+                    response["failed_stages"] = failed_rows
                 return response
             self._wait_change(snapshot.cursor, remaining, access)
 
@@ -3046,7 +3283,7 @@ class KernelService:
                 row.role == "score"
                 and row.spec is not None
                 and row.spec.evaluator_ref == primary_ref
-                and row.state == d.StageState.SUCCEEDED
+                and row.state in {d.StageState.SUCCEEDED, d.StageState.REUSED}
                 and row.metrics
                 for row in stages.values()
             )

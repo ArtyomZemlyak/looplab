@@ -395,7 +395,10 @@ def _wait_for_stage(
     """Wait for exit, cancellation, or timeout while journaling detached processes."""
     launched = heartbeat_at = time.monotonic()
     _write(result_path.with_suffix(".running"), {"monotonic": launched})
-    deadline = None if timeout is None else time.monotonic() + timeout
+    current_timeout = timeout
+    deadline = None if current_timeout is None else launched + current_timeout
+    deadline_path = result_path.with_suffix(".deadline")
+    last_deadline_mtime_ns = -1
     scan_at = 0.0
     detached_path = result_path.with_suffix(".detached")
     detached: dict[str, float] = {}
@@ -403,11 +406,29 @@ def _wait_for_stage(
         if stopping():
             return StageState.CANCELLED, False
         now = time.monotonic()
+        try:
+            dl_stat = deadline_path.stat()
+            if dl_stat.st_mtime_ns != last_deadline_mtime_ns:
+                last_deadline_mtime_ns = dl_stat.st_mtime_ns
+                dl_doc = _read(deadline_path)
+                if isinstance(dl_doc, Mapping):
+                    raw_t = dl_doc.get("timeout_s")
+                    if type(raw_t) in (int, float) and isfinite(raw_t) and float(raw_t) > 0:
+                        new_t = float(raw_t)
+                        if current_timeout is None or new_t > current_timeout:
+                            current_timeout = new_t
+                            deadline = launched + current_timeout
+                            heartbeat_at = min(heartbeat_at, now)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
         if deadline is not None and now >= deadline:
             return StageState.FAILED, True
         if now >= heartbeat_at:
             _write(result_path.with_suffix(".heartbeat"), {
-                "monotonic": now, "elapsed_s": now - launched, "utc": time.strftime("%FT%TZ", time.gmtime()),
+                "monotonic": now, "elapsed_s": now - launched, "timeout_s": current_timeout,
+                "utc": time.strftime("%FT%TZ", time.gmtime()),
             })
             heartbeat_at = now + 30
         if now >= scan_at:
@@ -529,6 +550,7 @@ class LocalProcessBackend:
         self, state_dir: str | Path, allocator: GangResourceAllocator | None = None, *,
         term_grace_s: float = 0.5, store_incarnation: Callable[[], str] | None = None,
         telemetry_cache_ttl_s: float = 5.0,
+        on_exit: Callable[[], None] | None = None,
     ) -> None:
         if not isfinite(term_grace_s) or term_grace_s < 0:
             raise ValueError("Termination grace must be finite and nonnegative")
@@ -542,9 +564,24 @@ class LocalProcessBackend:
         self._boot = _boot_id()
         self._telemetry_cache_ttl_s = float(telemetry_cache_ttl_s)
         self._telemetry_cache: dict[tuple[str, ExecutionFence, ExecutionRef | None], tuple[float, ProcessTelemetry]] = {}
+        self._exit_listeners: list[Callable[[], None]] = []
+        if callable(on_exit):
+            self._exit_listeners.append(on_exit)
+
+    def add_exit_listener(self, callback: Callable[[], None]) -> None:
+        """Register a fast wake callback invoked immediately when a supervised stage exits."""
+        if callable(callback) and callback not in self._exit_listeners:
+            self._exit_listeners.append(callback)
+
+    def _notify_exit_listeners(self) -> None:
+        for listener in tuple(self._exit_listeners):
+            with suppress(Exception):
+                listener()
 
     def capabilities(self) -> ComputeCapabilities:
-        features = ("process_session", "durable_custody", "timeout", "telemetry", "same_node_groups")
+        features = (
+            "process_session", "durable_custody", "timeout", "extend_timeout", "telemetry", "same_node_groups",
+        )
         if sys.platform == "linux":
             features += ("subreaper",)
         vendors = {AcceleratorVendor.CPU}
@@ -673,7 +710,11 @@ class LocalProcessBackend:
         try:
             with runner.stdin as gate:
                 try:
-                    Thread(target=runner.wait, daemon=True).start()
+                    def _reap_and_wake() -> None:
+                        runner.wait()
+                        self._notify_exit_listeners()
+
+                    Thread(target=_reap_and_wake, daemon=True).start()
                 except RuntimeError as exc:
                     raise _unknown("The supervisor reaper could not start") from exc
                 reaping = True
@@ -904,6 +945,51 @@ class LocalProcessBackend:
         if self._telemetry_cache_ttl_s > 0.0:
             self._telemetry_cache[cache_key] = (time.monotonic(), sample)
         return sample
+
+    def update_deadline(self, invocation_key: str, fence: ExecutionFence, timeout_s: float) -> bool:
+        """Atomically extend a running or granted invocation's deadline via durable .deadline sidecar."""
+        if type(timeout_s) not in (int, float) or not isfinite(timeout_s) or float(timeout_s) <= 0:
+            raise ProtocolError(ErrorCode.INVALID_REQUEST, "Extended timeout_s must be finite and positive")
+        self._validate_fence(invocation_key, fence)
+        with self._custody.locked(invocation_key) as path:
+            record = self._checked(path, ExecutionLookup(invocation_key, fence))
+            if record is not None and record.get("settled"):
+                return False
+            deadline_path = path.with_suffix(".deadline")
+            existing_dl = _read(deadline_path)
+            if isinstance(existing_dl, Mapping):
+                prev_t = existing_dl.get("timeout_s")
+                if type(prev_t) in (int, float) and isfinite(prev_t) and float(prev_t) >= float(timeout_s):
+                    return True
+            _write(deadline_path, {
+                "invocation_key": invocation_key,
+                "fence": fence,
+                "timeout_s": float(timeout_s),
+                "updated_utc": time.strftime("%FT%TZ", time.gmtime()),
+            })
+            return True
+
+    def read_log_tail(
+        self, invocation_key: str, *, max_bytes: int = 4096, max_lines: int = 20,
+    ) -> str | None:
+        """Read a symlink-safe bounded tail of an invocation's process log."""
+        log_path = self._custody.path / (content_digest(invocation_key) + ".log")
+        try:
+            if log_path.is_symlink() or not log_path.is_file():
+                return None
+            size = log_path.stat().st_size
+            bounded = max(256, min(262144, int(max_bytes)))
+            with log_path.open("rb") as stream:
+                stream.seek(max(0, size - bounded))
+                raw = stream.read(bounded)
+        except OSError:
+            return None
+        text = raw.decode("utf-8", errors="replace")
+        if max_lines > 0:
+            lines = text.splitlines()
+            if len(lines) > max_lines:
+                return "\n".join(lines[-max_lines:])
+        return text
 
     def cancel(self, target: ExecutionRef, fence: ExecutionFence) -> CancelReceipt:
         self._evict_telemetry_cache(target.invocation_key)

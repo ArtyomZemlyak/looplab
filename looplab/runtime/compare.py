@@ -52,6 +52,42 @@ def _resolve_effective_attempt_metrics(
     child_evals.sort(key=lambda r: (int(r.get("attempt_no", 1)), str(r.get("attempt_id", ""))))
 
     contracts_by_id: dict[str, dict[str, Any]] = {}
+    rev_contracts_by_id: dict[str, Mapping[str, Any]] = {}
+    att_rev_no = int(attempt.get("protocol_rev", 1) or 1)
+    for rev_row in wire.get("revisions", ()):
+        if (
+            isinstance(rev_row, Mapping)
+            and str(rev_row.get("study_id") or "") == study_id
+            and int(rev_row.get("protocol_rev", 0) or 0) == att_rev_no
+        ):
+            for c_item in rev_row.get("eval_contracts", ()):
+                if isinstance(c_item, Mapping) and c_item.get("eval_contract_id"):
+                    rev_contracts_by_id[str(c_item["eval_contract_id"])] = c_item
+            break
+    if primary_cid and primary_cid not in rev_contracts_by_id and contract:
+        rev_contracts_by_id[primary_cid] = contract
+
+    # Deduplicate in-DAG stages by stage_id keeping max(run_no), then collect ALL score + benchmark stages.
+    latest_stages_by_id: dict[str, Mapping[str, Any]] = {}
+    stage_order_list: list[str] = []
+    for st in all_stages:
+        if not isinstance(st, Mapping) or st.get("attempt_id") != attempt_id:
+            continue
+        sid = str(st.get("stage_id") or "")
+        if not sid:
+            continue
+        if sid not in latest_stages_by_id:
+            stage_order_list.append(sid)
+            latest_stages_by_id[sid] = st
+        elif int(st.get("run_no", 1) or 1) >= int(latest_stages_by_id[sid].get("run_no", 1) or 1):
+            latest_stages_by_id[sid] = st
+
+    dedup_stages = [latest_stages_by_id[sid] for sid in stage_order_list]
+    has_stage_contracts = any(
+        st.get("role") in {"score", "benchmark"} and st.get("state") in _SUCCESS_STATES
+        for st in dedup_stages
+    )
+
     if primary_cid:
         contracts_by_id[primary_cid] = {
             "eval_contract_id": primary_cid,
@@ -59,14 +95,12 @@ def _resolve_effective_attempt_metrics(
             "endpoint": contract.get("endpoint"),
             "direction": contract.get("direction", "max"),
             "measurement_validity": validity,
-            "metrics": dict(merged_metrics),
+            "metrics": {} if has_stage_contracts else dict(merged_metrics),
         }
 
-    # Collect in-DAG score stages
-    for st in sorted(all_stages, key=lambda s: (int(s.get("run_no", 1)), str(s.get("stage_id", "")))):
-        if not isinstance(st, Mapping) or st.get("attempt_id") != attempt_id:
-            continue
-        if st.get("role") not in {"score", "benchmark"} or st.get("state") not in _SUCCESS_STATES:
+    # 1. Benchmark stages (SUCCEEDED or REUSED) contribute auxiliary/latency metrics without overriding score metrics.
+    for st in dedup_stages:
+        if st.get("role") != "benchmark" or st.get("state") not in _SUCCESS_STATES:
             continue
         st_metrics = st.get("metrics")
         if not isinstance(st_metrics, Mapping):
@@ -80,13 +114,57 @@ def _resolve_effective_attempt_metrics(
         eval_ref = spec.get("evaluator_ref") if isinstance(spec, Mapping) else None
         if isinstance(eval_ref, str) and eval_ref.startswith("contract:"):
             cid = eval_ref.removeprefix("contract:")
+            c_meta = rev_contracts_by_id.get(cid, {})
+            prev_c = contracts_by_id.get(cid, {})
+            prev_m = dict(prev_c.get("metrics") or {})
+            for k, v in clean_st.items():
+                prev_m.setdefault(k, v)
             contracts_by_id[cid] = {
                 "eval_contract_id": cid,
-                "closure_sha256": contract.get("closure_sha256") if cid == primary_cid else None,
-                "endpoint": contract.get("endpoint") if cid == primary_cid else None,
-                "direction": contract.get("direction", "max") if cid == primary_cid else "max",
+                "closure_sha256": c_meta.get("closure_sha256") or prev_c.get("closure_sha256"),
+                "endpoint": c_meta.get("endpoint") or prev_c.get("endpoint"),
+                "direction": c_meta.get("direction") or prev_c.get("direction") or "max",
+                "measurement_validity": prev_c.get("measurement_validity") or validity,
+                "metrics": prev_m,
+            }
+
+    # 2. All score stages (SUCCEEDED or REUSED) contribute verified contract metrics; primary contract applied last.
+    score_stages = [
+        st for st in dedup_stages
+        if st.get("role") == "score" and st.get("state") in _SUCCESS_STATES
+    ]
+    score_stages.sort(
+        key=lambda st: (
+            1 if (
+                isinstance(st.get("spec"), Mapping)
+                and st["spec"].get("evaluator_ref") == f"contract:{primary_cid}"
+            ) else 0
+        )
+    )
+    for st in score_stages:
+        st_metrics = st.get("metrics")
+        if not isinstance(st_metrics, Mapping):
+            continue
+        clean_st = {str(k): v for k, v in st_metrics.items() if _is_finite_number(v)}
+        if not clean_st:
+            continue
+        merged_metrics.update(clean_st)
+        if validity not in _VALID_MEASUREMENTS:
+            validity = "VALID_OBSERVED"
+        spec = st.get("spec")
+        eval_ref = spec.get("evaluator_ref") if isinstance(spec, Mapping) else None
+        if isinstance(eval_ref, str) and eval_ref.startswith("contract:"):
+            cid = eval_ref.removeprefix("contract:")
+            c_meta = rev_contracts_by_id.get(cid, {})
+            prev_c = contracts_by_id.get(cid, {})
+            merged_c_metrics = {**dict(prev_c.get("metrics") or {}), **clean_st}
+            contracts_by_id[cid] = {
+                "eval_contract_id": cid,
+                "closure_sha256": c_meta.get("closure_sha256") or prev_c.get("closure_sha256"),
+                "endpoint": c_meta.get("endpoint") or prev_c.get("endpoint"),
+                "direction": c_meta.get("direction") or prev_c.get("direction") or "max",
                 "measurement_validity": "VALID_OBSERVED" if validity not in _VALID_MEASUREMENTS else validity,
-                "metrics": clean_st,
+                "metrics": merged_c_metrics,
             }
 
     for child in child_evals:
@@ -289,6 +367,7 @@ def compare_attempts(
             "state": anchor_row.get("state"),
             "eval_contract_id": a_contract.get("eval_contract_id"),
             "closure_sha256": a_contract.get("closure_sha256"),
+            "eval_contracts": anchor_contracts,
             "measurement_validity": a_val,
             "scientific_assessment": anchor_row.get("scientific_assessment", "PENDING"),
             "metrics": anchor_metrics,
@@ -330,6 +409,38 @@ def compare_attempts(
         if t_val not in _VALID_MEASUREMENTS:
             msg = (
                 f"Attempt {att.get('study_id')}:{att.get('attempt_id')} has measurement_validity={t_val!r}."
+            )
+            row_warnings.append(msg)
+            warnings.append(msg)
+        # Warn if non-contract stages (e.g. role='eval' with custom argv) emitted metrics not covered by score/benchmark
+        verified_keys: set[str] = set()
+        for c_entry in t_contracts.values():
+            if isinstance(c_entry.get("metrics"), Mapping):
+                verified_keys.update(str(k) for k in c_entry["metrics"])
+        for st in wire.get("stages", ()):
+            if (
+                isinstance(st, Mapping)
+                and st.get("attempt_id") == att.get("attempt_id")
+                and st.get("state") in _SUCCESS_STATES
+                and st.get("role") == "benchmark"
+                and isinstance(st.get("metrics"), Mapping)
+            ):
+                verified_keys.update(str(k) for k, v in st["metrics"].items() if _is_finite_number(v))
+        unverified_eval_stages: list[str] = []
+        for st in wire.get("stages", ()):
+            if not isinstance(st, Mapping) or st.get("attempt_id") != att.get("attempt_id"):
+                continue
+            if st.get("state") not in _SUCCESS_STATES:
+                continue
+            if st.get("role") in {"eval", "postprocess"} and isinstance(st.get("metrics"), Mapping):
+                if any(_is_finite_number(v) and str(k) not in verified_keys for k, v in st["metrics"].items()):
+                    sid_name = str(st.get("stage_id") or st.get("role"))
+                    if sid_name not in unverified_eval_stages:
+                        unverified_eval_stages.append(sid_name)
+        if unverified_eval_stages:
+            msg = (
+                f"Attempt {att.get('study_id')}:{att.get('attempt_id')} has unverified metrics from non-contract "
+                f"stage(s) {unverified_eval_stages}; use role='score' with evaluator_ref for contract guarantees."
             )
             row_warnings.append(msg)
             warnings.append(msg)
@@ -390,6 +501,7 @@ def compare_attempts(
             "state": att.get("state"),
             "eval_contract_id": t_cid,
             "closure_sha256": t_closure,
+            "eval_contracts": t_contracts,
             "measurement_validity": t_val,
             "scientific_assessment": att.get("scientific_assessment", "PENDING"),
             "implementation_assessment": att.get("implementation_assessment", "NOT_CHECKED"),

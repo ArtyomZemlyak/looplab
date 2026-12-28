@@ -121,15 +121,25 @@ class LocalRuntime:
 
     def sync_knowledge(self, access: d.AccessContext, *, limit: int = 500) -> d.ProjectionReceipt:
         """Project newly committed authority events into the local knowledge graph."""
-        expected = self.knowledge.watermark(access.namespace_id)
+        from looplab.protocol.errors import ErrorCode, ProtocolError
+
         total = 0
-        current = expected
+        current = self.knowledge.watermark(access.namespace_id)
+        stale_retries = 0
         while True:
             page = self.authority.events(d.Cursor(current.last_authority_seq), limit, access)
             if not page.items:
                 return d.ProjectionReceipt(current, total)
             target = d.ProjectionWatermark(access.namespace_id, page.items[-1].seq)
-            receipt = self.knowledge.apply(d.ProjectionBatch(access.namespace_id, page.items, target), current)
+            try:
+                receipt = self.knowledge.apply(d.ProjectionBatch(access.namespace_id, page.items, target), current)
+            except ProtocolError as err:
+                if err.code == ErrorCode.PROTOCOL_REV_CONFLICT and stale_retries < 8:
+                    stale_retries += 1
+                    current = self.knowledge.watermark(access.namespace_id)
+                    continue
+                raise
+            stale_retries = 0
             total += receipt.applied
             current = receipt.watermark
             if page.next_cursor is None:

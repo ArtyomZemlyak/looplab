@@ -22,7 +22,7 @@ ll run --study-id s1 --cmd 'python3 train.py --arch base'
 
 # 2. Pin anchor in study strategy (optional; single exploratory contract auto-infers fast_contract_id)
 ll amend --study s1 --reason "Pin baseline anchor" \
-  --plan '{"strategy": {"mode": "anchor_spoke_stack", "anchor_attempt_id": "9a11bc02", "min_clean_wins_to_stack": 2}}'
+  --plan '{"strategy": {"mode": "freehand", "anchor_attempt_id": "9a11bc02", "min_clean_wins_to_stack": 2}}'
 
 # 3. Launch parallel spokes derived from anchor and compared against anchor
 ll run --study-id s1 --from 9a11bc02 --vs 9a11bc02 --no-wait --cmd 'python3 train.py --lr 3e-4'

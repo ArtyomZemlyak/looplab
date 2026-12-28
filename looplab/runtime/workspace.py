@@ -655,7 +655,7 @@ class PrivateWorkspace:
 
 def materialize_workspace(
     source: str | os.PathLike[str], name: str, *, root: str | os.PathLike[str] | None = None,
-    forbid_dirty_git: bool = False,
+    forbid_dirty_git: bool = False, snapshot_include: Sequence[str] | None = None,
 ) -> PrivateWorkspace:
     """Snapshot the working bytes of tracked and non-ignored untracked source files."""
     source = Path(source).resolve(strict=True)
@@ -687,10 +687,13 @@ def materialize_workspace(
             raise ProtocolError(ErrorCode.INVALID_REQUEST, "In-repository workspace path must be ignored")
     provenance = checked_git_provenance(source, forbid_dirty_git=forbid_dirty_git)
     skills = {**project_skill_files(source), **project_evaluators_file(source)}
+    include_specs = _load_workspace_snapshot_includes(source, snapshot_include)
+    included_files = _expand_snapshot_include_files(source, include_specs)
     listed = _git(source, "ls-files", "--cached", "--others", "--exclude-standard", "-z", read_only=True)
     tracked_raw = _git(source, "ls-files", "--cached", "-z", read_only=True)
     git_tracked = {PurePosixPath(os.fsdecode(row)).as_posix() for row in tracked_raw.split(b"\0") if row}
     destination = managed / name
+    seen_members: set[str] = set()
     with _new_workspace(destination):
         for encoded in sorted(set(listed.split(b"\0")) - {b""}):
             member = os.fsdecode(encoded)
@@ -714,6 +717,15 @@ def materialize_workspace(
             with open_regular(original) as stream:
                 executable = bool(os.fstat(stream.fileno()).st_mode & stat.S_IXUSR)
                 atomic_file(target, file_chunks(stream), 0o755 if executable else 0o644)
+            seen_members.add(rel_posix)
+        for inc_rel, inc_src in included_files:
+            if inc_rel in seen_members:
+                continue
+            target = destination / PurePosixPath(inc_rel)
+            with open_regular(inc_src) as stream:
+                executable = bool(os.fstat(stream.fileno()).st_mode & stat.S_IXUSR)
+                atomic_file(target, file_chunks(stream), 0o755 if executable else 0o644)
+            seen_members.add(inc_rel)
         _copy_skills(destination, skills)
         if forbid_dirty_git and checked_git_provenance(source, forbid_dirty_git=True) != provenance:
             raise ProtocolError(ErrorCode.ADMISSION_REFUSED, "Git provenance changed during capture")
@@ -766,6 +778,49 @@ def export_bundle(workspace: PrivateWorkspace, destination: str | os.PathLike[st
 
 
 _INLINE_ABS_PATH = re.compile(r"""(?:^|[\s"'=:(;])(/(?:[^\s"'`;|&()<>])+)""")
+REMOTE_MOUNT_FSTYPES = frozenset({
+    "fuse", "nfs", "nfs4", "cifs", "smb3", "glusterfs", "ceph", "9p", "lustre", "sshfs",
+})
+
+
+def is_remote_fstype(fstype: str) -> bool:
+    return bool(fstype) and (fstype.startswith("fuse.") or fstype in REMOTE_MOUNT_FSTYPES)
+
+
+def _lexical_inside(norm_candidate: str, norm_root: str) -> bool:
+    root_clean = "/" if norm_root == "/" else norm_root.rstrip("/")
+    if root_clean == "/":
+        return norm_candidate.startswith("/")
+    return norm_candidate == root_clean or norm_candidate.startswith(root_clean + "/")
+
+
+def discover_external_remote_mounts(
+    workspace_roots: Sequence[Path | str], *, mounts_text: str | None = None,
+) -> tuple[str, ...]:
+    """Return normalized remote/FUSE mountpoint prefixes outside all workspace_roots (0 disk stats)."""
+    if mounts_text is None:
+        proc_mounts = Path("/proc/mounts")
+        if not proc_mounts.is_file():
+            return ()
+        try:
+            mounts_text = proc_mounts.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return ()
+    norm_ws_roots = [os.path.normpath(str(r)) for r in workspace_roots if str(r)]
+    external: list[str] = []
+    for line in mounts_text.splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        mountpoint = os.path.normpath(parts[1].replace("\\040", " "))
+        fstype = parts[2]
+        if not mountpoint.startswith("/") or mountpoint == "/" or not is_remote_fstype(fstype):
+            continue
+        # Never skip resolution if any workspace root itself lives under (or equals) this mountpoint.
+        if any(_lexical_inside(ws_r, mountpoint) for ws_r in norm_ws_roots):
+            continue
+        external.append(mountpoint)
+    return tuple(dict.fromkeys(external))
 
 
 def _git_root(path: Path) -> Path | None:
@@ -784,15 +839,66 @@ def _path_inside(candidate: Path, root: Path) -> bool:
     return resolved == root or resolved.is_relative_to(root)
 
 
-def lint_stage_argv_paths(stages: object, workspace: Path) -> list[dict[str, str]]:
-    """Detect absolute paths inside the mutable live workspace/Git tree in stage argv or env."""
+def lint_stage_argv_paths(
+    stages: object,
+    workspace: Path,
+    *,
+    resolve_cache: dict[str, Path] | None = None,
+    external_mount_prefixes: Sequence[str] | None = None,
+) -> list[dict[str, str]]:
+    """Detect absolute paths inside the mutable live workspace/Git tree in stage argv or env.
+
+    Uses a 3-stage pipeline so network/FUSE paths never hang `--preview`:
+      1. Lexical normpath check against raw + resolved workspace roots (0 syscalls).
+      2. Fast-skip of external remote/FUSE mount prefixes from /proc/mounts (0 syscalls).
+      3. Memoized Path.resolve() across stages/arms for remaining local paths (catches local symlinks).
+    """
+    raw_ws_norm = os.path.normpath(os.path.abspath(str(workspace)))
     ws_root = Path(workspace).resolve()
     roots = [ws_root]
     git_root = _git_root(ws_root)
     if git_root is not None and git_root != ws_root:
         roots.append(git_root)
+    lexical_roots = list(dict.fromkeys([raw_ws_norm, *(os.path.normpath(str(r)) for r in roots)]))
+    cache: dict[str, Path] = resolve_cache if resolve_cache is not None else {}
+    remote_prefixes = (
+        tuple(os.path.normpath(str(p)) for p in external_mount_prefixes if str(p))
+        if external_mount_prefixes is not None
+        else discover_external_remote_mounts(lexical_roots)
+    )
     violations: list[dict[str, str]] = []
     seen: set[tuple[str, str]] = set()
+
+    def _record_violation(
+        stage_id: str, cleaned: str, *, env_key: str | None, hint_rel: str,
+    ) -> None:
+        key = (stage_id, f"env:{env_key}:{cleaned}" if env_key else cleaned)
+        if key in seen:
+            return
+        seen.add(key)
+        hint_path = hint_rel if hint_rel else "."
+        if env_key is not None:
+            reason_text = (
+                f"Environment variable {env_key!r} contains an absolute path into the mutable live "
+                "workspace instead of the frozen snapshot"
+            )
+        else:
+            reason_text = (
+                "Absolute path points into the mutable live workspace instead of the frozen snapshot"
+            )
+        entry: dict[str, str] = {
+            "stage_id": stage_id,
+            "arg": cleaned,
+            "reason": reason_text,
+            "message": reason_text,
+            "hint": (
+                f"Replace {cleaned!r} with workspace-relative path {hint_path!r} "
+                "(runs from snapshot $PWD)"
+            ),
+        }
+        if env_key is not None:
+            entry["env_key"] = env_key
+        violations.append(entry)
 
     def _check_string(stage_id: str, raw_str: str, *, env_key: str | None = None) -> None:
         if not isinstance(raw_str, str) or not raw_str:
@@ -815,41 +921,33 @@ def lint_stage_argv_paths(stages: object, workspace: Path) -> list[dict[str, str
             cleaned = raw_token.rstrip(".,;:'\"")
             if not cleaned.startswith("/"):
                 continue
-            target = Path(cleaned)
-            for root in roots:
-                if _path_inside(target, root):
-                    key = (stage_id, f"env:{env_key}:{cleaned}" if env_key else cleaned)
-                    if key in seen:
-                        break
-                    seen.add(key)
-                    try:
-                        rel = target.resolve().relative_to(ws_root).as_posix()
-                    except ValueError:
-                        rel = target.name or "."
-                    hint_path = rel if rel else "."
-                    if env_key is not None:
-                        reason_text = (
-                            f"Environment variable {env_key!r} contains an absolute path into the mutable live "
-                            "workspace instead of the frozen snapshot"
-                        )
-                    else:
-                        reason_text = (
-                            "Absolute path points into the mutable live workspace instead of the frozen snapshot"
-                        )
-                    entry: dict[str, str] = {
-                        "stage_id": stage_id,
-                        "arg": cleaned,
-                        "reason": reason_text,
-                        "message": reason_text,
-                        "hint": (
-                            f"Replace {cleaned!r} with workspace-relative path {hint_path!r} "
-                            "(runs from snapshot $PWD)"
-                        ),
-                    }
-                    if env_key is not None:
-                        entry["env_key"] = env_key
-                    violations.append(entry)
-                    break
+            norm_path = os.path.normpath(cleaned)
+            # Stage 1: Lexical fast-path (0 filesystem syscalls).
+            matched_lex = next((lr for lr in lexical_roots if _lexical_inside(norm_path, lr)), None)
+            if matched_lex is not None:
+                try:
+                    rel_lex = PurePosixPath(norm_path).relative_to(PurePosixPath(matched_lex)).as_posix()
+                except ValueError:
+                    rel_lex = PurePosixPath(norm_path).name or "."
+                _record_violation(stage_id, cleaned, env_key=env_key, hint_rel=rel_lex)
+                continue
+            # Stage 2: External remote/FUSE mount skip (0 filesystem syscalls).
+            if remote_prefixes and any(_lexical_inside(norm_path, rp) for rp in remote_prefixes):
+                continue
+            # Stage 3: Memoized local symlink resolution (at most 1 resolve() per unique normalized local path).
+            resolved = cache.get(norm_path)
+            if resolved is None:
+                try:
+                    resolved = Path(norm_path).resolve()
+                except OSError:
+                    resolved = Path(norm_path)
+                cache[norm_path] = resolved
+            if any(resolved == root or resolved.is_relative_to(root) for root in roots):
+                try:
+                    rel = resolved.relative_to(ws_root).as_posix()
+                except ValueError:
+                    rel = resolved.name or "."
+                _record_violation(stage_id, cleaned, env_key=env_key, hint_rel=rel)
 
     for stage in stages:
         stage_id = getattr(stage, "stage_id", str(stage))

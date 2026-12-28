@@ -8,12 +8,14 @@ from hmac import compare_digest
 from ipaddress import ip_address
 import errno
 import fcntl
+import json
 import os
 import stat
 from pathlib import Path
 import signal
 import socket
 import sys
+import time
 from threading import current_thread, main_thread
 from typing import TYPE_CHECKING, Any
 
@@ -27,8 +29,8 @@ from looplab.adapters.isolation.owner_auth import _peer_uid
 from looplab.clients.sdk import (
     MAX_COMMAND_BYTES, OWNER_HEADER, WORKER_HEADER, Reply, dispatch, json_object,
 )
-from looplab.protocol.commands import COMMANDS
-from looplab.protocol.dto import AccessContext, Cursor, canonical_json
+from looplab.protocol.commands import COMMANDS, StatusCommand
+from looplab.protocol.dto import AccessContext, Cursor, StageState, canonical_json, content_digest
 from looplab.protocol.errors import ErrorCode, ProtocolError
 from looplab.protocol.schema_gen import openapi_schema
 
@@ -145,6 +147,185 @@ async def read_arguments(request: Request) -> dict[str, Any]:
     return json_object(bytes(body))
 
 
+def resolve_stage_log_file(
+    service: KernelService, state_dir: str | Path | None, invocation_key: str,
+) -> Path | None:
+    custody = getattr(service.compute, "_custody", None)
+    proc_dir: Path | None = getattr(custody, "path", None)
+    if proc_dir is None and state_dir:
+        proc_dir = Path(str(state_dir)) / "processes"
+    if proc_dir is None or not Path(proc_dir).is_dir():
+        return None
+    candidate = Path(proc_dir) / (content_digest(invocation_key) + ".log")
+    if candidate.is_symlink() or not candidate.is_file():
+        return None
+    return candidate
+
+
+def read_attempt_stage_logs(
+    service: KernelService,
+    actor: AccessContext,
+    attempt_id: str,
+    *,
+    state_dir: str | Path | None = None,
+    stage_id: str | None = None,
+    study_id: str | None = None,
+    offset: int = 0,
+    tail_bytes: int = 65536,
+    tail_lines: int | None = None,
+) -> dict[str, Any]:
+    """Resolve an attempt (exact ID, arm name, or unique >=6-char prefix) and read its stage log safely."""
+    if actor.role != "owner" and "read:attempt_evidence" not in actor.capabilities:
+        raise ProtocolError(
+            ErrorCode.FORBIDDEN_CAPABILITY,
+            "Reading raw stage logs requires owner or read:attempt_evidence capability",
+        )
+    bounded_tail = max(1024, min(262144, int(tail_bytes)))
+    token = str(attempt_id or "").strip()
+    explicit_study = study_id
+    if ":" in token and not explicit_study:
+        lhs, _, rhs = token.partition(":")
+        if lhs.strip() and rhs.strip():
+            explicit_study = lhs.strip()
+            token = rhs.strip()
+    if not token:
+        raise ProtocolError(ErrorCode.INVALID_REQUEST, "Attempt identifier must be non-empty")
+
+    full = service.status(StatusCommand(explicit_study, "full"), actor)
+    exps_by_id = {row.experiment_id: row for row in full.experiments}
+    pool = list(full.attempts)
+
+    matched_row = next((item for item in pool if item.attempt_id == token), None)
+    if matched_row is None:
+        by_arm = [
+            item for item in pool
+            if (exps_by_id.get(item.experiment_id).arm_name if item.experiment_id in exps_by_id else "") == token
+            and item.attempt_kind != "eval"
+        ]
+        if by_arm:
+            matched_row = max(by_arm, key=lambda r: (r.attempt_no, r.attempt_id))
+    if matched_row is None and len(token) >= 6:
+        pref = [
+            item for item in pool
+            if item.attempt_id.startswith(token)
+            or item.attempt_id.removeprefix("observed-").startswith(token)
+            or (exps_by_id.get(item.experiment_id).arm_name if item.experiment_id in exps_by_id else "") == token
+        ]
+        if len(pref) == 1:
+            matched_row = pref[0]
+        elif len(pref) > 1:
+            sample = ", ".join(r.attempt_id for r in pref[:5])
+            raise ProtocolError(
+                ErrorCode.INVALID_REQUEST,
+                f"Ambiguous attempt prefix {token!r} matches {len(pref)} attempts ({sample})",
+            )
+    if matched_row is None:
+        raise ProtocolError(ErrorCode.INVALID_REQUEST, f"Attempt {attempt_id!r} is unavailable")
+
+    resolved_aid = matched_row.attempt_id
+    att_stages = [st for st in full.stages if st.attempt_id == resolved_aid]
+    if stage_id:
+        candidates = [st for st in att_stages if st.stage_id == stage_id]
+        if not candidates:
+            avail = sorted({st.stage_id for st in att_stages})
+            raise ProtocolError(
+                ErrorCode.INVALID_REQUEST,
+                f"Stage {stage_id!r} not found on attempt {resolved_aid!r} (available: {avail})",
+            )
+        chosen = max(candidates, key=lambda s: s.run_no)
+    else:
+        if not att_stages:
+            return {
+                "attempt_id": resolved_aid, "study_id": matched_row.study_id, "stage_id": stage_id,
+                "offset": 0, "next_offset": 0, "size_bytes": 0, "truncated": False,
+                "last_log_age_s": None, "text": "",
+            }
+
+        def _stage_rank(st: Any) -> tuple[int, int, int, str]:
+            is_active = int(st.state in {StageState.RUNNING, StageState.STARTING})
+            is_failed = int(st.state in {StageState.FAILED, StageState.CRASHED})
+            has_file = int(resolve_stage_log_file(service, state_dir, st.invocation_key) is not None)
+            is_settled_ok = int(st.state == StageState.SUCCEEDED)
+            priority_bucket = (
+                3 if is_active else (2 if is_failed else (1 if (has_file or is_settled_ok) else 0))
+            )
+            return (priority_bucket, has_file, int(st.run_no), st.finished_at_utc.isoformat() if st.finished_at_utc else "")
+
+        chosen = max(att_stages, key=_stage_rank)
+
+    log_file = resolve_stage_log_file(service, state_dir, chosen.invocation_key)
+    timed_out = bool((chosen.external_checkpoint or {}).get("timed_out"))
+    exit_code = chosen.exit_code
+    if log_file is not None:
+        res_file = log_file.with_suffix(".result")
+        if res_file.is_file() and not res_file.is_symlink():
+            with suppress(OSError, ValueError):
+                res_doc = json.loads(res_file.read_bytes())
+                if isinstance(res_doc, Mapping):
+                    if res_doc.get("timed_out") is True:
+                        timed_out = True
+                    if exit_code is None and type(res_doc.get("exit_code")) is int:
+                        exit_code = int(res_doc["exit_code"])
+
+    if log_file is None:
+        return {
+            "attempt_id": resolved_aid,
+            "study_id": matched_row.study_id,
+            "stage_id": chosen.stage_id,
+            "invocation_key": chosen.invocation_key,
+            "state": chosen.state.value,
+            "exit_code": exit_code,
+            "timed_out": timed_out,
+            "offset": 0,
+            "next_offset": 0,
+            "size_bytes": 0,
+            "truncated": False,
+            "last_log_age_s": None,
+            "text": "",
+        }
+    try:
+        st_stat = log_file.stat()
+        size = int(st_stat.st_size)
+        age_s = round(max(0.0, time.time() - float(st_stat.st_mtime)), 1)
+        with log_file.open("rb") as stream:
+            if offset > 0:
+                start_pos = min(size, max(0, int(offset)))
+                stream.seek(start_pos)
+                chunk = stream.read(bounded_tail)
+                truncated = False
+            else:
+                start_pos = max(0, size - bounded_tail)
+                stream.seek(start_pos)
+                chunk = stream.read(bounded_tail)
+                truncated = start_pos > 0
+        next_pos = start_pos + len(chunk)
+        text = chunk.decode("utf-8", errors="replace")
+        if tail_lines is not None and int(tail_lines) > 0 and offset <= 0:
+            all_lines = text.splitlines()
+            limit_n = int(tail_lines)
+            if len(all_lines) > limit_n:
+                has_trailing_nl = text.endswith("\n")
+                text = "\n".join(all_lines[-limit_n:]) + ("\n" if has_trailing_nl else "")
+                truncated = True
+    except OSError as exc:
+        raise ProtocolError(ErrorCode.INVALID_REQUEST, f"Unable to read stage log: {exc}") from exc
+    return {
+        "attempt_id": resolved_aid,
+        "study_id": matched_row.study_id,
+        "stage_id": chosen.stage_id,
+        "invocation_key": chosen.invocation_key,
+        "state": chosen.state.value,
+        "exit_code": exit_code,
+        "timed_out": timed_out,
+        "offset": start_pos,
+        "next_offset": next_pos,
+        "size_bytes": size,
+        "truncated": truncated,
+        "last_log_age_s": age_s,
+        "text": text,
+    }
+
+
 def create_app(service: KernelService, *, auth: HeaderAuth | None = None) -> FastAPI:
     app = FastAPI(title="LoopLab", openapi_url="/openapi.json", docs_url=None, redoc_url=None)
     app.openapi = openapi_schema
@@ -199,6 +380,31 @@ def create_app(service: KernelService, *, auth: HeaderAuth | None = None) -> Fas
         if state_dir is not None:
             body["state_dir"] = str(state_dir)
         return json_response(body)
+
+    @app.get("/api/attempts/{attempt_id}/logs", include_in_schema=False)
+    def attempt_logs(
+        request: Request,
+        attempt_id: str,
+        stage_id: str | None = None,
+        study_id: str | None = None,
+        offset: int = 0,
+        tail_bytes: int = 65536,
+        tail_lines: int | None = None,
+    ) -> Response:
+        actor = app.state.auth(request)
+        raw_sdir = getattr(app.state, "state_dir", None)
+        payload = read_attempt_stage_logs(
+            service,
+            actor,
+            attempt_id,
+            state_dir=raw_sdir,
+            stage_id=stage_id,
+            study_id=study_id,
+            offset=offset,
+            tail_bytes=tail_bytes,
+            tail_lines=tail_lines,
+        )
+        return json_response(payload)
 
     @app.get("/api/events", include_in_schema=False)
     def events(request: Request, after: int = 0, limit: int = 100) -> Response:

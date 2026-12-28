@@ -12,11 +12,13 @@ from typing import Any
 
 import yaml
 
+from looplab.adapters.compute.accelerators import RESERVED_ACCELERATOR_FLAGS
 from looplab.clients.sdk import LoopLabClient, Reply
 from looplab.core.state_machine import stage_order
 from looplab.protocol import dto as d
 from looplab.runtime.workspace import (
-    checked_git_provenance, contained_path, lint_stage_argv_paths, relative_path, secure_regular,
+    _load_workspace_snapshot_includes, checked_git_provenance, contained_path, lint_stage_argv_paths,
+    relative_path, secure_regular,
 )
 
 RECIPE_SCHEMA_V23 = "looplab.recipe/v2.3"
@@ -27,8 +29,8 @@ _MAX_EXTENDS_DEPTH = 4
 _ARM_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}\Z")
 _PLACEHOLDER_RE = re.compile(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}")
 _RESERVED_FLAGS = frozenset({
-    "--eval-contract-id", "--gpu-indices", "--cuda-visible-devices",
-    "--master-port", "--master-addr", "--rdzv-endpoint",
+    "--eval-contract-id", "--master-port", "--master-addr", "--rdzv-endpoint",
+    *RESERVED_ACCELERATOR_FLAGS,
 })
 _NAMED_PRIORITIES: dict[str, int] = {
     "urgent": 500,
@@ -1257,6 +1259,38 @@ def _compute_arm_diffs(
     return diffs
 
 
+def filter_recipe_arms(
+    parsed: MultiArmRecipe, only_arms: Sequence[str] | None,
+) -> MultiArmRecipe:
+    """Filter a parsed MultiArmRecipe down to explicitly requested arm_id(s) (--only-arm)."""
+    if not only_arms:
+        return parsed
+    wanted: list[str] = []
+    for raw in only_arms:
+        for tok in str(raw).split(","):
+            clean = tok.strip()
+            if clean and clean not in wanted:
+                wanted.append(clean)
+    if not wanted:
+        return parsed
+    available = [arm.arm_id for arm in parsed.arms]
+    unknown = [w for w in wanted if w not in set(available)]
+    if unknown:
+        raise ValueError(
+            f"Unknown --only-arm {unknown[0]!r}; available arms in recipe: {available}"
+        )
+    wanted_set = set(wanted)
+    selected = tuple(arm for arm in parsed.arms if arm.arm_id in wanted_set)
+    return MultiArmRecipe(
+        study_id=parsed.study_id,
+        eval_contract_id=parsed.eval_contract_id,
+        arms=selected,
+        schema_version=parsed.schema_version,
+        ignored_keys=parsed.ignored_keys,
+        snapshot_include=parsed.snapshot_include,
+    )
+
+
 def preview_multi_arm(
     recipe: MultiArmRecipe | Mapping[str, Any],
     *,
@@ -1264,10 +1298,11 @@ def preview_multi_arm(
     client: LoopLabClient | None = None,
     allow_gpu_indices: bool = False,
     forbid_dirty_git: bool = False,
+    only_arms: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Validate a multi-arm recipe without writing to authority or reserving devices."""
     resolved_workspace = Path(workspace).resolve(strict=True) if workspace is not None else None
-    parsed = _coerce_recipe(recipe, workspace=resolved_workspace)
+    parsed = filter_recipe_arms(_coerce_recipe(recipe, workspace=resolved_workspace), only_arms)
     stage_plans = plan_multi_arm(parsed, workspace=resolved_workspace)
     warnings: list[str] = []
     errors: list[dict[str, Any]] = []
@@ -1277,13 +1312,18 @@ def preview_multi_arm(
             f"(set schema_version: {RECIPE_SCHEMA_V23!r} for strict validation)"
         )
 
+    effective_includes: tuple[str, ...] = parsed.snapshot_include
     if resolved_workspace is not None:
         if forbid_dirty_git:
             try:
                 checked_git_provenance(resolved_workspace, forbid_dirty_git=True)
             except Exception as exc:  # noqa: BLE001 — preview reports all admission blockers
                 errors.append({"code": "DIRTY_GIT", "message": str(exc)})
-        for inc_path in parsed.snapshot_include:
+        try:
+            effective_includes = _load_workspace_snapshot_includes(resolved_workspace, parsed.snapshot_include)
+        except Exception as exc:  # noqa: BLE001
+            errors.append({"code": "INVALID_SNAPSHOT_INCLUDE", "path": ".looplab/snapshot.yaml", "message": str(exc)})
+        for inc_path in effective_includes:
             try:
                 target_inc = contained_path(resolved_workspace, inc_path)
                 if not target_inc.exists() or target_inc.is_symlink():
@@ -1297,14 +1337,18 @@ def preview_multi_arm(
 
     stages_by_arm: dict[str, list[dict[str, Any]]] = {}
     total_device_hours = 0.0
+    max_accelerators = 0
+    shared_resolve_cache: dict[str, Path] = {}
     for arm in parsed.arms:
         stages = stage_plans[arm.arm_id]
         total_device_hours += _estimate_arm_device_hours(arm, stages)
         if resolved_workspace is not None:
-            for finding in lint_stage_argv_paths(stages, resolved_workspace):
+            for finding in lint_stage_argv_paths(stages, resolved_workspace, resolve_cache=shared_resolve_cache):
                 errors.append({"code": "SNAPSHOT_ABSOLUTE_PATH", "arm_id": arm.arm_id, **finding})
         stage_summaries: list[dict[str, Any]] = []
         for spec in stages:
+            if spec.resources.accelerator_count > max_accelerators:
+                max_accelerators = spec.resources.accelerator_count
             if spec.resources.gpu_indices and not allow_gpu_indices:
                 warnings.append(
                     f"Arm {arm.arm_id!r} stage {spec.stage_id!r} pins hardcoded gpu_indices="
@@ -1327,11 +1371,12 @@ def preview_multi_arm(
             })
         stages_by_arm[arm.arm_id] = stage_summaries
 
+    budget_check: dict[str, Any] | None = None
     if client is not None:
         from looplab.clients.cli import _study_context
 
         try:
-            _, study, revision = _study_context(client, parsed.study_id)
+            full_snap, study, revision = _study_context(client, parsed.study_id)
             if study.get("state") != "OPEN":
                 errors.append({
                     "code": "STUDY_NOT_OPEN",
@@ -1346,26 +1391,74 @@ def preview_multi_arm(
                         f"Active contracts: {sorted(contracts)}"
                     ),
                 })
+            terminal_attempts = {"SUCCEEDED", "REUSED", "FAILED", "CANCELLED", "SUPERSEDED", "CRASHED"}
+            study_attempts = [
+                row for row in full_snap.get("attempts", ())
+                if isinstance(row, Mapping) and row.get("study_id") == parsed.study_id
+            ]
+            live_attempts = [
+                row for row in study_attempts
+                if row.get("pending_cost_invocations") or row.get("state") not in terminal_attempts
+            ]
+            spent = (
+                sum(float(row.get("device_hours_spent", 0.0) or 0.0) for row in study_attempts)
+                if study_attempts else float(study.get("device_hours_spent", 0.0) or 0.0)
+            )
+            reserved = sum(
+                max(
+                    0.0,
+                    float(row.get("estimated_device_hours", 0.0) or 0.0)
+                    - float(row.get("device_hours_spent", 0.0) or 0.0),
+                )
+                for row in live_attempts
+            )
             cap = revision.get("budget", {}).get("device_hours_cap")
-            spent = float(study.get("device_hours_spent", 0.0))
-            if cap is not None and spent + total_device_hours > float(cap):
-                errors.append({
-                    "code": "BUDGET_EXCEEDED",
-                    "message": (
-                        f"Estimated device hours ({total_device_hours:.2f}h) plus spent ({spent:.2f}h) "
-                        f"exceeds study cap ({float(cap):.2f}h)"
-                    ),
-                })
+            budget_check = {
+                "device_hours_cap": float(cap) if cap is not None else None,
+                "spent": round(spent, 4),
+                "reserved": round(reserved, 4),
+                "requested": round(total_device_hours, 4),
+                "remaining_after": (
+                    round(float(cap) - (spent + reserved + total_device_hours), 4)
+                    if cap is not None else None
+                ),
+            }
+            if cap is not None:
+                cap_f = float(cap)
+                needed = spent + reserved + total_device_hours
+                if needed > cap_f:
+                    errors.append({
+                        "code": "BUDGET_EXCEEDED",
+                        "guard_id": "device_hours_cap",
+                        "message": (
+                            f"Estimated device hours ({total_device_hours:.2f}h) plus spent ({spent:.2f}h) "
+                            f"and live reserved ({reserved:.2f}h) = {needed:.2f}h exceeds study cap ({cap_f:.2f}h)"
+                        ),
+                        "hint": (
+                            f"ll amend {parsed.study_id} --device-hours-cap {round(needed + 4.0, 2)} "
+                            "--reason 'Raise budget cap for wave/retry'"
+                        ),
+                    })
+                elif cap_f > 0 and (cap_f - needed) < 0.10 * cap_f and total_device_hours > 0:
+                    warnings.append(
+                        f"Tight device_hours_cap headroom ({cap_f - needed:.2f}h remaining out of {cap_f:.2f}h); "
+                        f"retrying one arm while siblings run may require 'll amend {parsed.study_id} --device-hours-cap <H>'."
+                    )
+            if max_accelerators >= 2 and int(revision.get("prefetch_depth", 0) or 0) == 0:
+                warnings.append(
+                    f"Study {parsed.study_id!r} has prefetch_depth=0 for a multi-accelerator ({max_accelerators}x) recipe; "
+                    f"consider 'll amend {parsed.study_id} --prefetch-depth 2 --reason \"Enable prefetch buffer\"'."
+                )
         except Exception as exc:  # noqa: BLE001 — preview reports unreachable/missing study cleanly
             errors.append({"code": "STUDY_UNAVAILABLE", "message": str(exc)})
 
     ready = not errors
     hint = (
-        "Recipe is valid; remove --preview to submit all arms."
+        "Recipe is valid; remove --preview to submit selected arms."
         if ready
         else "Resolve the errors above before submitting (check absolute paths, contracts, or budget)."
     )
-    return {
+    out_preview: dict[str, Any] = {
         "preview": True,
         "ready": ready,
         "schema_version": parsed.schema_version or "legacy",
@@ -1374,7 +1467,7 @@ def preview_multi_arm(
         "arms": [arm.arm_id for arm in parsed.arms],
         "stages_by_arm": stages_by_arm,
         "arm_diffs": _compute_arm_diffs(parsed.arms, stage_plans),
-        "snapshot_include": list(parsed.snapshot_include),
+        "snapshot_include": list(effective_includes),
         "estimated_device_hours": round(total_device_hours, 4),
         "warnings": warnings,
         "ignored_keys": list(parsed.ignored_keys),
@@ -1382,6 +1475,9 @@ def preview_multi_arm(
         "next_action": "submit" if ready else "fix_errors",
         "hint": hint,
     }
+    if budget_check is not None:
+        out_preview["budget_check"] = budget_check
+    return out_preview
 
 
 def submit_multi_arm(
@@ -1394,6 +1490,7 @@ def submit_multi_arm(
     strict_snapshot_paths: bool | None = None,
     allow_gpu_indices: bool = False,
     priority_override: int | None = None,
+    only_arms: Sequence[str] | None = None,
 ) -> dict[str, Reply]:
     """Snapshot workspace once and submit all planned arms sequentially with per-arm idempotency keys.
 
@@ -1406,7 +1503,7 @@ def submit_multi_arm(
     if submission_id is not None and (not isinstance(submission_id, str) or not submission_id.strip()):
         raise ValueError("submission_id must be a non-empty string when provided")
     resolved_ws = Path(workspace).resolve(strict=True)
-    parsed = _coerce_recipe(recipe, workspace=resolved_ws)
+    parsed = filter_recipe_arms(_coerce_recipe(recipe, workspace=resolved_ws), only_arms)
     stage_plans = plan_multi_arm(parsed, workspace=resolved_ws)
     enforce_lint = (
         strict_snapshot_paths
@@ -1414,8 +1511,11 @@ def submit_multi_arm(
         else not isinstance(recipe, MultiArmRecipe)
     )
     if enforce_lint:
+        shared_resolve_cache: dict[str, Path] = {}
         for arm in parsed.arms:
-            findings = lint_stage_argv_paths(stage_plans[arm.arm_id], resolved_ws)
+            findings = lint_stage_argv_paths(
+                stage_plans[arm.arm_id], resolved_ws, resolve_cache=shared_resolve_cache,
+            )
             if findings:
                 first = findings[0]
                 raise ValueError(
@@ -1429,6 +1529,7 @@ def submit_multi_arm(
         snapshot["namespace_id"],
         forbid_dirty_git=forbid_dirty_git,
         snapshot_include=parsed.snapshot_include or None,
+        client=client,
     )
     if submission_id is not None:
         batch_key = d.content_digest(("multi-arm", parsed.study_id, submission_id.strip()))[:16]
@@ -1517,6 +1618,7 @@ __all__ = [
     "RECIPE_SCHEMA_V23",
     "RECIPE_SCHEMA_V25",
     "build_arm_resources",
+    "filter_recipe_arms",
     "load_recipe_file",
     "override_argv_flags",
     "parse_priority",

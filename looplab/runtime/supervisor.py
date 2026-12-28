@@ -42,7 +42,9 @@ if TYPE_CHECKING:
     from looplab.runtime.managed_stage import ManagedStageFiles
 
 _LOG = logging.getLogger(__name__)
-_STAGE_EFFECTS = ("release_stage", "cancel_stage", "place_stage", "launch_stage", "collect_outputs")
+_STAGE_EFFECTS = (
+    "release_stage", "cancel_stage", "update_stage_timeout", "place_stage", "launch_stage", "collect_outputs",
+)
 _TIMER_STATES = {d.StudyState.OPEN, d.StudyState.PAUSED, d.StudyState.DRAINING}
 _LOCAL_POOL = d.PoolRef("local")
 _ACTIVE_SUPERVISOR: ContextVar[RuntimeSupervisor | None] = ContextVar("active_supervisor", default=None)
@@ -279,9 +281,14 @@ class RuntimeSupervisor:
         self._idle_incarnation: str | None = None
         self._pub_idle_sig: tuple[tuple[int, int, int] | None, tuple[int, int, int] | None] | None = None
         self._pub_dirty: bool = True
+        self._pending_stage_prune: bool = False
+        self._last_prune_at: float = 0.0
         add_listener = getattr(self.authority, "add_write_listener", None)
         if callable(add_listener):
             add_listener(self.wake)
+        add_exit_listener = getattr(self.service.compute, "add_exit_listener", None)
+        if callable(add_exit_listener):
+            add_exit_listener(self.wake)
 
     @classmethod
     def from_runtime(
@@ -429,6 +436,8 @@ class RuntimeSupervisor:
                 idle_interval = self._interval
                 await asyncio.sleep(0)
                 continue
+            if self._pending_stage_prune:
+                await asyncio.to_thread(self._run_deferred_prune)
             if had_deferred or had_errors:
                 sleep_s = self._interval
                 idle_interval = self._interval
@@ -825,7 +834,6 @@ class RuntimeSupervisor:
         items = self.authority.pending_outbox(self.access, expected_incarnation=incarnation, limit=self._outbox_limit)
         priority = {kind: i for i, kind in enumerate((*_STAGE_EFFECTS, "publish", "deliver_publication"))}
         acknowledged = 0
-        released_any = False
         planned = {row.attempt_id: row.plan.get("priority", 0) for row in snapshot.attempts if row.plan}
         stages = {row.invocation_key: row for row in snapshot.stages}
 
@@ -846,52 +854,21 @@ class RuntimeSupervisor:
                 if not self.authority.acknowledge_outbox(self.access, item.key, expected_incarnation=incarnation):
                     raise _unknown("Authority did not acknowledge the outbox action")
                 acknowledged += 1
-                if item.kind == "release_stage":
-                    released_any = True
             except Exception as error:  # noqa: BLE001 — leave unconfirmed effects pending for recovery
                 errors.append(f"{item.kind} {item.key.action_id}: {error}")
-        if released_any:
-            # Immediate same-tick re-dispatch of waiting place_stage items right after accelerator release (< 1s).
-            fresh = self._snapshot()
-            if fresh.store_incarnation_id == incarnation and not fresh.reconciliation_required:
-                fresh_planned = {row.attempt_id: row.plan.get("priority", 0) for row in fresh.attempts if row.plan}
-                fresh_stages = {row.invocation_key: row for row in fresh.stages}
-                follow_items = [
-                    row for row in self.authority.pending_outbox(
-                        self.access, expected_incarnation=incarnation, limit=self._outbox_limit,
-                    )
-                    if row.kind == "place_stage"
-                ]
 
-                def follow_ordering(item: d.OutboxItem) -> int:
-                    stage = fresh_stages.get(item.subject_id)
-                    if not stage:
-                        return 0
-                    if stage.state in TERMINAL_STAGES or stage.placement_rev != item.payload.get("placement_rev", 0):
-                        return -20001
-                    boost = stage.spec.priority_boost if stage.spec is not None else 0
-                    return -(fresh_planned.get(stage.attempt_id, 0) + boost)
-
-                for item in sorted(follow_items, key=follow_ordering):
-                    try:
-                        if not self._consume(item, incarnation, fresh, watermark):
-                            continue
-                        if not self.authority.acknowledge_outbox(
-                            self.access, item.key, expected_incarnation=incarnation,
-                        ):
-                            raise _unknown("Authority did not acknowledge the outbox action")
-                        acknowledged += 1
-                    except Exception as error:  # noqa: BLE001 — leave unconfirmed effects pending for recovery
-                        errors.append(f"{item.kind} {item.key.action_id}: {error}")
         if len(items) == self._outbox_limit and acknowledged < len(items):
             # The authority interface has no pagination cursor. Widen the next
             # read so waiting or broken actions cannot hide later cancellations.
             self._outbox_limit += self._page_size
         elif len(items) < self._outbox_limit:
             self._outbox_limit = max(self._page_size, len(items) + self._page_size)
+
         observations = self._observe_active(
             incarnation, errors, snapshot=snapshot if acknowledged == 0 else None,
         )
+        if self._pending_stage_prune and (self._daemon is None or current_thread() is not self._thread):
+            self._run_deferred_prune()
         return acknowledged, max(0, len(items) - acknowledged), observations
 
     def _consume(
@@ -931,6 +908,8 @@ class RuntimeSupervisor:
             return self._launch(item, scoped, stage)
         if item.kind == "cancel_stage":
             return self._cancel(stage)
+        if item.kind == "update_stage_timeout":
+            return self._update_timeout(item, scoped, stage)
         if item.kind == "collect_outputs":
             if stage.state in TERMINAL_STAGES:
                 return True
@@ -1217,6 +1196,15 @@ class RuntimeSupervisor:
 
     def _launch_locked(self, item: d.OutboxItem, snapshot: d.AuthoritySnapshot, stage: d.StageRun) -> bool:
         grant = item.payload.get("grant")
+        if isinstance(grant, d.ExecutionGrant) and stage.spec is not None and grant.stage != stage.spec:
+            # Allow an in-flight monotonic timeout_s extension applied while the stage was in GRANTED.
+            if (
+                grant.request_digest == d.content_digest(grant.stage)
+                and stage.spec.timeout_s is not None
+                and (grant.stage.timeout_s is None or stage.spec.timeout_s >= grant.stage.timeout_s)
+                and replace(grant.stage, timeout_s=stage.spec.timeout_s) == stage.spec
+            ):
+                grant = replace(grant, stage=stage.spec, request_digest=d.content_digest(stage.spec))
         if not isinstance(grant, d.ExecutionGrant) or (
             grant.invocation_key, grant.fence, grant.reservation, grant.boundary, grant.stage, grant.request_digest
         ) != (stage.invocation_key, stage.execution_fence, stage.reservation_ref, stage.boundary, stage.spec,
@@ -1320,6 +1308,41 @@ class RuntimeSupervisor:
         current, _ = self._reconcile(current)
         return current.state in TERMINAL_STAGES or cancel.requested and cancel.delivered
 
+    def _update_timeout(self, item: d.OutboxItem, snapshot: d.AuthoritySnapshot, stage: d.StageRun) -> bool:
+        if stage.state in TERMINAL_STAGES or stage.termination_confirmed:
+            return True
+        raw_t = item.payload.get("timeout_s")
+        if type(raw_t) not in (int, float) or not isfinite(raw_t) or float(raw_t) <= 0:
+            raise ProtocolError(ErrorCode.INVALID_REQUEST, "Outbox update_stage_timeout requires finite timeout_s > 0")
+        compute = self.service.compute
+        update_fn = getattr(compute, "update_deadline", None)
+        if not callable(update_fn):
+            raise ProtocolError(
+                ErrorCode.ISOLATION_UNENFORCEABLE,
+                "Configured compute backend does not support in-flight timeout extension",
+            )
+        update_fn(stage.invocation_key, stage.execution_fence, float(raw_t))
+        return True
+
+    def _run_deferred_prune(self) -> None:
+        if not self._pending_stage_prune or self._stage_files is None:
+            return
+        self._pending_stage_prune = False
+        self._last_prune_at = time.monotonic()
+        with suppress(Exception):
+            full_snap = self._snapshot()
+            stage_rows = [
+                {
+                    "invocation_key": s.invocation_key,
+                    "state": s.state.value,
+                    "termination_confirmed": s.termination_confirmed,
+                    "release_pending": s.release_pending,
+                    "attempt_id": s.attempt_id,
+                }
+                for s in full_snap.stages
+            ]
+            prune_completed_stage_work(self._stage_files.root, stage_rows, keep_last=4, keep_failed=True)
+
     def _release(self, item: d.OutboxItem, snapshot: d.AuthoritySnapshot, stage: d.StageRun) -> bool:
         proof = item.payload.get("proof")
         if not isinstance(proof, d.ReleaseProof) or item.payload.get("reservation") != stage.reservation_ref:
@@ -1339,19 +1362,7 @@ class RuntimeSupervisor:
         self._last_progress.pop(stage.invocation_key, None)
         self._last_progress_at.pop(stage.invocation_key, None)
         if self._stage_files is not None and stage.state in {d.StageState.SUCCEEDED, d.StageState.REUSED}:
-            with suppress(Exception):
-                full_snap = self._snapshot()
-                stage_rows = [
-                    {
-                        "invocation_key": s.invocation_key,
-                        "state": s.state.value,
-                        "termination_confirmed": s.termination_confirmed,
-                        "release_pending": s.release_pending,
-                        "attempt_id": s.attempt_id,
-                    }
-                    for s in full_snap.stages
-                ]
-                prune_completed_stage_work(self._stage_files.root, stage_rows, keep_last=4, keep_failed=True)
+            self._pending_stage_prune = True
         # Keep the 16 fixed launch shard lock files in place to avoid POSIX unlink/recreate inode races.
         return True
 

@@ -248,6 +248,27 @@ def _branch_options(options) -> dict:
     return result
 
 
+def _logs_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("attempt_id", help="Attempt ID, arm name, or unique >=6-char prefix")
+    parser.add_argument("--stage", "--stage-id", dest="stage_id", default=None,
+                        help="Stage ID (defaults to failed/timed-out stage, active stage, or latest stage)")
+    parser.add_argument("--study", "--study-id", dest="study_id", default=None,
+                        help="Study ID (optional disambiguation when arm name repeats across studies)")
+    parser.add_argument("--tail", "-n", dest="tail_lines", type=int, default=100,
+                        help="Trailing lines to show when --offset is 0 (0 disables line slicing)")
+    parser.add_argument("--tail-bytes", dest="tail_bytes", type=int, default=65536,
+                        help="Maximum bytes per read (default: 65536, max: 262144)")
+    parser.add_argument("--offset", type=int, default=0,
+                        help="Byte offset for incremental log reads")
+    parser.add_argument("--follow", "-f", action="store_true", default=False,
+                        help="Stream newly appended log output until the stage settles")
+    parser.add_argument("--poll-s", type=float, default=0.5, help=argparse.SUPPRESS)
+    parser.add_argument("--state-dir", type=Path, default=None,
+                        help="Optional local state directory fallback when daemon log route is unavailable")
+    parser.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
+    _add_subparser_globals(parser, has_state_dir=True)
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="ll", description="LoopLab study and experiment controls")
     parser.add_argument("--version", action="version", version=f"looplab {_LOOPLAB_VERSION}")
@@ -280,8 +301,13 @@ def _parser() -> argparse.ArgumentParser:
             command.add_argument("--direction", choices=["max", "min"], default=None,
                                  help="Optimization direction for shorthand contract")
             command.add_argument("--release-id", default=None, help="Dataset/release ID for shorthand contract")
-            command.add_argument("--device-hours-cap", type=float, default=None,
+            command.add_argument("--device-hours-cap", "--budget-gpu-h", "--gpu-hours-cap",
+                                 dest="device_hours_cap", type=float, default=None,
                                  help="Optional study device-hours budget cap")
+            command.add_argument("--usd-cap", "--budget-usd", dest="usd_cap", type=float, default=None,
+                                 help="Optional study USD budget cap")
+            command.add_argument("--prefetch-depth", dest="prefetch_depth", type=int, default=None,
+                                 help="Background stage prefetch depth (>= 0)")
             command.add_argument("--no-contract", action="store_true", default=False,
                                  help="Explicitly create a study with no eval_contracts")
             command.add_argument("--workspace", type=Path, default=None,
@@ -307,6 +333,8 @@ def _parser() -> argparse.ArgumentParser:
                                  help="Allow pinned gpu_indices inside a recipe without warning")
             command.add_argument("--submission-id", default=None,
                                  help="Stable idempotency batch ID for multi-arm recipe submission")
+            command.add_argument("--only-arm", dest="only_arms", action="append", default=None, metavar="ARM_ID",
+                                 help="Filter --recipe preview/submission to specific arm_id(s) (repeatable or comma-separated)")
     onboarding = verbs.add_parser("guide", help="Read the FreeHand guide or generate onboarding files")
     _add_subparser_globals(onboarding)
     onboarding.add_argument("--workspace", type=Path)
@@ -404,9 +432,43 @@ def _parser() -> argparse.ArgumentParser:
                              help="Refuse --with-snapshot if the workspace has uncommitted Git changes")
     stage_retry.add_argument("--priority", default=None,
                              help="Priority for the retry attempt (urgent|high|normal|low|<int>)")
+    stage_retry.add_argument("--timeout-s", dest="stage_timeouts", action="append", default=None,
+                             metavar="STAGE=SEC|SEC",
+                             help="Override timeout_s on --from stage (SEC) or named downstream stage (STAGE=SEC)")
+    stage_retry.add_argument("--snapshot-include", dest="snapshot_includes", action="append", default=None,
+                             metavar="REL_PATH",
+                             help="Additional workspace-relative path(s) to force-include with --with-snapshot")
+    stage_retry.add_argument("--preview", action="store_true", default=False,
+                             help="Preview reused/retried stages, source_digest, and budget delta without submitting")
     stage_retry.add_argument("--idempotency-key", default=None)
     stage_retry.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
     _add_subparser_globals(stage_retry)
+
+    stage_logs = stage_sub.add_parser(
+        "logs",
+        help="Read or tail stdout/stderr logs for a stage of an attempt",
+    )
+    _logs_flags(stage_logs)
+
+    stage_extend = stage_sub.add_parser(
+        "extend-timeout",
+        help="Monotonically extend timeout_s of a live or queued stage without killing running processes",
+    )
+    stage_extend.add_argument("attempt_id", help="Attempt ID, arm name, or unique >=6-char prefix")
+    stage_extend.add_argument("--stage", "--stage-id", dest="stage_id", required=True,
+                              help="Stage ID to extend")
+    stage_extend.add_argument("--timeout-s", dest="timeout_s", type=float, required=True,
+                              help="New finite wall-clock deadline in seconds (> current timeout_s, <= 604800)")
+    stage_extend.add_argument("--study", "--study-id", dest="study_id", default=None)
+    stage_extend.add_argument("--raise-cap-to", "--device-hours-cap", "--budget-gpu-h", "--gpu-hours-cap",
+                              dest="raise_cap_to", type=float, default=None,
+                              help="Atomically raise study device_hours_cap in the same transaction")
+    stage_extend.add_argument("--expected-rev", type=int, default=None)
+    stage_extend.add_argument("--reason", default=None, help="Audit reason recorded in the protocol log")
+    stage_extend.add_argument("--preview", action="store_true", default=False)
+    stage_extend.add_argument("--idempotency-key", default=None)
+    stage_extend.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
+    _add_subparser_globals(stage_extend)
 
     stage_cleanup = stage_sub.add_parser(
         "cleanup",
@@ -444,6 +506,9 @@ def _parser() -> argparse.ArgumentParser:
                             help="Limit in-flight patch to specific attempt ID(s) or prefixes")
     amend_pipe.add_argument("--with-snapshot", action="store_true", default=False,
                             help="Capture a fresh workspace snapshot for patched WAITING stages")
+    amend_pipe.add_argument("--snapshot-include", dest="snapshot_includes", action="append", default=None,
+                            metavar="REL_PATH",
+                            help="Additional workspace-relative path(s) to force-include with --with-snapshot")
     amend_pipe.add_argument("--workspace", type=Path, default=None,
                             help="Project workspace directory for --with-snapshot")
     amend_pipe.add_argument("--expected-rev", type=int, default=None)
@@ -491,9 +556,17 @@ def _parser() -> argparse.ArgumentParser:
     q_inject.add_argument("--cpus", type=int, default=None)
     q_inject.add_argument("--ram-mib", type=int, default=None)
     q_inject.add_argument("--allow-gpu-indices", action="store_true", default=False)
+    q_inject.add_argument("--only-arm", dest="only_arms", action="append", default=None, metavar="ARM_ID",
+                          help="Filter --recipe urgent injection to specific arm_id(s)")
     q_inject.add_argument("--reason", default="Urgent queue injection")
     q_inject.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
     _add_subparser_globals(q_inject)
+
+    logs_parser = verbs.add_parser(
+        "logs",
+        help="Read or tail stdout/stderr logs for a stage of an attempt",
+    )
+    _logs_flags(logs_parser)
 
     doctor_parser = verbs.add_parser("doctor", help="Run fast read-only local health and config diagnostics")
     doctor_parser.add_argument("--state-dir", type=Path, default=None)
@@ -555,16 +628,22 @@ def _parser() -> argparse.ArgumentParser:
     amend = verbs.add_parser(
         "amend",
         help="Preview or submit a protocol or queue amendment",
-        epilog='Example: ll amend --study s1 --plan \'{"attempts":{"next":{"action":"park"}}}\' --preview',
+        epilog='Example: ll amend --study s1 --device-hours-cap 64 --reason "Raise cap"',
     )
     amend.add_argument("study_pos", nargs="?", help="Optional positional study ID")
     amend.add_argument("--study", "--study-id", dest="study_id", default=None)
-    changes = amend.add_mutually_exclusive_group(required=True)
-    changes.add_argument("--protocol-file", type=Path)
-    changes.add_argument("--plan", type=json_object, metavar="JSON",
-                         help="Patch strategy, cards, attempts, stages, or runtime_gate")
-    changes.add_argument("--add-contract", dest="add_contracts", action="append", default=None,
-                         help="Add or refresh an EvalContract from .looplab/evaluators.yaml")
+    amend.add_argument("--protocol-file", type=Path, default=None)
+    amend.add_argument("--plan", type=json_object, default=None, metavar="JSON",
+                       help="Patch strategy, cards, attempts, stages, obligations, or runtime_gate")
+    amend.add_argument("--add-contract", dest="add_contracts", action="append", default=None,
+                       help="Add or refresh an EvalContract from .looplab/evaluators.yaml")
+    amend.add_argument("--device-hours-cap", "--budget-gpu-h", "--gpu-hours-cap",
+                       dest="device_hours_cap", type=float, default=None,
+                       help="Update study device-hours budget cap (>= spent + reserved)")
+    amend.add_argument("--usd-cap", "--budget-usd", dest="usd_cap", type=float, default=None,
+                       help="Update study USD budget cap (>= spent + reserved)")
+    amend.add_argument("--prefetch-depth", dest="prefetch_depth", type=int, default=None,
+                       help="Update background stage prefetch depth (>= 0)")
     amend.add_argument("--workspace", type=Path, default=None)
     amend.add_argument("--expected-rev", type=int)
     amend.add_argument("--preview", action="store_true")
@@ -577,7 +656,12 @@ def _parser() -> argparse.ArgumentParser:
         help="Cancel a queued, parked, or running attempt or stage and release its resources",
         epilog="Example: ll cancel <attempt_id> --study s1 --reason 'Stop bad run'",
     )
-    cancel.add_argument("target", help="Attempt ID (or >=8-char prefix) or stage invocation_key")
+    cancel.add_argument("target", nargs="?", default=None,
+                        help="Attempt ID (or >=8-char prefix) or stage invocation_key")
+    cancel.add_argument("--attempt", "--attempt-id", dest="attempt_flag", default=None, metavar="ATTEMPT_ID",
+                        help="Attempt ID (or >=8-char prefix) to cancel")
+    cancel.add_argument("--stage", dest="stage_flag", default=None, metavar="INVOCATION_OR_STAGE",
+                        help="Stage invocation_key (or stage_id when paired with --attempt) to cancel")
     cancel.add_argument("--study", "--study-id", dest="study_id", help="Study ID (inferred when omitted)")
     cancel.add_argument("--reason", default="Operator requested cancellation",
                         help="Audit reason recorded in the protocol log")
@@ -927,6 +1011,16 @@ def _expand_start_shorthand(arguments: dict, options: argparse.Namespace) -> dic
     from looplab.protocol.dto import to_wire
     from looplab.runtime.project_config import discover_project_config
 
+    dev_cap = getattr(options, "device_hours_cap", None)
+    usd_cap = getattr(options, "usd_cap", None)
+    prefetch_depth = getattr(options, "prefetch_depth", None)
+    if dev_cap is not None and (not isfinite(dev_cap) or dev_cap < 0):
+        raise ValueError("--device-hours-cap must be a finite nonnegative number")
+    if usd_cap is not None and (not isfinite(usd_cap) or usd_cap < 0):
+        raise ValueError("--usd-cap must be a finite nonnegative number")
+    if prefetch_depth is not None and int(prefetch_depth) < 0:
+        raise ValueError("--prefetch-depth must be a nonnegative integer (>= 0)")
+
     shorthand_triggered = any((
         getattr(options, "contract_ids", None),
         getattr(options, "all_contracts", False),
@@ -934,12 +1028,25 @@ def _expand_start_shorthand(arguments: dict, options: argparse.Namespace) -> dic
         getattr(options, "endpoint", None) is not None,
         getattr(options, "direction", None) is not None,
         getattr(options, "release_id", None) is not None,
-        getattr(options, "device_hours_cap", None) is not None,
+        dev_cap is not None,
+        usd_cap is not None,
+        prefetch_depth is not None,
         getattr(options, "no_contract", False),
         "preset" in arguments,
         "domain" in arguments,
     ))
     if options.request is not None or "create_spec" in arguments or not shorthand_triggered:
+        if any(v is not None for v in (dev_cap, usd_cap, prefetch_depth)):
+            patched = dict(arguments)
+            proto = dict(patched.get("protocol") or {})
+            if dev_cap is not None:
+                proto["device_hours_cap"] = float(dev_cap)
+            if usd_cap is not None:
+                proto["usd_cap"] = float(usd_cap)
+            if prefetch_depth is not None:
+                proto["prefetch_depth"] = int(prefetch_depth)
+            patched["protocol"] = proto
+            return patched
         return arguments
     study_id = arguments.pop("study_id", None)
     if not study_id:
@@ -1006,8 +1113,12 @@ def _expand_start_shorthand(arguments: dict, options: argparse.Namespace) -> dic
         else:
             options._config_warnings = tuple(relevant_warnings)
     protocol["eval_contracts"] = contracts
-    if getattr(options, "device_hours_cap", None) is not None:
-        protocol["device_hours_cap"] = float(options.device_hours_cap)
+    if dev_cap is not None:
+        protocol["device_hours_cap"] = float(dev_cap)
+    if usd_cap is not None:
+        protocol["usd_cap"] = float(usd_cap)
+    if prefetch_depth is not None:
+        protocol["prefetch_depth"] = int(prefetch_depth)
     result = dict(arguments)
     result["create_spec"] = {"study_id": study_id, "task_key": getattr(options, "task_key", None) or "default"}
     result.setdefault("domain", "ml")
@@ -1021,7 +1132,8 @@ def _command_arguments(verb: str, options: argparse.Namespace, source: TextIO, c
                      "branch_parents", "branch_control", "branch_hypothesis", "forbid_dirty_git", "telemetry",
                      "gpus", "topology", "vendor", "cpus", "ram_mib", "gpu_indices", "stage_timeout_s",
                      "quiet_host", "override_all", "workspace", "contract_ids", "all_contracts", "task_key",
-                     "endpoint", "direction", "release_id", "device_hours_cap", "no_contract", "wait_any", "recipe",
+                     "endpoint", "direction", "release_id", "device_hours_cap", "usd_cap", "prefetch_depth",
+                     "no_contract", "wait_any", "recipe", "only_arms",
                      "preview", "priority", "allow_gpu_indices", "submission_id",
                      "global_socket", "global_url", "global_state_dir", "state_dir",
                      "_config_warnings", "_registered_contracts", "_skipped_project_contracts"):
@@ -1037,6 +1149,10 @@ def _command_arguments(verb: str, options: argparse.Namespace, source: TextIO, c
         arguments["mode"] = "any"
     if verb == "start":
         arguments = _expand_start_shorthand(arguments, options)
+        proto_obj = arguments.get("protocol")
+        if isinstance(proto_obj, Mapping) and proto_obj.get("prefetch_depth") is not None:
+            if int(proto_obj["prefetch_depth"]) < 0:
+                raise ValueError("--prefetch-depth must be a nonnegative integer (>= 0)")
         if (
             "create_spec" in arguments
             and not getattr(options, "no_contract", False)
@@ -1049,6 +1165,19 @@ def _command_arguments(verb: str, options: argparse.Namespace, source: TextIO, c
             raise ValueError(
                 "Study creation requires at least one eval_contracts entry "
                 "(pass --no-contract to explicitly create a study without eval_contracts)"
+            )
+    if verb == "submit":
+        if getattr(options, "only_arms", None) and getattr(options, "recipe", None) is None:
+            raise ValueError("--only-arm requires --recipe <file>")
+        if "kind" not in arguments and (
+            "arms" in arguments
+            or str(arguments.get("schema_version") or "").startswith("looplab.recipe/")
+        ):
+            raw_req = str(options.request or "<recipe_file>").lstrip("@")
+            raise ProtocolError(
+                ErrorCode.INVALID_REQUEST,
+                f"Multi-arm recipe detected in --request; submit recipes with "
+                f"'ll submit --recipe {raw_req} --preview' (then remove --preview to submit).",
             )
     if verb == "submit" and (options.stages or options.stage or options.cmd is not None):
         stages = _stage_dag(options, cache_dir=_state_dir() / "stage-cache").stages
@@ -1166,25 +1295,55 @@ def _resolve_workspace(options: argparse.Namespace, *, strict: bool = False) -> 
     return workspace
 
 
+def _resolve_cas_store(
+    client: LoopLabClient | None = None, state_dir: Path | None = None,
+) -> ArtifactStore:
+    from looplab.adapters.artifacts.local_cas import LocalCASArtifactStore
+
+    if client is not None:
+        svc_art = getattr(getattr(client, "_service", None), "artifacts", None)
+        if svc_art is not None:
+            return svc_art
+    if state_dir is not None:
+        return LocalCASArtifactStore(_outside_git(Path(state_dir) / "artifacts"))
+    if os.getenv("LOOPLAB_STATE_DIR"):
+        return LocalCASArtifactStore(_outside_git(_state_dir() / "artifacts"))
+    if sock_env := os.getenv("LOOPLAB_SOCKET"):
+        sock_parent = Path(sock_env).resolve().parent
+        if (sock_parent / "artifacts").is_dir() or (sock_parent / "authority.sqlite").is_file():
+            return LocalCASArtifactStore(_outside_git(sock_parent / "artifacts"))
+    if client is not None:
+        health = _probe_health_api(client)
+        if isinstance(health, Mapping) and health.get("state_dir"):
+            h_dir = Path(str(health["state_dir"]))
+            if h_dir.is_dir():
+                return LocalCASArtifactStore(_outside_git(h_dir / "artifacts"))
+    return LocalCASArtifactStore(_outside_git(_state_dir() / "artifacts"))
+
+
 def _source_reference(
     workspace: Path, namespace: str, *, forbid_dirty_git: bool = False,
     snapshot_include: Sequence[str] | None = None,
+    client: LoopLabClient | None = None,
+    state_dir: Path | None = None,
 ) -> tuple[ArtifactRef, dict, list[dict]]:
-    from looplab.adapters.artifacts.local_cas import LocalCASArtifactStore
-    from looplab.runtime.managed_stage import capture_source
-    from looplab.runtime.workspace import snapshot_workspace
+    from looplab.runtime.managed_stage import _capture, _put_json
+    from looplab.runtime.workspace import _load_workspace_snapshot_includes, snapshot_workspace
 
-    store = LocalCASArtifactStore(_outside_git(_state_dir() / "artifacts"))
+    store = _resolve_cas_store(client, state_dir)
     access = AccessContext("local-runtime", namespace, role="owner")
     excluded = frozenset({workspace / ".venv", _state_dir().resolve()})
+    effective_includes = _load_workspace_snapshot_includes(workspace, snapshot_include)
     with TemporaryDirectory(prefix="looplab-frozen-source-") as directory:
         frozen = Path(directory) / "source"
         snapshot = snapshot_workspace(
             workspace, frozen, excluded=excluded, forbid_dirty_git=forbid_dirty_git,
-            snapshot_include=snapshot_include,
+            snapshot_include=effective_includes,
         )
-        # capture_source keeps its existing content-only JSON format.
-        reference = capture_source(frozen, store, access, excluded=set())
+        manifest_doc: dict[str, object] = {"source": _capture(frozen, store, access)}
+        if effective_includes:
+            manifest_doc["snapshot_include"] = list(effective_includes)
+        reference = _put_json(store, access, manifest_doc)
         skills = [
             {"id": row["id"], "sha256": row["sha256"]}
             for row in guide.skill_index(frozen) if row["id"].startswith("project/")
@@ -1208,7 +1367,9 @@ def _staged_arguments(arguments: dict, options: argparse.Namespace, stages: tupl
     experiment = os.getenv("LOOPLAB_EXPERIMENT_ID") or attempt
     workspace = _resolve_workspace(options)
     source, provenance, skills = _source_reference(
-        workspace, snapshot["namespace_id"], forbid_dirty_git=getattr(options, "forbid_dirty_git", False),
+        workspace, snapshot["namespace_id"],
+        forbid_dirty_git=getattr(options, "forbid_dirty_git", False),
+        client=client,
     )
     est_dev_hours = sum(
         spec.resources.accelerator_count * (spec.timeout_s or 0.0) for spec in stages
@@ -1384,7 +1545,7 @@ def _validate_plan_preview(
         raise ValueError(f"Plan amendments require an OPEN study (state={study.get('state')!r})")
     if (
         not isinstance(plan, Mapping)
-        or set(plan) - {"attempts", "cards", "stages", "runtime_gate", "strategy", "pipeline"}
+        or set(plan) - {"attempts", "cards", "stages", "runtime_gate", "strategy", "pipeline", "obligations"}
         or not reason.strip() or len(reason) > 256
         or len(canonical_json(plan)) > 65536
         or not isinstance(plan.get("strategy", {}), Mapping)
@@ -1462,15 +1623,61 @@ def _validate_plan_preview(
     stage_changes = plan.get("stages", {})
     if not isinstance(stage_changes, Mapping):
         raise ValueError("Expected stage changes by invocation key")
-    terminal_stages = {"SUCCEEDED", "REUSED", "FAILED", "CANCELLED", "SUPERSEDED", "CRASHED", "SKIPPED"}
+    terminal_stages = {"SUCCEEDED", "REUSED", "FAILED", "CANCELLED", "SUPERSEDED", "CRASHED", "SKIPPED", "TIMED_OUT"}
     for inv_key, change in stage_changes.items():
         s_row = stages.get(inv_key)
         if s_row is None:
             raise ValueError("Stage unavailable in this study")
-        if not isinstance(change, Mapping) or change.get("action") != "cancel":
-            raise ValueError("Stages only support the cancel action")
-        if s_row.get("state") in terminal_stages:
-            raise ProtocolError(ErrorCode.PROTOCOL_REV_CONFLICT, "Stage is already settled")
+        if not isinstance(change, Mapping):
+            raise ValueError("Expected a stage change mapping")
+        s_action = change.get("action")
+        if s_action == "cancel":
+            if set(change) - {"action", "reason"}:
+                raise ValueError("Stage cancel only accepts action and optional reason")
+            if s_row.get("state") in terminal_stages:
+                raise ProtocolError(ErrorCode.PROTOCOL_REV_CONFLICT, "Stage is already settled")
+        elif s_action == "extend_timeout":
+            if set(change) - {"action", "timeout_s", "reason"} or "timeout_s" not in change:
+                raise ValueError("Stage extend_timeout requires timeout_s")
+            raw_to = change["timeout_s"]
+            if isinstance(raw_to, bool) or not isinstance(raw_to, (int, float)) or not isfinite(float(raw_to)):
+                raise ValueError("Stage timeout_s must be a finite number")
+            new_to = float(raw_to)
+            if not 0.0 < new_to <= 604800.0:
+                raise ValueError("Stage timeout_s must be in (0, 604800]")
+            if s_row.get("state") in terminal_stages:
+                raise ProtocolError(ErrorCode.PROTOCOL_REV_CONFLICT, "Stage is already settled")
+            old_to = float((s_row.get("spec") or {}).get("timeout_s") or 0.0)
+            if new_to <= old_to:
+                raise ValueError(
+                    f"extend_timeout requires monotonic increase (new timeout_s={new_to}s <= current {old_to}s)"
+                )
+        else:
+            raise ValueError("Stages only support cancel or extend_timeout actions")
+
+
+def _study_committed_budget(snapshot: Mapping[str, Any], study_id: str) -> tuple[float, float]:
+    terminal = {"SUCCEEDED", "REUSED", "FAILED", "CANCELLED", "SUPERSEDED", "CRASHED", "TIMED_OUT"}
+    study_attempts = [r for r in snapshot.get("attempts", ()) if r.get("study_id") == study_id]
+    live = [
+        r for r in study_attempts
+        if r.get("pending_cost_invocations") or r.get("state") not in terminal
+    ]
+    hours = (
+        sum(float(r.get("device_hours_spent") or 0.0) for r in study_attempts)
+        + sum(
+            max(0.0, float(r.get("estimated_device_hours") or 0.0) - float(r.get("device_hours_spent") or 0.0))
+            for r in live
+        )
+    )
+    usd = (
+        sum(float(r.get("usd_spent") or 0.0) for r in study_attempts)
+        + sum(
+            max(0.0, float(r.get("estimated_usd") or 0.0) - float(r.get("usd_spent") or 0.0))
+            for r in live
+        )
+    )
+    return hours, usd
 
 
 def _amend_protocol(options: argparse.Namespace, client: LoopLabClient) -> Reply:
@@ -1484,6 +1691,32 @@ def _amend_protocol(options: argparse.Namespace, client: LoopLabClient) -> Reply
     if not study_id:
         raise ValueError("Provide a study ID via --study <id> or positional argument")
     options.study_id = study_id
+
+    dev_cap = getattr(options, "device_hours_cap", None)
+    usd_cap = getattr(options, "usd_cap", None)
+    prefetch_depth = getattr(options, "prefetch_depth", None)
+    add_contracts = getattr(options, "add_contracts", None)
+    proto_file = getattr(options, "protocol_file", None)
+    has_protocol_change = any((
+        proto_file is not None,
+        bool(add_contracts),
+        dev_cap is not None,
+        usd_cap is not None,
+        prefetch_depth is not None,
+    ))
+    has_plan = options.plan is not None
+    if not has_protocol_change and not has_plan:
+        raise ValueError(
+            "Specify at least one amendment: --device-hours-cap, --usd-cap, --prefetch-depth, "
+            "--add-contract, --protocol-file, or --plan"
+        )
+    if dev_cap is not None and (not isfinite(dev_cap) or dev_cap < 0):
+        raise ValueError("--device-hours-cap must be a finite nonnegative number")
+    if usd_cap is not None and (not isfinite(usd_cap) or usd_cap < 0):
+        raise ValueError("--usd-cap must be a finite nonnegative number")
+    if prefetch_depth is not None and int(prefetch_depth) < 0:
+        raise ValueError("--prefetch-depth must be a nonnegative integer (>= 0)")
+
     snapshot, study, revision = _study_context(client, options.study_id)
     from looplab.clients import http_server
 
@@ -1491,93 +1724,158 @@ def _amend_protocol(options: argparse.Namespace, client: LoopLabClient) -> Reply
     limit = getattr(http_server, "MAX_COMMAND_BYTES", 1024 * 1024)
     if options.expected_rev is not None and options.expected_rev != study["protocol_rev"]:
         raise ValueError("The study has changed since review")
-    if getattr(options, "add_contracts", None):
-        ws = (
-            Path(options.workspace).resolve(strict=True)
-            if getattr(options, "workspace", None) is not None
-            else Path.cwd().resolve()
-        )
-        cfg = discover_project_config(ws)
-        discovered = {item.contract.eval_contract_id: to_wire(item.contract) for item in cfg.evaluators}
+
+    cfg_warnings: list[str] = []
+    new_protocol: dict[str, Any] | None = None
+    old_protocol: dict[str, Any] | None = None
+    diff: list[dict[str, Any]] = []
+    if has_protocol_change:
         allowed = {item.name for item in fields(ProtocolSpec)}
         current = {key: revision[key] for key in allowed if key in revision}
         for key in ("device_hours_cap", "usd_cap"):
             current[key] = revision.get("budget", {}).get(key)
-        old = to_wire(decode_value(ProtocolSpec, current))
-        existing_contracts = list(old.get("eval_contracts") or ())
-        by_cid = {row["eval_contract_id"]: idx for idx, row in enumerate(existing_contracts)}
-        for cid in options.add_contracts:
-            if cid not in discovered:
-                raise ValueError(f"Contract {cid!r} not found in {ws / '.looplab' / 'evaluators.yaml'}")
-            if cid in by_cid:
-                existing_contracts[by_cid[cid]] = discovered[cid]
-            else:
-                by_cid[cid] = len(existing_contracts)
-                existing_contracts.append(discovered[cid])
-        new = to_wire(decode_value(ProtocolSpec, {**old, "eval_contracts": existing_contracts}))
-        request = {
-            "kind": "amend", "study_id": options.study_id, **_fences(study),
-            "payload": {
-                "reason": options.reason or f"Add/update contracts: {', '.join(options.add_contracts)}",
-                "protocol": new,
-            },
-        }
-        request["idempotency_key"] = options.idempotency_key or "amend-contract-" + content_digest(request)
-        if options.preview:
-            return Reply(200, {"preview": True, "study_id": options.study_id, "protocol": new, "warnings": list(cfg.warnings)})
-        reply = _compact_amend_reply(client.invoke("submit", request), full=full)
-        if cfg.warnings and isinstance(reply.body, dict):
-            reply.body["warnings"] = list(cfg.warnings)
-        return reply
-    if options.plan is not None:
-        reason = (options.reason or "").strip() or ("Plan preview" if options.preview else "")
+        old_protocol = to_wire(decode_value(ProtocolSpec, current))
+        merged_proto: dict[str, Any] = dict(old_protocol)
+        if proto_file is not None:
+            with secure_regular(proto_file) as stream:
+                raw = stream.read(limit + 1)
+            if len(raw) > limit:
+                raise ValueError("Protocol file exceeds the command byte limit")
+            update = json_object(raw)
+            if not update or set(update) - allowed:
+                raise ValueError("Protocol file must contain only ProtocolSpec fields")
+            merged_proto.update(update)
+        if add_contracts:
+            ws = (
+                Path(options.workspace).resolve(strict=True)
+                if getattr(options, "workspace", None) is not None
+                else Path.cwd().resolve()
+            )
+            cfg = discover_project_config(ws)
+            cfg_warnings = list(cfg.warnings)
+            discovered = {item.contract.eval_contract_id: to_wire(item.contract) for item in cfg.evaluators}
+            existing_contracts = list(merged_proto.get("eval_contracts") or ())
+            by_cid = {row["eval_contract_id"]: idx for idx, row in enumerate(existing_contracts)}
+            for cid in add_contracts:
+                if cid not in discovered:
+                    raise ValueError(f"Contract {cid!r} not found in {ws / '.looplab' / 'evaluators.yaml'}")
+                if cid in by_cid:
+                    existing_contracts[by_cid[cid]] = discovered[cid]
+                else:
+                    by_cid[cid] = len(existing_contracts)
+                    existing_contracts.append(discovered[cid])
+            merged_proto["eval_contracts"] = existing_contracts
+        if dev_cap is not None:
+            merged_proto["device_hours_cap"] = float(dev_cap)
+        if usd_cap is not None:
+            merged_proto["usd_cap"] = float(usd_cap)
+        if prefetch_depth is not None:
+            merged_proto["prefetch_depth"] = int(prefetch_depth)
+
+        new_protocol = to_wire(decode_value(ProtocolSpec, merged_proto))
+        if new_protocol.get("prefetch_depth") is not None and int(new_protocol["prefetch_depth"]) < 0:
+            raise ValueError("--prefetch-depth must be a nonnegative integer (>= 0)")
+        experiment_strategy_defaults(
+            new_protocol.get("experiment_strategy", {}),
+            {row["eval_contract_id"] for row in new_protocol["eval_contracts"]},
+        )
+        committed_hours, committed_usd = _study_committed_budget(snapshot, options.study_id)
+        if (
+            new_protocol.get("device_hours_cap") is not None
+            and new_protocol.get("device_hours_cap") != old_protocol.get("device_hours_cap")
+            and float(new_protocol["device_hours_cap"]) + 1e-9 < committed_hours
+        ):
+            raise ProtocolError(
+                ErrorCode.ADMISSION_REFUSED,
+                f"Cannot set device_hours_cap ({float(new_protocol['device_hours_cap']):.2f}h) below already "
+                f"spent + reserved ({committed_hours:.2f}h)",
+                guard_id="device_hours_cap",
+            )
+        if (
+            new_protocol.get("usd_cap") is not None
+            and new_protocol.get("usd_cap") != old_protocol.get("usd_cap")
+            and float(new_protocol["usd_cap"]) + 1e-9 < committed_usd
+        ):
+            raise ProtocolError(
+                ErrorCode.ADMISSION_REFUSED,
+                f"Cannot set usd_cap ({float(new_protocol['usd_cap']):.2f}) below already "
+                f"spent + reserved ({committed_usd:.2f})",
+                guard_id="usd_cap",
+            )
+        diff = [
+            {"field": key, "before": old_protocol.get(key), "after": new_protocol.get(key)}
+            for key in sorted(set(old_protocol) | set(new_protocol))
+            if old_protocol.get(key) != new_protocol.get(key)
+        ]
+
+    resolved_plan: dict[str, Any] | None = None
+    default_reasons: list[str] = []
+    if add_contracts:
+        default_reasons.append(f"Add/update contracts: {', '.join(add_contracts)}")
+    if dev_cap is not None:
+        default_reasons.append(f"Set device_hours_cap={float(dev_cap):g}h")
+    if usd_cap is not None:
+        default_reasons.append(f"Set usd_cap={float(usd_cap):g}")
+    if prefetch_depth is not None:
+        default_reasons.append(f"Set prefetch_depth={int(prefetch_depth)}")
+    if proto_file is not None:
+        default_reasons.append("Protocol file amendment")
+
+    if has_plan:
+        reason = (options.reason or "").strip() or (
+            "; ".join(default_reasons) if default_reasons else ("Plan preview" if options.preview else "")
+        )
         if not options.plan or not reason:
             raise ValueError("Plan changes require a nonempty --plan and --reason (or --preview)")
         resolved_plan = _resolve_plan_prefixes(options.plan, snapshot, options.study_id)
         _validate_plan_preview(resolved_plan, reason, snapshot, study, revision)
-        request = {
-            "kind": "amend", "study_id": options.study_id, **_fences(study),
-            "payload": {"reason": reason, "plan": resolved_plan},
-        }
-        request["idempotency_key"] = options.idempotency_key or "amend-" + content_digest(request)
-        if len(canonical_json(request)) > limit:
-            raise ValueError("Amendment exceeds the command byte limit")
-        if options.preview:
-            return Reply(200, {"preview": True, "validated": True, **request})
-        return _compact_amend_reply(client.invoke("submit", request), full=full)
-    with secure_regular(options.protocol_file) as stream:
-        raw = stream.read(limit + 1)
-    if len(raw) > limit:
-        raise ValueError("Protocol file exceeds the command byte limit")
-    update = json_object(raw)
-    allowed = {item.name for item in fields(ProtocolSpec)}
-    if not update or set(update) - allowed:
-        raise ValueError("Protocol file must contain only ProtocolSpec fields")
-    current = {key: revision[key] for key in allowed if key in revision}
-    for key in ("device_hours_cap", "usd_cap"):
-        current[key] = revision.get("budget", {}).get(key)
-    old = to_wire(decode_value(ProtocolSpec, current))
-    new = to_wire(decode_value(ProtocolSpec, {**old, **update}))
-    experiment_strategy_defaults(
-        new.get("experiment_strategy", {}), {row["eval_contract_id"] for row in new["eval_contracts"]},
-    )
-    diff = [
-        {"field": key, "before": old.get(key), "after": new.get(key)}
-        for key in sorted(set(old) | set(new)) if old.get(key) != new.get(key)
-    ]
-    request = {
-        "kind": "amend", "study_id": options.study_id, **_fences(study),
-        "payload": {"reason": options.reason or "Protocol file amendment", "protocol": new},
+    else:
+        reason = (options.reason or "").strip() or "; ".join(default_reasons) or "Protocol amendment"
+
+    payload: dict[str, Any] = {"reason": reason}
+    if new_protocol is not None:
+        payload["protocol"] = new_protocol
+    if resolved_plan is not None:
+        payload["plan"] = resolved_plan
+    request: dict[str, Any] = {
+        "kind": "amend",
+        "study_id": options.study_id,
+        **_fences(study),
+        "payload": payload,
     }
-    request["idempotency_key"] = options.idempotency_key or "amend-" + content_digest(request)
+    prefix = "amend-contract-" if (add_contracts and not has_plan and proto_file is None) else "amend-"
+    request["idempotency_key"] = options.idempotency_key or (prefix + content_digest(request))
     if len(canonical_json(request)) > limit:
         raise ValueError("Amendment exceeds the command byte limit")
-    if options.preview or not diff:
+
+    if options.preview:
+        preview_body: dict[str, Any] = {
+            "preview": True,
+            "validated": True,
+            "study_id": options.study_id,
+            "protocol_rev": study["protocol_rev"],
+            **request,
+        }
+        if new_protocol is not None:
+            preview_body["changed"] = bool(diff or has_plan)
+            preview_body["diff"] = diff
+            preview_body["protocol"] = new_protocol
+        if cfg_warnings:
+            preview_body["warnings"] = cfg_warnings
+        return Reply(200, preview_body)
+    if new_protocol is not None and not has_plan and not add_contracts and not diff:
         return Reply(200, {
-            "study_id": options.study_id, "protocol_rev": study["protocol_rev"],
-            "preview": options.preview, "changed": bool(diff), "diff": diff, "protocol": new,
+            "study_id": options.study_id,
+            "protocol_rev": study["protocol_rev"],
+            "preview": False,
+            "changed": False,
+            "diff": [],
+            "protocol": new_protocol,
         })
-    return _compact_amend_reply(client.invoke("submit", request), full=full)
+    reply = _compact_amend_reply(client.invoke("submit", request), full=full)
+    if cfg_warnings and isinstance(reply.body, dict):
+        reply.body["warnings"] = cfg_warnings
+    return reply
 
 
 def _resolve_attempt_id(ref: str, rows: Mapping[str, Mapping], study_id: str | None = None) -> str:
@@ -1596,6 +1894,59 @@ def _resolve_attempt_id(ref: str, rows: Mapping[str, Mapping], study_id: str | N
         if len(matches) > 1:
             raise ValueError(
                 f"Ambiguous attempt prefix {ref!r} matches {len(matches)} attempts; pass more characters"
+            )
+    raise ValueError(
+        f"Unknown or inaccessible attempt {ref!r}; run 'll lineage --study <ID>' to list valid attempt IDs"
+    )
+
+
+def _resolve_attempt_flexible(
+    ref: str, snapshot: Mapping[str, Any], study_id: str | None = None,
+) -> str:
+    """Resolve an attempt by exact attempt_id, arm_name, or unique >=6-char prefix."""
+    rows = {r["attempt_id"]: r for r in snapshot.get("attempts", ())}
+    if ref in rows:
+        if study_id is not None and rows[ref].get("study_id") != study_id:
+            raise ValueError(f"Attempt {ref!r} belongs to another study; inspect ll lineage --study {study_id}")
+        return ref
+    exp_arms = {
+        str(e["experiment_id"]): str(e.get("arm_name") or "")
+        for e in snapshot.get("experiments", ())
+        if isinstance(e, Mapping) and e.get("experiment_id")
+    }
+    candidates = [
+        r for r in rows.values()
+        if study_id is None or r.get("study_id") == study_id
+    ]
+    arm_matches = [
+        str(r["attempt_id"]) for r in candidates
+        if r.get("arm_name") == ref or exp_arms.get(str(r.get("experiment_id") or "")) == ref
+    ]
+    if len(arm_matches) == 1:
+        return arm_matches[0]
+    if len(arm_matches) > 1:
+        non_eval = [aid for aid in arm_matches if rows[aid].get("attempt_kind") != "eval"]
+        pool = non_eval or arm_matches
+        if len(pool) == 1:
+            return pool[0]
+        distinct_exps = {rows[aid].get("experiment_id") for aid in pool}
+        if len(distinct_exps) == 1:
+            return max(pool, key=lambda aid: (int(rows[aid].get("attempt_no", 1)), aid))
+        raise ValueError(
+            f"Ambiguous arm name {ref!r} matches {len(pool)} attempts across experiments; "
+            "pass --study <ID> or an attempt ID prefix"
+        )
+    if len(ref) >= 6:
+        pref_matches = [
+            str(r["attempt_id"]) for r in candidates
+            if str(r["attempt_id"]).startswith(ref)
+            or str(r["attempt_id"]).removeprefix("observed-").startswith(ref)
+        ]
+        if len(pref_matches) == 1:
+            return pref_matches[0]
+        if len(pref_matches) > 1:
+            raise ValueError(
+                f"Ambiguous attempt prefix {ref!r} matches {len(pref_matches)} attempts; pass more characters"
             )
     raise ValueError(
         f"Unknown or inaccessible attempt {ref!r}; run 'll lineage --study <ID>' to list valid attempt IDs"
@@ -1954,12 +2305,24 @@ def _verdict(options: argparse.Namespace, client: LoopLabClient) -> Reply:
 def _cancel(options: argparse.Namespace, client: LoopLabClient) -> Reply:
     if not isfinite(options.wait_timeout_s) or options.wait_timeout_s < 0:
         raise ValueError("--wait-timeout-s must be nonnegative")
+    pos_target = getattr(options, "target", None)
+    att_flag = getattr(options, "attempt_flag", None)
+    stg_flag = getattr(options, "stage_flag", None)
+    if pos_target and att_flag and pos_target != att_flag:
+        raise ValueError("Specify either positional <target> or --attempt, not conflicting values")
+    if not pos_target and not att_flag and not stg_flag:
+        raise ValueError(
+            "Specify a cancellation target: 'll cancel <attempt_id>', "
+            "'ll cancel --attempt <attempt_id>', or 'll cancel --stage <invocation_key>'"
+        )
+    raw_attempt_ref = att_flag or pos_target
     reason = (options.reason or "").strip() or "Operator requested cancellation"
     terminal_attempts = {"SUCCEEDED", "FAILED", "CANCELLED", "SUPERSEDED", "CRASHED", "TIMED_OUT"}
     terminal_stages = {"SUCCEEDED", "FAILED", "CANCELLED", "SUPERSEDED", "CRASHED", "TIMED_OUT", "SKIPPED", "REUSED"}
     submitted: Reply | None = None
     study_id = options.study_id or ""
     attempt_id = ""
+    resolved_inv_key = ""
     attempt_row: Mapping[str, Any] = {}
     is_stage_target = False
     for attempt_try in range(4):
@@ -1968,21 +2331,43 @@ def _cancel(options: argparse.Namespace, client: LoopLabClient) -> Reply:
         )
         attempts = {r["attempt_id"]: r for r in snapshot.get("attempts", ())}
         stages_by_inv = {s["invocation_key"]: s for s in snapshot.get("stages", ())}
-        if options.target in stages_by_inv:
+        if stg_flag and stg_flag in stages_by_inv:
+            resolved_inv_key = stg_flag
             is_stage_target = True
-            stage_row = stages_by_inv[options.target]
+        elif pos_target and not att_flag and not stg_flag and pos_target in stages_by_inv:
+            resolved_inv_key = pos_target
+            is_stage_target = True
+        elif stg_flag and raw_attempt_ref:
+            attempt_id = _resolve_attempt_flexible(raw_attempt_ref, snapshot, options.study_id)
+            matching_stages = [
+                s for s in snapshot.get("stages", ())
+                if s.get("attempt_id") == attempt_id and s.get("stage_id") == stg_flag
+            ]
+            if not matching_stages:
+                raise ValueError(f"Unknown stage {stg_flag!r} on attempt {attempt_id!r}")
+            chosen_stg = max(matching_stages, key=lambda s: int(s.get("run_no", 1)))
+            resolved_inv_key = str(chosen_stg["invocation_key"])
+            is_stage_target = True
+        elif stg_flag and not raw_attempt_ref:
+            raise ValueError(f"Unknown stage invocation_key {stg_flag!r} (pass --attempt <id> --stage <stage_id>)")
+        else:
+            is_stage_target = False
+
+        if is_stage_target:
+            stage_row = stages_by_inv[resolved_inv_key]
             attempt_id = stage_row["attempt_id"]
             attempt_row = attempts[attempt_id]
             study_id = options.study_id or attempt_row["study_id"]
             if stage_row["state"] in terminal_stages:
                 return Reply(200, {
-                    "study_id": study_id, "attempt_id": attempt_id, "invocation_key": options.target,
+                    "study_id": study_id, "attempt_id": attempt_id, "invocation_key": resolved_inv_key,
                     "state": stage_row["state"], "already_terminal": True,
                 })
-            plan: dict[str, Any] = {"stages": {options.target: {"action": "cancel"}}}
+            plan: dict[str, Any] = {"stages": {resolved_inv_key: {"action": "cancel"}}}
         else:
-            is_stage_target = False
-            attempt_id = _resolve_attempt_id(options.target, attempts, options.study_id)
+            if not raw_attempt_ref:
+                raise ValueError("Specify a cancellation target attempt ID")
+            attempt_id = _resolve_attempt_flexible(raw_attempt_ref, snapshot, options.study_id)
             attempt_row = attempts[attempt_id]
             study_id = attempt_row["study_id"]
             if attempt_row["state"] in terminal_attempts:
@@ -2010,7 +2395,7 @@ def _cancel(options: argparse.Namespace, client: LoopLabClient) -> Reply:
         return submitted
     if submitted is not None and submitted.status >= 400:
         return submitted
-    wait_target = options.target if is_stage_target else attempt_id
+    wait_target = resolved_inv_key if is_stage_target else attempt_id
     if not options.no_wait and options.wait_timeout_s > 0:
         deadline = monotonic() + options.wait_timeout_s
         client.invoke("wait", {"targets": [wait_target], "timeout_s": min(300.0, options.wait_timeout_s)})
@@ -2018,7 +2403,7 @@ def _cancel(options: argparse.Namespace, client: LoopLabClient) -> Reply:
             snap_check, _, _ = _study_context(client, study_id)
             releasing = [
                 s for s in snap_check.get("stages", ())
-                if (s["invocation_key"] == options.target if is_stage_target else s["attempt_id"] == attempt_id)
+                if (s["invocation_key"] == resolved_inv_key if is_stage_target else s["attempt_id"] == attempt_id)
                 and s.get("release_pending")
             ]
             if not releasing:
@@ -2039,7 +2424,7 @@ def _cancel(options: argparse.Namespace, client: LoopLabClient) -> Reply:
     }
     if not options.no_wait and options.wait_timeout_s > 0:
         if is_stage_target:
-            target_stage = next((s for s in raw_stages if s["invocation_key"] == options.target), None)
+            target_stage = next((s for s in raw_stages if s["invocation_key"] == resolved_inv_key), None)
             settled_ok = bool(
                 target_stage and target_stage["state"] in terminal_stages and not target_stage.get("release_pending")
             )
@@ -2115,6 +2500,11 @@ def _attach_error_hint(verb: str, reply: Reply, *, as_json: bool = False) -> Rep
     if as_json and "key" in reply.body:
         return reply
     detail = reply.body.get("error") if isinstance(reply.body.get("error"), Mapping) else reply.body
+    if not detail.get("code") and isinstance(reply.body.get("arms"), Mapping):
+        for arm_rep in reply.body["arms"].values():
+            if isinstance(arm_rep, Mapping) and isinstance(arm_rep.get("error"), Mapping):
+                detail = arm_rep["error"]
+                break
     msg = str(detail.get("message") or reply.body.get("detail") or "")
     hint: str | None = None
     if "No reply arrived from the control plane" in msg:
@@ -2178,6 +2568,8 @@ def _attach_error_hint(verb: str, reply: Reply, *, as_json: bool = False) -> Rep
             "Use workspace-relative paths inside stage argv so stages read from the frozen snapshot "
             "instead of the mutable live workspace. Run 'll submit --recipe <file> --preview' to verify."
         )
+    elif "Multi-arm recipe detected in --request" in msg:
+        hint = "Use 'll submit --recipe <file> --preview' for multi-arm recipes instead of '--request'."
     elif "Unknown keys" in msg or "Unknown top-level recipe keys" in msg:
         hint = "Run 'll submit --recipe <file> --preview' to inspect schema validation errors before submitting."
     elif "Output receipt" in msg:
@@ -2187,8 +2579,27 @@ def _attach_error_hint(verb: str, reply: Reply, *, as_json: bool = False) -> Rep
         )
     elif detail.get("code") == "PROTOCOL_REV_CONFLICT":
         hint = "The study advanced to a newer protocol revision; run 'll status' to refresh fences and retry."
-    elif detail.get("code") == "BUDGET_EXCEEDED":
-        hint = "Check remaining study budget with 'll status' or raise device_hours_cap via 'll amend'."
+    elif (
+        detail.get("code") == "BUDGET_EXCEEDED"
+        or (
+            detail.get("code") == "ADMISSION_REFUSED"
+            and (
+                detail.get("guard_id") in {"device_hours_cap", "usd_cap", "device_budget"}
+                or "device_hours" in msg
+                or "budget" in msg.lower()
+            )
+        )
+    ):
+        hint = (
+            "Raise the study budget cap in-flight with "
+            "'ll amend <STUDY_ID> --device-hours-cap <NEW_HOURS> --reason \"Raise cap\"' "
+            "(or inspect active spend/reservations via 'll status <STUDY_ID> --detail full')."
+        )
+    elif reply.status in {401, 403} or detail.get("code") in {"UNAUTHENTICATED", "FORBIDDEN_CAPABILITY"}:
+        hint = (
+            "Export LOOPLAB_OWNER_TOKEN (or LOOPLAB_WORKER_TOKEN) when connecting over TCP/HTTP, "
+            "or connect via local Unix socket '--socket <state_dir>/control.sock'."
+        )
     if hint is None:
         return reply
     return Reply(reply.status, {**reply.body, "hint": hint})
@@ -2669,16 +3080,44 @@ def _run_stages(options: argparse.Namespace, client: LoopLabClient) -> Reply:
     })
 
 
-def _stage_log_summary(row: Mapping[str, Any], *, full: bool = False) -> dict[str, Any]:
+def _resolve_local_processes_dir(client: LoopLabClient | None = None, state_dir: Path | None = None) -> Path:
+    if client is not None and getattr(client, "_service", None) is not None:
+        custody = getattr(client._service.compute, "_custody", None)
+        proc_dir = getattr(custody, "path", None)
+        if proc_dir is not None and Path(proc_dir).is_dir():
+            return Path(proc_dir)
+    if state_dir is not None:
+        return Path(state_dir).resolve() / "processes"
+    if os.getenv("LOOPLAB_STATE_DIR"):
+        return _state_dir().resolve() / "processes"
+    if sock_env := os.getenv("LOOPLAB_SOCKET"):
+        sock_parent = Path(sock_env).resolve().parent
+        if (sock_parent / "processes").is_dir():
+            return sock_parent / "processes"
+    if client is not None:
+        health = _probe_health_api(client)
+        if isinstance(health, Mapping) and health.get("state_dir"):
+            h_proc = Path(str(health["state_dir"])) / "processes"
+            if h_proc.is_dir():
+                return h_proc
+    return _state_dir().resolve() / "processes"
+
+
+def _stage_log_summary(
+    row: Mapping[str, Any], *, full: bool = False, proc_dir: Path | None = None,
+) -> dict[str, Any]:
     invocation = str(row.get("invocation_key", ""))
-    log_file = _state_dir().resolve() / "processes" / (content_digest(invocation) + ".log") if invocation else None
-    log_path = str(log_file) if log_file is not None and log_file.is_file() else (
-        str(log_file) if log_file is not None else None
-    )
-    tail: str | None = None
-    if row.get("state") not in {StageState.SUCCEEDED, StageState.REUSED, "SUCCEEDED", "REUSED"} and (
-        log_file is not None and log_file.is_file()
-    ):
+    base_proc = proc_dir if proc_dir is not None else (_state_dir().resolve() / "processes")
+    log_file = base_proc / (content_digest(invocation) + ".log") if invocation else None
+    is_regular = bool(log_file is not None and not log_file.is_symlink() and log_file.is_file())
+    log_path = str(log_file) if log_file is not None else None
+    tail: str | None = row.get("log_tail") if isinstance(row.get("log_tail"), str) else None
+    failed_states = {
+        StageState.FAILED, StageState.CRASHED,
+        "FAILED", "CRASHED", "TIMED_OUT",
+    }
+    non_ok_states = {StageState.SUCCEEDED, StageState.REUSED, "SUCCEEDED", "REUSED"}
+    if tail is None and row.get("state") not in non_ok_states and is_regular and log_file is not None:
         try:
             data = log_file.read_bytes()[-8192:].decode("utf-8", errors="replace")
             lines = data.splitlines()[-20:]
@@ -2686,12 +3125,17 @@ def _stage_log_summary(row: Mapping[str, Any], *, full: bool = False) -> dict[st
                 tail = "\n".join(lines)
         except OSError:
             tail = None
+    att_id = str(row.get("attempt_id") or "")
+    stg_id = str(row.get("stage_id") or "")
+    logs_cmd_hint = f"ll logs {att_id} --stage {stg_id}" if (att_id and stg_id) else None
     if full:
         enriched = dict(row)
         if log_path is not None:
             enriched["log_path"] = log_path
         if tail is not None:
             enriched["log_tail"] = tail
+        if logs_cmd_hint and row.get("state") in failed_states:
+            enriched["logs_cmd"] = logs_cmd_hint
         return enriched
     summary: dict[str, Any] = {
         "state": row["state"],
@@ -2704,7 +3148,28 @@ def _stage_log_summary(row: Mapping[str, Any], *, full: bool = False) -> dict[st
         summary["output_manifest_ref"] = row["output_manifest_ref"]
     if tail is not None:
         summary["log_tail"] = tail
+    if logs_cmd_hint and row.get("state") in failed_states:
+        summary["logs_cmd"] = logs_cmd_hint
     return summary
+
+
+def _enrich_status_failed_logs(client: LoopLabClient, reply: Reply) -> Reply:
+    if reply.status >= 400 or not isinstance(reply.body, Mapping):
+        return reply
+    raw_stages = reply.body.get("stages")
+    if not isinstance(raw_stages, (list, tuple)) or not raw_stages:
+        return reply
+    failed_states = {"FAILED", "CRASHED", "TIMED_OUT"}
+    if not any(isinstance(s, Mapping) and s.get("state") in failed_states for s in raw_stages):
+        return reply
+    proc_dir = _resolve_local_processes_dir(client)
+    updated_stages: list[Any] = []
+    for s in raw_stages:
+        if not isinstance(s, Mapping) or s.get("state") not in failed_states:
+            updated_stages.append(s)
+            continue
+        updated_stages.append(_stage_log_summary(s, full=True, proc_dir=proc_dir))
+    return Reply(reply.status, {**reply.body, "stages": updated_stages})
 
 
 def _run_managed(options: argparse.Namespace, client: LoopLabClient) -> Reply:
@@ -2845,8 +3310,14 @@ def _serve(options: argparse.Namespace) -> int:
                 from looplab.web.app import create_app as create_web_app
 
                 app = create_web_app(service, auth=auth)
+                app.state.state_dir = str(state_dir)
+            elif runtime is not None:
+                app = runtime.create_http_app(auth=auth)
+                from looplab.web.app import _mount_knowledge
+                _mount_knowledge(app, service)
             else:
                 app = create_app(service, auth=auth)
+                app.state.state_dir = str(state_dir)
                 from looplab.web.app import _mount_knowledge
                 _mount_knowledge(app, service)
         if runtime is not None:
@@ -2963,6 +3434,17 @@ def _load_spec_input(raw: str) -> Any:
 def _resolve_recipe_path(recipe_path: Path, workspace: Path) -> Path:
     if recipe_path.is_file():
         return recipe_path
+    raw_text = str(recipe_path)
+    if raw_text.startswith("@") and len(raw_text) > 1:
+        stripped = Path(raw_text[1:])
+        if stripped.is_file():
+            return stripped
+        ws_stripped = workspace / stripped
+        if not stripped.is_absolute() and ws_stripped.is_file():
+            return ws_stripped
+        recipe_path = stripped
+    elif not recipe_path.is_absolute() and (workspace / recipe_path).is_file():
+        return workspace / recipe_path
     templates_dir = workspace / ".looplab" / "templates"
     if templates_dir.is_dir():
         for candidate in (
@@ -2988,6 +3470,7 @@ def _submit_recipe(options: argparse.Namespace, client: LoopLabClient) -> Reply:
     )
     resolved_recipe = _resolve_recipe_path(options.recipe, workspace)
     recipe = load_recipe_file(resolved_recipe)
+    only_arms = tuple(getattr(options, "only_arms", None) or ()) or None
     if options.preview:
         from looplab.runtime.project_config import discover_project_config
 
@@ -2997,6 +3480,7 @@ def _submit_recipe(options: argparse.Namespace, client: LoopLabClient) -> Reply:
             client=client,
             allow_gpu_indices=bool(options.allow_gpu_indices),
             forbid_dirty_git=bool(options.forbid_dirty_git),
+            only_arms=only_arms,
         )
         try:
             cfg = discover_project_config(workspace)
@@ -3015,6 +3499,7 @@ def _submit_recipe(options: argparse.Namespace, client: LoopLabClient) -> Reply:
         strict_snapshot_paths=True,
         allow_gpu_indices=bool(options.allow_gpu_indices),
         priority_override=priority_override,
+        only_arms=only_arms,
     )
     first_error = next((r.status for r in replies.values() if r.status >= 400), None)
     attempt_ids = [
@@ -3022,29 +3507,35 @@ def _submit_recipe(options: argparse.Namespace, client: LoopLabClient) -> Reply:
         for r in replies.values()
         if r.status < 400
     ]
-    return Reply(
-        first_error if first_error is not None else 200,
-        {
-            "study_id": recipe.get("study_id") or recipe.get("common", {}).get("study_id"),
-            "attempt_ids": [aid for aid in attempt_ids if aid],
-            "arms": {arm_id: r.body for arm_id, r in replies.items()},
-        },
-    )
+    out_body: dict[str, Any] = {
+        "study_id": recipe.get("study_id") or recipe.get("common", {}).get("study_id"),
+        "attempt_ids": [aid for aid in attempt_ids if aid],
+        "arms": {arm_id: r.body for arm_id, r in replies.items()},
+    }
+    if only_arms is not None:
+        out_body["selected_arms"] = list(replies)
+    return Reply(first_error if first_error is not None else 200, out_body)
 
 
 def _stage_retry(options: argparse.Namespace, client: LoopLabClient) -> Reply:
     import json
 
-    from looplab.adapters.artifacts.local_cas import LocalCASArtifactStore
     from looplab.protocol.commands import decode_value
     from looplab.protocol.dto import to_wire
+    from looplab.runtime.managed_stage import read_source_snapshot_includes
     from looplab.runtime.multi_arm import parse_priority
     from looplab.runtime.receipts import validate_output_receipt
     from looplab.runtime.workspace import lint_stage_argv_paths, secure_regular
 
-    snapshot, study, rows = _branch_context(client, options.study_id, options.attempt_id)
-    resolved_attempt = _resolve_attempt_id(options.attempt_id, rows, study["study_id"])
+    snapshot = client.status(study_id=options.study_id, detail="full") if options.study_id else (
+        client.status(detail="full")
+    )
+    resolved_attempt = _resolve_attempt_flexible(options.attempt_id, snapshot, options.study_id)
+    rows = {r["attempt_id"]: r for r in snapshot.get("attempts", ())}
     attempt_row = rows[resolved_attempt]
+    study = next((s for s in snapshot.get("studies", ()) if s["study_id"] == attempt_row["study_id"]), None)
+    if study is None:
+        raise ValueError("A current study is required; run 'll status' or 'll start'")
     if attempt_row.get("state") in {"RUNNING", "STARTING", "GRANTED"}:
         raise ValueError(
             f"Attempt {resolved_attempt!r} is currently {attempt_row.get('state')!r}; "
@@ -3108,19 +3599,20 @@ def _stage_retry(options: argparse.Namespace, client: LoopLabClient) -> Reply:
         receipt_overrides[stage_name.strip()] = Path(path_text.strip())
 
     reuse_stages: dict[str, dict[str, Any]] = {}
-    cas_store: LocalCASArtifactStore | None = None
+    cas_store: ArtifactStore | None = None
     access = AccessContext("local-runtime", snapshot["namespace_id"], role="owner")
     for row in stage_rows:
         sid = row["stage_id"]
         if sid in downstream:
             continue
+        origin_attempt = str(row.get("reused_from_attempt") or resolved_attempt)
         if sid in receipt_overrides:
             r_path = receipt_overrides[sid]
             with secure_regular(r_path) as stream:
                 raw_receipt = json.loads(stream.read(8192).decode("utf-8"))
             validated = validate_output_receipt(raw_receipt)
             if cas_store is None:
-                cas_store = LocalCASArtifactStore(_outside_git(_state_dir() / "artifacts"))
+                cas_store = _resolve_cas_store(client)
             receipt_put = cas_store.put(BlobPut(media_type="application/json"), [canonical_json(validated)], access)
             if not receipt_put.verified:
                 raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Could not persist output receipt in CAS")
@@ -3146,19 +3638,26 @@ def _stage_retry(options: argparse.Namespace, client: LoopLabClient) -> Reply:
                 "output_manifest_ref": manifest_put.ref.sha256,
             }
         else:
+            is_optional = bool((row.get("spec") or {}).get("optional", False))
             if row.get("state") not in {"SUCCEEDED", "REUSED"}:
+                if is_optional:
+                    reuse_stages[sid] = {
+                        "from_attempt_id": origin_attempt,
+                        "skipped_optional": True,
+                    }
+                    continue
                 raise ValueError(
                     f"Upstream stage {sid!r} ended in state {row.get('state')!r} and cannot be reused; "
                     f"retry from {sid!r} or pass --receipt {sid}=<output_receipt.json>"
                 )
-            entry_info: dict[str, Any] = {"from_attempt_id": resolved_attempt}
+            entry_info: dict[str, Any] = {"from_attempt_id": origin_attempt}
             if row.get("output_manifest_ref"):
                 entry_info["output_manifest_ref"] = row["output_manifest_ref"]
             if row.get("external_checkpoint"):
                 entry_info["external_checkpoint"] = row["external_checkpoint"]
             reuse_stages[sid] = entry_info
 
-    # Parse optional --with-spec patches for downstream stages.
+    # Parse optional --with-spec and --timeout-s patches for downstream stages.
     patch_by_stage: dict[str, dict[str, Any]] = {}
     if options.with_spec:
         loaded = _load_spec_input(options.with_spec)
@@ -3170,7 +3669,30 @@ def _stage_retry(options: argparse.Namespace, client: LoopLabClient) -> Reply:
             patch_by_stage = {str(k): dict(v) for k, v in loaded.items() if isinstance(v, Mapping)}
         else:
             patch_by_stage = {options.from_stage: dict(loaded)}
+    for raw_to_spec in getattr(options, "stage_timeouts", None) or ():
+        tok = str(raw_to_spec).strip()
+        if "=" in tok:
+            to_stage, _, to_val = tok.partition("=")
+            to_stage = to_stage.strip()
+        else:
+            to_stage, to_val = options.from_stage, tok
+        if to_stage not in downstream:
+            raise ValueError(
+                f"--timeout-s target stage {to_stage!r} is not in the retried downstream set {sorted(downstream)}"
+            )
+        parsed_to = float(to_val)
+        if not isfinite(parsed_to) or not 0.0 < parsed_to <= 604800.0:
+            raise ValueError("--timeout-s must be a finite number in (0, 604800]")
+        patch_by_stage.setdefault(to_stage, {})["timeout_s"] = parsed_to
 
+    active_revision = next(
+        (
+            rev for rev in snapshot.get("revisions", ())
+            if rev.get("study_id") == study_id and rev.get("protocol_rev") == study.get("protocol_rev")
+        ),
+        {},
+    )
+    merged_includes: tuple[str, ...] = ()
     fresh_source_ref: ArtifactRef | None = None
     fresh_provenance: dict[str, Any] | None = None
     fresh_skills: list[dict[str, Any]] | None = None
@@ -3181,18 +3703,33 @@ def _stage_retry(options: argparse.Namespace, client: LoopLabClient) -> Reply:
             if options.workspace is not None
             else _resolve_workspace(options, strict=True)
         )
-        fresh_source_ref, fresh_provenance, fresh_skills = _source_reference(
-            fresh_ws, snapshot["namespace_id"],
-            forbid_dirty_git=bool(getattr(options, "forbid_dirty_git", False)),
-        )
+        if cas_store is None:
+            cas_store = _resolve_cas_store(client)
+        inherited_inc: list[str] = []
+        candidate_refs: list[Any] = [attempt_row.get("source_ref")]
+        if isinstance(active_revision.get("pipeline_spec"), Mapping):
+            candidate_refs.append(active_revision["pipeline_spec"].get("source_ref"))
+        for row in stage_rows:
+            spec_obj = row.get("spec")
+            if isinstance(spec_obj, Mapping) and spec_obj.get("source_ref"):
+                candidate_refs.append(spec_obj["source_ref"])
+        for cref in candidate_refs:
+            for item in read_source_snapshot_includes(cas_store, access, cref):
+                if item not in inherited_inc:
+                    inherited_inc.append(item)
+        for extra_inc in getattr(options, "snapshot_includes", None) or ():
+            clean_inc = str(extra_inc).strip()
+            if clean_inc and clean_inc not in inherited_inc:
+                inherited_inc.append(clean_inc)
+        merged_includes = tuple(inherited_inc)
+        if not getattr(options, "preview", False):
+            fresh_source_ref, fresh_provenance, fresh_skills = _source_reference(
+                fresh_ws, snapshot["namespace_id"],
+                forbid_dirty_git=bool(getattr(options, "forbid_dirty_git", False)),
+                snapshot_include=merged_includes or None,
+                client=client,
+            )
 
-    active_revision = next(
-        (
-            rev for rev in snapshot.get("revisions", ())
-            if rev.get("study_id") == study_id and rev.get("protocol_rev") == study.get("protocol_rev")
-        ),
-        {},
-    )
     rev_pipeline_stages = (
         active_revision.get("pipeline_spec", {}).get("stages", {})
         if isinstance(active_revision.get("pipeline_spec"), Mapping)
@@ -3236,8 +3773,13 @@ def _stage_retry(options: argparse.Namespace, client: LoopLabClient) -> Reply:
         if r.get("experiment_id") == attempt_row["experiment_id"]
     ]
     next_no = max(same_exp_nos, default=1) + 1
+    base_stem = str(attempt_row["experiment_id"])
     retry_digest = content_digest((resolved_attempt, options.from_stage, next_no, updated_specs, reuse_stages))[:10]
-    new_attempt_id = f"{resolved_attempt}-r{next_no}-{retry_digest}"
+    new_attempt_id = (
+        f"{base_stem}-r{next_no}-{retry_digest}"
+        if next_no > 2 and resolved_attempt.startswith(base_stem)
+        else f"{resolved_attempt}-r{next_no}-{retry_digest}"
+    )
     est_hours = sum(
         s.resources.accelerator_count * (s.timeout_s or 0.0)
         for s in updated_specs
@@ -3257,6 +3799,20 @@ def _stage_retry(options: argparse.Namespace, client: LoopLabClient) -> Reply:
         if fresh_skills is not None
         else list(attempt_row.get("project_skill_index") or ())
     )
+    if getattr(options, "preview", False):
+        return Reply(200, {
+            "preview": True,
+            "study_id": study_id,
+            "retry_of_attempt_id": resolved_attempt,
+            "attempt_id": new_attempt_id,
+            "reused_stages": sorted(reuse_stages),
+            "retried_stages": sorted(downstream),
+            "reuse_details": reuse_stages,
+            "estimated_device_hours": est_hours,
+            "source_digest": effective_source_digest,
+            "snapshot_include": list(merged_includes),
+            "stages": [to_wire(s) for s in updated_specs],
+        })
     payload: dict[str, Any] = {
         "experiment_id": attempt_row["experiment_id"],
         "attempt_id": new_attempt_id,
@@ -3455,13 +4011,45 @@ def _study_amend_pipeline(options: argparse.Namespace, client: LoopLabClient) ->
     if added_stages:
         pipeline_patch["add_stages"] = added_stages
     if options.attempt_ids:
-        attempts = {r["attempt_id"]: r for r in snapshot.get("attempts", ())}
         pipeline_patch["attempt_ids"] = [
-            _resolve_attempt_id(raw_id, attempts, options.study_id) for raw_id in options.attempt_ids
+            _resolve_attempt_flexible(raw_id, snapshot, options.study_id) for raw_id in options.attempt_ids
         ]
     if options.with_snapshot:
+        from looplab.runtime.managed_stage import read_source_snapshot_includes
+
         ws = lint_ws if lint_ws is not None else _resolve_workspace(options, strict=True)
-        fresh_source, _, _ = _source_reference(ws, snapshot["namespace_id"])
+        cas_store = _resolve_cas_store(client)
+        access = AccessContext("local-runtime", snapshot["namespace_id"], role="owner")
+        inherited_inc: list[str] = []
+        active_rev = next(
+            (
+                rev for rev in snapshot.get("revisions", ())
+                if rev.get("study_id") == options.study_id and rev.get("protocol_rev") == study.get("protocol_rev")
+            ),
+            {},
+        )
+        candidate_refs: list[Any] = []
+        if isinstance(active_rev.get("pipeline_spec"), Mapping):
+            candidate_refs.append(active_rev["pipeline_spec"].get("source_ref"))
+        target_aids = set(pipeline_patch.get("attempt_ids") or ())
+        for att_row in snapshot.get("attempts", ()):
+            if att_row.get("study_id") != options.study_id:
+                continue
+            if target_aids and att_row.get("attempt_id") not in target_aids:
+                continue
+            if att_row.get("source_ref"):
+                candidate_refs.append(att_row["source_ref"])
+        for cref in candidate_refs:
+            for item in read_source_snapshot_includes(cas_store, access, cref):
+                if item not in inherited_inc:
+                    inherited_inc.append(item)
+        for extra_inc in getattr(options, "snapshot_includes", None) or ():
+            clean_inc = str(extra_inc).strip()
+            if clean_inc and clean_inc not in inherited_inc:
+                inherited_inc.append(clean_inc)
+        fresh_source, _, _ = _source_reference(
+            ws, snapshot["namespace_id"], snapshot_include=tuple(inherited_inc) or None, client=client,
+        )
         pipeline_patch["source_ref"] = to_wire(fresh_source)
 
     reason = (options.reason or "").strip() or "Hot pipeline amendment"
@@ -3545,9 +4133,11 @@ def _queue_cmd(options: argparse.Namespace, client: LoopLabClient) -> Reply:
         recipe = load_recipe_file(_resolve_recipe_path(options.recipe, ws))
         if options.study_id:
             recipe["study_id"] = options.study_id
+        only_arms = tuple(getattr(options, "only_arms", None) or ()) or None
         replies = submit_multi_arm(
             client, recipe, workspace=ws, strict_snapshot_paths=True,
             allow_gpu_indices=bool(options.allow_gpu_indices), priority_override=priority,
+            only_arms=only_arms,
         )
         first_err = next((r.status for r in replies.values() if r.status >= 400), None)
         return Reply(
@@ -3570,6 +4160,10 @@ def _queue_cmd(options: argparse.Namespace, client: LoopLabClient) -> Reply:
 
 
 _PATH_PROBE_CODE = "import os, sys; os.stat(sys.argv[1])"
+_DISK_USAGE_PROBE_CODE = (
+    "import json, shutil, sys; u = shutil.disk_usage(sys.argv[1]); "
+    "print(json.dumps({'free': u.free, 'total': u.total}))"
+)
 
 
 def _probe_path_subprocess(path: str, timeout_s: float) -> dict[str, Any]:
@@ -3595,21 +4189,66 @@ def _probe_path_subprocess(path: str, timeout_s: float) -> dict[str, Any]:
     return {"check": "path_probe", "path": path, "ok": True, "timeout_s": timeout_s}
 
 
+def _probe_disk_usage_subprocess(path: str, req_gib: float, timeout_s: float = 2.0) -> dict[str, Any]:
+    """Run shutil.disk_usage(path) in a bounded child subprocess so hung FUSE mounts never stall doctor."""
+    import json
+    import subprocess
+
+    env = {
+        "CUDA_VISIBLE_DEVICES": "",
+        "PATH": os.environ.get("PATH", ""),
+    }
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", _DISK_USAGE_PROBE_CODE, path],
+            capture_output=True, text=True, timeout=timeout_s, env=env,
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "check": "disk_path", "path": path, "ok": False, "error": "timeout",
+            "min_free_gib": req_gib, "timeout_s": timeout_s,
+        }
+    except OSError as exc:
+        return {
+            "check": "disk_path", "path": path, "ok": False, "error": str(exc),
+            "min_free_gib": req_gib, "timeout_s": timeout_s,
+        }
+    if proc.returncode != 0:
+        err = proc.stderr.strip() or f"exit {proc.returncode}"
+        return {
+            "check": "disk_path", "path": path, "ok": False, "error": err,
+            "min_free_gib": req_gib, "timeout_s": timeout_s,
+        }
+    try:
+        payload = json.loads(proc.stdout.strip())
+        fgib = round(float(payload["free"]) / (1024**3), 2)
+    except (ValueError, KeyError, TypeError) as exc:
+        return {
+            "check": "disk_path", "path": path, "ok": False, "error": str(exc),
+            "min_free_gib": req_gib, "timeout_s": timeout_s,
+        }
+    return {
+        "check": "disk_path", "path": path, "ok": fgib >= req_gib,
+        "free_gib": fgib, "min_free_gib": req_gib, "timeout_s": timeout_s,
+    }
+
+
 def _probe_health_api(client: LoopLabClient | None) -> dict[str, Any] | None:
     if client is None:
         return None
     if getattr(client, "_service", None) is not None:
         svc = client._service
-        try:
-            from importlib.metadata import version as pkg_version
-            ll_ver = pkg_version("looplab")
-        except Exception:  # noqa: BLE001
-            ll_ver = "2.4.0"
-        return {
+        custody = getattr(svc.compute, "_custody", None)
+        proc_path = getattr(custody, "path", None)
+        inferred_sdir = str(Path(proc_path).parent) if proc_path is not None else None
+        out: dict[str, Any] = {
             "ok": True,
-            "version": ll_ver,
+            "version": _LOOPLAB_VERSION,
             "publisher_configured": svc.publisher is not None,
         }
+        if inferred_sdir is not None:
+            out["state_dir"] = inferred_sdir
+        return out
     if client.http is not None:
         try:
             resp = client.http.request("GET", "/api/health")
@@ -4459,12 +5098,360 @@ def _review_cmd(options: argparse.Namespace, client: LoopLabClient) -> Reply:
     )
 
 
+def _read_stage_logs_once(
+    client: LoopLabClient,
+    *,
+    attempt_ref: str,
+    stage_id: str | None = None,
+    study_id: str | None = None,
+    offset: int = 0,
+    tail_bytes: int = 65536,
+    tail_lines: int | None = 100,
+    state_dir: Path | None = None,
+) -> Reply:
+    import time as _time
+
+    from looplab.clients.http_server import read_attempt_stage_logs
+
+    bounded_tail = max(256, min(int(tail_bytes), 262144))
+    eff_tail_lines = int(tail_lines) if (tail_lines is not None and int(tail_lines) > 0 and offset <= 0) else None
+
+    if getattr(client, "_service", None) is not None:
+        actor = getattr(client, "_access", None) or AccessContext("local-owner", "local", "local-cli", "owner")
+        payload = read_attempt_stage_logs(
+            client._service,
+            actor,
+            attempt_ref,
+            state_dir=state_dir,
+            stage_id=stage_id,
+            study_id=study_id,
+            offset=int(offset),
+            tail_bytes=bounded_tail,
+            tail_lines=eff_tail_lines,
+        )
+        return Reply(200, payload)
+
+    if client.http is not None:
+        params: dict[str, Any] = {
+            "offset": max(0, int(offset)),
+            "tail_bytes": bounded_tail,
+        }
+        if stage_id:
+            params["stage_id"] = stage_id
+        if study_id:
+            params["study_id"] = study_id
+        if eff_tail_lines is not None:
+            params["tail_lines"] = eff_tail_lines
+        http_rep = client.http.request(
+            "GET",
+            f"/api/attempts/{quote(str(attempt_ref), safe='')}/logs?" + urlencode(params),
+        )
+        if http_rep.status < 400 and isinstance(http_rep.body, Mapping):
+            return Reply(200, dict(http_rep.body))
+        # Distinguish genuine protocol/auth errors (400/401/403) from missing route on a pre-v2.5.1 daemon (404 Not Found).
+        err_obj = http_rep.body.get("error") if isinstance(http_rep.body, Mapping) else None
+        if http_rep.status != 404 or isinstance(err_obj, Mapping):
+            return http_rep
+
+    # Local read-only fallback against processes/<sha256(invocation_key)>.log when connected to an older daemon.
+    snap_rep = client.invoke("status", {"study_id": study_id, "detail": "full"} if study_id else {"detail": "full"})
+    if snap_rep.status >= 400 or not isinstance(snap_rep.body, Mapping):
+        return snap_rep
+    snap = snap_rep.body
+    resolved_aid = _resolve_attempt_flexible(attempt_ref, snap, study_id)
+    att_row = next(r for r in snap.get("attempts", ()) if r["attempt_id"] == resolved_aid)
+    att_stages = [s for s in snap.get("stages", ()) if s.get("attempt_id") == resolved_aid]
+    if not att_stages:
+        raise ValueError(f"Attempt {resolved_aid!r} has no stage executions")
+    if stage_id:
+        matching = [s for s in att_stages if s.get("stage_id") == stage_id]
+        if not matching:
+            available = sorted({str(s.get("stage_id")) for s in att_stages})
+            raise ValueError(f"Stage {stage_id!r} not found on attempt {resolved_aid!r} (available: {available})")
+        chosen = max(matching, key=lambda s: int(s.get("run_no", 1)))
+    else:
+        failed_set = {"FAILED", "CRASHED", "TIMED_OUT"}
+        active_set = {"RUNNING", "STARTING", "GRANTED"}
+        failed_cands = [s for s in att_stages if s.get("state") in failed_set]
+        active_cands = [s for s in att_stages if s.get("state") in active_set]
+        if failed_cands:
+            chosen = failed_cands[-1]
+        elif active_cands:
+            chosen = active_cands[-1]
+        else:
+            non_skipped = [s for s in att_stages if s.get("state") not in {"SKIPPED", "WAITING", "READY"}]
+            chosen = (non_skipped or att_stages)[-1]
+    inv_key = str(chosen["invocation_key"])
+    proc_dir = _resolve_local_processes_dir(client, state_dir)
+    cand_file = proc_dir / (content_digest(inv_key) + ".log")
+    if cand_file.is_symlink():
+        raise ValueError("Refusing to read symbolic link stage log")
+    if not cand_file.is_file():
+        return Reply(200, {
+            "attempt_id": resolved_aid,
+            "study_id": att_row["study_id"],
+            "stage_id": chosen["stage_id"],
+            "invocation_key": inv_key,
+            "state": chosen["state"],
+            "exit_code": chosen.get("exit_code"),
+            "timed_out": bool(chosen.get("state") == "TIMED_OUT"),
+            "offset": 0,
+            "next_offset": 0,
+            "size_bytes": 0,
+            "truncated": False,
+            "last_log_age_s": None,
+            "text": "",
+        })
+    st_stat = cand_file.stat()
+    size = int(st_stat.st_size)
+    age_s = round(max(0.0, _time.time() - float(st_stat.st_mtime)), 1)
+    with cand_file.open("rb") as stream:
+        if offset > 0:
+            start_pos = min(size, max(0, int(offset)))
+            stream.seek(start_pos)
+            chunk = stream.read(bounded_tail)
+            truncated = False
+        else:
+            start_pos = max(0, size - bounded_tail)
+            stream.seek(start_pos)
+            chunk = stream.read(bounded_tail)
+            truncated = start_pos > 0
+    next_pos = start_pos + len(chunk)
+    text = chunk.decode("utf-8", errors="replace")
+    if eff_tail_lines is not None and offset <= 0:
+        lines = text.splitlines()
+        if len(lines) > eff_tail_lines:
+            trailing_nl = text.endswith("\n")
+            text = "\n".join(lines[-eff_tail_lines:]) + ("\n" if trailing_nl else "")
+            truncated = True
+    return Reply(200, {
+        "attempt_id": resolved_aid,
+        "study_id": att_row["study_id"],
+        "stage_id": chosen["stage_id"],
+        "invocation_key": inv_key,
+        "state": chosen["state"],
+        "exit_code": chosen.get("exit_code"),
+        "timed_out": bool(chosen.get("state") == "TIMED_OUT"),
+        "offset": start_pos,
+        "next_offset": next_pos,
+        "size_bytes": size,
+        "truncated": truncated,
+        "last_log_age_s": age_s,
+        "text": text,
+    })
+
+
+def logs_cmd(
+    client: LoopLabClient,
+    *,
+    attempt_ref: str,
+    stage_id: str | None = None,
+    study_id: str | None = None,
+    offset: int = 0,
+    tail_bytes: int = 65536,
+    tail_lines: int | None = 100,
+    follow: bool = False,
+    poll_s: float = 0.5,
+    state_dir: Path | None = None,
+    as_json: bool = False,
+    out: TextIO | None = None,
+) -> Reply:
+    from time import sleep
+
+    rep = _read_stage_logs_once(
+        client,
+        attempt_ref=attempt_ref,
+        stage_id=stage_id,
+        study_id=study_id,
+        offset=offset,
+        tail_bytes=tail_bytes,
+        tail_lines=tail_lines,
+        state_dir=state_dir,
+    )
+    if rep.status >= 400 or not isinstance(rep.body, Mapping):
+        return rep
+
+    terminal_states = {"SUCCEEDED", "REUSED", "FAILED", "CRASHED", "CANCELLED", "TIMED_OUT", "SKIPPED", "SUPERSEDED"}
+    body = dict(rep.body)
+    header = (
+        f"# attempt={body.get('attempt_id')} stage={body.get('stage_id')} "
+        f"state={body.get('state')} size_bytes={body.get('size_bytes')}"
+    )
+    if not follow:
+        text_val = str(body.get("text") or "")
+        rendered = header + "\n" + text_val if text_val else header + "\n(empty log)\n"
+        if not as_json:
+            body["_rendered_text"] = rendered
+        return Reply(200, body)
+
+    pinned_aid = str(body["attempt_id"])
+    pinned_stage = str(body["stage_id"])
+    cur_offset = int(body.get("next_offset") or 0)
+    chunks: list[str] = [str(body.get("text") or "")]
+    if out is not None and not as_json:
+        out.write(header + "\n")
+        if chunks[0]:
+            out.write(chunks[0])
+            out.flush()
+    cur_state = str(body.get("state") or "")
+    step_poll = max(0.05, min(float(poll_s), 5.0))
+    while cur_state not in terminal_states:
+        sleep(step_poll)
+        nxt = _read_stage_logs_once(
+            client,
+            attempt_ref=pinned_aid,
+            stage_id=pinned_stage,
+            study_id=str(body.get("study_id") or "") or study_id,
+            offset=cur_offset,
+            tail_bytes=tail_bytes,
+            tail_lines=None,
+            state_dir=state_dir,
+        )
+        if nxt.status >= 400 or not isinstance(nxt.body, Mapping):
+            break
+        nbody = nxt.body
+        piece = str(nbody.get("text") or "")
+        if piece:
+            chunks.append(piece)
+            if out is not None and not as_json:
+                out.write(piece)
+                out.flush()
+        cur_offset = int(nbody.get("next_offset") or cur_offset)
+        cur_state = str(nbody.get("state") or cur_state)
+        body.update(
+            state=cur_state,
+            exit_code=nbody.get("exit_code"),
+            timed_out=nbody.get("timed_out"),
+            next_offset=cur_offset,
+            size_bytes=nbody.get("size_bytes", body.get("size_bytes")),
+            last_log_age_s=nbody.get("last_log_age_s"),
+        )
+    body["text"] = "".join(chunks)
+    if not as_json and out is None:
+        body["_rendered_text"] = header + "\n" + body["text"]
+    return Reply(200, body)
+
+
+def stage_extend_timeout_cmd(options: argparse.Namespace, client: LoopLabClient) -> Reply:
+    from dataclasses import fields
+    from looplab.protocol.commands import ProtocolSpec, decode_value
+    from looplab.protocol.dto import to_wire
+
+    new_to = float(options.timeout_s)
+    if not isfinite(new_to) or not 0.0 < new_to <= 604800.0:
+        raise ValueError("--timeout-s must be a finite number in (0, 604800]")
+    raise_cap = getattr(options, "raise_cap_to", None)
+    if raise_cap is not None and (not isfinite(float(raise_cap)) or float(raise_cap) < 0):
+        raise ValueError("--raise-cap-to must be a finite nonnegative number")
+
+    snap = client.status(study_id=options.study_id, detail="full") if options.study_id else (
+        client.status(detail="full")
+    )
+    resolved_aid = _resolve_attempt_flexible(options.attempt_id, snap, options.study_id)
+    att_row = next(r for r in snap.get("attempts", ()) if r["attempt_id"] == resolved_aid)
+    study_id = str(att_row["study_id"])
+    full_snap, study, revision = _study_context(client, study_id)
+    if options.expected_rev is not None and options.expected_rev != study["protocol_rev"]:
+        raise ValueError("The study has changed since review")
+
+    matching_stages = [
+        s for s in full_snap.get("stages", ())
+        if s.get("attempt_id") == resolved_aid and s.get("stage_id") == options.stage_id
+    ]
+    if not matching_stages:
+        available = sorted({
+            str(s.get("stage_id")) for s in full_snap.get("stages", ())
+            if s.get("attempt_id") == resolved_aid
+        })
+        raise ValueError(
+            f"Stage {options.stage_id!r} not found on attempt {resolved_aid!r} (available: {available})"
+        )
+    stage_row = max(matching_stages, key=lambda s: int(s.get("run_no", 1)))
+    terminal_stages = {"SUCCEEDED", "REUSED", "FAILED", "CANCELLED", "SUPERSEDED", "CRASHED", "SKIPPED", "TIMED_OUT"}
+    if stage_row.get("state") in terminal_stages:
+        raise ProtocolError(
+            ErrorCode.PROTOCOL_REV_CONFLICT,
+            f"Stage {options.stage_id!r} on {resolved_aid!r} is already settled ({stage_row.get('state')})",
+        )
+    spec = stage_row.get("spec") or {}
+    old_to = float(spec.get("timeout_s") or 0.0)
+    if new_to <= old_to:
+        raise ValueError(
+            f"extend-timeout requires monotonic increase (new --timeout-s {new_to:g}s <= current {old_to:g}s)"
+        )
+    accel_count = int((spec.get("resources") or {}).get("accelerator_count") or 0)
+    delta_hours = accel_count * (new_to - old_to) / 3600.0
+    inv_key = str(stage_row["invocation_key"])
+
+    committed_hours, _ = _study_committed_budget(full_snap, study_id)
+    cur_cap = (revision.get("budget") or {}).get("device_hours_cap")
+    eff_cap = float(raise_cap) if raise_cap is not None else (float(cur_cap) if cur_cap is not None else None)
+    if eff_cap is not None and committed_hours + delta_hours > eff_cap + 1e-9:
+        needed = round(committed_hours + delta_hours + 0.01, 2)
+        raise ProtocolError(
+            ErrorCode.ADMISSION_REFUSED,
+            f"Extending {options.stage_id!r} from {old_to:g}s to {new_to:g}s needs +{delta_hours:.2f}h "
+            f"(committed {committed_hours:.2f}h + {delta_hours:.2f}h > cap {eff_cap:.2f}h). "
+            f"Re-run with '--raise-cap-to {needed:g}'.",
+            guard_id="device_hours_cap",
+        )
+
+    plan: dict[str, Any] = {
+        "stages": {
+            inv_key: {
+                "action": "extend_timeout",
+                "timeout_s": new_to,
+            },
+        },
+    }
+    reason = (options.reason or "").strip() or (
+        f"Extend stage {options.stage_id} timeout {old_to:g}s -> {new_to:g}s on {resolved_aid[:12]}"
+    )
+    payload: dict[str, Any] = {"reason": reason, "plan": plan}
+    if raise_cap is not None:
+        allowed = {item.name for item in fields(ProtocolSpec)}
+        current_proto = {key: revision[key] for key in allowed if key in revision}
+        for key in ("device_hours_cap", "usd_cap"):
+            current_proto[key] = (revision.get("budget") or {}).get(key)
+        current_proto["device_hours_cap"] = float(raise_cap)
+        payload["protocol"] = to_wire(decode_value(ProtocolSpec, current_proto))
+
+    request: dict[str, Any] = {
+        "kind": "amend",
+        "study_id": study_id,
+        **_fences(study),
+        "payload": payload,
+    }
+    request["idempotency_key"] = options.idempotency_key or (
+        "extend-timeout-" + content_digest((study_id, inv_key, new_to, raise_cap, study.get("protocol_rev")))
+    )
+    summary_fields = {
+        "study_id": study_id,
+        "attempt_id": resolved_aid,
+        "stage_id": options.stage_id,
+        "invocation_key": inv_key,
+        "stage_state": stage_row.get("state"),
+        "old_timeout_s": old_to,
+        "new_timeout_s": new_to,
+        "delta_device_hours": round(delta_hours, 6),
+        "device_hours_cap": eff_cap,
+    }
+    if getattr(options, "preview", False):
+        return Reply(200, {"preview": True, "validated": True, **summary_fields, "request": request})
+    reply = _compact_amend_reply(client.invoke("submit", request), full=False)
+    if reply.status < 400 and isinstance(reply.body, Mapping):
+        return Reply(reply.status, {**reply.body, **summary_fields})
+    return reply
+
+
 def run_doctor(
     *,
     state_dir: Path,
     workspace: Path | None = None,
     client: LoopLabClient | None = None,
     min_free_gib: float = 1.0,
+    explicit_state_dir: bool | None = None,
+    socket_path: str | None = None,
 ) -> Reply:
     """Run fast read-only local health, database, disk, control-plane, and .looplab/ diagnostics."""
     import shutil
@@ -4476,7 +5463,34 @@ def run_doctor(
     warnings: list[str] = []
     errors: list[str] = []
 
-    resolved_state = Path(state_dir).resolve()
+    is_explicit_state = True if explicit_state_dir is None else bool(explicit_state_dir)
+    initial_state = Path(state_dir).resolve()
+    eff_sock = socket_path or os.getenv("LOOPLAB_SOCKET")
+
+    probe_client = client
+    if probe_client is None:
+        url = os.getenv("LOOPLAB_URL")
+        sock = eff_sock or (None if url else str(initial_state / "control.sock"))
+        probe_client = LoopLabClient(
+            url=url or "http://127.0.0.1:8765",
+            unix_socket=sock,
+            owner_token=os.getenv("LOOPLAB_OWNER_TOKEN"),
+            worker_token=os.getenv("LOOPLAB_WORKER_TOKEN"),
+            retries=0,
+        )
+    health_info = _probe_health_api(probe_client)
+    status_reply = probe_client.invoke("status", {"detail": "full"})
+
+    # Resolve actual state_dir: explicit --state-dir/LOOPLAB_STATE_DIR > /api/health > socket.parent > .looplab
+    if is_explicit_state:
+        resolved_state = initial_state
+    elif isinstance(health_info, Mapping) and health_info.get("state_dir"):
+        resolved_state = Path(str(health_info["state_dir"])).resolve()
+    elif eff_sock:
+        resolved_state = Path(str(eff_sock)).resolve().parent
+    else:
+        resolved_state = initial_state
+
     disk_anchor = resolved_state if resolved_state.exists() else resolved_state.parent
     try:
         usage = shutil.disk_usage(disk_anchor)
@@ -4542,20 +5556,15 @@ def run_doctor(
     else:
         checks.append({"check": "sqlite_state", "ok": True, "status": "not_initialized"})
 
-    probe_client = client
-    if probe_client is None:
-        url = os.getenv("LOOPLAB_URL")
-        sock = os.getenv("LOOPLAB_SOCKET") or (None if url else str(resolved_state / "control.sock"))
-        probe_client = LoopLabClient(
-            url=url or "http://127.0.0.1:8765",
-            unix_socket=sock,
-            owner_token=os.getenv("LOOPLAB_OWNER_TOKEN"),
-            worker_token=os.getenv("LOOPLAB_WORKER_TOKEN"),
-            retries=0,
-        )
-    status_reply = probe_client.invoke("status", {"detail": "full"})
     status_body: Mapping[str, Any] | None = None
-    health_info = _probe_health_api(probe_client)
+    err_detail = (
+        status_reply.body.get("error")
+        if isinstance(status_reply.body, Mapping) and isinstance(status_reply.body.get("error"), Mapping)
+        else {}
+    )
+    is_auth_refusal = status_reply.status in {401, 403} or err_detail.get("code") in {
+        "UNAUTHENTICATED", "FORBIDDEN_CAPABILITY",
+    }
     if status_reply.status < 400 and isinstance(status_reply.body, Mapping):
         body = status_reply.body
         status_body = body
@@ -4573,6 +5582,7 @@ def run_doctor(
             "check": "control_plane",
             "ok": not unknown_stages,
             "reachable": True,
+            "authenticated": True,
             "open_studies": open_studies,
             "active_stages": len(active_stages),
             "unknown_stages": unknown_stages,
@@ -4657,8 +5667,21 @@ def run_doctor(
                 f"Active accelerator study {sid!r} has prefetch_depth=0; "
                 "consider 'll amend' or '--preset heavy-gpu-ddp' to avoid inter-run idle gaps"
             )
+    elif is_auth_refusal:
+        checks.append({
+            "check": "control_plane",
+            "ok": False,
+            "reachable": True,
+            "authenticated": False,
+            "http_status": status_reply.status,
+            "error_code": str(err_detail.get("code") or "UNAUTHENTICATED"),
+        })
+        warnings.append(
+            f"Control plane is reachable (HTTP {status_reply.status}) but authentication was refused; "
+            "export LOOPLAB_OWNER_TOKEN (or LOOPLAB_WORKER_TOKEN) or connect via '--socket <state_dir>/control.sock'."
+        )
     else:
-        checks.append({"check": "control_plane", "ok": False, "reachable": False})
+        checks.append({"check": "control_plane", "ok": False, "reachable": False, "authenticated": False})
         warnings.append("Control plane is not reachable (start with 'll serve' or set LOOPLAB_STATE_DIR / LOOPLAB_URL)")
 
     if workspace is not None:
@@ -4675,8 +5698,16 @@ def run_doctor(
                 "gates": sorted(cfg.gates),
                 "snapshot_include": list(cfg.snapshot.get("snapshot_include", ())),
             })
-            for w in cfg.warnings:
-                warnings.append(w)
+            norm_warns = [w for w in cfg.warnings if "normalized to EXPLORATORY" in w]
+            other_warns = [w for w in cfg.warnings if "normalized to EXPLORATORY" not in w]
+            warnings.extend(other_warns)
+            if len(norm_warns) > 2:
+                warnings.append(
+                    f"Normalized {len(norm_warns)} evaluators without protected_release_digest to EXPLORATORY "
+                    "(produces VALID_OBSERVED). Hint: set inferential_tier: EXPLORATORY in .looplab/evaluators.yaml."
+                )
+            else:
+                warnings.extend(norm_warns)
         except Exception as exc:  # noqa: BLE001 — doctor surfaces config/closure tampering cleanly
             checks.append({"check": "project_config", "ok": False, "error": str(exc)})
             errors.append(f"Project .looplab/ configuration failed verification: {exc}")
@@ -4719,28 +5750,24 @@ def run_doctor(
                         "has no publisher wired (check LOOPLAB_PUBLISHER or CONFLUENCE_URL/CONFLUENCE_TOKEN)"
                     )
 
-            # Declarative .looplab/doctor.yaml checks (disk_paths & subprocess probe_paths)
+            # Declarative .looplab/doctor.yaml checks (subprocess disk_paths & probe_paths)
             doctor_cfg = cfg.doctor if isinstance(cfg.doctor, Mapping) else {}
             for d_entry in doctor_cfg.get("disk_paths", ()) or ():
                 if not isinstance(d_entry, Mapping) or not d_entry.get("path"):
                     continue
                 d_path = str(d_entry["path"])
                 req_gib = float(d_entry.get("min_free_gib", 1.0))
+                d_timeout = float(d_entry.get("timeout_s", 2.0))
                 sev = str(d_entry.get("severity", "warning")).lower()
-                try:
-                    du = shutil.disk_usage(d_path)
-                    fgib = round(du.free / (1024**3), 2)
-                    dok = fgib >= req_gib
-                    checks.append({
-                        "check": "disk_path", "path": d_path, "ok": dok,
-                        "free_gib": fgib, "min_free_gib": req_gib, "severity": sev,
-                    })
-                    if not dok:
-                        msg = f"Low disk space at {d_path}: {fgib} GiB free (< {req_gib} GiB)"
-                        (errors if sev == "error" else warnings).append(msg)
-                except OSError as exc:
-                    checks.append({"check": "disk_path", "path": d_path, "ok": False, "error": str(exc), "severity": sev})
-                    (errors if sev == "error" else warnings).append(f"Disk check failed for {d_path}: {exc}")
+                disk_res = _probe_disk_usage_subprocess(d_path, req_gib, timeout_s=d_timeout)
+                disk_res["severity"] = sev
+                checks.append(disk_res)
+                if not disk_res["ok"]:
+                    if "free_gib" in disk_res:
+                        msg = f"Low disk space at {d_path}: {disk_res['free_gib']} GiB free (< {req_gib} GiB)"
+                    else:
+                        msg = f"Disk check failed for {d_path}: {disk_res.get('error')}"
+                    (errors if sev == "error" else warnings).append(msg)
 
             for p_entry in doctor_cfg.get("probe_paths", ()) or ():
                 if not isinstance(p_entry, Mapping) or not p_entry.get("path"):
@@ -4797,7 +5824,7 @@ def main(
 ) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     local = _strip_leading_global_flags(args)
-    if local[:1] == ["stage"] and local[1:2] not in (["retry"], ["cleanup"]):
+    if local[:1] == ["stage"] and len(local) >= 2 and local[1] in {"run", "begin", "checkpoint", "done"}:
         from looplab.runtime.bash_reconcile import runtime_cli
 
         return runtime_cli(local)
@@ -4815,6 +5842,7 @@ def main(
     verb = options.verb
     as_table = bool(getattr(options, "as_table", False))
     env_overrides: dict[str, str | None] = {}
+    prior_state_env = os.environ.get("LOOPLAB_STATE_DIR")
     prev_default_state = _state_dir()
     eff_socket = getattr(options, "socket", None) or getattr(options, "global_socket", None)
     if getattr(options, "global_socket", None):
@@ -4827,10 +5855,13 @@ def main(
         os.environ["LOOPLAB_URL"] = str(options.global_url)
     explicit_state_dir = getattr(options, "state_dir", None)
     global_state_dir = getattr(options, "global_state_dir", None)
+    had_explicit_state_dir = bool(
+        explicit_state_dir is not None or global_state_dir is not None or prior_state_env
+    )
     if explicit_state_dir is not None and global_state_dir is None:
         global_state_dir = explicit_state_dir
     if global_state_dir is not None:
-        env_overrides["LOOPLAB_STATE_DIR"] = os.environ.get("LOOPLAB_STATE_DIR")
+        env_overrides["LOOPLAB_STATE_DIR"] = prior_state_env
         os.environ["LOOPLAB_STATE_DIR"] = str(global_state_dir)
         if hasattr(options, "state_dir") and (options.state_dir is None or options.state_dir == prev_default_state):
             options.state_dir = Path(global_state_dir)
@@ -4942,7 +5973,12 @@ def main(
         if verb == "doctor":
             ws = options.workspace or Path.cwd()
             reply = run_doctor(
-                state_dir=options.state_dir, workspace=ws, client=client, min_free_gib=options.min_free_gib,
+                state_dir=options.state_dir,
+                workspace=ws,
+                client=client,
+                min_free_gib=options.min_free_gib,
+                explicit_state_dir=had_explicit_state_dir,
+                socket_path=eff_socket,
             )
             return _print_reply(verb, reply, as_json=options.as_json, out=target, as_table=as_table)
         if verb == "study" and getattr(options, "study_action", None) == "compact":
@@ -4985,7 +6021,42 @@ def main(
 
             MCPServer(active, include_helpers=bool(getattr(options, "with_helpers", False))).serve(source, target)
             return 0
-        if verb == "amend":
+        if verb == "logs" or (verb == "stage" and getattr(options, "stage_action", None) == "logs"):
+            sdir_opt = Path(options.state_dir) if had_explicit_state_dir and getattr(options, "state_dir", None) else None
+            if getattr(options, "follow", False) and not options.as_json:
+                reply = logs_cmd(
+                    active,
+                    attempt_ref=options.attempt_id,
+                    stage_id=options.stage_id,
+                    study_id=options.study_id,
+                    offset=options.offset,
+                    tail_bytes=options.tail_bytes,
+                    tail_lines=options.tail_lines,
+                    follow=True,
+                    poll_s=options.poll_s,
+                    state_dir=sdir_opt,
+                    as_json=False,
+                    out=target,
+                )
+                if reply.status < 400:
+                    return 0
+            else:
+                reply = logs_cmd(
+                    active,
+                    attempt_ref=options.attempt_id,
+                    stage_id=options.stage_id,
+                    study_id=options.study_id,
+                    offset=options.offset,
+                    tail_bytes=options.tail_bytes,
+                    tail_lines=options.tail_lines,
+                    follow=bool(getattr(options, "follow", False)),
+                    poll_s=options.poll_s,
+                    state_dir=sdir_opt,
+                    as_json=bool(options.as_json),
+                )
+        elif verb == "stage" and getattr(options, "stage_action", None) == "extend-timeout":
+            reply = stage_extend_timeout_cmd(options, active)
+        elif verb == "amend":
             reply = _amend_protocol(options, active)
         elif verb == "cancel":
             reply = _cancel(options, active)
@@ -5053,6 +6124,8 @@ def main(
                 reply = _submit_with_branch(active, arguments, options)
             else:
                 reply = active.invoke(verb, arguments)
+            if verb == "status" and arguments.get("detail") == "full":
+                reply = _enrich_status_failed_logs(active, reply)
             if verb == "status" and options.telemetry:
                 reply = _status_telemetry(active, reply)
             if verb == "start" and reply.status < 400:

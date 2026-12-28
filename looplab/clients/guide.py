@@ -16,23 +16,21 @@ GUIDE = """# LoopLab FreeHand guide (Scenario -> Command)
 Share `LOOPLAB_STATE_DIR` (or `LOOPLAB_URL` + token) between CLI and daemon; check
 `ll guide --json` for live reachability, `skills_index`, `api_map`, and packs.
 
-- **Start study:** `ll start --request @study.json` (pass `create_spec`, `domain`,
-  and an exploratory `eval_contracts` entry; see `ll guide --skill quickstart-and-adopt`).
+- **Start study:** `ll start s1 --preset heavy-gpu-ddp --contract main_eval --device-hours-cap 64`
+  (or `ll start --request @study.json`; see `ll guide --skill quickstart-and-adopt`).
 - **Managed run:** `ll run --study-id s1 --topology 1+3 --from parent --vs ctrl --cmd 'python train.py'`
-  (`--gpus N`, `--vendor nvidia|amd|tpu|cpu`, `--cpus C`, `--ram-mib M`, `--gpu-indices I,J`,
-  `--resume-from <ckpt>`, `--no-wait`, or `ll submit --stages-file stages.yaml`; write JSON metrics to
-  `$LOOPLAB_METRICS_PATH` and emit markers via `ll stage checkpoint`).
-- **Bash probe & adopt:** Plain Bash is fine for quick probes; supervise commands with
-  `ll wrap --study-id s1 -- bash train.sh` or import existing/live runs read-only via
-  `ll adopt <dir|PID> --study-id s1`.
-- **Monitor & lineage:** `ll status s1 --telemetry`, `ll wait <target>`,
-  `ll lineage --study s1` (unique `>=8`-char prefixes work across commands).
-- **Queue steering & cancel:** `ll cancel <target> --study s1` frees resources;
-  `ll amend --study s1 --plan '{"attempts":{"a1b2c3d4":{"action":"park"}}}' --preview`.
+  (`--gpus N`, `--vendor nvidia|amd|tpu|cpu`, `--cpus C`, `--ram-mib M`, `--resume-from <ckpt>`, `--no-wait`,
+  or `ll submit --recipe wave.yaml --preview`; write metrics to `$LOOPLAB_METRICS_PATH`).
+- **Bash probe & adopt:** Supervise commands with `ll wrap --study-id s1 -- bash train.sh`,
+  record markers with `ll stage checkpoint`, or import existing runs read-only via `ll adopt <dir|PID> --study-id s1`.
+- **Monitor, logs & lineage:** `ll status s1 --telemetry`, `ll logs <attempt> [--stage <id>]`,
+  `ll wait <target>`, `ll lineage --study s1` (unique prefixes and arm names work).
+- **Queue, timeouts & cancel:** `ll cancel <target> --study s1`;
+  `ll stage extend-timeout <attempt> --stage fit --timeout-s 36000`;
+  `ll amend s1 --device-hours-cap 72` or `--plan '{"attempts":{"a1b2c3d4":{"action":"park"}}}' --preview`.
 - **Verdict & close:** `ll verdict <id> --study s1 --decision GO|PIVOT|KILL|INCONCLUSIVE --impl CLEAN --summary "..."`
   (`PIVOT` + `DEFECTIVE_IMPL` on failed runs); `ll finish s1 --intent complete --summary "..."`.
-- **Skills & API map:** List playbooks via `ll guide --skills`, load `ll guide --skill <topic>`,
-  or read `docs/api/INDEX.md`.
+- **Skills & API map:** `ll guide --skills`, `ll guide --skill <topic>`, or `docs/api/INDEX.md`.
 """
 
 _ADVICE = {
