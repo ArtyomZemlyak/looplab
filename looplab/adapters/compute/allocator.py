@@ -219,6 +219,8 @@ def _placement(
         identity, node = str(row["id"]), str(row["node"])
         if row.get("busy") or (request.node_exclusive and row.get("node_busy")):
             continue
+        if request.host_id and node != request.host_id:
+            continue
         if request.slurm_partition and row.get("slurm_partition") != request.slurm_partition:
             continue
         if protected is not None and (identity in protected or request.node_exclusive and node in protected):
@@ -831,7 +833,10 @@ class GangResourceAllocator:
             plan = _plan_from_json(record["plan"])
         rows = self._rows(plan.pool)
         selected = [row for row in rows if row["id"] in plan.resource_ids]
-        if len(selected) != len(plan.resource_ids) or _static_inventory_digest(rows) != plan.inventory_rev:
+        dynamic_hosts = bool(getattr(self.provider, "dynamic_hosts", False))
+        if len(selected) != len(plan.resource_ids) or (
+            not dynamic_hosts and _static_inventory_digest(rows) != plan.inventory_rev
+        ):
             raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Physical inventory changed after reservation")
         if plan.request.gpu_indices:
             if {

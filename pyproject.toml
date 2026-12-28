@@ -1,6 +1,6 @@
 [project]
 name = "looplab"
-version = "2.5.1"
+version = "2.6.0"
 description = "LoopLab scientific execution and evidence authority"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -44,6 +44,8 @@ local-cas = "looplab.adapters.artifacts.local_cas:LocalCASArtifactStore"
 
 [project.entry-points."looplab.compute_backend"]
 local = "looplab.adapters.compute.local_process:LocalProcessBackend"
+remote-http = "looplab.adapters.compute.remote_worker:RemoteHTTPComputeBackend"
+composite = "looplab.adapters.compute.remote_worker:CompositeComputeBackend"
 slurm = "looplab.adapters.compute.cluster_adapters:SlurmComputeBackend"
 k8s = "looplab.adapters.compute.cluster_adapters:KubernetesComputeBackend"
 ray = "looplab.adapters.compute.cluster_adapters:RayComputeBackend"

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from bisect import bisect_right
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack, closing, suppress
 from dataclasses import dataclass, field
 from functools import cache
@@ -25,6 +25,7 @@ from looplab.adapters.authority.sqlite_store import SQLiteAuthorityStore, check_
 from looplab.adapters.compute.accelerators import InventoryProvider, LocalInventoryProvider
 from looplab.adapters.compute.allocator import GangResourceAllocator
 from looplab.adapters.compute.local_process import LocalProcessBackend
+from looplab.adapters.compute.remote_worker import CompositeComputeBackend
 from looplab.adapters.delivery.confluence_plugin import ConfluenceDataCenterREST, ConfluencePublisher
 from looplab.adapters.delivery.markdown_publisher import MarkdownReportPublisher
 from looplab.adapters.delivery.mlflow_sink import MLflowSink
@@ -67,7 +68,7 @@ class LocalRuntime:
     knowledge_sync: MarkdownWikiKnowledgeSync
     artifacts: LocalCASArtifactStore
     allocator: GangResourceAllocator
-    compute: LocalProcessBackend
+    compute: LocalProcessBackend | CompositeComputeBackend
     isolation: ProfileIsolationProvider
     agent: ExecBackend
     waves: WorkerPool
@@ -483,6 +484,8 @@ def build_local_runtime(
     verify_protected: Callable[[d.ProtectedAdmission | d.ProtectedDisclosure], bool] | None = None,
     protected_execution: Callable[[d.Attempt, tuple[d.StageSpec, ...], d.AccessContext], None] | None = None,
     wait_for_change: Callable[[d.Cursor, float, d.AccessContext], None] | None = None,
+    remote_workers: Sequence[Mapping[str, str]] | None = None,
+    enable_local_compute: bool = True,
 ) -> LocalRuntime:
     """Wire all concrete local adapters and return a runnable LocalRuntime."""
     if publisher is not None and publisher_factory is not None:
@@ -523,15 +526,35 @@ def build_local_runtime(
             check_local_filesystem(allocator_file.parent, volatile_demo=volatile_demo)
             allocator_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             allocator_path = allocator_file
-        inventory = inventory_provider
-        if inventory is None:
-            inventory = LocalInventoryProvider(accelerators=() if volatile_demo else None)
+        local_inventory: InventoryProvider | None = None
+        if enable_local_compute:
+            local_inventory = (
+                inventory_provider
+                if inventory_provider is not None
+                else LocalInventoryProvider(accelerators=() if volatile_demo else None)
+            )
+        compute = CompositeComputeBackend(
+            local=None,
+            local_inventory=local_inventory,
+            state_dir=root / "processes",
+            store_incarnation=incarnation,
+        )
         allocator = GangResourceAllocator(
-            inventory, database=allocator_path, prefetch_depth=effective_prefetch, store_incarnation=incarnation,
+            compute, database=allocator_path, prefetch_depth=effective_prefetch, store_incarnation=incarnation,
             aging_s=allocator_aging_s,
         )
         cleanup.callback(allocator.close)
-        compute = LocalProcessBackend(root / "processes", allocator=allocator, store_incarnation=incarnation)
+        if enable_local_compute:
+            local_compute = LocalProcessBackend(root / "processes", allocator=allocator, store_incarnation=incarnation)
+            compute.attach_local(local_compute)
+        compute.attach_allocator(allocator)
+        for worker_spec in remote_workers or ():
+            compute.register_worker(
+                url=str(worker_spec["url"]),
+                token=str(worker_spec["token"]),
+                host_id=str(worker_spec["host_id"]),
+                verify=False,
+            )
         isolation = _build_isolation(root, isolation_backends)
         agent = ExecBackend(agent_registry, state_path=root / "agent_invocations.sqlite")
         waves = WorkerPool(agent, provider_limits=provider_limits, state_path=root / "waves.sqlite")

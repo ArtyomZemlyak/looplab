@@ -244,7 +244,10 @@ def read_attempt_stage_logs(
         def _stage_rank(st: Any) -> tuple[int, int, int, str]:
             is_active = int(st.state in {StageState.RUNNING, StageState.STARTING})
             is_failed = int(st.state in {StageState.FAILED, StageState.CRASHED})
-            has_file = int(resolve_stage_log_file(service, state_dir, st.invocation_key) is not None)
+            has_remote = callable(has_route_fn := getattr(service.compute, "has_route", None)) and bool(
+                has_route_fn(st.invocation_key)
+            )
+            has_file = int(resolve_stage_log_file(service, state_dir, st.invocation_key) is not None or has_remote)
             is_settled_ok = int(st.state == StageState.SUCCEEDED)
             priority_bucket = (
                 3 if is_active else (2 if is_failed else (1 if (has_file or is_settled_ok) else 0))
@@ -268,6 +271,32 @@ def read_attempt_stage_logs(
                         exit_code = int(res_doc["exit_code"])
 
     if log_file is None:
+        read_logs_fn = getattr(service.compute, "read_logs", None)
+        if callable(read_logs_fn):
+            remote_log = read_logs_fn(
+                chosen.invocation_key,
+                tail=tail_lines,
+                offset=offset,
+                max_bytes=bounded_tail,
+            )
+            if isinstance(remote_log, Mapping):
+                rem_exit = exit_code if exit_code is not None else remote_log.get("exit_code")
+                rem_timed = timed_out or bool(remote_log.get("timed_out"))
+                return {
+                    "attempt_id": resolved_aid,
+                    "study_id": matched_row.study_id,
+                    "stage_id": chosen.stage_id,
+                    "invocation_key": chosen.invocation_key,
+                    "state": chosen.state.value,
+                    "exit_code": rem_exit,
+                    "timed_out": rem_timed,
+                    "offset": int(remote_log.get("offset", 0)),
+                    "next_offset": int(remote_log.get("next_offset", 0)),
+                    "size_bytes": int(remote_log.get("size_bytes", 0)),
+                    "truncated": bool(remote_log.get("truncated", False)),
+                    "last_log_age_s": remote_log.get("last_log_age_s"),
+                    "text": str(remote_log.get("text") or ""),
+                }
         return {
             "attempt_id": resolved_aid,
             "study_id": matched_row.study_id,
@@ -414,6 +443,82 @@ def create_app(service: KernelService, *, auth: HeaderAuth | None = None) -> Fas
         if after < 0 or not 1 <= limit <= 500:
             raise ProtocolError(ErrorCode.INVALID_REQUEST, "Use a nonnegative cursor and a page size between 1 and 500")
         return json_response(service.authority.events(Cursor(after), limit, access))
+
+    @app.get("/api/workers", include_in_schema=False)
+    def list_workers(request: Request, refresh: bool = True) -> Response:
+        access = app.state.auth(request)
+        if access.role != "owner":
+            raise ProtocolError(ErrorCode.FORBIDDEN_CAPABILITY, "Listing remote workers requires owner credentials")
+        compute = service.compute
+        list_fn = getattr(compute, "list_workers", None)
+        workers = list_fn(refresh=bool(refresh)) if callable(list_fn) else []
+        local_enabled = bool(getattr(compute, "local_enabled", compute is not None))
+        return json_response({"ok": True, "local_enabled": local_enabled, "workers": workers})
+
+    @app.post("/api/workers", include_in_schema=False)
+    async def attach_worker(request: Request) -> Response:
+        access = app.state.auth(request)
+        if access.role != "owner":
+            raise ProtocolError(ErrorCode.FORBIDDEN_CAPABILITY, "Attaching remote workers requires owner credentials")
+        arguments = await read_arguments(request)
+        compute = service.compute
+        register_fn = getattr(compute, "register_worker", None)
+        if not callable(register_fn):
+            raise ProtocolError(
+                ErrorCode.INVALID_REQUEST, "Active compute backend does not support dynamic remote workers",
+            )
+        url = str(arguments.get("url") or "").strip()
+        if not url:
+            raise ProtocolError(ErrorCode.INVALID_REQUEST, "Worker registration requires a non-empty url")
+        raw_token = str(arguments.get("token") or "").strip()
+        if not raw_token:
+            raw_token = str(
+                getattr(app.state, "worker_token", None)
+                or os.getenv("LOOPLAB_REMOTE_WORKER_TOKEN", "")
+                or os.getenv("LOOPLAB_WORKER_TOKEN", "")
+            ).strip()
+        if not raw_token:
+            raise ProtocolError(ErrorCode.INVALID_REQUEST, "Worker registration requires a non-empty token")
+        raw_host_id = str(arguments.get("host_id") or "").strip()
+        verify = bool(arguments.get("verify", True))
+
+        def _register() -> dict[str, Any]:
+            resolved_host_id = raw_host_id
+            if not resolved_host_id:
+                from looplab.adapters.compute.remote_worker import RemoteHTTPComputeBackend
+
+                probe = RemoteHTTPComputeBackend(url=url, token=raw_token, host_id="probe")
+                health = probe.health()
+                resolved_host_id = str(health.get("host_id") or "").strip()
+                if not resolved_host_id:
+                    raise ProtocolError(ErrorCode.INVALID_REQUEST, "Unable to determine host_id from remote worker")
+            try:
+                return register_fn(url=url, token=raw_token, host_id=resolved_host_id, verify=verify)
+            except ValueError as exc:
+                raise ProtocolError(ErrorCode.INVALID_REQUEST, str(exc)) from exc
+
+        worker_info = await run_in_threadpool(_register)
+        on_mutation = getattr(app.state, "on_mutation", None)
+        if callable(on_mutation):
+            on_mutation()
+        return json_response({"ok": True, "worker": worker_info})
+
+    @app.delete("/api/workers/{host_id}", include_in_schema=False)
+    def detach_worker(request: Request, host_id: str) -> Response:
+        access = app.state.auth(request)
+        if access.role != "owner":
+            raise ProtocolError(ErrorCode.FORBIDDEN_CAPABILITY, "Detaching remote workers requires owner credentials")
+        compute = service.compute
+        unregister_fn = getattr(compute, "unregister_worker", None)
+        if not callable(unregister_fn):
+            raise ProtocolError(
+                ErrorCode.INVALID_REQUEST, "Active compute backend does not support dynamic remote workers",
+            )
+        removed = bool(unregister_fn(host_id))
+        on_mutation = getattr(app.state, "on_mutation", None)
+        if callable(on_mutation):
+            on_mutation()
+        return json_response({"ok": True, "host_id": host_id, "removed": removed})
 
     return app
 

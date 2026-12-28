@@ -1135,11 +1135,15 @@ class ResourceSpec(FrozenDTO):
     exclusive: bool = False
     reserve_node: bool = field(default=False, metadata={"omit_empty": True})
     gpu_indices: tuple[int, ...] = field(default=(), metadata={"omit_empty": True})
+    host_id: str | None = field(default=None, metadata={"omit_none": True})
 
     def __post_init__(self) -> None:
         FrozenDTO.__post_init__(self)
         if type(self.accelerator_count) is int and self.accelerator_count == 0:
             object.__setattr__(self, "accelerator_count", sum(self.gpu_groups))
+
+        if self.host_id is not None and (not isinstance(self.host_id, str) or not self.host_id.strip()):
+            raise ValueError("host_id must be a nonempty string when specified")
 
         if self.gpu_indices and (
             not isinstance(self.gpu_indices, tuple) or len(self.gpu_indices) != self.accelerator_count

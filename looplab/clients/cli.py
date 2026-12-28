@@ -197,11 +197,16 @@ def _flag(parser: argparse.ArgumentParser, name: str, schema: dict) -> None:
 
 
 def _add_subparser_globals(
-    sub: argparse.ArgumentParser, *, has_state_dir: bool = False, has_socket: bool = False,
+    sub: argparse.ArgumentParser,
+    *,
+    has_state_dir: bool = False,
+    has_socket: bool = False,
+    has_url: bool = False,
 ) -> None:
     sub.add_argument("--table", "--human", action="store_true", dest="as_table", default=argparse.SUPPRESS,
                      help="Render human-readable ASCII table instead of compact JSON")
-    sub.add_argument("--url", dest="global_url", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    if not has_url:
+        sub.add_argument("--url", dest="global_url", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     if not has_socket:
         sub.add_argument("--socket", dest="global_socket", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     if not has_state_dir:
@@ -597,7 +602,44 @@ def _parser() -> argparse.ArgumentParser:
         serve.add_argument("--cert")
         serve.add_argument("--key")
         serve.add_argument("--namespace", default=os.getenv("LOOPLAB_NAMESPACE", "local"))
+        serve.add_argument(
+            "--worker", dest="workers", action="append", default=[], metavar="[HOST_ID=]URL",
+            help="Attach a remote HTTP compute worker (repeatable; URL or host_id=URL)",
+        )
+        serve.add_argument(
+            "--worker-token-file", type=Path, default=None,
+            help="Path to Bearer token file used to authenticate against remote HTTP workers",
+        )
+        serve.add_argument(
+            "--no-local-compute", action="store_true", default=False,
+            help="Disable local execution/GPU pool and dispatch strictly to remote workers",
+        )
         _add_subparser_globals(serve, has_state_dir=True, has_socket=True)
+    worker_parser = verbs.add_parser(
+        "worker",
+        help="Run a remote HTTP compute worker daemon, or attach/list/detach workers on a running control plane",
+    )
+    worker_parser.add_argument(
+        "worker_action",
+        nargs="?",
+        default="serve",
+        choices=("serve", "attach", "list", "detach"),
+        help="Action: serve (default daemon), attach, list, or detach",
+    )
+    worker_parser.add_argument("--host", default="0.0.0.0", help="Worker bind host (default: 0.0.0.0)")
+    worker_parser.add_argument("--port", type=int, default=8795, help="Worker bind port (default: 8795)")
+    worker_parser.add_argument("--host-id", default=None, help="Logical worker host identifier")
+    worker_parser.add_argument("--state-dir", type=Path, default=None, help="Worker local state and snapshot CAS dir")
+    worker_parser.add_argument("--token-file", type=Path, default=None, help="Path to Bearer token file")
+    worker_parser.add_argument("--token", default=None, help="Explicit Bearer token (prefer --token-file)")
+    worker_parser.add_argument("--url", default=None, help="Remote worker HTTP URL (for attach)")
+    worker_parser.add_argument(
+        "--no-verify", action="store_true", default=False,
+        help="Skip immediate /worker/health verification when attaching",
+    )
+    worker_parser.add_argument("--socket", default=None, help="Control-plane Unix socket (for attach/list/detach)")
+    worker_parser.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
+    _add_subparser_globals(worker_parser, has_state_dir=True, has_socket=True, has_url=True)
     recover = verbs.add_parser("recover-local", help="Reconcile an exact local invocation with the listener stopped")
     recover.add_argument("invocation", nargs="?")
     recover.add_argument("--all", action="store_true")
@@ -3225,6 +3267,110 @@ def _run_managed(options: argparse.Namespace, client: LoopLabClient) -> Reply:
     return Reply(200, body)
 
 
+def _parse_worker_cli_specs(
+    raw_workers: Sequence[str], token_file: Path | None,
+) -> tuple[list[dict[str, str]], str | None]:
+    from urllib.parse import urlparse
+
+    from looplab.adapters.compute.remote_worker import (
+        RemoteHTTPComputeBackend, load_worker_token, validate_host_id,
+    )
+
+    default_token: str | None = None
+    if raw_workers or token_file is not None:
+        default_token = load_worker_token(token_file=token_file, env_fallback=True)
+    specs: list[dict[str, str]] = []
+    seen_hosts: set[str] = set()
+    for idx, entry in enumerate(raw_workers, start=1):
+        raw = str(entry or "").strip()
+        if not raw:
+            continue
+        sep_idx = raw.find("=")
+        scheme_idx = raw.find("://")
+        if sep_idx > 0 and (scheme_idx < 0 or sep_idx < scheme_idx):
+            host_id = validate_host_id(raw[:sep_idx])
+            url = raw[sep_idx + 1:].strip()
+        else:
+            url = raw
+            host_id = ""
+            if default_token:
+                try:
+                    probe = RemoteHTTPComputeBackend(url=url, token=default_token, host_id=f"probe-{idx}")
+                    health = probe.health()
+                    probed_id = str(health.get("host_id") or "").strip()
+                    if probed_id:
+                        host_id = validate_host_id(probed_id)
+                except (ProtocolError, ValueError):
+                    host_id = ""
+            if not host_id:
+                parsed = urlparse(url)
+                raw_host = re.sub(r"[^A-Za-z0-9._-]+", "-", str(parsed.hostname or f"worker-{idx}")).strip("-")
+                host_id = validate_host_id(raw_host or f"worker-{idx}")
+        if host_id in seen_hosts:
+            raise ValueError(f"Duplicate remote worker host_id {host_id!r}")
+        seen_hosts.add(host_id)
+        specs.append({"host_id": host_id, "url": url, "token": default_token or ""})
+    return specs, default_token
+
+
+def _worker_remote_cmd(options: argparse.Namespace, client: LoopLabClient) -> Reply:
+    from looplab.adapters.compute.remote_worker import (
+        RemoteHTTPComputeBackend, load_worker_token, validate_host_id,
+    )
+
+    action = str(getattr(options, "worker_action", "serve"))
+    if action == "list":
+        if client._service is not None:
+            compute = client._service.compute
+            list_fn = getattr(compute, "list_workers", None)
+            workers = list_fn(refresh=True) if callable(list_fn) else []
+            local_enabled = bool(getattr(compute, "local_enabled", compute is not None))
+            return Reply(200, {"ok": True, "local_enabled": local_enabled, "workers": workers})
+        if client.http is None:
+            raise ValueError("Listing workers requires an HTTP/Unix control-plane client or in-process service")
+        return client.http.request("GET", "/api/workers")
+    if action == "detach":
+        host_id = str(getattr(options, "host_id", "") or "").strip()
+        if not host_id:
+            raise ValueError("ll worker detach requires --host-id")
+        if client._service is not None:
+            unregister_fn = getattr(client._service.compute, "unregister_worker", None)
+            if not callable(unregister_fn):
+                raise ProtocolError(ErrorCode.INVALID_REQUEST, "Compute backend does not support dynamic workers")
+            return Reply(200, {"ok": True, "host_id": host_id, "removed": bool(unregister_fn(host_id))})
+        if client.http is None:
+            raise ValueError("Detaching workers requires an HTTP/Unix control-plane client or in-process service")
+        return client.http.request("DELETE", f"/api/workers/{quote(host_id, safe='')}")
+    if action == "attach":
+        url = str(getattr(options, "url", "") or "").strip()
+        if not url:
+            raise ValueError("ll worker attach requires --url")
+        token = load_worker_token(
+            token=getattr(options, "token", None),
+            token_file=getattr(options, "token_file", None),
+            env_fallback=True,
+        )
+        raw_host_id = str(getattr(options, "host_id", "") or "").strip()
+        verify = not bool(getattr(options, "no_verify", False))
+        if raw_host_id:
+            host_id = validate_host_id(raw_host_id)
+        else:
+            probe = RemoteHTTPComputeBackend(url=url, token=token, host_id="probe")
+            health = probe.health()
+            host_id = validate_host_id(str(health.get("host_id") or ""))
+        payload = {"url": url, "host_id": host_id, "token": token, "verify": verify}
+        if client._service is not None:
+            register_fn = getattr(client._service.compute, "register_worker", None)
+            if not callable(register_fn):
+                raise ProtocolError(ErrorCode.INVALID_REQUEST, "Compute backend does not support dynamic workers")
+            info = register_fn(url=url, token=token, host_id=host_id, verify=verify)
+            return Reply(200, {"ok": True, "worker": info})
+        if client.http is None:
+            raise ValueError("Attaching workers requires an HTTP/Unix control-plane client or in-process service")
+        return client.http.request("POST", "/api/workers", payload)
+    raise ValueError(f"Unsupported worker action: {action!r}")
+
+
 def _serve(options: argparse.Namespace) -> int:
     from fastapi import FastAPI
 
@@ -3244,6 +3390,10 @@ def _serve(options: argparse.Namespace) -> int:
         validate_tcp(host, port, options.cert, options.key, options.allow_loopback_http)
         if not (os.getenv("LOOPLAB_OWNER_TOKEN") or os.getenv("LOOPLAB_WORKER_TOKEN")):
             raise ProtocolError(ErrorCode.UNAUTHENTICATED, "TCP requires LOOPLAB_OWNER_TOKEN or LOOPLAB_WORKER_TOKEN")
+    worker_specs, default_worker_token = _parse_worker_cli_specs(
+        getattr(options, "workers", ()), getattr(options, "worker_token_file", None),
+    )
+    enable_local_compute = not bool(getattr(options, "no_local_compute", False))
     runtime: LocalRuntime | None = None
     if options.factory:
         if options.factory.count(":") != 1:
@@ -3264,6 +3414,7 @@ def _serve(options: argparse.Namespace) -> int:
         runtime = build_local_runtime(
             options.state_dir, namespace_id=options.namespace, volatile_demo=options.volatile_demo,
             agent_registry=registry, workspace=serve_workspace,
+            remote_workers=worker_specs or None, enable_local_compute=enable_local_compute,
         )
         service = runtime.service
     try:
@@ -3330,6 +3481,8 @@ def _serve(options: argparse.Namespace) -> int:
             app.state.external_pack_errors = runtime.external_pack_errors
             app.state.on_mutation = runtime.supervisor.wake
             app.router.on_startup.append(runtime.supervisor.start)
+        if default_worker_token:
+            app.state.worker_token = default_worker_token
         serve(app, host=host, port=port, unix_socket=unix_socket, tcp=tcp,
               allow_loopback_http=options.allow_loopback_http,
               certificate=options.cert, private_key=options.key)
@@ -5986,6 +6139,18 @@ def main(
             return _print_reply(verb, reply, as_json=options.as_json, out=target, as_table=as_table)
         if verb in {"wrap", "adopt"}:
             return _observe_bash(options, client, target)
+        if verb == "worker" and getattr(options, "worker_action", "serve") == "serve":
+            from looplab.adapters.compute.remote_worker import serve_worker
+
+            serve_worker(
+                host=options.host,
+                port=options.port,
+                host_id=options.host_id,
+                state_dir=options.state_dir,
+                token=options.token,
+                token_file=options.token_file,
+            )
+            return 0
         if verb in {"serve", "ui", "recover-local"}:
             from looplab.clients.http_server import _socket_lock
 
@@ -6021,6 +6186,9 @@ def main(
 
             MCPServer(active, include_helpers=bool(getattr(options, "with_helpers", False))).serve(source, target)
             return 0
+        if verb == "worker":
+            reply = _worker_remote_cmd(options, active)
+            return _print_reply(verb, reply, as_json=options.as_json, out=target, as_table=as_table)
         if verb == "logs" or (verb == "stage" and getattr(options, "stage_action", None) == "logs"):
             sdir_opt = Path(options.state_dir) if had_explicit_state_dir and getattr(options, "state_dir", None) else None
             if getattr(options, "follow", False) and not options.as_json:

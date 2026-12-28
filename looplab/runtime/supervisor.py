@@ -1164,8 +1164,9 @@ class RuntimeSupervisor:
 
     def _process_log_path(self, stage: d.StageRun) -> Path:
         compute = self.service.compute
+        custody = getattr(compute, "_custody", None)
         proc_dir = (
-            compute._custody.path if isinstance(compute, LocalProcessBackend)
+            custody.path if custody is not None and getattr(custody, "path", None) is not None
             else self._journal.path.parent / "processes"
         )
         return proc_dir / (d.content_digest(stage.invocation_key) + ".log")
@@ -1245,8 +1246,9 @@ class RuntimeSupervisor:
                     self._stage_files.evaluator_argv_for(stage)
                     if self._stage_files is not None and grant.stage.role == "score" else None
                 )
-                launch = (compute.launch_prepared(grant, *prepared, evaluator=evaluator)
-                          if prepared is not None and isinstance(compute, LocalProcessBackend)
+                launch_prepared = getattr(compute, "launch_prepared", None)
+                launch = (launch_prepared(grant, *prepared, evaluator=evaluator)
+                          if prepared is not None and callable(launch_prepared)
                           else compute.launch(grant))
                 if (launch.fence != grant.fence or launch.ref.invocation_key != grant.invocation_key
                         or launch.state not in {d.StageState.STARTING, d.StageState.RUNNING}
@@ -1508,7 +1510,7 @@ class RuntimeSupervisor:
         recovered = stage
         if recovered.state not in TERMINAL_STAGES:
             compute = self.service.compute
-            if not isinstance(compute, LocalProcessBackend):
+            if not isinstance(compute, LocalProcessBackend) and not callable(getattr(compute, "launch_prepared", None)):
                 raise _unknown("Recovery needs the local process custody journal")
             lookup = self._lookup(recovered)
             if cancel and lookup.native_ref is not None:
