@@ -443,10 +443,10 @@ function gpuTelemetryPanel(tel) {
     tr.insertCell().textContent = dev.id ?? ('gpu:' + (dev.index ?? '?'));
     tr.insertCell().textContent = dev.name || dev.model || '—';
     tr.insertCell().textContent = dev.occupancy || dev.state || (dev.occupied ? 'OCCUPIED' : (dev.reserved ? 'RESERVED' : 'IDLE'));
-    const util = dev.utilization_gpu_pct ?? dev.utilization_pct ?? dev.sm_pct;
+    const util = dev.sm_util_pct ?? dev.util_gpu_pct ?? dev.utilization_gpu_pct ?? dev.utilization_pct ?? dev.sm_pct;
     tr.insertCell().textContent = util == null ? '—' : util + '%';
-    const usedMib = dev.memory_used_mib ?? dev.vram_used_mib;
-    const totMib = dev.memory_total_mib ?? dev.vram_total_mib ?? dev.memory_mib;
+    const usedMib = dev.vram_used_mib ?? dev.mem_used_mib ?? dev.memory_used_mib;
+    const totMib = dev.vram_total_mib ?? dev.mem_total_mib ?? dev.memory_total_mib ?? dev.memory_mib;
     tr.insertCell().textContent = (usedMib != null && totMib != null)
       ? (usedMib / 1024).toFixed(1) + ' / ' + (totMib / 1024).toFixed(1) + ' GiB'
       : (totMib != null ? (totMib / 1024).toFixed(1) + ' GiB' : '—');

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -37,10 +38,12 @@ from looplab.protocol.dto import (
 from looplab.protocol.errors import ErrorCode, ProtocolError
 
 from .accelerators import (
-    AcceleratorVendor, CPUProvider, InventoryProvider, LocalInventoryProvider, normalize_vendor,
+    AcceleratorVendor, CPUProvider, GPUTelemetry, InventoryProvider, LocalInventoryProvider, normalize_vendor,
 )
 from .allocator import GangResourceAllocator, _requirements
-from .local_process import LocalProcessBackend, ProcessTelemetry, _check_grant, _read, _unknown, _write
+from .local_process import (
+    LocalProcessBackend, ProcessTelemetry, _check_grant, _read, _sanitize_prepared_environment, _unknown, _write,
+)
 
 _LOG = logging.getLogger(__name__)
 
@@ -119,11 +122,34 @@ def _contained_target(root: Path, rel_str: str) -> Path:
     return target
 
 
-def _safe_extract_tar(archive_path: Path, dest_dir: Path) -> int:
-    """Safely extract a tar or tar.gz archive into dest_dir, rejecting any traversal or special files."""
+def _ensure_no_symlink_escape(dest_resolved: Path, rel_posix: PurePosixPath) -> Path:
+    """Verify no existing intermediate directory component is a symlink escaping dest_resolved."""
+    cur = dest_resolved
+    for part in rel_posix.parts[:-1]:
+        cur = cur / part
+        if cur.is_symlink():
+            resolved_dir = cur.resolve()
+            if resolved_dir != dest_resolved and not resolved_dir.is_relative_to(dest_resolved):
+                raise ValueError(f"Intermediate symlink escapes extraction root: {rel_posix.as_posix()!r}")
+    parent_resolved = cur.resolve()
+    if parent_resolved != dest_resolved and not parent_resolved.is_relative_to(dest_resolved):
+        raise ValueError(f"Parent path escapes extraction root: {rel_posix.as_posix()!r}")
+    target = dest_resolved / rel_posix.as_posix()
+    if target.is_symlink():
+        target_res = target.resolve()
+        if target_res != dest_resolved and not target_res.is_relative_to(dest_resolved):
+            raise ValueError(f"Target symlink escapes extraction root: {rel_posix.as_posix()!r}")
+    return target
+
+
+def _safe_extract_tar(
+    archive_path: Path, dest_dir: Path, *, max_extracted_bytes: int = MAX_SNAPSHOT_BYTES,
+) -> int:
+    """Safely extract a tar or tar.gz archive into dest_dir, rejecting traversal, symlink chains, and bombs."""
     dest_resolved = dest_dir.resolve()
     dest_resolved.mkdir(parents=True, exist_ok=True)
     extracted = 0
+    total_bytes = 0
     with tarfile.open(archive_path, mode="r:*") as tf:
         members = tf.getmembers()
         for member in members:
@@ -137,6 +163,10 @@ def _safe_extract_tar(archive_path: Path, dest_dir: Path) -> int:
                 raise ValueError(f"Path traversal in tar archive: {name!r}")
             if member.isdev() or member.ischr() or member.isblk() or member.isfifo():
                 raise ValueError(f"Special device member rejected: {name!r}")
+            if not (member.isdir() or member.isreg() or member.issym() or member.islnk()):
+                raise ValueError(f"Unsupported tar member type rejected: {name!r}")
+            if member.isreg() and member.size > max_extracted_bytes:
+                raise ValueError(f"Tar member {name!r} exceeds maximum extracted size ({max_extracted_bytes} bytes)")
             target_path = (dest_resolved / posix.as_posix()).resolve()
             if target_path != dest_resolved and not target_path.is_relative_to(dest_resolved):
                 raise ValueError(f"Resolved tar member escapes target directory: {name!r}")
@@ -161,22 +191,42 @@ def _safe_extract_tar(archive_path: Path, dest_dir: Path) -> int:
             if not name or name in {".", "./"}:
                 continue
             posix = PurePosixPath(name)
-            target_path = dest_resolved / posix.as_posix()
+            target_path = _ensure_no_symlink_escape(dest_resolved, posix)
             if member.isdir():
+                if target_path.is_symlink():
+                    raise ValueError(f"Cannot overwrite symlink with directory: {name!r}")
                 target_path.mkdir(parents=True, exist_ok=True)
             elif member.isreg():
                 target_path.parent.mkdir(parents=True, exist_ok=True)
+                resolved_target = target_path.resolve()
+                if resolved_target != dest_resolved and not resolved_target.is_relative_to(dest_resolved):
+                    raise ValueError(f"Resolved regular file target escapes root: {name!r}")
+                if target_path.is_symlink():
+                    target_path.unlink()
                 src = tf.extractfile(member)
                 if src is None:
                     continue
                 with src, target_path.open("wb") as dst:
-                    shutil.copyfileobj(src, dst, length=262144)
+                    while True:
+                        chunk = src.read(262144)
+                        if not chunk:
+                            break
+                        total_bytes += len(chunk)
+                        if total_bytes > max_extracted_bytes:
+                            raise ValueError(
+                                f"Extracted archive exceeds {max_extracted_bytes} byte decompression limit"
+                            )
+                        dst.write(chunk)
                 mode = 0o755 if (member.mode & 0o111) else 0o644
                 with suppress(OSError):
                     target_path.chmod(mode)
                 extracted += 1
             elif member.issym():
                 target_path.parent.mkdir(parents=True, exist_ok=True)
+                parent_real = target_path.parent.resolve()
+                resolved_sym = (parent_real / member.linkname).resolve()
+                if resolved_sym != dest_resolved and not resolved_sym.is_relative_to(dest_resolved):
+                    raise ValueError(f"Multi-step symlink chain escapes extraction root: {name!r}")
                 if target_path.exists() or target_path.is_symlink():
                     target_path.unlink()
                 os.symlink(member.linkname, target_path)
@@ -184,10 +234,22 @@ def _safe_extract_tar(archive_path: Path, dest_dir: Path) -> int:
             elif member.islnk():
                 target_path.parent.mkdir(parents=True, exist_ok=True)
                 link_src = dest_resolved / PurePosixPath(member.linkname).as_posix()
+                link_src_res = link_src.resolve()
+                if link_src_res != dest_resolved and not link_src_res.is_relative_to(dest_resolved):
+                    raise ValueError(f"Hardlink source escapes extraction root: {name!r}")
                 if target_path.exists() or target_path.is_symlink():
                     target_path.unlink()
                 os.link(link_src, target_path)
                 extracted += 1
+    # Final post-extraction sweep to reject any forward-referencing multi-hop symlink escape.
+    for dirpath, dirnames, filenames in os.walk(dest_resolved, followlinks=False):
+        base = Path(dirpath)
+        for entry_name in (*dirnames, *filenames):
+            candidate = base / entry_name
+            if candidate.is_symlink():
+                final_res = candidate.resolve()
+                if final_res != dest_resolved and not final_res.is_relative_to(dest_resolved):
+                    raise ValueError(f"Post-extract symlink chain escapes root: {entry_name!r}")
     return extracted
 
 
@@ -373,6 +435,86 @@ def _atomic_write_bytes(path: Path, data: bytes, *, mode: int | None = None) -> 
             os.unlink(tmp_name)
 
 
+def _collect_synced_files_with_errors(
+    cwd: Path,
+    outputs: Mapping[str, str],
+    metrics_rel: str | None,
+    *,
+    max_file_bytes: int = MAX_OUTPUT_FILE_BYTES,
+    max_total_bytes: int = MAX_TOTAL_SYNC_BYTES,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Collect declared outputs <= max_file_bytes and report sync_errors for skipped outputs."""
+    synced: dict[str, str] = {}
+    sync_errors: dict[str, str] = {}
+    total = 0
+    cwd_resolved = cwd.resolve()
+
+    def _add_file(file_path: Path, *, out_key: str | None = None) -> None:
+        nonlocal total
+        try:
+            if file_path.is_symlink():
+                if out_key is not None:
+                    sync_errors[out_key] = f"symbolic link rejected on worker ({file_path.name})"
+                return
+            if not file_path.is_file():
+                return
+            resolved = file_path.resolve()
+            if not resolved.is_relative_to(cwd_resolved):
+                if out_key is not None:
+                    sync_errors[out_key] = "resolved path escapes stage work directory"
+                return
+            rel = resolved.relative_to(cwd_resolved).as_posix()
+            if rel in synced:
+                return
+            size = resolved.stat().st_size
+            if size > max_file_bytes:
+                if out_key is not None:
+                    sync_errors[out_key] = (
+                        f"file size {size} bytes exceeds worker inline sync limit ({max_file_bytes} bytes); "
+                        "emit a looplab.output-receipt/v1 JSON instead"
+                    )
+                return
+            if total + size > max_total_bytes:
+                if out_key is not None:
+                    sync_errors[out_key] = (
+                        f"cumulative outputs ({total + size} bytes) exceed worker sync limit ({max_total_bytes} bytes)"
+                    )
+                return
+            raw = resolved.read_bytes()
+            if len(raw) > max_file_bytes or total + len(raw) > max_total_bytes:
+                return
+            synced[rel] = base64.b64encode(raw).decode("ascii")
+            total += len(raw)
+        except OSError as exc:
+            if out_key is not None:
+                sync_errors[out_key] = str(exc)
+            return
+
+    if metrics_rel:
+        with suppress(ValueError):
+            _add_file(_contained_target(cwd_resolved, metrics_rel))
+    for std_name in _STANDARD_RESULT_FILES:
+        _add_file(cwd_resolved / std_name)
+    for out_name, rel_out in outputs.items():
+        try:
+            target = _contained_target(cwd_resolved, rel_out)
+        except ValueError as exc:
+            sync_errors[str(out_name)] = str(exc)
+            continue
+        if target.is_symlink():
+            sync_errors[str(out_name)] = f"symbolic link rejected on worker ({rel_out})"
+            continue
+        if target.is_file():
+            _add_file(target, out_key=str(out_name))
+        elif target.is_dir():
+            for dirpath, dirnames, filenames in os.walk(target):
+                dirnames.sort()
+                base = Path(dirpath)
+                for fname in sorted(filenames):
+                    _add_file(base / fname, out_key=str(out_name))
+    return synced, sync_errors
+
+
 def _collect_synced_files(
     cwd: Path,
     outputs: Mapping[str, str],
@@ -382,52 +524,9 @@ def _collect_synced_files(
     max_total_bytes: int = MAX_TOTAL_SYNC_BYTES,
 ) -> dict[str, str]:
     """Collect declared outputs and standard result/metrics JSON files <= max_file_bytes."""
-    synced: dict[str, str] = {}
-    total = 0
-    cwd_resolved = cwd.resolve()
-
-    def _add_file(file_path: Path) -> None:
-        nonlocal total
-        try:
-            if file_path.is_symlink() or not file_path.is_file():
-                return
-            resolved = file_path.resolve()
-            if not resolved.is_relative_to(cwd_resolved):
-                return
-            rel = resolved.relative_to(cwd_resolved).as_posix()
-            if rel in synced:
-                return
-            size = resolved.stat().st_size
-            if size > max_file_bytes or total + size > max_total_bytes:
-                return
-            raw = resolved.read_bytes()
-            if len(raw) > max_file_bytes or total + len(raw) > max_total_bytes:
-                return
-            synced[rel] = base64.b64encode(raw).decode("ascii")
-            total += len(raw)
-        except OSError:
-            return
-
-    if metrics_rel:
-        with suppress(ValueError):
-            _add_file(_contained_target(cwd_resolved, metrics_rel))
-    for std_name in _STANDARD_RESULT_FILES:
-        _add_file(cwd_resolved / std_name)
-    for rel_out in outputs.values():
-        try:
-            target = _contained_target(cwd_resolved, rel_out)
-        except ValueError:
-            continue
-        if target.is_symlink():
-            continue
-        if target.is_file():
-            _add_file(target)
-        elif target.is_dir():
-            for dirpath, dirnames, filenames in os.walk(target):
-                dirnames.sort()
-                base = Path(dirpath)
-                for fname in sorted(filenames):
-                    _add_file(base / fname)
+    synced, _ = _collect_synced_files_with_errors(
+        cwd, outputs, metrics_rel, max_file_bytes=max_file_bytes, max_total_bytes=max_total_bytes,
+    )
     return synced
 
 
@@ -441,8 +540,14 @@ class WorkerHTTPApp:
         state_dir: str | Path,
         token: str,
         inventory_provider: InventoryProvider | None = None,
-        term_grace_s: float = 0.5,
+        term_grace_s: float = 3.0,
         max_snapshot_bytes: int = MAX_SNAPSHOT_BYTES,
+        telemetry_sampler: GPUTelemetry | Callable[[], Sequence[Mapping[str, Any]]] | None = None,
+        disk_watch_paths: Sequence[str | Path] = (),
+        min_root_free_gib: float = 15.0,
+        min_shm_free_gib: float = 5.0,
+        min_state_free_gib: float = 2.0,
+        min_free_disk_gib: float | None = None,
     ) -> None:
         self.host_id = validate_host_id(host_id)
         if not isinstance(token, str) or not token.strip():
@@ -463,7 +568,32 @@ class WorkerHTTPApp:
         )
         self.backend = LocalProcessBackend(self.processes_dir, term_grace_s=term_grace_s)
         self.max_snapshot_bytes = int(max_snapshot_bytes)
+        self.disk_watch_paths = tuple(str(Path(p)) for p in disk_watch_paths if str(p).strip())
+        self.min_root_free_gib = float(min_root_free_gib)
+        self.min_shm_free_gib = float(min_shm_free_gib)
+        self.min_state_free_gib = float(min_state_free_gib)
+        self.min_free_disk_gib = float(min_free_disk_gib) if min_free_disk_gib is not None else None
+        if isinstance(telemetry_sampler, GPUTelemetry):
+            self._gpu_telemetry = telemetry_sampler
+        elif callable(telemetry_sampler):
+            self._gpu_telemetry = GPUTelemetry(ttl_s=5.0, sampler=telemetry_sampler)
+        else:
+            self._gpu_telemetry = GPUTelemetry(ttl_s=5.0)
         self._cas_lock = Lock()
+        self._launch_locks_guard = Lock()
+        self._launch_locks: dict[str, Lock] = {}
+
+    def _invocation_lock(self, invocation_key: str) -> Lock:
+        with self._launch_locks_guard:
+            lock = self._launch_locks.get(invocation_key)
+            if lock is None:
+                if len(self._launch_locks) > 4096:
+                    self._launch_locks = {
+                        k: lk for k, lk in self._launch_locks.items() if lk.locked()
+                    }
+                lock = Lock()
+                self._launch_locks[invocation_key] = lock
+            return lock
 
     def check_auth(self, auth_header: str | None) -> bool:
         """Verify strict Bearer token using constant-time comparison."""
@@ -486,21 +616,147 @@ class WorkerHTTPApp:
                     count += 1
         return count
 
+    def _collect_disk_health(self) -> tuple[float, dict[str, float], dict[str, dict[str, Any]], dict[str, Any]]:
+        named_targets: list[tuple[str, Path]] = [
+            ("root", Path("/")),
+            ("state_dir", self.state_dir),
+        ]
+        for opt_name, opt_path in (("shm", Path("/dev/shm")), ("tmp", Path("/tmp"))):
+            if opt_path.exists():
+                named_targets.append((opt_name, opt_path))
+        disks: dict[str, dict[str, Any]] = {}
+        by_path: dict[str, float] = {}
+        for label, target in named_targets:
+            with suppress(OSError):
+                usage = shutil.disk_usage(target)
+                st = os.stat(target)
+                tot_gib = round(usage.total / (1024**3), 2)
+                used_gib = round(usage.used / (1024**3), 2)
+                free_gib = round(usage.free / (1024**3), 2)
+                used_pct = round((usage.used / usage.total * 100.0) if usage.total > 0 else 0.0, 1)
+                disks[label] = {
+                    "path": str(target),
+                    "total_gib": tot_gib,
+                    "used_gib": used_gib,
+                    "free_gib": free_gib,
+                    "used_pct": used_pct,
+                    "dev_id": int(st.st_dev),
+                }
+                by_path[str(target)] = free_gib
+        for watch_raw in self.disk_watch_paths:
+            w_path = Path(watch_raw)
+            with suppress(OSError):
+                if w_path.exists():
+                    usage = shutil.disk_usage(w_path)
+                    by_path[str(w_path)] = round(usage.free / (1024**3), 2)
+        state_free = float(disks.get("state_dir", {}).get("free_gib", 0.0))
+        root_free = disks.get("root", {}).get("free_gib")
+        shm_free = disks.get("shm", {}).get("free_gib")
+        root_low = bool(root_free is not None and float(root_free) < self.min_root_free_gib)
+        shm_low = bool(shm_free is not None and float(shm_free) < self.min_shm_free_gib)
+        state_low = bool(state_free < self.min_state_free_gib)
+        reasons: list[str] = []
+        if root_low:
+            reasons.append(f"root '/' low: {root_free} GiB < {self.min_root_free_gib} GiB")
+        if shm_low:
+            reasons.append(f"shm '/dev/shm' low: {shm_free} GiB < {self.min_shm_free_gib} GiB")
+        if state_low:
+            reasons.append(f"state_dir low: {state_free} GiB < {self.min_state_free_gib} GiB")
+        guard_blocked = False
+        if self.min_free_disk_gib is not None:
+            for p_str, p_free in sorted(by_path.items()):
+                if p_free < self.min_free_disk_gib:
+                    guard_blocked = True
+                    reasons.append(f"watched path {p_str!r} low: {p_free} GiB < {self.min_free_disk_gib} GiB")
+        pressure: dict[str, Any] = {
+            "root_low": root_low,
+            "shm_low": shm_low,
+            "state_low": state_low,
+            "disk_pressure": guard_blocked,
+            "admitting": not guard_blocked,
+            "disk_pressure_warning": bool(root_low or shm_low or state_low or guard_blocked),
+            "thresholds_gib": {
+                "root": self.min_root_free_gib,
+                "shm": self.min_shm_free_gib,
+                "state_dir": self.min_state_free_gib,
+                **({"min_free_disk_gib": self.min_free_disk_gib} if self.min_free_disk_gib is not None else {}),
+            },
+            "reasons": reasons,
+        }
+        return state_free, by_path, disks, pressure
+
+    def _collect_gpu_telemetry(self, inventory: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+        inv_by_id: dict[str, Mapping[str, Any]] = {}
+        inv_by_raw_id: dict[str, Mapping[str, Any]] = {}
+        for row in inventory:
+            if row.get("kind") == "accelerator":
+                full_id = str(row["id"])
+                inv_by_id[full_id] = row
+                raw_part = full_id.removeprefix(f"{self.host_id}:")
+                inv_by_raw_id[raw_part] = row
+        snap = self._gpu_telemetry.snapshot(refresh=True)
+        raw_devs = snap.get("devices")
+        if not isinstance(raw_devs, Sequence):
+            return []
+        out: list[dict[str, Any]] = []
+        for item in raw_devs:
+            if not isinstance(item, Mapping):
+                continue
+            raw_id = str(item.get("id") or "")
+            norm_id = raw_id if raw_id.startswith(f"{self.host_id}:") else f"{self.host_id}:{raw_id}"
+            inv_row = inv_by_id.get(norm_id) or inv_by_raw_id.get(raw_id) or {}
+            sm = item.get("sm_util_pct", item.get("util_gpu_pct"))
+            mem_pct = item.get("mem_util_pct", item.get("util_mem_pct"))
+            used = item.get("vram_used_mib", item.get("mem_used_mib"))
+            tot = item.get("vram_total_mib", item.get("mem_total_mib", inv_row.get("memory_mib")))
+            entry: dict[str, Any] = {
+                "id": norm_id,
+                "host_id": self.host_id,
+                "gpu_index": item.get("gpu_index", inv_row.get("gpu_index")),
+                "uuid": item.get("uuid") or raw_id.split(":", 1)[-1],
+                "model": item.get("model") or inv_row.get("model"),
+                "sm_util_pct": sm,
+                "util_gpu_pct": sm,
+                "mem_util_pct": mem_pct,
+                "util_mem_pct": mem_pct,
+                "vram_used_mib": used,
+                "mem_used_mib": used,
+                "vram_total_mib": tot,
+                "mem_total_mib": tot,
+                "power_w": item.get("power_w"),
+                "temperature_c": item.get("temperature_c"),
+                "externally_busy": bool(inv_row.get("externally_busy", item.get("externally_busy", False))),
+                "external_pids": list(inv_row.get("external_pids") or item.get("external_pids") or ()),
+                "status": str(item.get("status") or "OK"),
+                "age_s": item.get("age_s", 0.0),
+            }
+            out.append(entry)
+        return out
+
     def handle_health(self) -> tuple[int, dict[str, Any]]:
         """Handle GET /worker/health."""
         from looplab import __version__ as ll_version
 
         raw_rows = self.inventory_provider.resources(PoolRef(self.host_id))
         inventory = _normalize_worker_inventory(raw_rows, self.host_id)
-        usage = shutil.disk_usage(self.state_dir)
-        disk_free_gib = round(usage.free / (1024**3), 2)
+        disk_free_gib, by_path, disks, pressure = self._collect_disk_health()
+        if not pressure.get("admitting", True):
+            for row in inventory:
+                if row.get("kind") == "cpu":
+                    row["disk_pressure"] = True
+                    row["admitting"] = False
+        gpu_telemetry = self._collect_gpu_telemetry(inventory)
         return HTTPStatus.OK, {
             "ok": True,
             "host_id": self.host_id,
             "version": ll_version,
             "inventory": inventory,
+            "gpu_telemetry": gpu_telemetry,
             "active_stages": self._active_stage_count(),
             "disk_free_gib": disk_free_gib,
+            "disk_free_gib_by_path": by_path,
+            "disks": disks,
+            "pressure": pressure,
         }
 
     def snapshot_exists(self, digest: str) -> bool:
@@ -519,7 +775,7 @@ class WorkerHTTPApp:
         return HTTPStatus.NOT_FOUND, {}
 
     def handle_snapshot_upload(self, digest: str, tar_path: Path) -> tuple[int, dict[str, Any]]:
-        """Validate and extract an uploaded tar/tar.gz snapshot into CAS."""
+        """Validate, extract, and verify SHA-256 content digest of an uploaded tar/tar.gz snapshot into CAS."""
         try:
             clean = _validate_digest(digest)
         except ValueError as exc:
@@ -531,7 +787,14 @@ class WorkerHTTPApp:
             ready_marker = self.cas_dir / f"{clean}.ready"
             extract_dir = self.cas_dir / f".extract-{clean}-{uuid4().hex}"
             try:
-                file_count = _safe_extract_tar(tar_path, extract_dir)
+                file_count = _safe_extract_tar(
+                    tar_path, extract_dir, max_extracted_bytes=self.max_snapshot_bytes,
+                )
+                actual_digest = _directory_snapshot_digest(extract_dir)
+                if actual_digest != clean:
+                    raise ValueError(
+                        f"Snapshot content digest mismatch: expected {clean}, got {actual_digest}"
+                    )
                 if target_dir.exists():
                     shutil.rmtree(target_dir, ignore_errors=True)
                 os.replace(extract_dir, target_dir)
@@ -595,90 +858,99 @@ class WorkerHTTPApp:
         inputs_dir = stage_root / "inputs"
 
         try:
-            if not work_dir.exists():
-                stage_root.mkdir(parents=True, exist_ok=True)
-                if source_digest:
-                    clean_digest = _validate_digest(str(source_digest))
-                    if not self.snapshot_exists(clean_digest):
-                        return HTTPStatus.NOT_FOUND, {
-                            "ok": False, "error": f"Snapshot {clean_digest} not found on worker",
-                        }
-                    shutil.copytree(self.cas_dir / clean_digest, work_dir, symlinks=True)
-                else:
-                    work_dir.mkdir(parents=True, exist_ok=True)
-
-            cwd = _contained_target(work_dir, stage_cwd_rel)
-            cwd.mkdir(parents=True, exist_ok=True)
-
-            total_in = 0
-            if raw_inputs:
-                inputs_dir.mkdir(parents=True, exist_ok=True)
-                for rel_name, entry in raw_inputs.items():
-                    target = _contained_target(inputs_dir, str(rel_name))
-                    if isinstance(entry, Mapping):
-                        raw_b64 = str(entry.get("content_b64", ""))
-                        executable = bool(entry.get("executable", False))
+            with self._invocation_lock(grant.invocation_key):
+                if not work_dir.exists():
+                    stage_root.mkdir(parents=True, exist_ok=True)
+                    if source_digest:
+                        clean_digest = _validate_digest(str(source_digest))
+                        if not self.snapshot_exists(clean_digest):
+                            return HTTPStatus.NOT_FOUND, {
+                                "ok": False, "error": f"Snapshot {clean_digest} not found on worker",
+                            }
+                        tmp_work = stage_root / f".work-{uuid4().hex}"
+                        try:
+                            shutil.copytree(self.cas_dir / clean_digest, tmp_work, symlinks=True)
+                            os.replace(tmp_work, work_dir)
+                        except BaseException:
+                            shutil.rmtree(tmp_work, ignore_errors=True)
+                            raise
                     else:
-                        raw_b64 = str(entry)
-                        executable = False
-                    blob = base64.b64decode(raw_b64.encode("ascii"))
-                    total_in += len(blob)
-                    if total_in > MAX_INPUT_FILES_BYTES:
-                        return HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {
-                            "ok": False, "error": "Input files exceed 16 MiB limit",
-                        }
-                    _atomic_write_bytes(target, blob, mode=0o755 if executable else 0o644)
+                        work_dir.mkdir(parents=True, exist_ok=True)
 
-            metrics_rel = str(payload.get("metrics_rel") or "metrics.json")
-            progress_rel = str(payload.get("progress_rel") or "PROGRESS.json")
-            metrics_path = _contained_target(cwd, metrics_rel)
-            progress_path = _contained_target(cwd, progress_rel)
+                cwd = _contained_target(work_dir, stage_cwd_rel)
+                cwd.mkdir(parents=True, exist_ok=True)
 
-            effective_env: dict[str, str] = {
-                str(k): str(v) for k, v in raw_env_overrides.items()
-            }
-            effective_env["LOOPLAB_RUN_DIR"] = str(stage_root)
-            effective_env["LOOPLAB_STAGE_DIR"] = str(stage_root)
-            effective_env["LOOPLAB_OUT_DIR"] = str(cwd)
-            effective_env["LOOPLAB_METRICS_PATH"] = str(metrics_path)
-            effective_env["LOOPLAB_PROGRESS_PATH"] = str(progress_path)
-            effective_env["LOOPLAB_HOST_ID"] = self.host_id
+                total_in = 0
+                if raw_inputs:
+                    inputs_dir.mkdir(parents=True, exist_ok=True)
+                    for rel_name, entry in raw_inputs.items():
+                        target = _contained_target(inputs_dir, str(rel_name))
+                        if isinstance(entry, Mapping):
+                            raw_b64 = str(entry.get("content_b64", ""))
+                            executable = bool(entry.get("executable", False))
+                        else:
+                            raw_b64 = str(entry)
+                            executable = False
+                        blob = base64.b64decode(raw_b64.encode("ascii"))
+                        total_in += len(blob)
+                        if total_in > MAX_INPUT_FILES_BYTES:
+                            return HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {
+                                "ok": False, "error": "Input files exceed 16 MiB limit",
+                            }
+                        _atomic_write_bytes(target, blob, mode=0o755 if executable else 0o644)
 
-            if raw_inputs_map:
-                resolved_inputs: dict[str, str] = {}
-                for label, rel_target in raw_inputs_map.items():
-                    resolved_inputs[str(label)] = str(_contained_target(inputs_dir, str(rel_target)))
-                effective_env["LOOPLAB_STAGE_INPUTS"] = canonical_json(resolved_inputs).decode("utf-8")
-                for label, path_str in resolved_inputs.items():
-                    clean_label = re.sub(r"[^A-Za-z0-9]+", "_", label).upper().strip("_")
-                    if clean_label:
-                        effective_env[f"LOOPLAB_INPUT_{clean_label}"] = path_str
-                if len(resolved_inputs) == 1 and "predictions" not in resolved_inputs:
-                    effective_env.setdefault("LOOPLAB_INPUT_PREDICTIONS", next(iter(resolved_inputs.values())))
+                metrics_rel = str(payload.get("metrics_rel") or "metrics.json")
+                progress_rel = str(payload.get("progress_rel") or "PROGRESS.json")
+                metrics_path = _contained_target(cwd, metrics_rel)
+                progress_path = _contained_target(cwd, progress_rel)
 
-            raw_assigned = payload.get("assigned_devices")
-            if raw_assigned is not None:
-                assigned_devices: tuple[JSONMap, ...] = tuple(
-                    {**dict(row), "node": "local"} for row in raw_assigned
+                effective_env: dict[str, str] = _sanitize_prepared_environment({
+                    str(k): str(v) for k, v in raw_env_overrides.items()
+                })
+                effective_env["LOOPLAB_RUN_DIR"] = str(stage_root)
+                effective_env["LOOPLAB_STAGE_DIR"] = str(stage_root)
+                effective_env["LOOPLAB_OUT_DIR"] = str(cwd)
+                effective_env["LOOPLAB_METRICS_PATH"] = str(metrics_path)
+                effective_env["LOOPLAB_PROGRESS_PATH"] = str(progress_path)
+                effective_env["LOOPLAB_HOST_ID"] = self.host_id
+
+                if raw_inputs_map:
+                    resolved_inputs: dict[str, str] = {}
+                    for label, rel_target in raw_inputs_map.items():
+                        resolved_inputs[str(label)] = str(_contained_target(inputs_dir, str(rel_target)))
+                    effective_env["LOOPLAB_STAGE_INPUTS"] = canonical_json(resolved_inputs).decode("utf-8")
+                    for label, path_str in resolved_inputs.items():
+                        clean_label = re.sub(r"[^A-Za-z0-9]+", "_", label).upper().strip("_")
+                        if clean_label:
+                            effective_env[f"LOOPLAB_INPUT_{clean_label}"] = path_str
+                    if len(resolved_inputs) == 1 and "predictions" not in resolved_inputs:
+                        effective_env.setdefault("LOOPLAB_INPUT_PREDICTIONS", next(iter(resolved_inputs.values())))
+
+                raw_assigned = payload.get("assigned_devices")
+                if raw_assigned is not None:
+                    assigned_devices: tuple[JSONMap, ...] = tuple(
+                        {**dict(row), "node": "local"} for row in raw_assigned
+                    )
+                else:
+                    assigned_devices = self._select_local_devices(grant.stage.resources)
+
+                meta = {
+                    "invocation_key": grant.invocation_key,
+                    "stage_id": grant.stage.stage_id,
+                    "source_digest": source_digest,
+                    "cwd": str(cwd),
+                    "metrics_rel": metrics_rel,
+                    "progress_rel": progress_rel,
+                    "outputs": outputs_map,
+                }
+                _write(stage_root / "meta.json", meta)
+
+                receipt = self.backend._launch(
+                    grant,
+                    assigned_devices=assigned_devices,
+                    prepared=(cwd, effective_env),
+                    evaluator=evaluator,
                 )
-            else:
-                assigned_devices = self._select_local_devices(grant.stage.resources)
-
-            meta = {
-                "invocation_key": grant.invocation_key,
-                "cwd": str(cwd),
-                "metrics_rel": metrics_rel,
-                "progress_rel": progress_rel,
-                "outputs": outputs_map,
-            }
-            _write(stage_root / "meta.json", meta)
-
-            receipt = self.backend._launch(
-                grant,
-                assigned_devices=assigned_devices,
-                prepared=(cwd, effective_env),
-                evaluator=evaluator,
-            )
             return HTTPStatus.OK, {"ok": True, "receipt": json.loads(canonical_json(receipt))}
         except ValueError as exc:
             return HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)}
@@ -710,6 +982,25 @@ class WorkerHTTPApp:
             "ok": True,
             "observation": json.loads(canonical_json(obs)),
         }
+        digest = content_digest(invocation_key)
+        log_file = self.processes_dir / f"{digest}.log"
+        last_log_age_s: float | None = None
+        if log_file.is_file() and not log_file.is_symlink():
+            with suppress(OSError):
+                last_log_age_s = round(max(0.0, time.time() - float(log_file.stat().st_mtime)), 1)
+                body["last_log_age_s"] = last_log_age_s
+
+        if obs.state == StageState.RUNNING:
+            with suppress(ProtocolError, OSError):
+                ptel = self.backend.telemetry(lookup)
+                if ptel is not None:
+                    body["process_telemetry"] = {
+                        "process_count": ptel.process_count,
+                        "rss_bytes": ptel.rss_bytes,
+                        "cpu_seconds": ptel.cpu_seconds,
+                        "elapsed_s": ptel.elapsed_s,
+                    }
+
         stage_root = self._stage_root(invocation_key)
         meta = _read(stage_root / "meta.json")
         if isinstance(meta, Mapping):
@@ -717,17 +1008,51 @@ class WorkerHTTPApp:
             outputs_map = meta.get("outputs") if isinstance(meta.get("outputs"), Mapping) else {}
             metrics_rel = str(meta.get("metrics_rel") or "metrics.json")
             progress_rel = str(meta.get("progress_rel") or "PROGRESS.json")
+            stage_id = str(meta.get("stage_id") or "stage")
             if obs.state in {StageState.SUCCEEDED, StageState.FAILED} and cwd.is_dir():
-                body["synced_files"] = _collect_synced_files(cwd, outputs_map, metrics_rel)
+                synced, sync_errors = _collect_synced_files_with_errors(cwd, outputs_map, metrics_rel)
+                body["synced_files"] = synced
                 body["metrics_rel"] = metrics_rel
+                if sync_errors:
+                    body["sync_errors"] = sync_errors
             elif obs.state == StageState.RUNNING and cwd.is_dir():
+                has_prog_file = False
                 with suppress(ValueError, OSError):
                     prog_path = _contained_target(cwd, progress_rel)
                     if prog_path.is_file() and not prog_path.is_symlink():
                         raw_prog = prog_path.read_bytes()
-                        if len(raw_prog) <= MAX_PROGRESS_BYTES:
+                        if raw_prog and len(raw_prog) <= MAX_PROGRESS_BYTES:
                             body["progress_b64"] = base64.b64encode(raw_prog).decode("ascii")
                             body["progress_rel"] = progress_rel
+                            has_prog_file = True
+                if not has_prog_file and log_file.is_file() and not log_file.is_symlink():
+                    from looplab.runtime.managed_stage import ManagedStageFiles
+
+                    with suppress(OSError, ValueError):
+                        parsed_prog = ManagedStageFiles._parse_progress_from_log_tail(stage_id, log_file)
+                        if parsed_prog:
+                            if last_log_age_s is not None:
+                                parsed_prog["last_log_age_s"] = last_log_age_s
+                            body["parsed_progress"] = parsed_prog
+                            obs_dict = dict(body["observation"])
+                            merged_p = dict(obs_dict.get("progress") or {})
+                            merged_p.update(parsed_prog)
+                            obs_dict["progress"] = merged_p
+                            body["observation"] = obs_dict
+        elif obs.state == StageState.RUNNING and log_file.is_file() and not log_file.is_symlink():
+            from looplab.runtime.managed_stage import ManagedStageFiles
+
+            with suppress(OSError, ValueError):
+                parsed_prog = ManagedStageFiles._parse_progress_from_log_tail("stage", log_file)
+                if parsed_prog:
+                    if last_log_age_s is not None:
+                        parsed_prog["last_log_age_s"] = last_log_age_s
+                    body["parsed_progress"] = parsed_prog
+                    obs_dict = dict(body["observation"])
+                    merged_p = dict(obs_dict.get("progress") or {})
+                    merged_p.update(parsed_prog)
+                    obs_dict["progress"] = merged_p
+                    body["observation"] = obs_dict
         return HTTPStatus.OK, body
 
     def handle_logs(
@@ -833,6 +1158,132 @@ class WorkerHTTPApp:
         except ProtocolError as exc:
             return HTTPStatus.BAD_REQUEST, {"ok": False, "error": exc.detail.message, "code": exc.code.value}
 
+    def handle_stop(
+        self, invocation_key: str, payload: Mapping[str, Any],
+    ) -> tuple[int, dict[str, Any]]:
+        """Handle POST /worker/stop/{invocation_key} (or POST /worker/stop) for pre-launch/lost-reply recovery."""
+        eff_key = invocation_key or str(payload.get("invocation_key") or "").strip()
+        if not eff_key or "\0" in eff_key:
+            return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Missing or invalid invocation_key"}
+        try:
+            fence = ExecutionFence(**payload["fence"])
+            ref_raw = payload.get("native_ref")
+            native_ref = ExecutionRef(**ref_raw) if isinstance(ref_raw, Mapping) else None
+            if native_ref is not None and native_ref.invocation_key != eff_key:
+                return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invocation key mismatch"}
+            lookup = ExecutionLookup(eff_key, fence, native_ref)
+            obs = self.backend._stop_by_invocation(lookup)
+            return HTTPStatus.OK, {"ok": True, "observation": json.loads(canonical_json(obs))}
+        except (KeyError, TypeError, ValueError) as exc:
+            return HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Invalid stop payload: {exc}"}
+        except ProtocolError as exc:
+            return HTTPStatus.BAD_REQUEST, {"ok": False, "error": exc.detail.message, "code": exc.code.value}
+
+    def handle_prune(self, payload: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Handle POST /worker/prune: safely remove settled stage-work and unused CAS snapshots."""
+        try:
+            keep_last = max(0, int(payload.get("keep_last", 4)))
+            keep_failed = bool(payload.get("keep_failed", True))
+            keep_cas_last = max(1, int(payload.get("keep_cas_last", 16)))
+        except (TypeError, ValueError) as exc:
+            return HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Invalid prune options: {exc}"}
+
+        active_digests: set[str] = set()
+        active_cas_digests: set[str] = set()
+        settled_entries: list[tuple[float, str, bool]] = []
+        for entry in self.processes_dir.glob("*.json"):
+            if entry.name.startswith("."):
+                continue
+            digest = entry.stem
+            rec = _read(entry)
+            if not isinstance(rec, Mapping):
+                continue
+            settled = rec.get("settled")
+            if not isinstance(settled, Mapping):
+                active_digests.add(digest)
+                meta = _read(self.stage_work_dir / digest / "meta.json")
+                if isinstance(meta, Mapping) and meta.get("source_digest"):
+                    active_cas_digests.add(str(meta["source_digest"]))
+                continue
+            state_str = str(settled.get("state") or "")
+            is_failed = state_str in {"FAILED", "CRASHED", "TIMED_OUT"}
+            mtime = 0.0
+            with suppress(OSError):
+                mtime = float(entry.stat().st_mtime)
+            settled_entries.append((mtime, digest, is_failed))
+
+        settled_entries.sort(key=lambda t: t[0], reverse=True)
+        kept_digests = set(active_digests)
+        kept_count = 0
+        for _mtime, digest, is_failed in settled_entries:
+            if keep_failed and is_failed:
+                kept_digests.add(digest)
+                continue
+            if kept_count < keep_last:
+                kept_digests.add(digest)
+                kept_count += 1
+
+        removed_stage_work: list[str] = []
+        freed_bytes = 0
+        if self.stage_work_dir.is_dir():
+            for child in sorted(self.stage_work_dir.iterdir()):
+                if child.name.startswith(".") or not child.is_dir():
+                    continue
+                if child.name in kept_digests:
+                    continue
+                if not (self.processes_dir / f"{child.name}.json").is_file():
+                    # Do not remove an unknown stage-work directory whose custody file hasn't been written yet
+                    with suppress(OSError):
+                        if (time.time() - child.stat().st_mtime) < 60.0:
+                            continue
+                dir_bytes = 0
+                for r_dir, _d, f_names in os.walk(child, followlinks=False):
+                    for fn in f_names:
+                        with suppress(OSError):
+                            dir_bytes += os.lstat(os.path.join(r_dir, fn)).st_size
+                shutil.rmtree(child, ignore_errors=True)
+                if not child.exists():
+                    removed_stage_work.append(child.name)
+                    freed_bytes += dir_bytes
+
+        removed_cas: list[str] = []
+        with self._cas_lock:
+            cas_entries: list[tuple[float, str]] = []
+            for marker in self.cas_dir.glob("*.ready"):
+                cas_dig = marker.stem
+                if not _DIGEST_RE.fullmatch(cas_dig):
+                    continue
+                mtime = 0.0
+                with suppress(OSError):
+                    mtime = float(marker.stat().st_mtime)
+                cas_entries.append((mtime, cas_dig))
+            cas_entries.sort(key=lambda t: t[0], reverse=True)
+            for idx, (_mtime, cas_dig) in enumerate(cas_entries):
+                if idx < keep_cas_last or cas_dig in active_cas_digests:
+                    continue
+                snap_dir = self.cas_dir / cas_dig
+                ready_file = self.cas_dir / f"{cas_dig}.ready"
+                snap_bytes = 0
+                if snap_dir.is_dir():
+                    for r_dir, _d, f_names in os.walk(snap_dir, followlinks=False):
+                        for fn in f_names:
+                            with suppress(OSError):
+                                snap_bytes += os.lstat(os.path.join(r_dir, fn)).st_size
+                with suppress(OSError):
+                    ready_file.unlink(missing_ok=True)
+                shutil.rmtree(snap_dir, ignore_errors=True)
+                if not snap_dir.exists():
+                    removed_cas.append(cas_dig)
+                    freed_bytes += snap_bytes
+
+        return HTTPStatus.OK, {
+            "ok": True,
+            "host_id": self.host_id,
+            "removed_stage_work": removed_stage_work,
+            "removed_cas": removed_cas,
+            "freed_bytes": freed_bytes,
+        }
+
     def handle_extend_timeout(
         self, invocation_key: str, payload: Mapping[str, Any],
     ) -> tuple[int, dict[str, Any]]:
@@ -850,6 +1301,11 @@ class WorkerHTTPApp:
 
 class _WorkerRequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+
+    def setup(self) -> None:
+        with suppress(OSError):
+            self.request.settimeout(60.0)
+        super().setup()
 
     def log_message(self, format: str, *args: object) -> None:
         _LOG.debug("worker-http: " + format, *args)
@@ -990,6 +1446,19 @@ class _WorkerRequestHandler(BaseHTTPRequestHandler):
             status, body = self.worker_app.handle_launch(payload)
             self._send_json(status, body)
             return
+        if path == "/worker/stop":
+            status, body = self.worker_app.handle_stop("", payload)
+            self._send_json(status, body)
+            return
+        if path.startswith("/worker/stop/"):
+            inv_key = unquote(path.removeprefix("/worker/stop/"))
+            status, body = self.worker_app.handle_stop(inv_key, payload)
+            self._send_json(status, body)
+            return
+        if path == "/worker/prune":
+            status, body = self.worker_app.handle_prune(payload)
+            self._send_json(status, body)
+            return
         if path.startswith("/worker/cancel/"):
             inv_key = unquote(path.removeprefix("/worker/cancel/"))
             status, body = self.worker_app.handle_cancel(inv_key, payload)
@@ -1059,7 +1528,12 @@ def serve_worker(
     token: str | None = None,
     token_file: str | Path | None = None,
     inventory_provider: InventoryProvider | None = None,
-    term_grace_s: float = 0.5,
+    term_grace_s: float = 3.0,
+    disk_watch_paths: Sequence[str | Path] = (),
+    min_root_free_gib: float = 15.0,
+    min_shm_free_gib: float = 5.0,
+    min_state_free_gib: float = 2.0,
+    min_free_disk_gib: float | None = None,
 ) -> None:
     """Run the remote HTTP worker daemon until SIGINT/SIGTERM."""
     resolved_token = load_worker_token(token=token, token_file=token_file)
@@ -1070,6 +1544,11 @@ def serve_worker(
         token=resolved_token,
         inventory_provider=inventory_provider,
         term_grace_s=term_grace_s,
+        disk_watch_paths=disk_watch_paths,
+        min_root_free_gib=min_root_free_gib,
+        min_shm_free_gib=min_shm_free_gib,
+        min_state_free_gib=min_state_free_gib,
+        min_free_disk_gib=min_free_disk_gib,
     )
     server = WorkerHTTPServer((host, int(port)), app)
 
@@ -1131,6 +1610,7 @@ class RemoteHTTPComputeBackend:
         self._opener = _build_no_proxy_opener()
         self._lock = RLock()
         self._sync_targets: dict[str, dict[str, Any]] = {}
+        self._telemetry_cache: dict[str, ProcessTelemetry] = {}
         self._cached_vendors: tuple[AcceleratorVendor, ...] = (AcceleratorVendor.CPU,)
 
     def _auth_headers(self, extra: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -1382,16 +1862,84 @@ class RemoteHTTPComputeBackend:
         self._validate_fence(grant.invocation_key, grant.fence)
 
         assigned_devices: list[dict[str, Any]] | None = None
+        run_dir: Path | None = None
+        stage_env_overrides: dict[str, str] = {}
+        metrics_rel = "metrics.json"
+        progress_rel = "PROGRESS.json"
+
+        # Phase 1: strictly pre-launch (device check, input collection, snapshot sync) BEFORE bind_execution/POST launch
+        try:
+            if self._allocator is not None:
+                needs = _requirements(grant.stage.resources)
+                devices = self._allocator.leased_devices(grant.reservation)
+                if len(devices) != needs.count or any(row["node"] != self.host_id for row in devices) or (
+                    needs.vendor is not None and any(row["vendor"] != needs.vendor for row in devices)
+                ):
+                    raise ProtocolError(
+                        ErrorCode.ISOLATION_UNENFORCEABLE,
+                        f"Remote worker {self.host_id} cannot bind the reserved devices",
+                    )
+                assigned_devices = [{**dict(row), "node": "local"} for row in devices]
+
+            if prepared is not None:
+                local_cwd = Path(prepared[0]).resolve()
+                env_in = dict(prepared[1])
+                raw_run_dir = env_in.get("LOOPLAB_RUN_DIR")
+                if raw_run_dir and (Path(raw_run_dir) / "work").is_dir():
+                    run_dir = Path(raw_run_dir).resolve()
+                    work_root = (run_dir / "work").resolve()
+                    stage_cwd_rel = (
+                        local_cwd.relative_to(work_root).as_posix()
+                        if local_cwd.is_relative_to(work_root)
+                        else "."
+                    )
+                else:
+                    work_root = local_cwd
+                    stage_cwd_rel = "."
+                raw_metrics = env_in.get("LOOPLAB_METRICS_PATH")
+                if raw_metrics:
+                    mp = Path(raw_metrics).resolve()
+                    if mp.is_relative_to(local_cwd):
+                        metrics_rel = mp.relative_to(local_cwd).as_posix()
+                raw_progress = env_in.get("LOOPLAB_PROGRESS_PATH")
+                if raw_progress:
+                    pp = Path(raw_progress).resolve()
+                    if pp.is_relative_to(local_cwd):
+                        progress_rel = pp.relative_to(local_cwd).as_posix()
+                path_keys = {
+                    "LOOPLAB_RUN_DIR", "LOOPLAB_STAGE_DIR", "LOOPLAB_OUT_DIR",
+                    "LOOPLAB_METRICS_PATH", "LOOPLAB_PROGRESS_PATH", "LOOPLAB_STAGE_INPUTS",
+                }
+                safe_env = _sanitize_prepared_environment(env_in)
+                for key, val in safe_env.items():
+                    if key in path_keys or key.startswith("LOOPLAB_INPUT_"):
+                        continue
+                    stage_env_overrides[key] = val
+                input_files, inputs_map = self._collect_input_files(run_dir, env_in)
+            else:
+                local_cwd = Path(grant.stage.cwd).resolve()
+                work_root = local_cwd
+                stage_cwd_rel = "."
+                input_files, inputs_map = {}, {}
+
+            source_digest: str | None = None
+            if work_root.is_dir():
+                source_digest, _ = self.ensure_snapshot(work_root)
+
+            self._save_sync_target(grant.invocation_key, {
+                "local_cwd": str(local_cwd),
+                "run_dir": str(run_dir) if run_dir is not None else None,
+                "metrics_rel": metrics_rel,
+                "progress_rel": progress_rel,
+                "outputs": dict(grant.stage.outputs),
+                "reservation": json.loads(canonical_json(grant.reservation)),
+            })
+        except BaseException as pre_exc:
+            pre_exc.never_spawned = True  # type: ignore[attr-defined]
+            raise
+
+        # Phase 2: bind reservation and dispatch POST /worker/launch
         if self._allocator is not None:
-            needs = _requirements(grant.stage.resources)
-            devices = self._allocator.leased_devices(grant.reservation)
-            if len(devices) != needs.count or any(row["node"] != self.host_id for row in devices) or (
-                needs.vendor is not None and any(row["vendor"] != needs.vendor for row in devices)
-            ):
-                raise ProtocolError(
-                    ErrorCode.ISOLATION_UNENFORCEABLE,
-                    f"Remote worker {self.host_id} cannot bind the reserved devices",
-                )
             self._allocator.bind_execution(
                 grant.reservation,
                 grant.invocation_key,
@@ -1399,64 +1947,6 @@ class RemoteHTTPComputeBackend:
                 grant.stage.resources,
                 runner_id=self._runner_id,
             )
-            assigned_devices = [{**dict(row), "node": "local"} for row in devices]
-
-        run_dir: Path | None = None
-        stage_env_overrides: dict[str, str] = {}
-        metrics_rel = "metrics.json"
-        progress_rel = "PROGRESS.json"
-
-        if prepared is not None:
-            local_cwd = Path(prepared[0]).resolve()
-            env_in = dict(prepared[1])
-            raw_run_dir = env_in.get("LOOPLAB_RUN_DIR")
-            if raw_run_dir and (Path(raw_run_dir) / "work").is_dir():
-                run_dir = Path(raw_run_dir).resolve()
-                work_root = (run_dir / "work").resolve()
-                stage_cwd_rel = (
-                    local_cwd.relative_to(work_root).as_posix()
-                    if local_cwd.is_relative_to(work_root)
-                    else "."
-                )
-            else:
-                work_root = local_cwd
-                stage_cwd_rel = "."
-            raw_metrics = env_in.get("LOOPLAB_METRICS_PATH")
-            if raw_metrics:
-                mp = Path(raw_metrics).resolve()
-                if mp.is_relative_to(local_cwd):
-                    metrics_rel = mp.relative_to(local_cwd).as_posix()
-            raw_progress = env_in.get("LOOPLAB_PROGRESS_PATH")
-            if raw_progress:
-                pp = Path(raw_progress).resolve()
-                if pp.is_relative_to(local_cwd):
-                    progress_rel = pp.relative_to(local_cwd).as_posix()
-            path_keys = {
-                "LOOPLAB_RUN_DIR", "LOOPLAB_STAGE_DIR", "LOOPLAB_OUT_DIR",
-                "LOOPLAB_METRICS_PATH", "LOOPLAB_PROGRESS_PATH", "LOOPLAB_STAGE_INPUTS",
-            }
-            for key, val in env_in.items():
-                if key in path_keys or key.startswith("LOOPLAB_INPUT_"):
-                    continue
-                stage_env_overrides[key] = val
-            input_files, inputs_map = self._collect_input_files(run_dir, env_in)
-        else:
-            local_cwd = Path(grant.stage.cwd).resolve()
-            work_root = local_cwd
-            stage_cwd_rel = "."
-            input_files, inputs_map = {}, {}
-
-        source_digest: str | None = None
-        if work_root.is_dir():
-            source_digest, _ = self.ensure_snapshot(work_root)
-
-        self._save_sync_target(grant.invocation_key, {
-            "local_cwd": str(local_cwd),
-            "metrics_rel": metrics_rel,
-            "progress_rel": progress_rel,
-            "outputs": dict(grant.stage.outputs),
-            "reservation": json.loads(canonical_json(grant.reservation)),
-        })
 
         payload: dict[str, Any] = {
             "grant": json.loads(canonical_json(grant)),
@@ -1474,7 +1964,20 @@ class RemoteHTTPComputeBackend:
         if assigned_devices is not None:
             payload["assigned_devices"] = assigned_devices
 
-        resp = self._http_json("POST", "/worker/launch", payload)
+        try:
+            resp = self._http_json("POST", "/worker/launch", payload)
+        except ProtocolError as launch_exc:
+            # Deterministic 4xx rejections (400/401/403/404/409) guarantee the worker did not spawn the stage.
+            if launch_exc.code in {
+                ErrorCode.INVALID_REQUEST, ErrorCode.UNAUTHENTICATED, ErrorCode.RESOURCE_BUSY,
+            }:
+                if self._allocator is not None:
+                    with suppress(ProtocolError):
+                        self._allocator.unbind_prelaunch(
+                            grant.reservation, grant.invocation_key, grant.fence,
+                        )
+                launch_exc.never_spawned = True  # type: ignore[attr-defined]
+            raise
         return _decode_launch_receipt(resp["receipt"])
 
     def _apply_synced_files(self, invocation_key: str, resp: Mapping[str, Any]) -> None:
@@ -1491,12 +1994,23 @@ class RemoteHTTPComputeBackend:
                     _atomic_write_bytes(dst, blob)
                 except (ValueError, OSError):
                     continue
+        sync_errors = resp.get("sync_errors")
+        if isinstance(sync_errors, Mapping) and sync_errors:
+            raw_run_dir = target.get("run_dir")
+            err_base = Path(str(raw_run_dir)).resolve() if raw_run_dir else local_cwd.parent
+            with suppress(OSError):
+                _atomic_write_bytes(err_base / "remote_sync_errors.json", canonical_json(sync_errors))
         prog_b64 = resp.get("progress_b64")
         if isinstance(prog_b64, str) and prog_b64:
             prog_rel = str(resp.get("progress_rel") or target.get("progress_rel") or "PROGRESS.json")
             with suppress(ValueError, OSError):
                 dst = _contained_target(local_cwd, prog_rel)
                 _atomic_write_bytes(dst, base64.b64decode(prog_b64.encode("ascii")))
+        elif isinstance(resp.get("parsed_progress"), Mapping) and resp["parsed_progress"]:
+            prog_rel = str(target.get("progress_rel") or "PROGRESS.json")
+            with suppress(ValueError, OSError):
+                dst = _contained_target(local_cwd, prog_rel)
+                _atomic_write_bytes(dst, canonical_json(resp["parsed_progress"]))
 
     def reconcile(self, lookup: ExecutionLookup) -> ExecutionObservation:
         self._validate_fence(lookup.invocation_key, lookup.fence)
@@ -1515,6 +2029,18 @@ class RemoteHTTPComputeBackend:
                 return ExecutionObservation(lookup.invocation_key, lookup.fence, StageState.UNKNOWN, lookup.native_ref)
             raise
         obs = _decode_observation(resp["observation"])
+        ptel_raw = resp.get("process_telemetry")
+        if isinstance(ptel_raw, Mapping) and obs.state == StageState.RUNNING:
+            with self._lock:
+                self._telemetry_cache[lookup.invocation_key] = ProcessTelemetry(
+                    int(ptel_raw.get("process_count", 0)),
+                    int(ptel_raw.get("rss_bytes", 0)),
+                    float(ptel_raw.get("cpu_seconds", 0.0)),
+                    float(ptel_raw.get("elapsed_s", 0.0)),
+                )
+        elif obs.state != StageState.RUNNING:
+            with self._lock:
+                self._telemetry_cache.pop(lookup.invocation_key, None)
         self._apply_synced_files(lookup.invocation_key, resp)
         if self._allocator is not None:
             target = self._load_sync_target(lookup.invocation_key)
@@ -1531,6 +2057,33 @@ class RemoteHTTPComputeBackend:
     def observe(self, lookup: ExecutionLookup) -> ExecutionObservation:
         """Alias for reconcile() matching worker observe semantics."""
         return self.reconcile(lookup)
+
+    def stop_by_invocation(self, lookup: ExecutionLookup) -> ExecutionObservation:
+        """Confirm never_spawned or stop an orphan remote invocation across a lost launch reply."""
+        self._validate_fence(lookup.invocation_key, lookup.fence)
+        payload: dict[str, Any] = {
+            "invocation_key": lookup.invocation_key,
+            "fence": json.loads(canonical_json(lookup.fence)),
+        }
+        if lookup.native_ref is not None:
+            payload["native_ref"] = json.loads(canonical_json(lookup.native_ref))
+        resp = self._http_json("POST", f"/worker/stop/{quote(lookup.invocation_key, safe='')}", payload)
+        return _decode_observation(resp["observation"])
+
+    def prune(
+        self, *, keep_last: int = 4, keep_failed: bool = True, keep_cas_last: int = 16,
+    ) -> dict[str, Any]:
+        """Trigger safe remote cleanup of settled stage-work and unused CAS snapshots."""
+        return self._http_json(
+            "POST",
+            "/worker/prune",
+            {"keep_last": int(keep_last), "keep_failed": bool(keep_failed), "keep_cas_last": int(keep_cas_last)},
+        )
+
+    def telemetry(self, lookup: ExecutionLookup) -> ProcessTelemetry | None:
+        self._validate_fence(lookup.invocation_key, lookup.fence)
+        with self._lock:
+            return self._telemetry_cache.get(lookup.invocation_key)
 
     def cancel(self, target: ExecutionRef, fence: ExecutionFence) -> CancelReceipt:
         self._validate_fence(target.invocation_key, fence)
@@ -1596,6 +2149,12 @@ class CompositeComputeBackend:
         allocator: GangResourceAllocator | None = None,
         state_dir: str | Path,
         store_incarnation: Callable[[], str] | None = None,
+        inventory_ttl_s: float = 2.5,
+        clock: Callable[[], float] = time.monotonic,
+        persist_workers: bool = True,
+        default_worker_token: str | None = None,
+        default_worker_token_file: str | Path | None = None,
+        min_free_disk_gib: float | None = None,
     ) -> None:
         self._lock = RLock()
         self._local = local
@@ -1605,18 +2164,35 @@ class CompositeComputeBackend:
         self._state_dir = Path(state_dir).resolve()
         self._state_dir.mkdir(parents=True, exist_ok=True)
         self._routes_path = self._state_dir / "remote_routes.json"
+        self._workers_path = self._state_dir / "remote_workers.json"
+        self._persist_workers = bool(persist_workers)
+        self._default_worker_token = default_worker_token.strip() if default_worker_token else None
+        self._default_worker_token_file = (
+            str(Path(default_worker_token_file).resolve())
+            if default_worker_token_file is not None
+            else None
+        )
+        self._inventory_ttl_s = max(0.0, float(inventory_ttl_s))
+        self._clock = clock
+        self._min_free_disk_gib = float(min_free_disk_gib) if min_free_disk_gib is not None else None
         self._workers: dict[str, RemoteHTTPComputeBackend] = {}
+        self._worker_meta: dict[str, dict[str, Any]] = {}
         self._worker_status: dict[str, dict[str, Any]] = {}
+        self._health_cache: dict[str, tuple[float, dict[str, Any], list[dict[str, Any]]]] = {}
+        self._backoff_state: dict[str, tuple[float, int]] = {}
         self._routes: dict[str, str] = self._load_routes()
         self._exit_listeners: list[Callable[[], None]] = []
         for worker in workers:
             self._workers[worker.host_id] = worker
+            self._worker_meta[worker.host_id] = {"host_id": worker.host_id, "url": worker.url}
             self._worker_status[worker.host_id] = {
                 "host_id": worker.host_id,
                 "url": worker.url,
                 "status": "unknown",
                 "error": None,
             }
+        if self._persist_workers:
+            self._restore_persisted_workers()
 
     @property
     def dynamic_hosts(self) -> bool:
@@ -1625,12 +2201,99 @@ class CompositeComputeBackend:
             return bool(self._workers) or self._local is None
 
     @property
+    def single_host_only(self) -> bool:
+        """Single stage launches execute on a single host and must not split groups across hosts."""
+        with self._lock:
+            return bool(self._workers)
+
+    @property
     def local_enabled(self) -> bool:
         return self._local is not None or self._local_inventory is not None
 
     @property
     def _custody(self) -> Any:
         return getattr(self._local, "_custody", None)
+
+    def _restore_persisted_workers(self) -> None:
+        doc = _read(self._workers_path)
+        if not isinstance(doc, Mapping) or not isinstance(doc.get("workers"), Sequence):
+            return
+        for entry in doc["workers"]:
+            if not isinstance(entry, Mapping):
+                continue
+            host_id = str(entry.get("host_id") or "").strip()
+            url = str(entry.get("url") or "").strip()
+            if not host_id or not url or host_id in self._workers:
+                continue
+            tok_file = entry.get("token_file") or self._default_worker_token_file
+            tok_env = str(entry.get("token_env") or "").strip()
+            resolved_token: str | None = None
+            if tok_file and Path(str(tok_file)).is_file():
+                with suppress(OSError, ValueError):
+                    resolved_token = load_worker_token(token_file=str(tok_file), env_fallback=False)
+            if not resolved_token and tok_env:
+                env_val = os.environ.get(tok_env, "").strip()
+                if env_val:
+                    resolved_token = env_val
+            if not resolved_token and self._default_worker_token:
+                resolved_token = self._default_worker_token
+            if not resolved_token:
+                with suppress(ValueError):
+                    resolved_token = load_worker_token(env_fallback=True)
+            if not resolved_token:
+                _LOG.warning("Skipping persisted worker %s (%s): no token source available", host_id, url)
+                continue
+            with suppress(ValueError):
+                w_backend = RemoteHTTPComputeBackend(
+                    url=url,
+                    token=resolved_token,
+                    host_id=host_id,
+                    allocator=self._allocator,
+                    store_incarnation=self._store_incarnation,
+                    state_dir=self._state_dir / "remote-workers" / host_id,
+                )
+                self._workers[host_id] = w_backend
+                meta_row: dict[str, Any] = {"host_id": host_id, "url": w_backend.url}
+                if tok_file:
+                    meta_row["token_file"] = str(tok_file)
+                if tok_env:
+                    meta_row["token_env"] = tok_env
+                self._worker_meta[host_id] = meta_row
+                self._worker_status[host_id] = {
+                    "host_id": host_id,
+                    "url": w_backend.url,
+                    "status": "unknown",
+                    "error": None,
+                }
+
+    def _persist_workers_registry(self) -> None:
+        if not self._persist_workers:
+            return
+        entries: list[dict[str, Any]] = []
+        for host_id in sorted(self._workers):
+            meta = dict(self._worker_meta.get(host_id) or {
+                "host_id": host_id,
+                "url": self._workers[host_id].url,
+            })
+            # Guarantee no raw token is ever written to disk!
+            meta.pop("token", None)
+            entries.append(meta)
+        with suppress(OSError):
+            _atomic_write_bytes(
+                self._workers_path,
+                canonical_json({"schema": "looplab.remote-workers/v1", "workers": entries}),
+                mode=0o600,
+            )
+
+    def invalidate_host_cache(self, host_id: str | None = None) -> None:
+        """Invalidate TTL health cache (and backoff) for one host_id or all remote hosts."""
+        with self._lock:
+            if host_id is None:
+                self._health_cache.clear()
+                self._backoff_state.clear()
+            else:
+                self._health_cache.pop(host_id, None)
+                self._backoff_state.pop(host_id, None)
 
     def attach_local(self, local: LocalProcessBackend) -> None:
         """Attach the local process backend after two-phase allocator construction."""
@@ -1679,6 +2342,88 @@ class CompositeComputeBackend:
         route = self.route_for(invocation_key)
         return route is not None and route != "local"
 
+    def _build_worker_status(
+        self, host_id: str, worker: RemoteHTTPComputeBackend, health: Mapping[str, Any],
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        inv = _normalize_worker_inventory(health.get("inventory", ()), host_id)
+        accels = sum(1 for row in inv if row.get("kind") == "accelerator")
+        pressure = dict(health.get("pressure") or {})
+        by_path = dict(health.get("disk_free_gib_by_path") or {})
+        disk_free = health.get("disk_free_gib")
+        blocked = pressure.get("admitting") is False or pressure.get("disk_pressure") is True
+        if self._min_free_disk_gib is not None:
+            if type(disk_free) in (int, float) and float(disk_free) < self._min_free_disk_gib:
+                blocked = True
+            for p_free in by_path.values():
+                if type(p_free) in (int, float) and float(p_free) < self._min_free_disk_gib:
+                    blocked = True
+        if blocked:
+            pressure["disk_pressure"] = True
+            pressure["admitting"] = False
+            pressure["disk_pressure_warning"] = True
+            for row in inv:
+                if row.get("kind") == "cpu":
+                    row["disk_pressure"] = True
+                    row["admitting"] = False
+        info: dict[str, Any] = {
+            "host_id": host_id,
+            "url": worker.url,
+            "status": "online",
+            "error": None,
+            "inventory_count": len(inv),
+            "accelerators": accels,
+            "active_stages": int(health.get("active_stages", 0)),
+            "disk_free_gib": disk_free,
+            "disk_free_gib_by_path": by_path,
+            "disks": dict(health.get("disks") or {}),
+            "pressure": pressure,
+            "gpu_telemetry": list(health.get("gpu_telemetry") or ()),
+            "version": health.get("version"),
+            "last_seen_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        return info, inv
+
+    def _poll_worker_cached(
+        self, host_id: str, worker: RemoteHTTPComputeBackend, *, force_refresh: bool = False,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        now = self._clock()
+        if not force_refresh:
+            with self._lock:
+                cached = self._health_cache.get(host_id)
+                if cached is not None and self._inventory_ttl_s > 0.0 and (now - cached[0]) < self._inventory_ttl_s:
+                    return dict(cached[1]), [dict(r) for r in cached[2]]
+                backoff = self._backoff_state.get(host_id)
+                if backoff is not None and now < backoff[0]:
+                    prev_st = dict(self._worker_status.get(host_id, {
+                        "host_id": host_id, "url": worker.url, "status": "offline", "error": "circuit_breaker_backoff",
+                    }))
+                    return prev_st, []
+        try:
+            health = worker.health()
+            info, inv = self._build_worker_status(host_id, worker, health)
+            now_done = self._clock()
+            with self._lock:
+                self._worker_status[host_id] = info
+                self._health_cache[host_id] = (now_done, info, inv)
+                self._backoff_state.pop(host_id, None)
+            return dict(info), [dict(r) for r in inv]
+        except (ProtocolError, OSError) as exc:
+            msg = exc.detail.message if isinstance(exc, ProtocolError) else str(exc)
+            _LOG.warning("Remote worker %s (%s) is offline: %s", host_id, worker.url, msg)
+            now_err = self._clock()
+            with self._lock:
+                prev_fails = self._backoff_state.get(host_id, (0.0, 0))[1]
+                next_fails = prev_fails + 1
+                delay = 5.0 if next_fails == 1 else (15.0 if next_fails == 2 else 30.0)
+                if self._inventory_ttl_s > 0.0:
+                    self._backoff_state[host_id] = (now_err + delay, next_fails)
+                self._health_cache.pop(host_id, None)
+                prev = dict(self._worker_status.get(host_id, {"host_id": host_id, "url": worker.url}))
+                prev["status"] = "offline"
+                prev["error"] = msg
+                self._worker_status[host_id] = prev
+            return prev, []
+
     def register_worker(
         self,
         url: str,
@@ -1686,8 +2431,10 @@ class CompositeComputeBackend:
         host_id: str,
         *,
         verify: bool = False,
+        token_file: str | Path | None = None,
+        token_env: str | None = None,
     ) -> dict[str, Any]:
-        """Thread-safely register or update a remote HTTP worker."""
+        """Thread-safely register or update a remote HTTP worker and persist metadata without secrets."""
         clean_id = validate_host_id(host_id)
         if clean_id == "local":
             raise ValueError("Remote worker host_id cannot be 'local'")
@@ -1711,116 +2458,140 @@ class CompositeComputeBackend:
             "version": None,
             "last_seen_utc": None,
         }
+        cached_inv: list[dict[str, Any]] | None = None
         try:
             health = worker.health()
-            inv = health.get("inventory", ())
-            accels = sum(1 for row in inv if isinstance(row, Mapping) and row.get("kind") == "accelerator")
-            status_info.update({
-                "status": "online",
-                "error": None,
-                "inventory_count": len(inv),
-                "accelerators": accels,
-                "active_stages": int(health.get("active_stages", 0)),
-                "disk_free_gib": health.get("disk_free_gib"),
-                "version": health.get("version"),
-                "last_seen_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            })
+            status_info, cached_inv = self._build_worker_status(clean_id, worker, health)
         except ProtocolError as exc:
             if verify or exc.code == ErrorCode.UNAUTHENTICATED:
                 raise
             status_info["status"] = "offline"
             status_info["error"] = exc.detail.message
             _LOG.warning("Registered remote worker %s (%s) while offline: %s", clean_id, worker.url, exc)
+        meta_row: dict[str, Any] = {"host_id": clean_id, "url": worker.url}
+        eff_tok_file = str(Path(token_file).resolve()) if token_file is not None else self._default_worker_token_file
+        if eff_tok_file:
+            meta_row["token_file"] = eff_tok_file
+        elif token_env:
+            meta_row["token_env"] = str(token_env)
+        elif os.environ.get("LOOPLAB_REMOTE_WORKER_TOKEN"):
+            meta_row["token_env"] = "LOOPLAB_REMOTE_WORKER_TOKEN"
+        elif os.environ.get("LOOPLAB_WORKER_TOKEN"):
+            meta_row["token_env"] = "LOOPLAB_WORKER_TOKEN"
         with self._lock:
             self._workers[clean_id] = worker
+            self._worker_meta[clean_id] = meta_row
             self._worker_status[clean_id] = dict(status_info)
+            self._backoff_state.pop(clean_id, None)
+            if cached_inv is not None:
+                self._health_cache[clean_id] = (self._clock(), dict(status_info), cached_inv)
+            else:
+                self._health_cache.pop(clean_id, None)
+            self._persist_workers_registry()
         return dict(status_info)
 
     def unregister_worker(self, host_id: str) -> bool:
         """Thread-safely remove a remote worker by host_id."""
         with self._lock:
             removed = self._workers.pop(host_id, None) is not None
+            self._worker_meta.pop(host_id, None)
             self._worker_status.pop(host_id, None)
+            self._health_cache.pop(host_id, None)
+            self._backoff_state.pop(host_id, None)
+            if removed:
+                self._persist_workers_registry()
             return removed
 
     def list_workers(self, *, refresh: bool = True) -> list[dict[str, Any]]:
         """List registered remote workers and their health summaries (never exposing tokens)."""
         with self._lock:
             snapshot = list(sorted(self._workers.items()))
-        results: list[dict[str, Any]] = []
-        for host_id, worker in snapshot:
-            if refresh:
-                try:
-                    health = worker.health()
-                    inv = health.get("inventory", ())
-                    accels = sum(1 for row in inv if isinstance(row, Mapping) and row.get("kind") == "accelerator")
-                    info: dict[str, Any] = {
-                        "host_id": host_id,
-                        "url": worker.url,
-                        "status": "online",
-                        "error": None,
-                        "inventory_count": len(inv),
-                        "accelerators": accels,
-                        "active_stages": int(health.get("active_stages", 0)),
-                        "disk_free_gib": health.get("disk_free_gib"),
-                        "version": health.get("version"),
-                        "last_seen_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                    }
-                    with self._lock:
-                        self._worker_status[host_id] = info
-                except ProtocolError as exc:
-                    with self._lock:
-                        prev = dict(self._worker_status.get(host_id, {"host_id": host_id, "url": worker.url}))
-                        prev["status"] = "offline"
-                        prev["error"] = exc.detail.message
-                        self._worker_status[host_id] = prev
-                        info = dict(prev)
-            else:
-                with self._lock:
-                    info = dict(self._worker_status.get(host_id, {
+        if not snapshot:
+            return []
+        if not refresh:
+            with self._lock:
+                return [
+                    dict(self._worker_status.get(host_id, {
                         "host_id": host_id, "url": worker.url, "status": "unknown", "error": None,
                     }))
-            results.append(info)
-        return results
+                    for host_id, worker in snapshot
+                ]
+        if len(snapshot) >= 2:
+            with ThreadPoolExecutor(max_workers=min(8, len(snapshot))) as pool_exec:
+                futs = [
+                    pool_exec.submit(self._poll_worker_cached, host_id, worker, force_refresh=True)
+                    for host_id, worker in snapshot
+                ]
+                return [f.result()[0] for f in futs]
+        host_id, worker = snapshot[0]
+        info, _ = self._poll_worker_cached(host_id, worker, force_refresh=True)
+        return [info]
+
+    def list_workers_cached(self) -> list[dict[str, Any]]:
+        """List registered remote workers using the 2.5s TTL health cache (polling only if expired)."""
+        with self._lock:
+            snapshot = list(sorted(self._workers.items()))
+        if not snapshot:
+            return []
+        if len(snapshot) >= 2:
+            with ThreadPoolExecutor(max_workers=min(8, len(snapshot))) as pool_exec:
+                futs = [
+                    pool_exec.submit(self._poll_worker_cached, host_id, worker, force_refresh=False)
+                    for host_id, worker in snapshot
+                ]
+                return [f.result()[0] for f in futs]
+        host_id, worker = snapshot[0]
+        info, _ = self._poll_worker_cached(host_id, worker, force_refresh=False)
+        return [info]
+
+    def local_resources(self, pool: PoolRef) -> tuple[JSONMap, ...]:
+        """Return strictly local host inventory without querying any remote workers."""
+        if self._local_inventory is None:
+            return ()
+        rows = [dict(r) for r in self._local_inventory.resources(pool)]
+        if self._min_free_disk_gib is not None:
+            with suppress(OSError):
+                free_gib = shutil.disk_usage(self._state_dir).free / (1024**3)
+                if free_gib < self._min_free_disk_gib:
+                    for row in rows:
+                        if row.get("kind") == "cpu":
+                            row["disk_pressure"] = True
+                            row["admitting"] = False
+        return tuple(rows)
+
+    def resources_for_host(self, pool: PoolRef, host_id: str) -> tuple[JSONMap, ...]:
+        """Return physical inventory strictly for one host_id (avoiding cross-host HTTP calls)."""
+        if host_id == "local":
+            return self.local_resources(pool)
+        with self._lock:
+            worker = self._workers.get(host_id)
+        if worker is None:
+            return ()
+        _, inv = self._poll_worker_cached(host_id, worker, force_refresh=False)
+        return tuple(inv)
 
     def resources(self, pool: PoolRef) -> tuple[JSONMap, ...]:
-        """Implement InventoryProvider by merging healthy local + remote host inventories."""
-        rows: list[JSONMap] = []
-        if self._local_inventory is not None:
-            rows.extend(self._local_inventory.resources(pool))
+        """Implement InventoryProvider by merging healthy local + TTL-cached remote host inventories."""
+        rows: list[JSONMap] = list(self.local_resources(pool))
         with self._lock:
             workers = list(sorted(self._workers.items()))
-        for host_id, worker in workers:
-            try:
-                health = worker.health()
-                inv = _normalize_worker_inventory(health.get("inventory", ()), host_id)
-                accels = sum(1 for r in inv if r.get("kind") == "accelerator")
-                with self._lock:
-                    self._worker_status[host_id] = {
-                        "host_id": host_id,
-                        "url": worker.url,
-                        "status": "online",
-                        "error": None,
-                        "inventory_count": len(inv),
-                        "accelerators": accels,
-                        "active_stages": int(health.get("active_stages", 0)),
-                        "disk_free_gib": health.get("disk_free_gib"),
-                        "version": health.get("version"),
-                        "last_seen_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                    }
-                rows.extend(inv)
-            except (ProtocolError, OSError) as exc:
-                msg = exc.detail.message if isinstance(exc, ProtocolError) else str(exc)
-                _LOG.warning("Remote worker %s (%s) is offline; skipping its inventory: %s", host_id, worker.url, msg)
-                with self._lock:
-                    prev = dict(self._worker_status.get(host_id, {"host_id": host_id, "url": worker.url}))
-                    prev["status"] = "offline"
-                    prev["error"] = msg
-                    self._worker_status[host_id] = prev
+        if len(workers) >= 2:
+            with ThreadPoolExecutor(max_workers=min(8, len(workers))) as pool_exec:
+                futs = [
+                    pool_exec.submit(self._poll_worker_cached, host_id, worker, force_refresh=False)
+                    for host_id, worker in workers
+                ]
+                for fut in futs:
+                    rows.extend(fut.result()[1])
+        elif len(workers) == 1:
+            host_id, worker = workers[0]
+            _, inv = self._poll_worker_cached(host_id, worker, force_refresh=False)
+            rows.extend(inv)
         return tuple(rows)
 
     def inventory(self, pool: PoolRef | None = None) -> tuple[JSONMap, ...]:
-        """Return merged inventory across all healthy hosts."""
+        """Return fresh merged inventory across all healthy hosts."""
+        self.invalidate_host_cache()
         return self.resources(pool or PoolRef("local"))
 
     def capabilities(self) -> ComputeCapabilities:
@@ -1909,6 +2680,8 @@ class CompositeComputeBackend:
         host_id = self._resolve_launch_host(grant)
         backend = self._backend_for_host(host_id)
         self._set_route(grant.invocation_key, host_id)
+        if host_id != "local":
+            self.invalidate_host_cache(host_id)
         return backend.launch(grant)
 
     def launch_prepared(
@@ -1923,6 +2696,8 @@ class CompositeComputeBackend:
         host_id = self._resolve_launch_host(grant)
         backend = self._backend_for_host(host_id)
         self._set_route(grant.invocation_key, host_id)
+        if host_id != "local":
+            self.invalidate_host_cache(host_id)
         return backend.launch_prepared(grant, cwd, environment, evaluator=evaluator)
 
     def reconcile(self, lookup: ExecutionLookup) -> ExecutionObservation:
@@ -1935,11 +2710,41 @@ class CompositeComputeBackend:
         """Alias for reconcile()."""
         return self.reconcile(lookup)
 
+    def stop_by_invocation(self, lookup: ExecutionLookup) -> ExecutionObservation:
+        """Stop or confirm never_spawned on whichever host routed invocation_key."""
+        backend = self._backend_for_invocation(lookup.invocation_key)
+        if isinstance(backend, RemoteHTTPComputeBackend):
+            return backend.stop_by_invocation(lookup)
+        if isinstance(backend, LocalProcessBackend):
+            return backend._stop_by_invocation(lookup)
+        return ExecutionObservation(lookup.invocation_key, lookup.fence, StageState.UNKNOWN, lookup.native_ref)
+
+    def prune_workers(
+        self, *, keep_last: int = 4, keep_failed: bool = True, keep_cas_last: int = 16,
+    ) -> dict[str, dict[str, Any]]:
+        """Trigger best-effort stage-work and CAS pruning across all registered remote workers."""
+        with self._lock:
+            workers = list(sorted(self._workers.items()))
+        results: dict[str, dict[str, Any]] = {}
+        for host_id, worker in workers:
+            try:
+                results[host_id] = worker.prune(
+                    keep_last=keep_last, keep_failed=keep_failed, keep_cas_last=keep_cas_last,
+                )
+            except (ProtocolError, OSError) as exc:
+                msg = exc.detail.message if isinstance(exc, ProtocolError) else str(exc)
+                results[host_id] = {"ok": False, "host_id": host_id, "error": msg}
+        return results
+
     def cancel(self, target: ExecutionRef, fence: ExecutionFence) -> CancelReceipt:
+        host_id = self.route_for(target.invocation_key)
         backend = self._backend_for_invocation(target.invocation_key)
         if backend is None:
             return CancelReceipt(True)
-        return backend.cancel(target, fence)
+        receipt = backend.cancel(target, fence)
+        if host_id and host_id != "local":
+            self.invalidate_host_cache(host_id)
+        return receipt
 
     def update_deadline(self, invocation_key: str, fence: ExecutionFence, timeout_s: float) -> bool:
         """Proxy live timeout extension to the host owning invocation_key."""
@@ -1996,9 +2801,9 @@ class CompositeComputeBackend:
         return backend.read_log_tail(invocation_key, max_bytes=max_bytes, max_lines=max_lines)
 
     def telemetry(self, lookup: ExecutionLookup) -> ProcessTelemetry | None:
-        """Forward local process telemetry when invocation runs locally."""
+        """Forward local or cached remote process telemetry for invocation_key."""
         backend = self._backend_for_invocation(lookup.invocation_key)
-        if isinstance(backend, LocalProcessBackend):
+        if isinstance(backend, (LocalProcessBackend, RemoteHTTPComputeBackend)):
             return backend.telemetry(lookup)
         return None
 

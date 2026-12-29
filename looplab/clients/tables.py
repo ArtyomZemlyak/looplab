@@ -76,14 +76,20 @@ def format_status_table(body: Mapping[str, Any]) -> str:
             if not isinstance(dev, Mapping):
                 continue
             asg = dev.get("assigned") if isinstance(dev.get("assigned"), Mapping) else {}
-            used = dev.get("memory_used_mib")
-            tot = dev.get("memory_total_mib", dev.get("memory_mib"))
+            used = dev.get("vram_used_mib")
+            if not _is_num(used):
+                used = dev.get("mem_used_mib", dev.get("memory_used_mib"))
+            tot = dev.get("vram_total_mib")
+            if not _is_num(tot):
+                tot = dev.get("mem_total_mib", dev.get("memory_total_mib", dev.get("memory_mib")))
             vram = (
                 f"{float(used)/1024:.1f}/{float(tot)/1024:.1f} GiB"
                 if _is_num(used) and _is_num(tot)
                 else "—"
             )
-            util = dev.get("utilization_gpu_pct", dev.get("utilization_pct"))
+            util = dev.get("sm_util_pct")
+            if not _is_num(util):
+                util = dev.get("util_gpu_pct", dev.get("utilization_gpu_pct", dev.get("utilization_pct")))
             g_rows.append([
                 str(dev.get("id") or dev.get("index") or "?"),
                 str(dev.get("name") or dev.get("model") or "—"),
@@ -220,8 +226,38 @@ def format_verdict_eval_table(body: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def format_runs_table(body: Mapping[str, Any]) -> str:
+    """Format `ll runs` unified compact active/recent attempts, DAG progress, and GPU telemetry table."""
+    items = [r for r in (body.get("runs") or ()) if isinstance(r, Mapping)]
+    if not items:
+        return "No matching runs."
+    has_err = any(bool(r.get("error")) for r in items)
+    headers = ["STUDY", "ATTEMPT", "ARM", "STATE", "DAG", "HOST / GPUS", "SM% / VRAM", "PROGRESS", "VALIDITY"]
+    if has_err:
+        headers.append("ERROR")
+    rows: list[list[str]] = []
+    for item in items:
+        row = [
+            str(item.get("study_id") or "—")[:20],
+            str(item.get("attempt_id") or "—")[:14],
+            str(item.get("arm_name") or "—")[:24],
+            str(item.get("state") or "—"),
+            str(item.get("dag_summary") or "—")[:28],
+            str(item.get("gpu_summary") or "—")[:22],
+            str(item.get("telemetry_summary") or "—")[:22],
+            str(item.get("progress_summary") or "—")[:28],
+            str(item.get("measurement_validity") or "—"),
+        ]
+        if has_err:
+            row.append(str(item.get("error") or "—")[:44])
+        rows.append(row)
+    return _render_grid(headers, rows)
+
+
 def format_reply_table(verb: str, body: Mapping[str, Any]) -> str:
     """Dispatch human-readable `--table` rendering by verb, falling back to indented JSON."""
+    if body.get("schema") == "looplab.runs/v1" or verb in {"runs", "ps"}:
+        return format_runs_table(body)
     if body.get("schema") == "looplab.comparison/v1" or verb == "compare":
         return format_comparison_table(body)
     if verb == "status":
@@ -242,6 +278,7 @@ __all__ = [
     "format_knowledge_table",
     "format_queue_table",
     "format_reply_table",
+    "format_runs_table",
     "format_status_table",
     "format_verdict_eval_table",
 ]

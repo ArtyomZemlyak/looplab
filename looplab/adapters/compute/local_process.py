@@ -37,6 +37,30 @@ from .allocator import GangResourceAllocator, _requirements
 _TERMINAL = {StageState.SUCCEEDED, StageState.FAILED, StageState.CANCELLED, StageState.CRASHED}
 _POLL_S = 0.025
 _CUSTODY_ENV = "_LOOPLAB_CUSTODY_TOKEN"
+_RESERVED_ENV_EXACT = frozenset({
+    _CUSTODY_ENV, "LD_PRELOAD", "PYTHONSTARTUP",
+    "MASTER_PORT", "MASTER_ADDR", "PET_MASTER_PORT", "PET_MASTER_ADDR", "PET_RDZV_ENDPOINT",
+    "LOOPLAB_GPU_INDICES", "LOOPLAB_MASTER_PORT",
+})
+_RESERVED_ENV_SUFFIXES = ("_VISIBLE_DEVICES", "_VISIBLE_CHIPS", "_DEVICE_ORDINAL")
+
+
+def _sanitize_prepared_environment(raw: Mapping[str, str] | None) -> dict[str, str]:
+    """Filter reserved custody, loader, and accelerator-isolation keys from prepared env."""
+    if not raw:
+        return {}
+    cleaned: dict[str, str] = {}
+    for key, val in raw.items():
+        k_str = str(key)
+        k_up = k_str.upper()
+        if (
+            k_str in _RESERVED_ENV_EXACT
+            or k_up.startswith("_LOOPLAB_")
+            or k_up.endswith(_RESERVED_ENV_SUFFIXES)
+        ):
+            continue
+        cleaned[k_str] = str(val)
+    return cleaned
 _BOOTSTRAP = (
     "import sys; sys.path.insert(0, sys.argv.pop(1)); "
     "from looplab.adapters.compute.local_process import _supervise; _supervise()"
@@ -548,9 +572,10 @@ class LocalProcessBackend:
 
     def __init__(
         self, state_dir: str | Path, allocator: GangResourceAllocator | None = None, *,
-        term_grace_s: float = 0.5, store_incarnation: Callable[[], str] | None = None,
+        term_grace_s: float = 3.0, store_incarnation: Callable[[], str] | None = None,
         telemetry_cache_ttl_s: float = 5.0,
         on_exit: Callable[[], None] | None = None,
+        local_inventory: object | None = None,
     ) -> None:
         if not isfinite(term_grace_s) or term_grace_s < 0:
             raise ValueError("Termination grace must be finite and nonnegative")
@@ -559,11 +584,13 @@ class LocalProcessBackend:
         self._custody = _Custody(state_dir)
         self._runner_id = "local:" + content_digest(str(self._custody.path))
         self._allocator = allocator
+        self._local_inventory = local_inventory
         self._term_grace_s = term_grace_s
         self._store_incarnation = store_incarnation
         self._boot = _boot_id()
         self._telemetry_cache_ttl_s = float(telemetry_cache_ttl_s)
         self._telemetry_cache: dict[tuple[str, ExecutionFence, ExecutionRef | None], tuple[float, ProcessTelemetry]] = {}
+        self._capabilities_cache: tuple[float, tuple[AcceleratorVendor, ...]] | None = None
         self._exit_listeners: list[Callable[[], None]] = []
         if callable(on_exit):
             self._exit_listeners.append(on_exit)
@@ -584,13 +611,27 @@ class LocalProcessBackend:
         )
         if sys.platform == "linux":
             features += ("subreaper",)
+        now = time.monotonic()
+        if self._capabilities_cache is not None and (now - self._capabilities_cache[0]) < 30.0:
+            cached_vendors = self._capabilities_cache[1]
+            return ComputeCapabilities(("local-process",), cached_vendors, features)
         vendors = {AcceleratorVendor.CPU}
-        if self._allocator is not None:
+        local_rows: Sequence[Mapping[str, object]] = ()
+        if self._local_inventory is not None and callable(getattr(self._local_inventory, "resources", None)):
+            local_rows = self._local_inventory.resources(PoolRef("local"))  # type: ignore[attr-defined]
+        elif self._allocator is not None:
             providers = self._allocator.provider
-            for device in providers.resources(PoolRef("local")):
-                if device["kind"] == "accelerator" and device["node"] == "local":
-                    vendors.add(AcceleratorVendor(device["vendor"]))
-        return ComputeCapabilities(("local-process",), tuple(sorted(vendors)), features)
+            local_res_fn = getattr(providers, "local_resources", None)
+            if callable(local_res_fn):
+                local_rows = local_res_fn(PoolRef("local"))
+            else:
+                local_rows = providers.resources(PoolRef("local"))
+        for device in local_rows:
+            if device.get("kind") == "accelerator" and device.get("node") == "local":
+                vendors.add(AcceleratorVendor(str(device["vendor"])))
+        resolved_vendors = tuple(sorted(vendors))
+        self._capabilities_cache = (now, resolved_vendors)
+        return ComputeCapabilities(("local-process",), resolved_vendors, features)
 
     def _validate_fence(self, invocation: str, fence: ExecutionFence) -> None:
         if self._store_incarnation is not None and fence.store_incarnation_id != self._store_incarnation():
@@ -653,7 +694,9 @@ class LocalProcessBackend:
                     self._custody.release_port(path)
                     path.unlink(missing_ok=True)
                     raise
-            slot_env: dict[str, str] = {_CUSTODY_ENV: custody_token}
+            safe_prepared_env = _sanitize_prepared_environment(prepared[1] if prepared else None)
+            host_id_val = safe_prepared_env.get("LOOPLAB_HOST_ID") or "local"
+            slot_env: dict[str, str] = {_CUSTODY_ENV: custody_token, "LOOPLAB_HOST_ID": host_id_val}
             indices = [str(row["gpu_index"]) for row in devices if type(row.get("gpu_index")) is int]
             if indices:
                 slot_env["LOOPLAB_GPU_INDICES"] = ",".join(indices)
@@ -662,6 +705,18 @@ class LocalProcessBackend:
                 slot_env["LOOPLAB_MASTER_PORT"] = port_text
                 slot_env.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=port_text,
                                 PET_MASTER_ADDR="127.0.0.1", PET_MASTER_PORT=port_text)
+            base_stage_env = {
+                **{k: v for k, v in os.environ.items()
+                   if k in {"PATH", "LANG", "LC_ALL", "TZ", "HOME", "TMPDIR"}},
+                **_sanitize_prepared_environment(grant.stage.env),
+                **safe_prepared_env,
+            }
+            # Apply accelerator isolation, rank bindings, and custody slot_env LAST so prepared[1] cannot override them.
+            launch_env = {
+                **accelerator_environment(devices, base_stage_env),
+                **(rank_environment or {}),
+                **slot_env,
+            }
             try:
                 self._validate_fence(grant.invocation_key, grant.fence)
                 with path.with_suffix(".log").open("ab") as log:
@@ -669,15 +724,11 @@ class LocalProcessBackend:
                         (sys.executable, "-c", _BOOTSTRAP, str(Path(__file__).resolve().parents[3]),
                          str(path.with_suffix(".result"))),
                         stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
-                        env={**accelerator_environment(devices, {
-                            **{k: v for k, v in os.environ.items()
-                               if k in {"PATH", "LANG", "LC_ALL", "TZ", "HOME", "TMPDIR"}},
-                            **grant.stage.env,
-                        }), **slot_env, **(rank_environment or {}), **(prepared[1] if prepared else {})},
+                        env=launch_env,
                     )
                     native = self._open_launch_gate(
                         runner, path, record, grant, cwd=prepared[0] if prepared else None, evaluator=evaluator,
-                        prepared_env={**slot_env, **(prepared[1] if prepared else {})},
+                        prepared_env={**safe_prepared_env, **slot_env},
                     )
             except OSError as exc:
                 raise _unknown("The supervisor could not start") from exc
@@ -687,16 +738,38 @@ class LocalProcessBackend:
     def _expand_prepared_argv(
         argv: tuple[str, ...], prepared_env: Mapping[str, str] | None,
     ) -> tuple[str, ...]:
-        """Resolve $LOOPLAB_* and ${LOOPLAB_*} references inside stage argv tokens from prepared_env."""
+        """Resolve $LOOPLAB_*, ${LOOPLAB_*}, and {looplab_*} references inside stage argv tokens."""
         if not prepared_env:
             return argv
-        pattern = re.compile(r"\$\{(LOOPLAB_[A-Z0-9_]+)\}|\$(LOOPLAB_[A-Z0-9_]+)")
+        env_pattern = re.compile(r"\$\{(LOOPLAB_[A-Z0-9_]+)\}|\$(LOOPLAB_[A-Z0-9_]+)")
+        brace_pattern = re.compile(
+            r"\{(looplab_(?:out_dir|stage_dir|run_dir|metrics_path|progress_path|host_id)"
+            r"|looplab_input\.[a-zA-Z0-9_.-]+)\}"
+        )
+        inputs_map: dict[str, str] = {}
+        raw_inputs = prepared_env.get("LOOPLAB_STAGE_INPUTS")
+        if raw_inputs:
+            with suppress(ValueError, TypeError):
+                parsed = json.loads(raw_inputs)
+                if isinstance(parsed, Mapping):
+                    inputs_map = {str(k): str(v) for k, v in parsed.items()}
 
-        def replace_token(match: re.Match[str]) -> str:
+        def replace_env(match: re.Match[str]) -> str:
             key = match.group(1) or match.group(2)
             return prepared_env.get(key, match.group(0))
 
-        return tuple(pattern.sub(replace_token, token) for token in argv)
+        def replace_brace(match: re.Match[str]) -> str:
+            tok = match.group(1)
+            if tok.startswith("looplab_input."):
+                label = tok.removeprefix("looplab_input.")
+                if label in inputs_map:
+                    return inputs_map[label]
+                clean = re.sub(r"[^A-Za-z0-9]+", "_", label).upper().strip("_")
+                return prepared_env.get(f"LOOPLAB_INPUT_{clean}", match.group(0))
+            env_key = tok.upper()
+            return prepared_env.get(env_key, match.group(0))
+
+        return tuple(brace_pattern.sub(replace_brace, env_pattern.sub(replace_env, token)) for token in argv)
 
     def _open_launch_gate(
         self, runner: subprocess.Popen[bytes], path: Path, record: dict[str, object], grant: ExecutionGrant,
@@ -1040,7 +1113,7 @@ class LocalProcessBackend:
     def _terminate(self, path: Path, record: dict) -> bool:
         pid = record["pid"]
         delivered = False
-        for sig, duration in ((signal.SIGTERM, self._term_grace_s + 0.3), (signal.SIGKILL, 1.0)):
+        for sig, duration in ((signal.SIGTERM, self._term_grace_s + 0.3), (signal.SIGKILL, 3.0)):
             try:
                 if _pid_reused(pid, record["started"]):
                     return delivered
@@ -1058,7 +1131,8 @@ class LocalProcessBackend:
                 else:
                     # Supervisors started by older daemons or exceeding grace still need a signal.
                     if sig == signal.SIGKILL:
-                        # Snapshot and kill all subreaper descendants BEFORE killing the subreaper itself.
+                        # Snapshot and kill all subreaper descendants BEFORE killing the subreaper itself,
+                        # giving the subreaper a brief window to reap its adopted children cleanly without zombies.
                         live_children = {
                             child_pid: started
                             for child_pid, started in self._members(path, record, scan_env=True).items()
@@ -1071,20 +1145,30 @@ class LocalProcessBackend:
                             with suppress(OSError):
                                 _write(detached_path, persisted)
                             delivered = _signal_members(live_children, sig) or delivered
-                    with suppress(ProcessLookupError):
-                        os.killpg(pid, sig)
-                        delivered = True
-                        if sig == signal.SIGKILL:
-                            # Catch any grandchild spawned right before supervisor death.
-                            post_children = {
-                                child_pid: started
-                                for child_pid, started in self._members(path, record, scan_env=True).items()
-                                if child_pid != pid
-                            }
-                            if post_children:
-                                _signal_members(post_children, sig)
-                            # The supervisor cannot persist a result after a forced signal.
-                            # Record delivery while holding the invocation custody lock.
+                            reap_deadline = time.monotonic() + 0.4
+                            while time.monotonic() < reap_deadline:
+                                if _process(pid, record["started"]) is None:
+                                    break
+                                remaining = {
+                                    cpid: st for cpid, st in self._members(path, record, scan_env=False).items()
+                                    if cpid != pid
+                                }
+                                if not remaining:
+                                    break
+                                time.sleep(_POLL_S)
+                    if _process(pid, record["started"]) is not None:
+                        with suppress(ProcessLookupError):
+                            os.killpg(pid, sig)
+                            delivered = True
+                    if sig == signal.SIGKILL:
+                        post_children = {
+                            child_pid: started
+                            for child_pid, started in self._members(path, record, scan_env=True).items()
+                            if child_pid != pid
+                        }
+                        if post_children:
+                            _signal_members(post_children, sig)
+                        if delivered:
                             _write(path, {**(_read(path) or record), "forced_cancel_delivered": True})
                 deadline = time.monotonic() + duration
                 while time.monotonic() < deadline:

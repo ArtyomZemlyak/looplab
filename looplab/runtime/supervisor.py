@@ -983,6 +983,73 @@ class RuntimeSupervisor:
             )
         return compute
 
+    def _resolve_required_host_id(
+        self, snapshot: d.AuthoritySnapshot, stage: d.StageRun,
+    ) -> str | None:
+        if stage.spec is None:
+            return None
+        res = stage.spec.resources
+        if res.host_id:
+            return res.host_id
+        affinity = res.host_affinity
+        if not affinity or affinity == "any":
+            return None
+        target_stage_ids: list[str] = []
+        if affinity.startswith("stage:"):
+            sid = affinity.removeprefix("stage:").strip()
+            if sid:
+                target_stage_ids.append(sid)
+        elif affinity == "same_host":
+            target_stage_ids.extend(reversed(stage.spec.needs))
+            for binding in stage.spec.inputs.values():
+                if isinstance(binding, str) and binding.startswith("stage:"):
+                    dep_sid = binding.removeprefix("stage:").partition("/")[0].strip()
+                    if dep_sid and dep_sid not in target_stage_ids:
+                        target_stage_ids.append(dep_sid)
+        if not target_stage_ids:
+            return None
+        from looplab.adapters.compute.allocator import GangResourceAllocator
+
+        compute = self.service.compute
+        route_fn = getattr(compute, "route_for", None)
+        own_stages = [s for s in snapshot.stages if s.attempt_id == stage.attempt_id]
+        for dep_id in target_stage_ids:
+            cands = [s for s in own_stages if s.stage_id == dep_id]
+            if not cands:
+                continue
+            parent_stg = max(cands, key=lambda r: r.run_no)
+            for rid in parent_stg.reserved_resource_ids:
+                extracted = GangResourceAllocator._extract_host_from_resource_id(rid)
+                if extracted:
+                    return extracted
+            if callable(route_fn):
+                routed = route_fn(parent_stg.invocation_key)
+                if isinstance(routed, str) and routed:
+                    return routed
+        return None
+
+    def _compute_running_eta_s(self, snapshot: d.AuthoritySnapshot) -> dict[d.ReservationRef, float]:
+        now_dt = self._utcnow()
+        attempts_by_id = {a.attempt_id: a for a in snapshot.attempts}
+        etas: dict[d.ReservationRef, float] = {}
+        for st in snapshot.stages:
+            if st.reservation_ref is None or st.termination_confirmed:
+                continue
+            if st.state not in {d.StageState.GRANTED, d.StageState.STARTING, d.StageState.RUNNING}:
+                continue
+            att = attempts_by_id.get(st.attempt_id)
+            if att is not None and isinstance(att.progress, dict):
+                raw_eta = att.progress.get("eta_s")
+                if type(raw_eta) in (int, float) and isfinite(float(raw_eta)) and float(raw_eta) >= 0.0:
+                    etas[st.reservation_ref] = float(raw_eta)
+                    continue
+            if st.spec is not None and st.spec.timeout_s is not None:
+                elapsed = 0.0
+                if st.started_at_utc is not None:
+                    elapsed = max(0.0, (now_dt - st.started_at_utc).total_seconds())
+                etas[st.reservation_ref] = max(0.0, float(st.spec.timeout_s) - elapsed)
+        return etas
+
     def _place(self, item: d.OutboxItem, snapshot: d.AuthoritySnapshot, stage: d.StageRun, incarnation: str) -> bool:
         """Recover an interrupted placement or commit a new execution grant."""
         generation = item.payload.get("placement_rev", 0)
@@ -992,6 +1059,12 @@ class RuntimeSupervisor:
         study = next((row for row in snapshot.studies if row.study_id == item.study_id), None)
         if study is None:
             raise _unknown("Placement requires a committed study")
+        attempt_for_gate = next((row for row in snapshot.attempts if row.attempt_id == stage.attempt_id), None)
+        allow_completed = (
+            study.state == d.StudyState.COMPLETED
+            and attempt_for_gate is not None
+            and bool(attempt_for_gate.plan.get("allow_completed_study"))
+        )
         key = item.key.action_id
         saved = self._journal.get("placement", key)
         terminal = obsolete or stage.state in TERMINAL_STAGES
@@ -1001,7 +1074,8 @@ class RuntimeSupervisor:
                 withdraw(item.key)
             return True
         if not terminal and (
-            stage.state != d.StageState.READY or study.state not in {d.StudyState.OPEN, d.StudyState.DRAINING}
+            stage.state != d.StageState.READY
+            or (study.state not in {d.StudyState.OPEN, d.StudyState.DRAINING} and not allow_completed)
         ):
             return False
         allocator = self.service.allocator
@@ -1015,11 +1089,15 @@ class RuntimeSupervisor:
             self._compute_for(snapshot, boundary_plan)
             if saved is None and isinstance(isolation, ProfileIsolationProvider):
                 isolation.require_launch(boundary_plan.request)
-        attempt = next(row for row in snapshot.attempts if row.attempt_id == stage.attempt_id)
+        attempt = attempt_for_gate or next(row for row in snapshot.attempts if row.attempt_id == stage.attempt_id)
         raw_priority = int(attempt.plan.get("priority", 0)) + int(stage.spec.priority_boost)
         effective_priority = max(-10000, min(10000, raw_priority))
+        req_host = self._resolve_required_host_id(snapshot, stage)
+        eta_map = self._compute_running_eta_s(snapshot)
+        req_dur = float(stage.spec.timeout_s) if stage.spec.timeout_s is not None else None
         reservation = self._reserve_placement(
             allocator, stage.spec.resources, item.key, saved, priority=effective_priority,
+            required_host_id=req_host, running_eta_s=eta_map, request_duration_s=req_dur,
         )
         if reservation is None:
             if terminal and callable(withdraw := getattr(allocator, "withdraw", None)):
@@ -1056,10 +1134,16 @@ class RuntimeSupervisor:
     def _reserve_placement(
         self, allocator: ResourceAllocator, resources: d.ResourceSpec, action: d.ActionKey, saved: str | None,
         *, priority: int = 0,
+        required_host_id: str | None = None,
+        running_eta_s: dict[d.ReservationRef, float] | None = None,
+        request_duration_s: float | None = None,
     ) -> d.ReservationReceipt | None:
         """Persist the allocation plan before asking the allocator for custody."""
+        from looplab.adapters.compute.allocator import GangResourceAllocator
+
         key = action.action_id
         supports_prio = bool(getattr(allocator, "supports_priority", False))
+        is_gang_alloc = isinstance(allocator, GangResourceAllocator)
         if saved is None:
             enqueue = getattr(allocator, "enqueue", None)
             if callable(enqueue):
@@ -1078,6 +1162,13 @@ class RuntimeSupervisor:
                     pf_kwargs["allow_same_node_groups"] = False
                 if supports_prio and priority != 0:
                     pf_kwargs["priority"] = priority
+                if is_gang_alloc:
+                    if required_host_id is not None:
+                        pf_kwargs["required_host_id"] = required_host_id
+                    if running_eta_s:
+                        pf_kwargs["running_eta_s"] = running_eta_s
+                    if request_duration_s is not None:
+                        pf_kwargs["request_duration_s"] = request_duration_s
                 plan = plan_for(resources, self.pool, action, **pf_kwargs)
             else:
                 inv = allocator.inventory(self.pool)
@@ -1102,9 +1193,17 @@ class RuntimeSupervisor:
         except (KeyError, TypeError, ValueError, RecursionError) as error:
             raise _unknown("Placement journal contains an invalid allocation plan") from error
         try:
+            res_kwargs: dict[str, object] = {}
             if supports_prio and priority != 0:
-                return allocator.reserve(plan, action, priority=priority)
-            return allocator.reserve(plan, action)
+                res_kwargs["priority"] = priority
+            if is_gang_alloc:
+                if required_host_id is not None:
+                    res_kwargs["required_host_id"] = required_host_id
+                if running_eta_s:
+                    res_kwargs["running_eta_s"] = running_eta_s
+                if request_duration_s is not None:
+                    res_kwargs["request_duration_s"] = request_duration_s
+            return allocator.reserve(plan, action, **res_kwargs)
         except ProtocolError as error:
             if error.code != ErrorCode.RESOURCE_BUSY:
                 raise
@@ -1254,7 +1353,28 @@ class RuntimeSupervisor:
                         or launch.state not in {d.StageState.STARTING, d.StageState.RUNNING}
                         or not launch.ref.native_id or not launch.ref.boot_id):
                     raise _unknown("Compute launch receipt does not bind the grant")
-            except Exception:  # noqa: BLE001 — crossing the launch boundary without a receipt creates unknown custody
+            except Exception as launch_err:  # noqa: BLE001 — unconfirmed launch unless never_spawned
+                if getattr(launch_err, "never_spawned", False) is True:
+                    retryable = isinstance(launch_err, ProtocolError) and launch_err.detail.retryable
+                    if retryable:
+                        self._journal.forget("launch", stage.invocation_key, "SPAWN_INTENT")
+                        self._journal.forget("launch", stage.invocation_key, "PREPARING")
+                        return False
+                    err_text = f"{type(launch_err).__name__}: {launch_err}"
+                    if self._stage_files is not None:
+                        self._stage_files._append_stage_log(
+                            self._process_log_path(stage),
+                            f"stage={stage.stage_id} invocation={stage.invocation_key} prelaunch_error: {err_text}",
+                        )
+                    failed_obs = d.ExecutionObservation(
+                        grant.invocation_key, grant.fence, d.StageState.FAILED,
+                        release_proof=self._no_spawn_proof(stage, grant.fence, "prelaunch-rejected"),
+                    )
+                    self._accept_observation(
+                        stage, failed_obs,
+                        evidence=d.StageEvidence(external_checkpoint={"preparation_error": err_text}),
+                    )
+                    return True
                 self._observe(stage, d.ExecutionObservation(grant.invocation_key, grant.fence, d.StageState.UNKNOWN))
                 raise
             self._observe(
@@ -1300,6 +1420,17 @@ class RuntimeSupervisor:
             return True
         lookup = self._lookup(current)
         if lookup.native_ref is None:
+            stop_fn = (
+                getattr(self.service.compute, "stop_by_invocation", None)
+                or getattr(self.service.compute, "_stop_by_invocation", None)
+            )
+            if callable(stop_fn):
+                stopped_obs = stop_fn(lookup)
+                if stopped_obs.release_proof is not None:
+                    current, _ = self._accept_observation(
+                        current, replace(stopped_obs, state=d.StageState.CANCELLED),
+                    )
+                    return current.state in TERMINAL_STAGES
             return False
         cancel = self.service.compute.cancel(lookup.native_ref, lookup.fence)
         if cancel.requested and cancel.delivered:
@@ -1308,7 +1439,7 @@ class RuntimeSupervisor:
                 cancellation=replace(cancel, termination_confirmed=False),
             ), self.access))
         current, _ = self._reconcile(current)
-        return current.state in TERMINAL_STAGES or cancel.requested and cancel.delivered
+        return current.state in TERMINAL_STAGES or bool(cancel.termination_confirmed)
 
     def _update_timeout(self, item: d.OutboxItem, snapshot: d.AuthoritySnapshot, stage: d.StageRun) -> bool:
         if stage.state in TERMINAL_STAGES or stage.termination_confirmed:
@@ -1344,6 +1475,9 @@ class RuntimeSupervisor:
                 for s in full_snap.stages
             ]
             prune_completed_stage_work(self._stage_files.root, stage_rows, keep_last=4, keep_failed=True)
+            prune_remote = getattr(self.service.compute, "prune_workers", None)
+            if callable(prune_remote):
+                prune_remote(keep_last=4, keep_failed=True)
 
     def _release(self, item: d.OutboxItem, snapshot: d.AuthoritySnapshot, stage: d.StageRun) -> bool:
         proof = item.payload.get("proof")
@@ -1357,6 +1491,12 @@ class RuntimeSupervisor:
             stage.reservation_ref, proof, bind=proof.never_spawned,
         )):
             return False
+        inv_cache = getattr(self.service.compute, "invalidate_host_cache", None)
+        route_fn = getattr(self.service.compute, "route_for", None)
+        if callable(inv_cache):
+            routed_host = route_fn(stage.invocation_key) if callable(route_fn) else None
+            if routed_host and routed_host != "local":
+                inv_cache(routed_host)
         if stage.release_pending:
             _require_receipt(self.service.record_stage_custody(d.StageCustodyUpdate(
                 stage.invocation_key, proof.fence, "supervisor:release:" + item.key.action_id, release=proof,

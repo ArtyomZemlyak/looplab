@@ -257,7 +257,10 @@ def read_attempt_stage_logs(
         chosen = max(att_stages, key=_stage_rank)
 
     log_file = resolve_stage_log_file(service, state_dir, chosen.invocation_key)
-    timed_out = bool((chosen.external_checkpoint or {}).get("timed_out"))
+    ext_ckpt = chosen.external_checkpoint if isinstance(chosen.external_checkpoint, Mapping) else {}
+    timed_out = bool(ext_ckpt.get("timed_out"))
+    settlement_error = str(ext_ckpt["settlement_error"]) if ext_ckpt.get("settlement_error") else None
+    preparation_error = str(ext_ckpt["preparation_error"]) if ext_ckpt.get("preparation_error") else None
     exit_code = chosen.exit_code
     if log_file is not None:
         res_file = log_file.with_suffix(".result")
@@ -295,6 +298,8 @@ def read_attempt_stage_logs(
                     "size_bytes": int(remote_log.get("size_bytes", 0)),
                     "truncated": bool(remote_log.get("truncated", False)),
                     "last_log_age_s": remote_log.get("last_log_age_s"),
+                    "settlement_error": settlement_error,
+                    "preparation_error": preparation_error,
                     "text": str(remote_log.get("text") or ""),
                 }
         return {
@@ -310,6 +315,8 @@ def read_attempt_stage_logs(
             "size_bytes": 0,
             "truncated": False,
             "last_log_age_s": None,
+            "settlement_error": settlement_error,
+            "preparation_error": preparation_error,
             "text": "",
         }
     try:
@@ -351,8 +358,154 @@ def read_attempt_stage_logs(
         "size_bytes": size,
         "truncated": truncated,
         "last_log_age_s": age_s,
+        "settlement_error": settlement_error,
+        "preparation_error": preparation_error,
         "text": text,
     }
+
+
+def evaluate_verdict_on_service(
+    service: KernelService,
+    actor: AccessContext,
+    *,
+    attempt_ref: str,
+    gate_spec: Mapping[str, object],
+    study_id: str | None = None,
+    vs: str | None = None,
+    record: bool = False,
+    on_fail: str = "INCONCLUSIVE",
+    summary: str | None = None,
+) -> Reply:
+    """Evaluate a gate specification server-side and optionally record receipt + verdict in authority CAS."""
+    from hashlib import sha256
+
+    from looplab.core.policy import validate_gate_spec
+    from looplab.protocol.dto import BlobPut, to_wire
+    from looplab.runtime.compare import compare_attempts
+
+    if record and actor.role != "owner":
+        raise ProtocolError(ErrorCode.FORBIDDEN_CAPABILITY, "Recording a scientific verdict requires owner credentials")
+    if not isinstance(gate_spec, Mapping):
+        raise ProtocolError(ErrorCode.INVALID_REQUEST, "gate_spec must be a JSON object")
+    try:
+        validate_gate_spec(gate_spec)
+    except ValueError as exc:
+        raise ProtocolError(ErrorCode.INVALID_REQUEST, str(exc)) from exc
+
+    need_full = (vs is not None and ":" in vs) or (":" in attempt_ref) or study_id is None
+    snap_dto = service.status(StatusCommand(None if need_full else study_id, "full"), actor)
+    snap = to_wire(snap_dto)
+    comp = compare_attempts(
+        snap, [attempt_ref], anchor_ref=vs, default_study_id=study_id, gate_spec=gate_spec,
+    )
+    rows = comp.get("rows") or ()
+    if not rows:
+        raise ProtocolError(ErrorCode.INVALID_REQUEST, f"Attempt {attempt_ref!r} not found for gate evaluation")
+    target_row = rows[0]
+    resolved_aid = str(target_row["attempt_id"])
+    resolved_study = str(target_row["study_id"])
+    gate_eval = dict(target_row["gate_evaluation"])
+    status = str(gate_eval["status"])
+
+    out_body: dict[str, Any] = {
+        "schema": "looplab.gate_receipt/v1",
+        "study_id": resolved_study,
+        "attempt_id": resolved_aid,
+        "arm_name": target_row.get("arm_name"),
+        "anchor": comp.get("anchor"),
+        "gate_evaluation": gate_eval,
+        "comparability_warnings": comp.get("comparability_warnings", []),
+        "recorded_verdict": False,
+    }
+    if not record:
+        return Reply(200, out_body)
+
+    if status == "MISSING":
+        return Reply(422, {
+            **out_body,
+            "error": {
+                "code": "ADMISSION_REFUSED",
+                "message": (
+                    f"Gate {gate_eval.get('gate_id')!r} evaluated to MISSING on {resolved_aid!r}; "
+                    "run missing evaluation contract(s) before recording a scientific verdict."
+                ),
+                "retryable": False,
+            },
+        })
+
+    raw_receipt = canonical_json(gate_eval)
+    receipt_sha = sha256(raw_receipt).hexdigest()
+    if service.artifacts is None:
+        raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Server artifact store is unavailable for gate_receipt")
+    service.artifacts.put(
+        BlobPut(media_type="application/json", size_bytes=len(raw_receipt), expected_sha256=receipt_sha),
+        (raw_receipt,),
+        actor,
+    )
+
+    study_snap = to_wire(service.status(StatusCommand(resolved_study, "full"), actor))
+    study_obj = next((s for s in study_snap.get("studies", ()) if s["study_id"] == resolved_study), None)
+    att_obj = next((a for a in study_snap.get("attempts", ()) if a["attempt_id"] == resolved_aid), None)
+    if study_obj is None or att_obj is None:
+        raise ProtocolError(ErrorCode.INVALID_REQUEST, f"Attempt {resolved_aid!r} is unavailable in {resolved_study!r}")
+    fences = {
+        name: study_obj[name]
+        for name in ("protocol_rev", "driver_term")
+        if type(study_obj.get(name)) is int and study_obj[name] > 0
+    }
+    art_req = {
+        "study_id": resolved_study,
+        "kind": "artifact",
+        **fences,
+        "idempotency_key": f"gate-art-{resolved_study}-{resolved_aid}-{receipt_sha[:16]}",
+        "payload": {
+            "artifact": {"sha256": receipt_sha},
+            "fact_ref": receipt_sha,
+        },
+    }
+    art_rep = dispatch(service, actor, "submit", art_req)
+    if art_rep.status >= 400:
+        return art_rep
+
+    # Refresh study fences if SubmitArtifact advanced protocol/driver state
+    study_snap_2 = to_wire(service.status(StatusCommand(resolved_study, "full"), actor))
+    study_obj_2 = next((s for s in study_snap_2.get("studies", ()) if s["study_id"] == resolved_study), study_obj)
+    fences_2 = {
+        name: study_obj_2[name]
+        for name in ("protocol_rev", "driver_term")
+        if type(study_obj_2.get(name)) is int and study_obj_2[name] > 0
+    }
+    raw_decision = "GO" if status == "PASS" else str(on_fail).upper()
+    sci_decision = "INCONCLUSIVE" if raw_decision == "PIVOT" else raw_decision
+    ev_refs = list(dict.fromkeys([*(att_obj.get("evidence_refs") or ()), receipt_sha]))
+    auto_summary = summary or (
+        f"Gate {gate_eval.get('gate_id')} {status} "
+        f"(pass={gate_eval.get('passed_count')}, fail={gate_eval.get('failed_count')})"
+    )
+    v_payload: dict[str, Any] = {
+        "attempt_id": resolved_aid,
+        "scientific_assessment": sci_decision,
+        "implementation_assessment": "CLEAN",
+        "summary": auto_summary,
+        "evidence_refs": ev_refs,
+    }
+    if raw_decision == "PIVOT":
+        v_payload["tactical_decision"] = "PIVOT"
+    v_req: dict[str, Any] = {
+        "study_id": resolved_study,
+        "kind": "verdict",
+        **fences_2,
+        "payload": v_payload,
+    }
+    v_req["idempotency_key"] = "verdict-gate-" + content_digest(v_req)
+    v_rep = dispatch(service, actor, "submit", v_req)
+    if v_rep.status >= 400:
+        return v_rep
+    out_body["recorded_verdict"] = True
+    out_body["decision"] = raw_decision
+    out_body["gate_receipt_ref"] = receipt_sha
+    out_body["verdict_response"] = v_rep.body
+    return Reply(200, out_body)
 
 
 def create_app(service: KernelService, *, auth: HeaderAuth | None = None) -> FastAPI:
@@ -480,6 +633,7 @@ def create_app(service: KernelService, *, auth: HeaderAuth | None = None) -> Fas
         if not raw_token:
             raise ProtocolError(ErrorCode.INVALID_REQUEST, "Worker registration requires a non-empty token")
         raw_host_id = str(arguments.get("host_id") or "").strip()
+        raw_token_file = str(arguments.get("token_file") or "").strip() or None
         verify = bool(arguments.get("verify", True))
 
         def _register() -> dict[str, Any]:
@@ -493,7 +647,16 @@ def create_app(service: KernelService, *, auth: HeaderAuth | None = None) -> Fas
                 if not resolved_host_id:
                     raise ProtocolError(ErrorCode.INVALID_REQUEST, "Unable to determine host_id from remote worker")
             try:
-                return register_fn(url=url, token=raw_token, host_id=resolved_host_id, verify=verify)
+                try:
+                    return register_fn(
+                        url=url,
+                        token=raw_token,
+                        host_id=resolved_host_id,
+                        verify=verify,
+                        token_file=raw_token_file,
+                    )
+                except TypeError:
+                    return register_fn(url=url, token=raw_token, host_id=resolved_host_id, verify=verify)
             except ValueError as exc:
                 raise ProtocolError(ErrorCode.INVALID_REQUEST, str(exc)) from exc
 
@@ -519,6 +682,57 @@ def create_app(service: KernelService, *, auth: HeaderAuth | None = None) -> Fas
         if callable(on_mutation):
             on_mutation()
         return json_response({"ok": True, "host_id": host_id, "removed": removed})
+
+    @app.post("/api/workers/prune", include_in_schema=False)
+    async def prune_remote_workers(request: Request) -> Response:
+        access = app.state.auth(request)
+        if access.role != "owner":
+            raise ProtocolError(ErrorCode.FORBIDDEN_CAPABILITY, "Pruning remote workers requires owner credentials")
+        arguments = await read_arguments(request)
+        prune_fn = getattr(service.compute, "prune_workers", None)
+        if not callable(prune_fn):
+            return json_response({"ok": True, "workers": {}})
+        keep_last = max(0, int(arguments.get("keep_last", 4)))
+        keep_failed = bool(arguments.get("keep_failed", True))
+        keep_cas_last = max(1, int(arguments.get("keep_cas_last", 16)))
+        results = await run_in_threadpool(
+            lambda: prune_fn(keep_last=keep_last, keep_failed=keep_failed, keep_cas_last=keep_cas_last),
+        )
+        return json_response({"ok": True, "workers": results})
+
+    @app.post("/api/verdict/evaluate", include_in_schema=False)
+    async def verdict_evaluate_route(request: Request) -> Response:
+        actor = app.state.auth(request)
+        arguments = await read_arguments(request)
+        attempt_ref = str(arguments.get("attempt_ref") or arguments.get("attempt_id") or "").strip()
+        if not attempt_ref:
+            raise ProtocolError(ErrorCode.INVALID_REQUEST, "verdict evaluate requires attempt_ref")
+        gate_spec = arguments.get("gate_spec")
+        if not isinstance(gate_spec, Mapping):
+            raise ProtocolError(ErrorCode.INVALID_REQUEST, "verdict evaluate requires a gate_spec object")
+        study_id = str(arguments["study_id"]).strip() if arguments.get("study_id") else None
+        vs = str(arguments["vs"]).strip() if arguments.get("vs") else None
+        record = bool(arguments.get("record", False))
+        on_fail = str(arguments.get("on_fail") or "INCONCLUSIVE")
+        summary = str(arguments["summary"]) if arguments.get("summary") else None
+        reply = await run_in_threadpool(
+            lambda: evaluate_verdict_on_service(
+                service,
+                actor,
+                attempt_ref=attempt_ref,
+                gate_spec=gate_spec,
+                study_id=study_id,
+                vs=vs,
+                record=record,
+                on_fail=on_fail,
+                summary=summary,
+            ),
+        )
+        if record and reply.status < 400:
+            on_mutation = getattr(app.state, "on_mutation", None)
+            if callable(on_mutation):
+                on_mutation()
+        return json_response(reply.body, reply.status)
 
     return app
 

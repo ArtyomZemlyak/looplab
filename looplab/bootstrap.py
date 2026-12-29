@@ -148,8 +148,15 @@ class LocalRuntime:
 
     def create_http_app(self, *, auth: HeaderAuth | None = None) -> FastAPI:
         from looplab.clients.http_server import create_app
+        from looplab.web.app import mount_json_projections
 
         app = create_app(self.service, auth=auth)
+        mount_json_projections(
+            app,
+            self.service,
+            publications=self.publications,
+            run_blade=self.supervisor.run_blade,
+        )
         app.state.external_pack_errors = self.external_pack_errors
         app.state.state_dir = str(self.state_dir)
         app.state.on_mutation = self.supervisor.wake
@@ -545,7 +552,12 @@ def build_local_runtime(
         )
         cleanup.callback(allocator.close)
         if enable_local_compute:
-            local_compute = LocalProcessBackend(root / "processes", allocator=allocator, store_incarnation=incarnation)
+            local_compute = LocalProcessBackend(
+                root / "processes",
+                allocator=allocator,
+                store_incarnation=incarnation,
+                local_inventory=local_inventory,
+            )
             compute.attach_local(local_compute)
         compute.attach_allocator(allocator)
         for worker_spec in remote_workers or ():

@@ -429,14 +429,14 @@ class GPUTelemetry:
             return []
         raw = _query((
             "nvidia-smi",
-            "--query-gpu=uuid,utilization.gpu,utilization.memory,memory.used,memory.total,power.draw",
+            "--query-gpu=uuid,utilization.gpu,utilization.memory,memory.used,memory.total,power.draw,temperature.gpu",
             "--format=csv,noheader,nounits",
         ), missing=None)
         if raw is None:
             raise OSError("GPU telemetry unavailable")
         result = []
         for fields in csv.reader(raw.splitlines(), skipinitialspace=True):
-            if len(fields) != 6:
+            if len(fields) not in (6, 7):
                 continue
             uid = fields[0].strip()
             device = devices.get(uid)
@@ -445,19 +445,42 @@ class GPUTelemetry:
             try:
                 sm, mem, used, total = map(float, fields[1:5])
                 raw_power = fields[5].strip()
-                power = None if raw_power in {"[N/A]", "N/A", "[Not Supported]"} else float(raw_power)
+                power = None if raw_power in {"[N/A]", "N/A", "[Not Supported]", ""} else float(raw_power)
+                temp: float | None = None
+                if len(fields) >= 7:
+                    raw_temp = fields[6].strip()
+                    if raw_temp not in {"[N/A]", "N/A", "[Not Supported]", ""}:
+                        temp = float(raw_temp)
             except ValueError:
                 continue
             if (not all(map(isfinite, (sm, mem, used, total)))
                 or not 0 <= sm <= 100 or not 0 <= mem <= 100
                 or not 0 <= used <= total or total <= 0
-                or power is not None and (not isfinite(power) or power < 0)):
+                or power is not None and (not isfinite(power) or power < 0)
+                or temp is not None and not isfinite(temp)):
                 continue
-            result.append({
-                "id": device.resource_id, "sm_util_pct": sm, "mem_util_pct": mem,
-                "vram_used_mib": used, "vram_total_mib": total, "power_w": power,
+            entry: dict[str, object] = {
+                "id": device.resource_id, "uuid": uid,
+                "sm_util_pct": sm, "util_gpu_pct": sm,
+                "mem_util_pct": mem, "util_mem_pct": mem,
+                "vram_used_mib": used, "mem_used_mib": used,
+                "vram_total_mib": total, "mem_total_mib": total,
+                "power_w": power,
                 "free": not device.externally_busy,
-            })
+                "externally_busy": bool(device.externally_busy),
+            }
+            if temp is not None:
+                entry["temperature_c"] = temp
+            model_val = getattr(device, "model", None)
+            if model_val:
+                entry["model"] = str(model_val)
+            idx_val = getattr(device, "gpu_index", None)
+            if type(idx_val) is int:
+                entry["gpu_index"] = idx_val
+            ext_pids = getattr(device, "external_pids", None)
+            if isinstance(ext_pids, (list, tuple)):
+                entry["external_pids"] = [int(p) for p in ext_pids]
+            result.append(entry)
         if devices and not result:
             raise OSError("No valid GPU telemetry rows")
         return result

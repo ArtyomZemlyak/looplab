@@ -532,9 +532,50 @@ def _fmt_num(val: object, *, signed: bool = False) -> str:
     return f"{fval:+.4f}" if signed else f"{fval:.4f}"
 
 
-def format_comparison_table(report: Mapping[str, Any]) -> str:
+def _select_display_metrics(
+    report: Mapping[str, Any], max_cols: int | None,
+) -> tuple[list[str], int]:
+    all_metrics = [str(m) for m in (report.get("metrics") or ())]
+    if max_cols is None or max_cols <= 0 or len(all_metrics) <= max_cols:
+        return all_metrics, 0
+    priority: list[str] = []
+    directions = report.get("metric_directions")
+    if isinstance(directions, Mapping):
+        for ep in directions:
+            s_ep = str(ep)
+            if s_ep in all_metrics and s_ep not in priority:
+                priority.append(s_ep)
+    for row in report.get("rows") or ():
+        if not isinstance(row, Mapping):
+            continue
+        ge = row.get("gate_evaluation")
+        if isinstance(ge, Mapping):
+            for cl in ge.get("clauses") or ():
+                if isinstance(cl, Mapping):
+                    pred = str(cl.get("predicate") or "")
+                    for cand in all_metrics:
+                        if cand in pred and cand not in priority:
+                            priority.append(cand)
+        ec_map = row.get("eval_contracts")
+        if isinstance(ec_map, Mapping):
+            for c_info in ec_map.values():
+                if isinstance(c_info, Mapping) and c_info.get("endpoint"):
+                    ep_name = str(c_info["endpoint"])
+                    if ep_name in all_metrics and ep_name not in priority:
+                        priority.append(ep_name)
+    for mk in all_metrics:
+        if any(tok in mk.lower() for tok in ("latency", "sla", "ms", "p95", "p99", "score")) and mk not in priority:
+            priority.append(mk)
+    for mk in all_metrics:
+        if mk not in priority:
+            priority.append(mk)
+    chosen = priority[:max_cols]
+    return chosen, max(0, len(all_metrics) - len(chosen))
+
+
+def format_comparison_table(report: Mapping[str, Any], *, max_cols: int | None = None) -> str:
     """Render an aligned human-readable ASCII comparison table (preserving '—' for null metrics)."""
-    metric_names = [str(m) for m in (report.get("metrics") or ())]
+    metric_names, omitted_count = _select_display_metrics(report, max_cols)
     rows = [r for r in (report.get("rows") or ()) if isinstance(r, Mapping)]
     anchor = report.get("anchor") if isinstance(report.get("anchor"), Mapping) else None
     has_gate = any("gate_evaluation" in r for r in rows)
@@ -602,6 +643,10 @@ def format_comparison_table(report: Mapping[str, Any]) -> str:
     for tr in table_rows:
         lines.append("  ".join(col.ljust(widths[i]) for i, col in enumerate(tr)))
     warns = report.get("comparability_warnings") or ()
+    if omitted_count > 0:
+        lines.append(
+            f"(+{omitted_count} more metrics omitted; pass --all-metrics or --metrics <m1,m2> to view specific columns)"
+        )
     if warns:
         lines.append("")
         for w in warns:
@@ -609,9 +654,9 @@ def format_comparison_table(report: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def format_comparison_markdown(report: Mapping[str, Any]) -> str:
+def format_comparison_markdown(report: Mapping[str, Any], *, max_cols: int | None = None) -> str:
     """Render a GitHub-flavored Markdown comparison table (preserving '—' for null metrics)."""
-    metric_names = [str(m) for m in (report.get("metrics") or ())]
+    metric_names, omitted_count = _select_display_metrics(report, max_cols)
     rows = [r for r in (report.get("rows") or ()) if isinstance(r, Mapping)]
     anchor = report.get("anchor") if isinstance(report.get("anchor"), Mapping) else None
     has_gate = any("gate_evaluation" in r for r in rows)
@@ -668,6 +713,142 @@ def format_comparison_markdown(report: Mapping[str, Any]) -> str:
         lines.append("| " + " | ".join(cells) + " |")
 
     warns = report.get("comparability_warnings") or ()
+    if omitted_count > 0:
+        lines.extend([
+            "",
+            f"*+{omitted_count} more metrics omitted; pass `--all-metrics` or `--metrics <m1,m2>` to expand.*",
+        ])
+    if warns:
+        lines.append("")
+        for w in warns:
+            lines.append(f"> **Comparability Warning:** {w}")
+    return "\n".join(lines)
+
+
+def _extract_clause_metric_name(predicate: str, known_metrics: Sequence[str]) -> str | None:
+    best: str | None = None
+    for cand in sorted(known_metrics, key=len, reverse=True):
+        if cand and cand in predicate:
+            best = cand
+            break
+    return best
+
+
+def format_comparison_gate_matrix(
+    report: Mapping[str, Any],
+    *,
+    gate_spec: Mapping[str, object] | None = None,
+) -> str:
+    """Render a transposed Markdown gate matrix (rows = gate checks/metrics grouped by block, cols = arms)."""
+    rows = [r for r in (report.get("rows") or ()) if isinstance(r, Mapping)]
+    if not rows:
+        return "(no attempts matched for comparison)"
+    anchor = report.get("anchor") if isinstance(report.get("anchor"), Mapping) else None
+    all_metrics = [str(m) for m in (report.get("metrics") or ())]
+    candidate_rows = [
+        r for r in rows
+        if anchor is None or r.get("attempt_id") != anchor.get("attempt_id")
+    ]
+    if not candidate_rows:
+        candidate_rows = rows
+
+    has_gate = gate_spec is not None or any(isinstance(r.get("gate_evaluation"), Mapping) for r in rows)
+    headers: list[str] = ["Block", "Check / Metric"]
+    if has_gate:
+        headers.append("Predicate")
+    if anchor is not None:
+        headers.append(f"**{anchor.get('arm_name')}** *(anchor)*")
+    for cand in candidate_rows:
+        headers.append(f"**{cand.get('arm_name')}**")
+
+    lines = [
+        "| " + " | ".join(headers) + " |",
+        "| " + " | ".join("---" for _ in headers) + " |",
+    ]
+
+    # Summary row for Validity and Overall Gate Verdict
+    val_row = ["Summary", "**Validity**"]
+    if has_gate:
+        val_row.append("`VALID_OBSERVED`")
+    if anchor is not None:
+        val_row.append(f"`{anchor.get('measurement_validity') or '—'}`")
+    for cand in candidate_rows:
+        val_row.append(f"`{cand.get('measurement_validity') or '—'}`")
+    lines.append("| " + " | ".join(val_row) + " |")
+
+    if has_gate:
+        gate_row = ["Summary", "**Gate Status**", "all blocks"]
+        if anchor is not None:
+            gate_row.append("`ANCHOR`")
+        for cand in candidate_rows:
+            ge = cand.get("gate_evaluation")
+            if isinstance(ge, Mapping):
+                st = ge.get("status", "—")
+                p_cnt = ge.get("passed_count", 0)
+                f_cnt = ge.get("failed_count", 0)
+                m_cnt = ge.get("missing_count", 0)
+                gate_row.append(f"**`{st}`** ({p_cnt}P/{f_cnt}F/{m_cnt}M)")
+            else:
+                gate_row.append("—")
+        lines.append("| " + " | ".join(gate_row) + " |")
+
+    spec_clauses: list[Mapping[str, Any]] = []
+    if isinstance(gate_spec, Mapping) and isinstance(gate_spec.get("clauses"), Sequence):
+        spec_clauses = [c for c in gate_spec["clauses"] if isinstance(c, Mapping)]
+    elif has_gate:
+        first_ge = next(
+            (r["gate_evaluation"] for r in candidate_rows if isinstance(r.get("gate_evaluation"), Mapping)),
+            None,
+        )
+        if isinstance(first_ge, Mapping) and isinstance(first_ge.get("clauses"), Sequence):
+            spec_clauses = [c for c in first_ge["clauses"] if isinstance(c, Mapping)]
+
+    anchor_m = anchor.get("metrics") if (anchor is not None and isinstance(anchor.get("metrics"), Mapping)) else {}
+    if spec_clauses:
+        for cl_spec in spec_clauses:
+            cid = str(cl_spec.get("id") or "clause")
+            block = str(cl_spec.get("block") or cl_spec.get("layer") or "Gate")
+            pred = str(cl_spec.get("predicate") or cl_spec.get("expr") or "")
+            m_name = str(cl_spec.get("metric") or "") or _extract_clause_metric_name(pred, all_metrics) or ""
+            label = f"`{cid}` (`{m_name}`)" if (m_name and m_name != cid) else f"`{cid}`"
+            cells = [block, label, f"`{pred}`" if pred else "—"]
+            if anchor is not None:
+                cells.append(_fmt_num(anchor_m.get(m_name)) if m_name else "—")
+            for cand in candidate_rows:
+                c_m_map = cand.get("metrics") if isinstance(cand.get("metrics"), Mapping) else {}
+                m_cell = c_m_map.get(m_name) if (m_name and isinstance(c_m_map.get(m_name), Mapping)) else {}
+                v_txt = _fmt_num(m_cell.get("value")) if m_name else ""
+                d_val = m_cell.get("delta_vs_anchor") if m_name else None
+                d_txt = f" ({_fmt_num(d_val, signed=True)})" if (anchor is not None and d_val is not None) else ""
+                ge = cand.get("gate_evaluation")
+                cl_status = "—"
+                if isinstance(ge, Mapping) and isinstance(ge.get("clauses"), Sequence):
+                    matched_cl = next(
+                        (item for item in ge["clauses"] if isinstance(item, Mapping) and str(item.get("id")) == cid),
+                        None,
+                    )
+                    if matched_cl is not None:
+                        cl_status = str(matched_cl.get("status") or "—")
+                cell_str = f"{v_txt}{d_txt} **`{cl_status}`**".strip() if v_txt else f"**`{cl_status}`**"
+                cells.append(cell_str)
+            lines.append("| " + " | ".join(cells) + " |")
+    else:
+        for mk in all_metrics:
+            cells = ["Metrics", f"`{mk}`"]
+            if has_gate:
+                cells.append("—")
+            if anchor is not None:
+                cells.append(_fmt_num(anchor_m.get(mk)))
+            for cand in candidate_rows:
+                c_m_map = cand.get("metrics") if isinstance(cand.get("metrics"), Mapping) else {}
+                m_cell = c_m_map.get(mk) if isinstance(c_m_map.get(mk), Mapping) else {}
+                v_txt = _fmt_num(m_cell.get("value"))
+                d_val = m_cell.get("delta_vs_anchor")
+                d_txt = f" ({_fmt_num(d_val, signed=True)})" if (anchor is not None and d_val is not None) else ""
+                cells.append(f"{v_txt}{d_txt}")
+            lines.append("| " + " | ".join(cells) + " |")
+
+    warns = report.get("comparability_warnings") or ()
     if warns:
         lines.append("")
         for w in warns:
@@ -677,6 +858,7 @@ def format_comparison_markdown(report: Mapping[str, Any]) -> str:
 
 __all__ = [
     "compare_attempts",
+    "format_comparison_gate_matrix",
     "format_comparison_markdown",
     "format_comparison_table",
     "resolve_cross_study_attempt",

@@ -254,7 +254,9 @@ def _branch_options(options) -> dict:
 
 
 def _logs_flags(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("attempt_id", help="Attempt ID, arm name, or unique >=6-char prefix")
+    parser.add_argument("attempt_id", nargs="?", default=None, help="Attempt ID, arm name, or unique >=6-char prefix")
+    parser.add_argument("--attempt", "--attempt-id", dest="attempt_flag", default=None, metavar="ATTEMPT_ID",
+                        help="Attempt ID, arm name, or unique >=6-char prefix")
     parser.add_argument("--stage", "--stage-id", dest="stage_id", default=None,
                         help="Stage ID (defaults to failed/timed-out stage, active stage, or latest stage)")
     parser.add_argument("--study", "--study-id", dest="study_id", default=None,
@@ -272,6 +274,56 @@ def _logs_flags(parser: argparse.ArgumentParser) -> None:
                         help="Optional local state directory fallback when daemon log route is unavailable")
     parser.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
     _add_subparser_globals(parser, has_state_dir=True)
+
+
+def _retry_stage_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("attempt_id", nargs="?", default=None,
+                        help="Source attempt ID, arm name, or unique >=6-char prefix")
+    parser.add_argument("--from-attempt", "--attempt", dest="from_attempt", default=None, metavar="ATTEMPT_ID",
+                        help="Source attempt ID, arm name, or unique >=6-char prefix")
+    parser.add_argument("--from", dest="from_stage", default=None, metavar="STAGE_ID",
+                        help="Stage ID to restart from (upstream stages become REUSED)")
+    parser.add_argument("--stage", dest="retry_stages", action="append", default=None, metavar="STAGE_ID",
+                        help="Stage ID(s) to retry (repeatable or comma-separated)")
+    parser.add_argument("--only-stage", dest="only_stage", action="store_true", default=False,
+                        help="Retry strictly the named --stage/--from stage(s) without re-running downstream stages")
+    parser.add_argument("--skip-stage", dest="skip_stages", action="append", default=None, metavar="STAGE_ID",
+                        help="Explicitly skip named stage(s) and strip them from downstream needs/inputs")
+    parser.add_argument("--from-recipe", dest="from_recipe", type=Path, default=None, metavar="FILE",
+                        help="Recompile retried stage specs (argv, outputs, durable_publish, env) from recipe YAML")
+    parser.add_argument("--study", "--study-id", dest="study_id", default=None,
+                        help="Source study ID (inferred when omitted)")
+    parser.add_argument("--into-study", dest="into_study", default=None, metavar="STUDY_ID",
+                        help="Submit the retry attempt into a different OPEN target study in the same namespace")
+    parser.add_argument("--allow-completed-study", dest="allow_completed_study", action="store_true", default=False,
+                        help="Allow post-fit tail stage retry on a COMPLETED or DRAINING study")
+    parser.add_argument("--with-spec", dest="with_spec", metavar="JSON|YAML|@FILE",
+                        help="Optional stage spec patch for retried stages")
+    parser.add_argument("--receipt", action="append", default=[], metavar="STAGE=PATH",
+                        help="Attach a verified looplab.output-receipt/v1 file for a reused upstream stage")
+    parser.add_argument("--workspace", type=Path, default=None,
+                        help="Project directory to snapshot for the retried stages' per-stage StageSpec.source_ref")
+    parser.add_argument("--source-ref", dest="explicit_source_ref", default=None, metavar="SHA256",
+                        help="Explicit 64-hex CAS source snapshot digest for retried stages")
+    parser.add_argument("--with-snapshot", action="store_true", default=False,
+                        help="Snapshot the workspace for retried stages (automatic when --workspace is passed)")
+    parser.add_argument("--reuse-snapshot", action="store_true", default=False,
+                        help="Keep parent source snapshot even when --workspace/--from-recipe is supplied")
+    parser.add_argument("--forbid-dirty-git", action="store_true", default=False,
+                        help="Refuse fresh workspace snapshot if Git has uncommitted changes")
+    parser.add_argument("--priority", default=None,
+                        help="Priority for the retry attempt (urgent|high|normal|low|<int>)")
+    parser.add_argument("--timeout-s", dest="stage_timeouts", action="append", default=None,
+                        metavar="STAGE=SEC|SEC",
+                        help="Override timeout_s on retried stage (SEC or STAGE=SEC)")
+    parser.add_argument("--snapshot-include", dest="snapshot_includes", action="append", default=None,
+                        metavar="REL_PATH",
+                        help="Additional workspace-relative path(s) to force-include in fresh snapshot")
+    parser.add_argument("--preview", action="store_true", default=False,
+                        help="Preview reused/retried stages, source_digest, and budget delta without submitting")
+    parser.add_argument("--idempotency-key", default=None)
+    parser.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
+    _add_subparser_globals(parser)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -323,6 +375,9 @@ def _parser() -> argparse.ArgumentParser:
                                  help="Return as soon as any matching attempt or stage settles")
         if name == "status":
             command.add_argument("--telemetry", action="store_true")
+        if name == "finish":
+            command.add_argument("--abort", action="store_true", default=False,
+                                 help="Shortcut for --intent abort (default intent is complete)")
         if name == "submit":
             _stage_flags(command)
             _branch_flags(command)
@@ -421,33 +476,13 @@ def _parser() -> argparse.ArgumentParser:
         "retry",
         help="Retry an attempt starting from a stage while marking upstream stages REUSED",
     )
-    stage_retry.add_argument("attempt_id", help="Source attempt ID (or unique >=8-char prefix)")
-    stage_retry.add_argument("--from", dest="from_stage", required=True, metavar="STAGE_ID",
-                             help="Stage ID to restart from (upstream stages become REUSED)")
-    stage_retry.add_argument("--study", "--study-id", dest="study_id", help="Study ID (inferred when omitted)")
-    stage_retry.add_argument("--with-spec", dest="with_spec", metavar="JSON|YAML|@FILE",
-                             help="Optional stage spec patch for downstream stages")
-    stage_retry.add_argument("--receipt", action="append", default=[], metavar="STAGE=PATH",
-                             help="Attach a verified looplab.output-receipt/v1 file for a reused upstream stage")
-    stage_retry.add_argument("--workspace", type=Path, default=None,
-                             help="Project directory for fresh snapshot when --with-snapshot is set")
-    stage_retry.add_argument("--with-snapshot", action="store_true", default=False,
-                             help="Snapshot the current workspace for the retried downstream stages")
-    stage_retry.add_argument("--forbid-dirty-git", action="store_true", default=False,
-                             help="Refuse --with-snapshot if the workspace has uncommitted Git changes")
-    stage_retry.add_argument("--priority", default=None,
-                             help="Priority for the retry attempt (urgent|high|normal|low|<int>)")
-    stage_retry.add_argument("--timeout-s", dest="stage_timeouts", action="append", default=None,
-                             metavar="STAGE=SEC|SEC",
-                             help="Override timeout_s on --from stage (SEC) or named downstream stage (STAGE=SEC)")
-    stage_retry.add_argument("--snapshot-include", dest="snapshot_includes", action="append", default=None,
-                             metavar="REL_PATH",
-                             help="Additional workspace-relative path(s) to force-include with --with-snapshot")
-    stage_retry.add_argument("--preview", action="store_true", default=False,
-                             help="Preview reused/retried stages, source_digest, and budget delta without submitting")
-    stage_retry.add_argument("--idempotency-key", default=None)
-    stage_retry.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
-    _add_subparser_globals(stage_retry)
+    _retry_stage_flags(stage_retry)
+
+    retry_top = verbs.add_parser(
+        "retry-stage",
+        help="Retry specific stage(s) on a new workspace snapshot/recipe while keeping upstream stages REUSED",
+    )
+    _retry_stage_flags(retry_top)
 
     stage_logs = stage_sub.add_parser(
         "logs",
@@ -573,6 +608,25 @@ def _parser() -> argparse.ArgumentParser:
     )
     _logs_flags(logs_parser)
 
+    for runs_verb in ("runs", "ps"):
+        runs_parser = verbs.add_parser(
+            runs_verb,
+            help="Compact one-screen table of active/recent attempts, DAG stage progress, GPUs, and SM%%/VRAM",
+        )
+        runs_parser.add_argument("study_pos", nargs="?", default=None, help="Optional study ID filter")
+        runs_parser.add_argument(
+            "--study", "--study-id", dest="study_id", default=None, help="Optional study ID filter",
+        )
+        runs_parser.add_argument("--active", action="store_true", default=False,
+                                 help="Show strictly active, starting, or queued runs")
+        runs_parser.add_argument("--failed", action="store_true", default=False,
+                                 help="Show strictly FAILED, CRASHED, or TIMED_OUT runs")
+        runs_parser.add_argument("--all", dest="show_all", action="store_true", default=False,
+                                 help="Include all historical attempts up to --limit")
+        runs_parser.add_argument("--limit", type=int, default=25, help="Maximum attempts to display (default: 25)")
+        runs_parser.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
+        _add_subparser_globals(runs_parser)
+
     doctor_parser = verbs.add_parser("doctor", help="Run fast read-only local health and config diagnostics")
     doctor_parser.add_argument("--state-dir", type=Path, default=None)
     doctor_parser.add_argument("--workspace", type=Path, default=None)
@@ -636,6 +690,30 @@ def _parser() -> argparse.ArgumentParser:
     worker_parser.add_argument(
         "--no-verify", action="store_true", default=False,
         help="Skip immediate /worker/health verification when attaching",
+    )
+    worker_parser.add_argument(
+        "--disk-watch", dest="disk_watch_paths", action="append", default=[], metavar="PATH",
+        help="Additional filesystem path(s) to monitor for Disk Pressure Guard (repeatable)",
+    )
+    worker_parser.add_argument(
+        "--min-free-disk-gib", type=float, default=None,
+        help="Minimum free GiB across watched paths before pausing new stage admissions",
+    )
+    worker_parser.add_argument(
+        "--min-root-free-gib", type=float, default=15.0,
+        help="Minimum free GiB on / before pausing new stage admissions (default: 15.0)",
+    )
+    worker_parser.add_argument(
+        "--min-shm-free-gib", type=float, default=5.0,
+        help="Minimum free GiB on /dev/shm before pausing new stage admissions (default: 5.0)",
+    )
+    worker_parser.add_argument(
+        "--min-state-free-gib", type=float, default=2.0,
+        help="Minimum free GiB on worker state_dir before pausing new stage admissions (default: 2.0)",
+    )
+    worker_parser.add_argument(
+        "--term-grace-s", type=float, default=3.0,
+        help="SIGTERM grace period in seconds before SIGKILL escalation (default: 3.0)",
     )
     worker_parser.add_argument("--socket", default=None, help="Control-plane Unix socket (for attach/list/detach)")
     worker_parser.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
@@ -750,8 +828,17 @@ def _parser() -> argparse.ArgumentParser:
     compare_parser.add_argument("--vs", dest="vs_anchor", default=None,
                                 help="Control anchor (<study:attempt> or <attempt/arm>)")
     compare_parser.add_argument("--metrics", default=None, help="Comma-separated subset of metric names")
+    compare_parser.add_argument("--all-metrics", action="store_true", default=False,
+                                help="Display every metric column without width capping")
+    compare_parser.add_argument("--max-cols", type=int, default=12,
+                                help="Maximum metric columns in table/markdown view unless --all-metrics/--metrics")
+    compare_parser.add_argument("--valid-only", action="store_true", default=False,
+                                help="Include only VALID_OBSERVED / VALID_PROTECTED candidate attempts")
     compare_parser.add_argument("--gate", default=None, help="Optional gate ID in .looplab/gates.yaml or @file")
-    compare_parser.add_argument("--format", dest="out_format", choices=["json", "table", "markdown"], default=None)
+    compare_parser.add_argument("--format", dest="out_format",
+                                choices=["json", "table", "markdown", "gate-matrix"], default=None)
+    compare_parser.add_argument("--out", type=Path, default=None,
+                                help="Write rendered comparison output to FILE")
     compare_parser.add_argument("--workspace", type=Path, default=None)
     compare_parser.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
     _add_subparser_globals(compare_parser)
@@ -1066,6 +1153,7 @@ def _expand_start_shorthand(arguments: dict, options: argparse.Namespace) -> dic
     shorthand_triggered = any((
         getattr(options, "contract_ids", None),
         getattr(options, "all_contracts", False),
+        getattr(options, "workspace", None) is not None,
         getattr(options, "task_key", None) is not None,
         getattr(options, "endpoint", None) is not None,
         getattr(options, "direction", None) is not None,
@@ -1175,7 +1263,7 @@ def _command_arguments(verb: str, options: argparse.Namespace, source: TextIO, c
                      "gpus", "topology", "vendor", "cpus", "ram_mib", "gpu_indices", "stage_timeout_s",
                      "quiet_host", "override_all", "workspace", "contract_ids", "all_contracts", "task_key",
                      "endpoint", "direction", "release_id", "device_hours_cap", "usd_cap", "prefetch_depth",
-                     "no_contract", "wait_any", "recipe", "only_arms",
+                     "no_contract", "wait_any", "recipe", "only_arms", "abort",
                      "preview", "priority", "allow_gpu_indices", "submission_id",
                      "global_socket", "global_url", "global_state_dir", "state_dir",
                      "_config_warnings", "_registered_contracts", "_skipped_project_contracts"):
@@ -1187,6 +1275,13 @@ def _command_arguments(verb: str, options: argparse.Namespace, source: TextIO, c
         if field in arguments and arguments[field] != subject:
             raise ProtocolError(ErrorCode.INVALID_REQUEST, f"Conflicting values for {field}")
         arguments[field] = subject
+    if verb == "finish":
+        if getattr(options, "abort", False):
+            if "intent" in arguments and arguments["intent"] != "abort":
+                raise ProtocolError(ErrorCode.INVALID_REQUEST, "Conflicting --abort and --intent")
+            arguments["intent"] = "abort"
+        elif options.request is None and "intent" not in arguments:
+            arguments["intent"] = "complete"
     if verb == "wait" and getattr(options, "wait_any", False):
         arguments["mode"] = "any"
     if verb == "start":
@@ -2135,9 +2230,41 @@ def verdict_evaluate_cmd(
     from hashlib import sha256
 
     from looplab.adapters.artifacts.local_cas import LocalCASArtifactStore
+    from looplab.clients.http_server import evaluate_verdict_on_service
     from looplab.runtime.compare import compare_attempts
 
     gate_spec = _load_gate_spec_arg(gate_ref, workspace=workspace)
+    if getattr(client, "_service", None) is not None:
+        actor = getattr(client, "_access", None) or AccessContext("local-owner", "local", "local-cli", "owner")
+        return evaluate_verdict_on_service(
+            client._service,
+            actor,
+            attempt_ref=attempt_ref,
+            gate_spec=gate_spec,
+            study_id=study_id,
+            vs=vs,
+            record=record,
+            on_fail=on_fail,
+            summary=summary,
+        )
+    if client.http is not None:
+        http_payload: dict[str, Any] = {
+            "attempt_ref": attempt_ref,
+            "gate_spec": gate_spec,
+            "record": bool(record),
+            "on_fail": str(on_fail),
+        }
+        if study_id is not None:
+            http_payload["study_id"] = study_id
+        if vs is not None:
+            http_payload["vs"] = vs
+        if summary is not None:
+            http_payload["summary"] = summary
+        http_rep = client.http.request("POST", "/api/verdict/evaluate", http_payload)
+        err_obj = http_rep.body.get("error") if isinstance(http_rep.body, Mapping) else None
+        if http_rep.status != 404 or isinstance(err_obj, Mapping):
+            return http_rep
+
     need_full = (vs is not None and ":" in vs) or (":" in attempt_ref) or study_id is None
     snap = client.status(detail="full") if need_full else client.status(study_id=study_id, detail="full")
     comp = compare_attempts(
@@ -2178,27 +2305,17 @@ def verdict_evaluate_cmd(
             },
         })
 
-    # Persist gate_receipt in CAS and register via SubmitArtifact so SubmitVerdict cites its digest.
     raw_receipt = canonical_json(gate_eval)
     receipt_sha = sha256(raw_receipt).hexdigest()
-    artifacts = None
-    access = getattr(client, "_access", None)
-    if getattr(client, "_service", None) is not None and client._service.artifacts is not None:
-        artifacts = client._service.artifacts
-    else:
-        sdir = Path(state_dir).resolve() if state_dir is not None else _state_dir().resolve()
-        art_dir = sdir / "artifacts"
-        art_dir.mkdir(parents=True, exist_ok=True)
-        artifacts = LocalCASArtifactStore(art_dir)
-        if access is None:
-            ns = str(snap.get("namespace_id") or "local")
-            access = AccessContext("local-owner", ns, "local-cli", "owner")
-    if artifacts is not None and access is not None:
-        artifacts.put(
-            BlobPut(media_type="application/json", size_bytes=len(raw_receipt), expected_sha256=receipt_sha),
-            (raw_receipt,),
-            access,
-        )
+    artifacts = _resolve_cas_store(client, state_dir)
+    ns = str(snap.get("namespace_id") or "local")
+    access = getattr(client, "_access", None) or AccessContext("local-owner", ns, "local-cli", "owner")
+    artifacts.put(
+        BlobPut(media_type="application/json", size_bytes=len(raw_receipt), expected_sha256=receipt_sha),
+        (raw_receipt,),
+        access,
+    )
+    del LocalCASArtifactStore
 
     full_study_snap, study_obj, _ = _study_context(client, resolved_study)
     att_obj = next((a for a in full_study_snap.get("attempts", ()) if a["attempt_id"] == resolved_aid), None)
@@ -2561,10 +2678,15 @@ def _attach_error_hint(verb: str, reply: Reply, *, as_json: bool = False) -> Rep
             f"Endpoint {target_desc} did not respond. Start a daemon with "
             f"'ll serve --state-dir {_state_dir()}' (or 'll ui ...') or export LOOPLAB_STATE_DIR / LOOPLAB_URL."
         )
+    elif verb == "finish" and ("intent" in msg or "Missing required field" in msg):
+        hint = (
+            "Use 'll finish <STUDY_ID>' (defaults to --intent complete) or pass "
+            "'--intent complete|abort --summary \"...\"' (or '--abort')."
+        )
     elif verb == "pipeline" and (reply.status == 404 or "Not Found" in msg):
         hint = (
-            "Pipeline routes (/api/pipeline) are served by 'll ui', not headless 'll serve'; "
-            "use 'll status --detail full' on 'll serve' or start 'll ui'."
+            "Pipeline routes (/api/pipeline) were not found on this pre-v2.7 daemon; "
+            "upgrade/restart 'll serve' or use 'll status --detail full'."
         )
     elif any(phrase in msg for phrase in (
         "Study is unavailable",
@@ -3170,12 +3292,16 @@ def _stage_log_summary(
     att_id = str(row.get("attempt_id") or "")
     stg_id = str(row.get("stage_id") or "")
     logs_cmd_hint = f"ll logs {att_id} --stage {stg_id}" if (att_id and stg_id) else None
+    ext_ckpt = row.get("external_checkpoint") if isinstance(row.get("external_checkpoint"), Mapping) else {}
+    settle_err = ext_ckpt.get("settlement_error") or ext_ckpt.get("preparation_error")
     if full:
         enriched = dict(row)
         if log_path is not None:
             enriched["log_path"] = log_path
         if tail is not None:
             enriched["log_tail"] = tail
+        if settle_err:
+            enriched["settlement_error"] = str(settle_err)
         if logs_cmd_hint and row.get("state") in failed_states:
             enriched["logs_cmd"] = logs_cmd_hint
         return enriched
@@ -3190,6 +3316,8 @@ def _stage_log_summary(
         summary["output_manifest_ref"] = row["output_manifest_ref"]
     if tail is not None:
         summary["log_tail"] = tail
+    if settle_err:
+        summary["settlement_error"] = str(settle_err)
     if logs_cmd_hint and row.get("state") in failed_states:
         summary["logs_cmd"] = logs_cmd_hint
     return summary
@@ -3358,12 +3486,21 @@ def _worker_remote_cmd(options: argparse.Namespace, client: LoopLabClient) -> Re
             probe = RemoteHTTPComputeBackend(url=url, token=token, host_id="probe")
             health = probe.health()
             host_id = validate_host_id(str(health.get("host_id") or ""))
-        payload = {"url": url, "host_id": host_id, "token": token, "verify": verify}
+        tok_file = getattr(options, "token_file", None)
+        payload: dict[str, Any] = {"url": url, "host_id": host_id, "token": token, "verify": verify}
+        if tok_file is not None:
+            payload["token_file"] = str(Path(tok_file).resolve())
         if client._service is not None:
             register_fn = getattr(client._service.compute, "register_worker", None)
             if not callable(register_fn):
                 raise ProtocolError(ErrorCode.INVALID_REQUEST, "Compute backend does not support dynamic workers")
-            info = register_fn(url=url, token=token, host_id=host_id, verify=verify)
+            try:
+                info = register_fn(
+                    url=url, token=token, host_id=host_id, verify=verify,
+                    token_file=(str(Path(tok_file).resolve()) if tok_file is not None else None),
+                )
+            except TypeError:
+                info = register_fn(url=url, token=token, host_id=host_id, verify=verify)
             return Reply(200, {"ok": True, "worker": info})
         if client.http is None:
             raise ValueError("Attaching workers requires an HTTP/Unix control-plane client or in-process service")
@@ -3416,6 +3553,10 @@ def _serve(options: argparse.Namespace) -> int:
             agent_registry=registry, workspace=serve_workspace,
             remote_workers=worker_specs or None, enable_local_compute=enable_local_compute,
         )
+        if getattr(options, "worker_token_file", None) is not None:
+            tok_f_str = str(Path(options.worker_token_file).resolve())
+            if hasattr(runtime.compute, "_default_worker_token_file"):
+                runtime.compute._default_worker_token_file = tok_f_str
         service = runtime.service
     try:
         state_dir = runtime.state_dir if runtime is not None else options.state_dir
@@ -3464,13 +3605,12 @@ def _serve(options: argparse.Namespace) -> int:
                 app.state.state_dir = str(state_dir)
             elif runtime is not None:
                 app = runtime.create_http_app(auth=auth)
-                from looplab.web.app import _mount_knowledge
-                _mount_knowledge(app, service)
             else:
                 app = create_app(service, auth=auth)
                 app.state.state_dir = str(state_dir)
-                from looplab.web.app import _mount_knowledge
-                _mount_knowledge(app, service)
+                from looplab.web.app import mount_json_projections
+
+                mount_json_projections(app, service)
         if runtime is not None:
             if runtime.external_pack_errors:
                 for pack_err in runtime.external_pack_errors:
@@ -3670,31 +3810,60 @@ def _submit_recipe(options: argparse.Namespace, client: LoopLabClient) -> Reply:
     return Reply(first_error if first_error is not None else 200, out_body)
 
 
+def _parse_csv_stage_flags(values: Sequence[str] | None) -> list[str]:
+    out: list[str] = []
+    for raw in values or ():
+        for tok in str(raw).split(","):
+            clean = tok.strip()
+            if clean and clean not in out:
+                out.append(clean)
+    return out
+
+
 def _stage_retry(options: argparse.Namespace, client: LoopLabClient) -> Reply:
     import json
+    import re
 
     from looplab.protocol.commands import decode_value
     from looplab.protocol.dto import to_wire
     from looplab.runtime.managed_stage import read_source_snapshot_includes
-    from looplab.runtime.multi_arm import parse_priority
+    from looplab.runtime.multi_arm import load_recipe_file, parse_priority, plan_multi_arm
     from looplab.runtime.receipts import validate_output_receipt
     from looplab.runtime.workspace import lint_stage_argv_paths, secure_regular
 
-    snapshot = client.status(study_id=options.study_id, detail="full") if options.study_id else (
-        client.status(detail="full")
-    )
-    resolved_attempt = _resolve_attempt_flexible(options.attempt_id, snapshot, options.study_id)
+    pos_att = getattr(options, "attempt_id", None)
+    flag_att = getattr(options, "from_attempt", None)
+    if pos_att and flag_att and pos_att != flag_att:
+        raise ValueError("Specify either positional <attempt_id> or --from-attempt, not conflicting values")
+    raw_att_ref = flag_att or pos_att
+    if not raw_att_ref:
+        raise ValueError("Provide a source attempt ID (positional <attempt_id> or --from-attempt <attempt_id>)")
+
+    into_study = str(getattr(options, "into_study", "") or "").strip() or None
+    need_full_ns = bool(into_study) or not options.study_id
+    snapshot = client.status(detail="full") if need_full_ns else client.status(study_id=options.study_id, detail="full")
+    resolved_attempt = _resolve_attempt_flexible(raw_att_ref, snapshot, options.study_id)
     rows = {r["attempt_id"]: r for r in snapshot.get("attempts", ())}
     attempt_row = rows[resolved_attempt]
-    study = next((s for s in snapshot.get("studies", ()) if s["study_id"] == attempt_row["study_id"]), None)
-    if study is None:
+    source_study = next((s for s in snapshot.get("studies", ()) if s["study_id"] == attempt_row["study_id"]), None)
+    if source_study is None:
         raise ValueError("A current study is required; run 'll status' or 'll start'")
+    target_study = (
+        next((s for s in snapshot.get("studies", ()) if s["study_id"] == into_study), None)
+        if into_study is not None
+        else source_study
+    )
+    if target_study is None:
+        raise ValueError(f"Target --into-study {into_study!r} is unavailable; create it first with 'll start'")
     if attempt_row.get("state") in {"RUNNING", "STARTING", "GRANTED"}:
         raise ValueError(
             f"Attempt {resolved_attempt!r} is currently {attempt_row.get('state')!r}; "
             "wait for it to settle or run 'll cancel' before retrying stages"
         )
-    study_id = study["study_id"]
+    source_study_id = str(source_study["study_id"])
+    target_study_id = str(target_study["study_id"])
+    cross_study = target_study_id != source_study_id
+    allow_completed = bool(getattr(options, "allow_completed_study", False))
     experiments = {row["experiment_id"]: row for row in snapshot.get("experiments", ())}
     experiment = experiments.get(attempt_row["experiment_id"])
     if experiment is None:
@@ -3713,35 +3882,108 @@ def _stage_retry(options: argparse.Namespace, client: LoopLabClient) -> Reply:
             by_stage_id[sid] = row
         elif int(row.get("run_no", 1)) >= int(by_stage_id[sid].get("run_no", 1)):
             by_stage_id[sid] = row
+
+    # Optional --from-recipe recompilation of stage specs for this arm
+    recipe_specs_by_id: dict[str, StageSpec] = {}
+    recipe_path_opt = getattr(options, "from_recipe", None)
+    if recipe_path_opt is not None:
+        rec_ws = (
+            Path(options.workspace).resolve(strict=True)
+            if getattr(options, "workspace", None) is not None
+            else Path.cwd().resolve()
+        )
+        resolved_rec_file = _resolve_recipe_path(Path(recipe_path_opt), rec_ws)
+        rec_doc = load_recipe_file(resolved_rec_file, workspace=rec_ws)
+        planned_arms = plan_multi_arm(rec_doc, workspace=rec_ws)
+        arm_key = str(experiment.get("arm_name") or "")
+        if arm_key in planned_arms:
+            chosen_arm_specs = planned_arms[arm_key]
+        elif len(planned_arms) == 1:
+            chosen_arm_specs = next(iter(planned_arms.values()))
+        else:
+            raise ValueError(
+                f"Arm {arm_key!r} not found in --from-recipe {resolved_rec_file.name}; "
+                f"available arms: {sorted(planned_arms)}"
+            )
+        for r_spec in chosen_arm_specs:
+            recipe_specs_by_id[r_spec.stage_id] = r_spec
+            if r_spec.stage_id not in by_stage_id:
+                stage_order_ids.append(r_spec.stage_id)
+                by_stage_id[r_spec.stage_id] = {
+                    "stage_id": r_spec.stage_id,
+                    "role": r_spec.role,
+                    "state": "WAITING",
+                    "spec": to_wire(r_spec),
+                }
+
     stage_rows = [by_stage_id[sid] for sid in stage_order_ids]
-    if options.from_stage not in by_stage_id:
+    root_stages: list[str] = []
+    if getattr(options, "from_stage", None):
+        root_stages.append(str(options.from_stage).strip())
+    for st_tok in _parse_csv_stage_flags(getattr(options, "retry_stages", None)):
+        if st_tok not in root_stages:
+            root_stages.append(st_tok)
+    if not root_stages:
+        raise ValueError("Specify at least one stage to retry via --stage <STAGE_ID> or --from <STAGE_ID>")
+    unknown_roots = [s for s in root_stages if s not in by_stage_id]
+    if unknown_roots:
         raise ValueError(
-            f"Unknown stage {options.from_stage!r} in attempt {resolved_attempt!r}; "
+            f"Unknown stage {unknown_roots[0]!r} in attempt {resolved_attempt!r}; "
             f"available stages: {sorted(by_stage_id)}"
         )
 
-    # Compute downstream closure reachable from --from stage (inclusive).
+    skip_set = set(_parse_csv_stage_flags(getattr(options, "skip_stages", None)))
+    unknown_skips = sorted(s for s in skip_set if s not in by_stage_id)
+    if unknown_skips:
+        raise ValueError(
+            f"Unknown --skip-stage {unknown_skips[0]!r} in attempt {resolved_attempt!r}; "
+            f"available stages: {sorted(by_stage_id)}"
+        )
+    if skip_set & set(root_stages):
+        overlap = sorted(skip_set & set(root_stages))
+        raise ValueError(f"Stage(s) {overlap} cannot be passed to both --stage/--from and --skip-stage")
+
+    # Build dependency and dependent adjacency across effective specs
+    parents_of: dict[str, set[str]] = {sid: set() for sid in by_stage_id}
     dependents: dict[str, list[str]] = {sid: [] for sid in by_stage_id}
     for sid, row in by_stage_id.items():
-        spec = row.get("spec") or {}
-        deps = set(spec.get("needs") or ())
-        for binding in (spec.get("inputs") or {}).values():
+        base_spec = to_wire(recipe_specs_by_id[sid]) if sid in recipe_specs_by_id else (row.get("spec") or {})
+        deps = set(base_spec.get("needs") or ())
+        for binding in (base_spec.get("inputs") or {}).values():
             if isinstance(binding, str) and binding.startswith("stage:"):
                 dep_id = binding.removeprefix("stage:").partition("/")[0]
                 if dep_id:
                     deps.add(dep_id)
         for dep_id in deps:
-            if dep_id in dependents:
+            if dep_id in by_stage_id:
+                parents_of[sid].add(dep_id)
                 dependents[dep_id].append(sid)
 
+    only_stage = bool(getattr(options, "only_stage", False))
     downstream: set[str] = set()
-    stack = [options.from_stage]
-    while stack:
-        current = stack.pop()
-        if current in downstream:
+    if only_stage:
+        downstream = set(root_stages)
+    else:
+        stack = list(root_stages)
+        while stack:
+            current = stack.pop()
+            if current in downstream or current in skip_set:
+                continue
+            downstream.add(current)
+            stack.extend(dependents.get(current, ()))
+    downstream -= skip_set
+    if not downstream:
+        raise ValueError("No stages remain to execute after applying --skip-stage")
+
+    # Ancestors needed by retried downstream stages
+    needed_ancestors: set[str] = set()
+    anc_stack = [dep for sid in downstream for dep in parents_of.get(sid, ()) if dep not in downstream]
+    while anc_stack:
+        cur_anc = anc_stack.pop()
+        if cur_anc in needed_ancestors or cur_anc in skip_set:
             continue
-        downstream.add(current)
-        stack.extend(dependents.get(current, ()))
+        needed_ancestors.add(cur_anc)
+        anc_stack.extend(d for d in parents_of.get(cur_anc, ()) if d not in downstream)
 
     # Parse optional --receipt STAGE=PATH overrides for upstream stages.
     receipt_overrides: dict[str, Path] = {}
@@ -3752,11 +3994,15 @@ def _stage_retry(options: argparse.Namespace, client: LoopLabClient) -> Reply:
         receipt_overrides[stage_name.strip()] = Path(path_text.strip())
 
     reuse_stages: dict[str, dict[str, Any]] = {}
+    omitted_stages: set[str] = set()
     cas_store: ArtifactStore | None = None
     access = AccessContext("local-runtime", snapshot["namespace_id"], role="owner")
     for row in stage_rows:
         sid = row["stage_id"]
         if sid in downstream:
+            continue
+        if sid in skip_set:
+            omitted_stages.add(sid)
             continue
         origin_attempt = str(row.get("reused_from_attempt") or resolved_attempt)
         if sid in receipt_overrides:
@@ -3793,6 +4039,9 @@ def _stage_retry(options: argparse.Namespace, client: LoopLabClient) -> Reply:
         else:
             is_optional = bool((row.get("spec") or {}).get("optional", False))
             if row.get("state") not in {"SUCCEEDED", "REUSED"}:
+                if only_stage and sid not in needed_ancestors:
+                    omitted_stages.add(sid)
+                    continue
                 if is_optional:
                     reuse_stages[sid] = {
                         "from_attempt_id": origin_attempt,
@@ -3801,7 +4050,7 @@ def _stage_retry(options: argparse.Namespace, client: LoopLabClient) -> Reply:
                     continue
                 raise ValueError(
                     f"Upstream stage {sid!r} ended in state {row.get('state')!r} and cannot be reused; "
-                    f"retry from {sid!r} or pass --receipt {sid}=<output_receipt.json>"
+                    f"retry from {sid!r}, pass --skip-stage {sid}, or pass --receipt {sid}=<output_receipt.json>"
                 )
             entry_info: dict[str, Any] = {"from_attempt_id": origin_attempt}
             if row.get("output_manifest_ref"):
@@ -3810,7 +4059,8 @@ def _stage_retry(options: argparse.Namespace, client: LoopLabClient) -> Reply:
                 entry_info["external_checkpoint"] = row["external_checkpoint"]
             reuse_stages[sid] = entry_info
 
-    # Parse optional --with-spec and --timeout-s patches for downstream stages.
+    # Parse optional --with-spec and --timeout-s patches for retried stages.
+    default_target_stage = root_stages[0]
     patch_by_stage: dict[str, dict[str, Any]] = {}
     if options.with_spec:
         loaded = _load_spec_input(options.with_spec)
@@ -3821,17 +4071,17 @@ def _stage_retry(options: argparse.Namespace, client: LoopLabClient) -> Reply:
         elif all(k in by_stage_id for k in loaded):
             patch_by_stage = {str(k): dict(v) for k, v in loaded.items() if isinstance(v, Mapping)}
         else:
-            patch_by_stage = {options.from_stage: dict(loaded)}
+            patch_by_stage = {default_target_stage: dict(loaded)}
     for raw_to_spec in getattr(options, "stage_timeouts", None) or ():
         tok = str(raw_to_spec).strip()
         if "=" in tok:
             to_stage, _, to_val = tok.partition("=")
             to_stage = to_stage.strip()
         else:
-            to_stage, to_val = options.from_stage, tok
+            to_stage, to_val = default_target_stage, tok
         if to_stage not in downstream:
             raise ValueError(
-                f"--timeout-s target stage {to_stage!r} is not in the retried downstream set {sorted(downstream)}"
+                f"--timeout-s target stage {to_stage!r} is not in the retried stage set {sorted(downstream)}"
             )
         parsed_to = float(to_val)
         if not isfinite(parsed_to) or not 0.0 < parsed_to <= 604800.0:
@@ -3841,7 +4091,7 @@ def _stage_retry(options: argparse.Namespace, client: LoopLabClient) -> Reply:
     active_revision = next(
         (
             rev for rev in snapshot.get("revisions", ())
-            if rev.get("study_id") == study_id and rev.get("protocol_rev") == study.get("protocol_rev")
+            if rev.get("study_id") == target_study_id and rev.get("protocol_rev") == target_study.get("protocol_rev")
         ),
         {},
     )
@@ -3850,7 +4100,25 @@ def _stage_retry(options: argparse.Namespace, client: LoopLabClient) -> Reply:
     fresh_provenance: dict[str, Any] | None = None
     fresh_skills: list[dict[str, Any]] | None = None
     fresh_ws: Path | None = None
-    if options.with_snapshot:
+    explicit_sref = str(getattr(options, "explicit_source_ref", "") or "").strip().lower()
+    reuse_snap = bool(getattr(options, "reuse_snapshot", False))
+    want_fresh_snapshot = (
+        not reuse_snap
+        and not explicit_sref
+        and (
+            bool(getattr(options, "with_snapshot", False))
+            or (
+                getattr(options, "verb", "") == "retry-stage"
+                and (options.workspace is not None or recipe_path_opt is not None)
+            )
+        )
+    )
+    if explicit_sref:
+        clean_sha = explicit_sref.removeprefix("sha256:").removeprefix("artifact:")
+        if not re.fullmatch(r"[0-9a-f]{64}", clean_sha):
+            raise ValueError("--source-ref must be a 64-character lowercase hex SHA-256 digest")
+        fresh_source_ref = ArtifactRef(clean_sha)
+    elif want_fresh_snapshot:
         fresh_ws = (
             Path(options.workspace).resolve(strict=True)
             if options.workspace is not None
@@ -3891,9 +4159,31 @@ def _stage_retry(options: argparse.Namespace, client: LoopLabClient) -> Reply:
     updated_specs: list[StageSpec] = []
     for row in stage_rows:
         sid = row["stage_id"]
-        spec_wire = dict(row.get("spec") or {})
+        if sid in omitted_stages:
+            continue
+        if sid in downstream and sid in recipe_specs_by_id:
+            spec_wire = dict(to_wire(recipe_specs_by_id[sid]))
+        else:
+            spec_wire = dict(row.get("spec") or {})
+        if omitted_stages:
+            if "needs" in spec_wire and isinstance(spec_wire["needs"], Sequence):
+                spec_wire["needs"] = [n for n in spec_wire["needs"] if str(n) not in omitted_stages]
+            if "inputs" in spec_wire and isinstance(spec_wire["inputs"], Mapping):
+                spec_wire["inputs"] = {
+                    ik: iv
+                    for ik, iv in spec_wire["inputs"].items()
+                    if not (
+                        isinstance(iv, str)
+                        and iv.startswith("stage:")
+                        and iv.removeprefix("stage:").partition("/")[0] in omitted_stages
+                    )
+                }
         if sid in downstream:
-            if isinstance(rev_pipeline_stages, Mapping) and isinstance(rev_pipeline_stages.get(sid), Mapping):
+            if (
+                sid not in recipe_specs_by_id
+                and isinstance(rev_pipeline_stages, Mapping)
+                and isinstance(rev_pipeline_stages.get(sid), Mapping)
+            ):
                 rev_patch = rev_pipeline_stages[sid]
                 if "env" in rev_patch and isinstance(rev_patch["env"], Mapping):
                     spec_wire["env"] = {**dict(spec_wire.get("env") or {}), **dict(rev_patch["env"])}
@@ -3913,79 +4203,118 @@ def _stage_retry(options: argparse.Namespace, client: LoopLabClient) -> Reply:
                 spec_wire["source_ref"] = to_wire(fresh_source_ref)
         updated_specs.append(decode_value(StageSpec, spec_wire))
 
-    if fresh_ws is not None:
+    lint_ws = fresh_ws or (
+        Path(options.workspace).resolve(strict=True)
+        if getattr(options, "workspace", None) is not None
+        else None
+    )
+    if lint_ws is not None:
         downstream_specs = tuple(s for s in updated_specs if s.stage_id in downstream)
-        findings = lint_stage_argv_paths(downstream_specs, fresh_ws)
+        findings = lint_stage_argv_paths(downstream_specs, lint_ws)
         if findings:
             first = findings[0]
             raise ValueError(f"Stage {first['stage_id']!r}: {first['reason']} ({first['hint']})")
 
+    fit_is_reused = any(
+        str(row.get("role") or "") == "fit" and str(row["stage_id"]) in reuse_stages
+        for row in stage_rows
+    )
+    # Preserve attempt-level fit provenance (and runtime_gate compatibility) whenever fit is REUSED;
+    # update attempt-level source_ref only when fit itself is being re-executed!
+    update_attempt_source = fresh_source_ref is not None and not fit_is_reused
+    parent_sref_raw = attempt_row.get("source_ref")
+    effective_source_ref: Any = fresh_source_ref if update_attempt_source else parent_sref_raw
+    effective_source_digest = (
+        fresh_source_ref.sha256 if update_attempt_source else str(attempt_row["source_digest"])
+    )
+    effective_provenance = (
+        fresh_provenance
+        if (update_attempt_source and fresh_provenance is not None)
+        else dict(attempt_row.get("git_provenance") or {})
+    )
+    effective_skills = (
+        fresh_skills
+        if (fresh_skills is not None and (update_attempt_source or not attempt_row.get("project_skill_index")))
+        else list(attempt_row.get("project_skill_index") or ())
+    )
+    plan_metadata: dict[str, Any] = {}
+    if skip_set:
+        plan_metadata["skipped_deps"] = sorted(skip_set)
+    if fresh_source_ref is not None and fit_is_reused:
+        plan_metadata["downstream_source_provenance"] = {
+            "source_digest": fresh_source_ref.sha256,
+            "git_provenance": fresh_provenance or {},
+            "stages": sorted(downstream),
+        }
+
     same_exp_nos = [
         int(r.get("attempt_no", 1))
         for r in rows.values()
-        if r.get("experiment_id") == attempt_row["experiment_id"]
+        if r.get("experiment_id") == attempt_row["experiment_id"] and not cross_study
     ]
-    next_no = max(same_exp_nos, default=1) + 1
-    base_stem = str(attempt_row["experiment_id"])
-    retry_digest = content_digest((resolved_attempt, options.from_stage, next_no, updated_specs, reuse_stages))[:10]
+    next_no = max(same_exp_nos, default=1) + (0 if cross_study else 1)
+    base_stem = str(experiment.get("arm_name") if cross_study else attempt_row["experiment_id"])
+    retry_digest = content_digest((
+        target_study_id, resolved_attempt, tuple(root_stages), next_no, updated_specs, reuse_stages,
+    ))[:10]
     new_attempt_id = (
         f"{base_stem}-r{next_no}-{retry_digest}"
-        if next_no > 2 and resolved_attempt.startswith(base_stem)
+        if (not cross_study and next_no > 2 and resolved_attempt.startswith(base_stem))
         else f"{resolved_attempt}-r{next_no}-{retry_digest}"
     )
+    target_experiment_id = new_attempt_id if cross_study else str(attempt_row["experiment_id"])
+    active_cids = {str(c.get("eval_contract_id")) for c in active_revision.get("eval_contracts", ())}
+    orig_cid = str(experiment["eval_contract"]["eval_contract_id"])
+    target_cid = orig_cid if (not cross_study or orig_cid in active_cids) else _contract_id(active_revision, None)
+
     est_hours = sum(
         s.resources.accelerator_count * (s.timeout_s or 0.0)
         for s in updated_specs
         if s.stage_id in downstream
     ) / 3600.0
-    effective_source_ref = fresh_source_ref if fresh_source_ref is not None else attempt_row.get("source_ref")
-    effective_source_digest = (
-        fresh_source_ref.sha256 if fresh_source_ref is not None else attempt_row["source_digest"]
-    )
-    effective_provenance = (
-        fresh_provenance
-        if fresh_provenance is not None
-        else dict(attempt_row.get("git_provenance") or {})
-    )
-    effective_skills = (
-        fresh_skills
-        if fresh_skills is not None
-        else list(attempt_row.get("project_skill_index") or ())
-    )
+    stage_source_digest = fresh_source_ref.sha256 if fresh_source_ref is not None else effective_source_digest
     if getattr(options, "preview", False):
         return Reply(200, {
             "preview": True,
-            "study_id": study_id,
+            "study_id": target_study_id,
+            "source_study_id": source_study_id,
             "retry_of_attempt_id": resolved_attempt,
             "attempt_id": new_attempt_id,
             "reused_stages": sorted(reuse_stages),
             "retried_stages": sorted(downstream),
+            "skipped_stages": sorted(skip_set),
             "reuse_details": reuse_stages,
             "estimated_device_hours": est_hours,
             "source_digest": effective_source_digest,
+            "stage_source_digest": stage_source_digest,
             "snapshot_include": list(merged_includes),
+            "allow_completed_study": allow_completed,
             "stages": [to_wire(s) for s in updated_specs],
         })
     payload: dict[str, Any] = {
-        "experiment_id": attempt_row["experiment_id"],
+        "experiment_id": target_experiment_id,
         "attempt_id": new_attempt_id,
         "arm_name": experiment["arm_name"],
-        "eval_contract_id": experiment["eval_contract"]["eval_contract_id"],
+        "eval_contract_id": target_cid,
         "source_digest": effective_source_digest,
         "applied_config_digest": content_digest(updated_specs),
         "stages": updated_specs,
         "retry_of_attempt_id": resolved_attempt,
         "reuse_stages": reuse_stages,
     }
+    if allow_completed:
+        payload["allow_completed_study"] = True
+    if plan_metadata:
+        payload["plan_metadata"] = plan_metadata
     if effective_source_ref:
         payload["source_ref"] = effective_source_ref
     if effective_provenance:
         payload["git_provenance"] = effective_provenance
     if effective_skills:
         payload["project_skill_index"] = effective_skills
-    if experiment.get("control_exp_id"):
+    if not cross_study and experiment.get("control_exp_id"):
         payload["control_exp_id"] = experiment["control_exp_id"]
-    if attempt_row.get("parent_attempt_ids"):
+    if not cross_study and attempt_row.get("parent_attempt_ids"):
         payload["parent_attempt_ids"] = list(attempt_row["parent_attempt_ids"])
     if options.priority is not None:
         payload["priority"] = parse_priority(options.priority)
@@ -3993,8 +4322,8 @@ def _stage_retry(options: argparse.Namespace, client: LoopLabClient) -> Reply:
         payload["estimated_device_hours"] = est_hours
 
     request = {
-        **_fences(study),
-        "study_id": study_id,
+        **_fences(target_study),
+        "study_id": target_study_id,
         "kind": "experiment",
         "idempotency_key": options.idempotency_key or f"retry-{new_attempt_id}",
         "payload": payload,
@@ -4003,12 +4332,20 @@ def _stage_retry(options: argparse.Namespace, client: LoopLabClient) -> Reply:
     if reply.status < 400:
         return Reply(reply.status, {
             **reply.body,
+            "study_id": target_study_id,
             "reused_stages": sorted(reuse_stages),
             "retried_stages": sorted(downstream),
+            "skipped_stages": sorted(skip_set),
             "retry_of_attempt_id": resolved_attempt,
             "attempt_id": new_attempt_id,
             "source_digest": effective_source_digest,
+            "stage_source_digest": stage_source_digest,
             "git_provenance": effective_provenance,
+            **(
+                {"downstream_git_provenance": fresh_provenance}
+                if (fresh_provenance is not None and fit_is_reused)
+                else {}
+            ),
         })
     return reply
 
@@ -4059,6 +4396,22 @@ def _stage_cleanup(options: argparse.Namespace, client: LoopLabClient) -> Reply:
             except OSError:
                 continue
     report["removed_legacy_locks"] = removed_locks
+    if not options.dry_run:
+        keep_last_int = int(options.keep_last)
+        keep_failed_b = bool(getattr(options, "keep_failed", False))
+        if getattr(client, "_service", None) is not None:
+            prune_fn = getattr(client._service.compute, "prune_workers", None)
+            if callable(prune_fn):
+                report["remote_workers"] = prune_fn(keep_last=keep_last_int, keep_failed=keep_failed_b)
+        elif client.http is not None:
+            with suppress(Exception):
+                w_rep = client.http.request(
+                    "POST",
+                    "/api/workers/prune",
+                    {"keep_last": keep_last_int, "keep_failed": keep_failed_b},
+                )
+                if w_rep.status < 400 and isinstance(w_rep.body, Mapping) and "workers" in w_rep.body:
+                    report["remote_workers"] = dict(w_rep.body["workers"])
     return Reply(200, report)
 
 
@@ -4422,8 +4775,19 @@ def compare_cmd(
     gate_ref: str | None = None,
     workspace: Path | None = None,
     out_format: str | None = None,
+    out_path: Path | None = None,
+    all_metrics: bool = False,
+    max_cols: int | None = None,
+    valid_only: bool = False,
 ) -> Reply:
-    from looplab.runtime.compare import compare_attempts, format_comparison_markdown, format_comparison_table
+    import json
+
+    from looplab.runtime.compare import (
+        compare_attempts,
+        format_comparison_gate_matrix,
+        format_comparison_markdown,
+        format_comparison_table,
+    )
 
     gate_spec = _load_gate_spec_arg(gate_ref, workspace=workspace) if gate_ref else None
     need_full = (
@@ -4435,11 +4799,306 @@ def compare_cmd(
     report = compare_attempts(
         snap, target_refs, anchor_ref=vs, default_study_id=study_id, metrics=metrics, gate_spec=gate_spec,
     )
-    if out_format == "markdown":
-        report = {**report, "_rendered_text": format_comparison_markdown(report)}
+    if valid_only and isinstance(report.get("rows"), list):
+        report = {
+            **report,
+            "rows": [
+                r for r in report["rows"]
+                if isinstance(r, Mapping)
+                and (
+                    r.get("is_anchor")
+                    or r.get("measurement_validity") in {"VALID_OBSERVED", "VALID_PROTECTED"}
+                )
+            ],
+        }
+    eff_max_cols = None if (metrics or all_metrics) else max_cols
+    rendered: str | None = None
+    if out_format == "gate-matrix":
+        rendered = format_comparison_gate_matrix(report, gate_spec=gate_spec)
+    elif out_format == "markdown":
+        rendered = format_comparison_markdown(report, max_cols=eff_max_cols)
     elif out_format == "table":
-        report = {**report, "_rendered_text": format_comparison_table(report)}
+        rendered = format_comparison_table(report, max_cols=eff_max_cols)
+    if rendered is not None:
+        report = {**report, "_rendered_text": rendered}
+    if out_path is not None:
+        target_out = _outside_git(Path(out_path))
+        target_out.parent.mkdir(parents=True, exist_ok=True)
+        if rendered is not None:
+            content_out = rendered if rendered.endswith("\n") else rendered + "\n"
+            target_out.write_text(content_out, encoding="utf-8")
+        else:
+            clean_rep = {k: v for k, v in report.items() if not str(k).startswith("_")}
+            target_out.write_text(json.dumps(clean_rep, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return Reply(200, report)
+
+
+def runs_cmd(
+    client: LoopLabClient,
+    *,
+    study_id: str | None = None,
+    active_only: bool = False,
+    failed_only: bool = False,
+    show_all: bool = False,
+    limit: int = 25,
+    as_json: bool = False,
+) -> Reply:
+    """Build a unified compact active/recent attempts, DAG progress, and GPU telemetry summary."""
+    from looplab.clients.tables import _fmt_duration, format_runs_table
+
+    snap = client.status(study_id=study_id, detail="full") if study_id else client.status(detail="full")
+    telemetry_devices: list[Mapping[str, Any]] = []
+    if getattr(client, "_service", None) is not None:
+        svc = client._service
+        compute = svc.compute
+        local_enabled = bool(getattr(compute, "local_enabled", True))
+        if local_enabled:
+            from looplab.adapters.compute.accelerators import GPUTelemetry
+
+            with suppress(Exception):
+                loc_snap = GPUTelemetry(ttl_s=10.0).snapshot()
+                for d_item in loc_snap.get("devices") or ():
+                    if isinstance(d_item, Mapping):
+                        telemetry_devices.append({"host_id": "local", **dict(d_item)})
+        list_cached = getattr(compute, "list_workers_cached", None)
+        if callable(list_cached):
+            with suppress(Exception):
+                for w_info in list_cached():
+                    if isinstance(w_info, Mapping):
+                        wh = str(w_info.get("host_id") or "")
+                        for gd in w_info.get("gpu_telemetry") or ():
+                            if isinstance(gd, Mapping):
+                                telemetry_devices.append({"host_id": wh, **dict(gd)})
+    elif client.http is not None:
+        with suppress(Exception):
+            t_rep = client.http.request("GET", "/api/telemetry")
+            if t_rep.status < 400 and isinstance(t_rep.body, Mapping):
+                for d_item in t_rep.body.get("devices") or ():
+                    if isinstance(d_item, Mapping):
+                        telemetry_devices.append(d_item)
+
+    dev_by_id: dict[str, Mapping[str, Any]] = {}
+    for dev in telemetry_devices:
+        did = str(dev.get("id") or "")
+        hid = str(dev.get("host_id") or "local")
+        idx = dev.get("index", dev.get("gpu_index"))
+        if did:
+            dev_by_id[did] = dev
+            if hid != "local" and not did.startswith(f"{hid}:"):
+                dev_by_id[f"{hid}:{did}"] = dev
+        if idx is not None:
+            if hid == "local":
+                dev_by_id.setdefault(f"nvidia:{idx}", dev)
+                dev_by_id.setdefault(f"gpu:{idx}", dev)
+            else:
+                dev_by_id.setdefault(f"{hid}:nvidia:{idx}", dev)
+                dev_by_id.setdefault(f"{hid}:gpu:{idx}", dev)
+
+    studies_by_id = {
+        str(s["study_id"]): s for s in (snap.get("studies") or ()) if isinstance(s, Mapping) and s.get("study_id")
+    }
+    exps_by_id = {
+        str(e["experiment_id"]): e
+        for e in (snap.get("experiments") or ())
+        if isinstance(e, Mapping) and e.get("experiment_id")
+    }
+    stages_by_att: dict[str, list[Mapping[str, Any]]] = {}
+    for st in snap.get("stages") or ():
+        if isinstance(st, Mapping) and st.get("attempt_id"):
+            stages_by_att.setdefault(str(st["attempt_id"]), []).append(st)
+
+    open_study_ids = {
+        sid for sid, s in studies_by_id.items() if s.get("state") in {"OPEN", "DRAINING"}
+    }
+    active_att_states = {"RUNNING", "STARTING", "READY", "UNKNOWN"}
+    failed_att_states = {"FAILED", "CRASHED", "TIMED_OUT"}
+
+    raw_attempts = [
+        a for a in (snap.get("attempts") or ())
+        if isinstance(a, Mapping)
+        and a.get("attempt_kind") != "eval"
+        and a.get("state") != "SUPERSEDED"
+        and (study_id is None or a.get("study_id") == study_id)
+    ]
+
+    def _is_num(val: object) -> bool:
+        return type(val) is int or (type(val) is float and isfinite(val))
+
+    run_rows: list[dict[str, Any]] = []
+    for att in raw_attempts:
+        aid = str(att.get("attempt_id") or "")
+        sid = str(att.get("study_id") or "")
+        plan = att.get("plan") if isinstance(att.get("plan"), Mapping) else {}
+        raw_state = str(att.get("state") or "UNKNOWN")
+        state = "PARKED" if (raw_state == "READY" and plan.get("parked")) else raw_state
+        is_active = raw_state in active_att_states
+        is_failed = raw_state in failed_att_states
+        if active_only and not is_active:
+            continue
+        if failed_only and not is_failed:
+            continue
+        if not (active_only or failed_only or show_all or study_id):
+            if open_study_ids and not is_active and sid not in open_study_ids:
+                continue
+
+        dedup_st: dict[str, Mapping[str, Any]] = {}
+        st_order: list[str] = []
+        for s_row in stages_by_att.get(aid, ()):
+            st_id = str(s_row.get("stage_id") or "")
+            if not st_id:
+                continue
+            if st_id not in dedup_st:
+                st_order.append(st_id)
+                dedup_st[st_id] = s_row
+            elif int(s_row.get("run_no", 1)) >= int(dedup_st[st_id].get("run_no", 1)):
+                dedup_st[st_id] = s_row
+        ordered_stages = [dedup_st[k] for k in st_order]
+        total_st = len(ordered_stages)
+        done_st = sum(1 for s in ordered_stages if s.get("state") in {"SUCCEEDED", "REUSED"})
+        reused_st = sum(1 for s in ordered_stages if s.get("state") == "REUSED")
+        cur_stage = next(
+            (s for s in ordered_stages if s.get("state") in {"RUNNING", "STARTING", "GRANTED"}),
+            None,
+        )
+        fail_stage = next(
+            (s for s in ordered_stages if s.get("state") in {"FAILED", "CRASHED", "TIMED_OUT"}),
+            None,
+        )
+        if cur_stage is not None:
+            dag_summary = f"{done_st}/{total_st} {cur_stage.get('stage_id')}:{cur_stage.get('state')}"
+        elif fail_stage is not None:
+            raw_ext = fail_stage.get("external_checkpoint")
+            ext_f = raw_ext if isinstance(raw_ext, Mapping) else {}
+            tag = "TIMEOUT" if ext_f.get("timed_out") else str(fail_stage.get("state"))
+            dag_summary = f"{done_st}/{total_st} {fail_stage.get('stage_id')}:{tag}"
+        elif total_st > 0:
+            reused_note = f" ({reused_st}R)" if reused_st > 0 else ""
+            dag_summary = f"{done_st}/{total_st} ok{reused_note}"
+        else:
+            dag_summary = "—"
+
+        focus_stage = cur_stage or fail_stage or (ordered_stages[-1] if ordered_stages else None)
+        res_ids = list((focus_stage or {}).get("reserved_resource_ids") or ())
+        accel_rids = [str(r) for r in res_ids if not str(r).startswith(("cpu:", "ram:"))]
+        host_name = "local"
+        gpu_nums: list[str] = []
+        for rid in accel_rids:
+            parts = rid.split(":")
+            if len(parts) >= 3:
+                host_name = parts[0]
+                gpu_nums.append(parts[-1])
+            elif len(parts) == 2:
+                gpu_nums.append(parts[-1])
+        if accel_rids:
+            gpu_summary = f"{host_name}:{','.join(gpu_nums)}"
+        elif focus_stage is not None and isinstance(focus_stage.get("spec"), Mapping):
+            res_spec = focus_stage["spec"].get("resources") or {}
+            req_g = int(res_spec.get("accelerator_count") or 0)
+            req_c = int(res_spec.get("cpu_cores") or 1)
+            req_h = res_spec.get("host_id") or ""
+            h_pref = f"{req_h}:" if req_h else ""
+            gpu_summary = f"{h_pref}{req_g}xGPU (queued)" if req_g > 0 else f"{h_pref}0-GPU ({req_c}c)"
+        else:
+            gpu_summary = "—"
+
+        sm_vals: list[float] = []
+        vram_used: list[float] = []
+        vram_tot: list[float] = []
+        if cur_stage is not None and accel_rids:
+            for rid in accel_rids:
+                d_match = dev_by_id.get(rid)
+                if d_match is None:
+                    continue
+                u_val = d_match.get("sm_util_pct", d_match.get("util_gpu_pct", d_match.get("utilization_gpu_pct")))
+                if _is_num(u_val):
+                    sm_vals.append(float(u_val))
+                m_u = d_match.get("vram_used_mib", d_match.get("mem_used_mib", d_match.get("memory_used_mib")))
+                m_t = d_match.get("vram_total_mib", d_match.get("mem_total_mib", d_match.get("memory_total_mib")))
+                if _is_num(m_u):
+                    vram_used.append(float(m_u))
+                if _is_num(m_t):
+                    vram_tot.append(float(m_t))
+        if sm_vals or vram_used:
+            sm_txt = f"{round(sum(sm_vals) / len(sm_vals))}%" if sm_vals else "—%"
+            if vram_used and vram_tot:
+                vr_txt = f"{max(vram_used) / 1024:.1f}/{max(vram_tot) / 1024:.1f}G"
+            elif vram_used:
+                vr_txt = f"{max(vram_used) / 1024:.1f}G"
+            else:
+                vr_txt = "—"
+            telemetry_summary = f"{sm_txt} {vr_txt}"
+        else:
+            telemetry_summary = "—"
+
+        exp = exps_by_id.get(str(att.get("experiment_id") or ""), {})
+        arm_name = str(att.get("arm_name") or exp.get("arm_name") or aid)
+        prog = att.get("progress") if isinstance(att.get("progress"), Mapping) else {}
+        if _is_num(prog.get("step")) and _is_num(prog.get("total_steps")):
+            progress_summary = f"{int(prog['step'])}/{int(prog['total_steps'])}"
+            if _is_num(prog.get("eta_s")):
+                progress_summary += f" ETA={_fmt_duration(prog['eta_s'])}"
+        else:
+            att_m = att.get("metrics") if isinstance(att.get("metrics"), Mapping) else {}
+            ep = (exp.get("eval_contract") or {}).get("endpoint") if isinstance(exp, Mapping) else None
+            if ep and _is_num(att_m.get(ep)):
+                progress_summary = f"{ep}={float(att_m[ep]):.4f}"
+            elif att_m:
+                mk, mv = next(iter(sorted(att_m.items())))
+                progress_summary = f"{mk}={float(mv):.4f}" if isinstance(mv, float) else f"{mk}={mv}"
+            else:
+                progress_summary = "—"
+
+        err_text: str | None = None
+        if fail_stage is not None:
+            f_ext = (
+                fail_stage.get("external_checkpoint")
+                if isinstance(fail_stage.get("external_checkpoint"), Mapping)
+                else {}
+            )
+            err_raw = f_ext.get("settlement_error") or f_ext.get("preparation_error")
+            if err_raw:
+                err_text = str(err_raw)
+            elif f_ext.get("timed_out"):
+                err_text = f"TIMED_OUT ({fail_stage.get('stage_id')})"
+            elif fail_stage.get("exit_code") is not None:
+                err_text = f"exit={fail_stage.get('exit_code')} ({fail_stage.get('stage_id')})"
+
+        state_rank = {
+            "RUNNING": 0, "STARTING": 1, "UNKNOWN": 2, "READY": 3, "PARKED": 4,
+            "FAILED": 5, "CRASHED": 5, "TIMED_OUT": 5, "SUCCEEDED": 6, "REUSED": 6, "CANCELLED": 7,
+        }.get(state, 8)
+        run_rows.append({
+            "study_id": sid,
+            "attempt_id": aid,
+            "arm_name": arm_name,
+            "state": state,
+            "dag_summary": dag_summary,
+            "active_stage": cur_stage.get("stage_id") if cur_stage is not None else None,
+            "host_id": host_name if accel_rids else None,
+            "gpu_summary": gpu_summary,
+            "telemetry_summary": telemetry_summary,
+            "progress_summary": progress_summary,
+            "measurement_validity": str(att.get("measurement_validity") or "NOT_MEASURED"),
+            "scientific_assessment": str(att.get("scientific_assessment") or "PENDING"),
+            "error": err_text,
+            "_sort": (state_rank, -int(att.get("attempt_no", 1)), sid, arm_name),
+        })
+
+    run_rows.sort(key=lambda r: r["_sort"])
+    max_items = max(1, int(limit))
+    selected = run_rows[:max_items]
+    for r in selected:
+        r.pop("_sort", None)
+    body: dict[str, Any] = {
+        "schema": "looplab.runs/v1",
+        "study_id": study_id,
+        "count": len(selected),
+        "total_matched": len(run_rows),
+        "runs": selected,
+    }
+    if not as_json:
+        body["_rendered_text"] = format_runs_table(body)
+    return Reply(200, body)
 
 
 def knowledge_query_cmd(
@@ -5426,10 +6085,14 @@ def logs_cmd(
 
     terminal_states = {"SUCCEEDED", "REUSED", "FAILED", "CRASHED", "CANCELLED", "TIMED_OUT", "SKIPPED", "SUPERSEDED"}
     body = dict(rep.body)
+    exit_part = f" exit_code={body.get('exit_code')}" if body.get("exit_code") is not None else ""
     header = (
         f"# attempt={body.get('attempt_id')} stage={body.get('stage_id')} "
-        f"state={body.get('state')} size_bytes={body.get('size_bytes')}"
+        f"state={body.get('state')}{exit_part} size_bytes={body.get('size_bytes')}"
     )
+    diag_err = body.get("settlement_error") or body.get("preparation_error")
+    if diag_err:
+        header += f"\n# diagnostic={diag_err}"
     if not follow:
         text_val = str(body.get("text") or "")
         rendered = header + "\n" + text_val if text_val else header + "\n(empty log)\n"
@@ -5645,6 +6308,11 @@ def run_doctor(
         resolved_state = initial_state
 
     disk_anchor = resolved_state if resolved_state.exists() else resolved_state.parent
+    anchor_dev: int | None = None
+    try:
+        anchor_dev = os.stat(disk_anchor).st_dev
+    except OSError:
+        anchor_dev = None
     try:
         usage = shutil.disk_usage(disk_anchor)
         free_gib = round(usage.free / (1024**3), 2)
@@ -5655,6 +6323,32 @@ def run_doctor(
     except OSError as exc:
         checks.append({"check": "disk_space", "ok": False, "error": str(exc)})
         warnings.append(f"Could not inspect disk space: {exc}")
+
+    seen_devs: set[int] = {anchor_dev} if anchor_dev is not None else set()
+    for sys_label, sys_path_str, warn_gib in (("root_disk", "/", 15.0), ("shm_disk", "/dev/shm", 5.0)):
+        sys_p = Path(sys_path_str)
+        if not sys_p.exists():
+            continue
+        try:
+            sys_dev = os.stat(sys_p).st_dev
+            if sys_dev in seen_devs:
+                continue
+            seen_devs.add(sys_dev)
+            sys_usage = shutil.disk_usage(sys_p)
+            sys_free = round(sys_usage.free / (1024**3), 2)
+            sys_ok = sys_free >= min_free_gib
+            checks.append({
+                "check": sys_label,
+                "path": sys_path_str,
+                "ok": sys_ok and sys_free >= warn_gib,
+                "free_gib": sys_free,
+            })
+            if not sys_ok:
+                errors.append(f"Low disk space at {sys_path_str}: {sys_free} GiB free (< {min_free_gib} GiB)")
+            elif sys_free < warn_gib:
+                warnings.append(f"Tight disk space at {sys_path_str}: {sys_free} GiB free (< {warn_gib} GiB advisory)")
+        except OSError:
+            continue
 
     if resolved_state.is_dir():
         import sqlite3
@@ -5820,6 +6514,49 @@ def run_doctor(
                 f"Active accelerator study {sid!r} has prefetch_depth=0; "
                 "consider 'll amend' or '--preset heavy-gpu-ddp' to avoid inter-run idle gaps"
             )
+
+        # Check 3b: remote_workers health & disk pressure
+        worker_rows: list[Mapping[str, Any]] = []
+        if getattr(probe_client, "_service", None) is not None:
+            list_fn = getattr(probe_client._service.compute, "list_workers", None)
+            if callable(list_fn):
+                with suppress(Exception):
+                    worker_rows = [w for w in list_fn(refresh=True) if isinstance(w, Mapping)]
+        elif probe_client.http is not None:
+            with suppress(Exception):
+                w_resp = probe_client.http.request("GET", "/api/workers?refresh=true")
+                if w_resp.status < 400 and isinstance(w_resp.body, Mapping):
+                    worker_rows = [w for w in (w_resp.body.get("workers") or ()) if isinstance(w, Mapping)]
+        if worker_rows:
+            offline_hosts: list[str] = []
+            pressured_hosts: list[str] = []
+            for w_row in worker_rows:
+                wh = str(w_row.get("host_id") or "?")
+                wst = str(w_row.get("status") or "unknown")
+                wpress = w_row.get("pressure") if isinstance(w_row.get("pressure"), Mapping) else {}
+                if wst != "online":
+                    offline_hosts.append(wh)
+                    warnings.append(
+                        f"Remote worker {wh!r} ({w_row.get('url')}) is {wst}: {w_row.get('error') or 'unreachable'}"
+                    )
+                elif (
+                    wpress.get("disk_pressure")
+                    or wpress.get("admitting") is False
+                    or wpress.get("root_low")
+                    or wpress.get("shm_low")
+                ):
+                    pressured_hosts.append(wh)
+                    warnings.append(
+                        f"Remote worker {wh!r} reports disk pressure {dict(wpress)} (disks={w_row.get('disks')})"
+                    )
+            checks.append({
+                "check": "remote_workers",
+                "ok": not offline_hosts and not pressured_hosts,
+                "count": len(worker_rows),
+                "online": len(worker_rows) - len(offline_hosts),
+                "offline": offline_hosts,
+                "disk_pressure": pressured_hosts,
+            })
     elif is_auth_refusal:
         checks.append({
             "check": "control_plane",
@@ -6142,14 +6879,22 @@ def main(
         if verb == "worker" and getattr(options, "worker_action", "serve") == "serve":
             from looplab.adapters.compute.remote_worker import serve_worker
 
-            serve_worker(
-                host=options.host,
-                port=options.port,
-                host_id=options.host_id,
-                state_dir=options.state_dir,
-                token=options.token,
-                token_file=options.token_file,
-            )
+            w_kwargs: dict[str, Any] = {
+                "host": options.host,
+                "port": options.port,
+                "host_id": options.host_id,
+                "token": options.token,
+                "token_file": options.token_file,
+                "term_grace_s": float(getattr(options, "term_grace_s", 3.0)),
+                "disk_watch_paths": tuple(getattr(options, "disk_watch_paths", ()) or ()),
+                "min_root_free_gib": float(getattr(options, "min_root_free_gib", 15.0)),
+                "min_shm_free_gib": float(getattr(options, "min_shm_free_gib", 5.0)),
+                "min_state_free_gib": float(getattr(options, "min_state_free_gib", 2.0)),
+                "min_free_disk_gib": getattr(options, "min_free_disk_gib", None),
+            }
+            if had_explicit_state_dir and options.state_dir is not None:
+                w_kwargs["state_dir"] = options.state_dir
+            serve_worker(**w_kwargs)
             return 0
         if verb in {"serve", "ui", "recover-local"}:
             from looplab.clients.http_server import _socket_lock
@@ -6189,12 +6934,31 @@ def main(
         if verb == "worker":
             reply = _worker_remote_cmd(options, active)
             return _print_reply(verb, reply, as_json=options.as_json, out=target, as_table=as_table)
+        if verb in {"runs", "ps"}:
+            eff_study = getattr(options, "study_id", None) or getattr(options, "study_pos", None)
+            reply = runs_cmd(
+                active,
+                study_id=eff_study,
+                active_only=bool(getattr(options, "active", False)),
+                failed_only=bool(getattr(options, "failed", False)),
+                show_all=bool(getattr(options, "show_all", False)),
+                limit=int(getattr(options, "limit", 25)),
+                as_json=bool(options.as_json),
+            )
+            return _print_reply(verb, reply, as_json=options.as_json, out=target, as_table=as_table)
         if verb == "logs" or (verb == "stage" and getattr(options, "stage_action", None) == "logs"):
+            pos_aid = getattr(options, "attempt_id", None)
+            flag_aid = getattr(options, "attempt_flag", None)
+            if pos_aid and flag_aid and pos_aid != flag_aid:
+                raise ValueError("Specify either positional <attempt_id> or --attempt, not conflicting values")
+            resolved_log_aid = flag_aid or pos_aid
+            if not resolved_log_aid:
+                raise ValueError("Provide an attempt ID (positional <attempt_id> or --attempt <attempt_id>)")
             sdir_opt = Path(options.state_dir) if had_explicit_state_dir and getattr(options, "state_dir", None) else None
             if getattr(options, "follow", False) and not options.as_json:
                 reply = logs_cmd(
                     active,
-                    attempt_ref=options.attempt_id,
+                    attempt_ref=resolved_log_aid,
                     stage_id=options.stage_id,
                     study_id=options.study_id,
                     offset=options.offset,
@@ -6211,7 +6975,7 @@ def main(
             else:
                 reply = logs_cmd(
                     active,
-                    attempt_ref=options.attempt_id,
+                    attempt_ref=resolved_log_aid,
                     stage_id=options.stage_id,
                     study_id=options.study_id,
                     offset=options.offset,
@@ -6247,6 +7011,10 @@ def main(
                 gate_ref=options.gate,
                 workspace=options.workspace,
                 out_format=eff_fmt,
+                out_path=getattr(options, "out", None),
+                all_metrics=bool(getattr(options, "all_metrics", False)),
+                max_cols=int(getattr(options, "max_cols", 12)),
+                valid_only=bool(getattr(options, "valid_only", False)),
             )
         elif verb == "knowledge":
             reply = _knowledge_cmd(options, active)
@@ -6256,7 +7024,7 @@ def main(
             reply = _eval_cmd(options, active)
         elif verb == "review":
             reply = _review_cmd(options, active)
-        elif verb == "stage" and getattr(options, "stage_action", None) == "retry":
+        elif verb == "retry-stage" or (verb == "stage" and getattr(options, "stage_action", None) == "retry"):
             reply = _stage_retry(options, active)
         elif verb == "stage" and getattr(options, "stage_action", None) == "cleanup":
             reply = _stage_cleanup(options, active)

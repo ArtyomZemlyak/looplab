@@ -430,7 +430,10 @@ class StageDAG:
         trees = self._inputs(stage, attempt.source, attempt.producers, attempt.input_artifacts)
         code = attempt.code_digest
         if isinstance(code, Mapping):
-            code = code.get(stage.stage_id, attempt.snapshot_digest)
+            stage_src = stage.source_ref.sha256 if stage.source_ref is not None else attempt.snapshot_digest
+            code = code.get(stage.stage_id, stage_src)
+        elif code is None and stage.source_ref is not None:
+            code = stage.source_ref.sha256
         dependencies = {
             parent: (attempt.producers[parent].key, attempt.producers[parent].outputs)
             for parent in stage.needs

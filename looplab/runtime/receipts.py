@@ -7,8 +7,12 @@ from datetime import datetime, timezone
 from hashlib import sha256
 import json
 from math import isfinite
+import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
+import sys
 from typing import Any
 
 from looplab.core.ports import ArtifactStore
@@ -151,30 +155,247 @@ def _strip_local_uri_scheme(uri: str) -> Path | None:
     return Path(uri)
 
 
-def verify_output_receipt_local(receipt: Mapping[str, object], *, check_hash: bool = True) -> bool:
-    """Verify that a local or durable filesystem target in an output receipt matches bytes and SHA-256."""
-    validated = validate_output_receipt(receipt)
-    # Prefer fast local NVMe/tmpfs local_uri before touching potentially slow FUSE durable_uri.
-    candidates = [
-        path for raw in (validated.get("local_uri"), validated.get("durable_uri"))
-        if isinstance(raw, str) and (path := _strip_local_uri_scheme(raw)) is not None
-    ]
-    if not candidates:
-        return False
-    for target in candidates:
+_SUBPROCESS_VERIFY_SCRIPT = (
+    "import hashlib, json, os, stat, sys\n"
+    "path, exp_bytes, exp_sha = sys.argv[1], int(sys.argv[2]), sys.argv[3]\n"
+    "try:\n"
+    "    st = os.stat(path)\n"
+    "except OSError:\n"
+    "    print(json.dumps({'ok': False, 'reason': 'missing'}))\n"
+    "    raise SystemExit(0)\n"
+    "if not stat.S_ISREG(st.st_mode):\n"
+    "    print(json.dumps({'ok': False, 'reason': 'not_regular_file'}))\n"
+    "    raise SystemExit(0)\n"
+    "if st.st_size != exp_bytes:\n"
+    "    print(json.dumps({'ok': False, 'reason': 'size_mismatch', 'actual_bytes': st.st_size}))\n"
+    "    raise SystemExit(0)\n"
+    "if exp_sha:\n"
+    "    h = hashlib.sha256()\n"
+    "    with open(path, 'rb') as fp:\n"
+    "        while True:\n"
+    "            chunk = fp.read(1048576)\n"
+    "            if not chunk:\n"
+    "                break\n"
+    "            h.update(chunk)\n"
+    "    if h.hexdigest() != exp_sha:\n"
+    "        print(json.dumps({'ok': False, 'reason': 'sha256_mismatch', 'actual_sha256': h.hexdigest()}))\n"
+    "        raise SystemExit(0)\n"
+    "print(json.dumps({'ok': True, 'st_dev': st.st_dev, 'st_ino': st.st_ino, 'realpath': os.path.realpath(path)}))\n"
+)
+
+
+def _verify_file_bounded(
+    target: Path,
+    *,
+    expected_bytes: int,
+    expected_sha256: str | None,
+    timeout_s: float | None = 30.0,
+) -> dict[str, Any]:
+    """Verify file size and SHA-256 directly or inside a timeout-bounded subprocess for FUSE safety."""
+    if timeout_s is None:
+        try:
+            st = target.stat()
+        except OSError:
+            return {"ok": False, "reason": "missing"}
         if not target.is_file():
-            continue
-        if target.stat().st_size != validated["bytes"]:
-            return False
-        if check_hash:
+            return {"ok": False, "reason": "not_regular_file"}
+        if st.st_size != expected_bytes:
+            return {"ok": False, "reason": "size_mismatch", "actual_bytes": st.st_size}
+        if expected_sha256:
             hasher = sha256()
             with target.open("rb") as stream:
                 while chunk := stream.read(1024 * 1024):
                     hasher.update(chunk)
-            if hasher.hexdigest() != validated["sha256"]:
-                return False
-        return True
+            if hasher.hexdigest() != expected_sha256:
+                return {"ok": False, "reason": "sha256_mismatch"}
+        return {"ok": True, "st_dev": st.st_dev, "st_ino": st.st_ino, "realpath": os.path.realpath(target)}
+    if not isfinite(timeout_s) or timeout_s <= 0:
+        raise ValueError("timeout_s must be positive and finite when provided")
+    try:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-S",
+                "-c",
+                _SUBPROCESS_VERIFY_SCRIPT,
+                str(target),
+                str(expected_bytes),
+                expected_sha256 or "",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=float(timeout_s),
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "reason": "verification_timeout"}
+    except OSError as exc:
+        return {"ok": False, "reason": f"subprocess_error:{exc}"}
+    if proc.returncode != 0:
+        return {"ok": False, "reason": "verifier_nonzero_exit"}
+    try:
+        parsed = json.loads(proc.stdout.strip() or "{}")
+    except ValueError:
+        return {"ok": False, "reason": "verifier_bad_json"}
+    return dict(parsed) if isinstance(parsed, Mapping) else {"ok": False, "reason": "verifier_bad_payload"}
+
+
+def verify_output_receipt_local(
+    receipt: Mapping[str, object],
+    *,
+    check_hash: bool = True,
+    timeout_s: float | None = 30.0,
+) -> bool:
+    """Verify that a local or durable filesystem target in an output receipt matches bytes and SHA-256."""
+    validated = validate_output_receipt(receipt)
+    # Prefer fast local NVMe/tmpfs local_uri before touching potentially slow FUSE durable_uri.
+    entries: list[tuple[str, Path]] = []
+    for key in ("local_uri", "durable_uri"):
+        raw = validated.get(key)
+        if isinstance(raw, str) and (path := _strip_local_uri_scheme(raw)) is not None:
+            entries.append((key, path))
+    if not entries:
+        return False
+    expected_sha = validated["sha256"] if check_hash else None
+    for key, target in entries:
+        res = _verify_file_bounded(
+            target,
+            expected_bytes=validated["bytes"],
+            expected_sha256=expected_sha,
+            timeout_s=(timeout_s if key == "durable_uri" else None),
+        )
+        if res.get("reason") in {"missing", "not_regular_file"}:
+            continue
+        return bool(res.get("ok"))
     return False
+
+
+def _local_entry_bytes(path: Path) -> int:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return 0
+    if not path.is_symlink() and path.is_dir():
+        total = 0
+        for root_dir, _dirs, files in os.walk(path, followlinks=False):
+            for fname in files:
+                try:
+                    total += os.lstat(os.path.join(root_dir, fname)).st_size
+                except OSError:
+                    continue
+        return total
+    return int(st.st_size)
+
+
+def prune_local_if_durable_verified(
+    receipt: Mapping[str, object] | str | Path,
+    *,
+    extra_local_paths: Sequence[str | Path] = (),
+    sibling_patterns: Sequence[str] = (),
+    timeout_s: float = 30.0,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Prune local artifact copy only after FUSE-safe bounded verification of durable_uri size and SHA-256."""
+    if isinstance(receipt, (str, Path)):
+        receipt_path = Path(receipt)
+        raw_text = receipt_path.read_text(encoding="utf-8")
+        loaded = json.loads(raw_text)
+    else:
+        loaded = receipt
+    validated = validate_output_receipt(loaded)
+    raw_durable = validated.get("durable_uri")
+    durable_path = _strip_local_uri_scheme(raw_durable) if isinstance(raw_durable, str) else None
+    if durable_path is None:
+        return {
+            "verified": False,
+            "pruned": False,
+            "dry_run": bool(dry_run),
+            "reason": "missing_or_unsupported_durable_uri",
+            "removed_paths": [],
+            "freed_bytes": 0,
+        }
+    ver = _verify_file_bounded(
+        durable_path,
+        expected_bytes=validated["bytes"],
+        expected_sha256=validated["sha256"],
+        timeout_s=timeout_s,
+    )
+    if not ver.get("ok"):
+        return {
+            "verified": False,
+            "pruned": False,
+            "dry_run": bool(dry_run),
+            "reason": str(ver.get("reason") or "durable_verification_failed"),
+            "removed_paths": [],
+            "freed_bytes": 0,
+        }
+    durable_dev = ver.get("st_dev")
+    durable_ino = ver.get("st_ino")
+    durable_real = str(ver.get("realpath") or "")
+
+    candidates: list[Path] = []
+    raw_local = validated.get("local_uri")
+    primary_local = _strip_local_uri_scheme(raw_local) if isinstance(raw_local, str) else None
+    if primary_local is not None:
+        candidates.append(primary_local)
+    for extra in extra_local_paths:
+        extra_str = str(extra).strip()
+        if extra_str:
+            parsed_extra = _strip_local_uri_scheme(extra_str)
+            if parsed_extra is not None:
+                candidates.append(parsed_extra)
+    if primary_local is not None and sibling_patterns:
+        parent_dir = primary_local.parent
+        if parent_dir.is_dir() and not parent_dir.is_symlink():
+            for pat in sibling_patterns:
+                if not isinstance(pat, str) or not pat.strip() or ".." in pat or "/" in pat or "\\" in pat:
+                    raise ProtocolError(ErrorCode.INVALID_REQUEST, f"Unsafe sibling pattern {pat!r}")
+                candidates.extend(sorted(parent_dir.glob(pat)))
+
+    removed_paths: list[str] = []
+    skipped_same_target: list[str] = []
+    freed_bytes = 0
+    seen_targets: set[str] = set()
+    for cand in candidates:
+        key_str = str(cand)
+        if key_str in seen_targets:
+            continue
+        seen_targets.add(key_str)
+        try:
+            st = os.lstat(cand)
+        except OSError:
+            continue
+        cand_real = os.path.realpath(cand)
+        if (st.st_dev, st.st_ino) == (durable_dev, durable_ino) or (durable_real and cand_real == durable_real):
+            skipped_same_target.append(key_str)
+            continue
+        if not cand.is_symlink() and cand.is_dir() and durable_real:
+            prefix = cand_real.rstrip(os.sep) + os.sep
+            if durable_real == cand_real or durable_real.startswith(prefix):
+                skipped_same_target.append(key_str)
+                continue
+        sz = _local_entry_bytes(cand)
+        if not dry_run:
+            try:
+                if not cand.is_symlink() and cand.is_dir():
+                    shutil.rmtree(cand)
+                else:
+                    cand.unlink()
+            except OSError:
+                continue
+        freed_bytes += sz
+        removed_paths.append(key_str)
+
+    return {
+        "verified": True,
+        "pruned": bool(removed_paths) and not dry_run,
+        "dry_run": bool(dry_run),
+        "durable_uri": str(raw_durable),
+        "sha256": validated["sha256"],
+        "removed_paths": removed_paths,
+        "skipped_same_target": skipped_same_target,
+        "freed_bytes": freed_bytes,
+    }
 
 
 def validate_domain_extension(data: object) -> dict[str, Any]:
@@ -731,6 +952,7 @@ __all__ = [
     "REPORT_CARD_SCHEMA_ID",
     "build_output_receipt",
     "build_report_bundle",
+    "prune_local_if_durable_verified",
     "render_report_bundle_markdown",
     "validate_domain_extension",
     "validate_output_receipt",

@@ -213,22 +213,23 @@ def graph_projection(snapshot: d.AuthoritySnapshot, meter: Mapping, *, collapse:
     }
 
 
-def create_app(
-    service: KernelService, *, auth: http_server.HeaderAuth | None = None, director: Director | None = None,
+def mount_json_projections(
+    app: FastAPI,
+    service: KernelService,
+    *,
+    director: Director | None = None,
     publications: PublicationOutbox | None = None,
     attempt_detail: Callable[[d.Attempt, d.AccessContext], Mapping] | None = None,
     approve_obligation: Callable[[d.Obligation, d.AccessContext, Mapping], object] | None = None,
     run_blade: Callable[[d.AccessContext, str, str, str, d.JSONMap], object] | None = None,
-) -> FastAPI:
-    """Compose the authenticated dashboard and the protocol command routes."""
-    app = http_server.create_app(service, auth=auth)
-    # Keep any acceptance verifier supplied by the operator at the composition root.
+) -> None:
+    """Mount JSON projection and pipeline routes idempotently on headless or UI FastAPI apps."""
+    if getattr(app.state, "_looplab_json_projections_mounted", False):
+        return
+    app.state._looplab_json_projections_mounted = True
     service._accept.setdefault(d.AcceptanceMode.HUMAN_APPROVAL, human_acceptance)
-
     if director is None and callable(getattr(service.blades, "active", None)):
         director = RegistryDirector(service, service.blades)
-
-    _mount_screens(app)
     _mount_overview(app, service, attempt_detail)
     _mount_pipeline(app, service, director)
     if run_blade is not None:
@@ -239,15 +240,40 @@ def create_app(
             arguments = await http_server.read_arguments(request)
             study, action = arguments.get("study_id"), arguments.get("action_id")
             inputs = arguments.get("inputs", {})
-            if (set(arguments) - {"study_id", "action_id", "inputs"}
-                or not isinstance(study, str) or not study or not isinstance(action, str)
-                or not isinstance(inputs, Mapping)):
+            if (
+                set(arguments) - {"study_id", "action_id", "inputs"}
+                or not isinstance(study, str)
+                or not study
+                or not isinstance(action, str)
+                or not isinstance(inputs, Mapping)
+            ):
                 raise _refuse("Provide the study, action ID, and optional input object")
             deliveries = await run_in_threadpool(run_blade, actor, study, blade_id, action, inputs)
             return http_server.json_response({"deliveries": deliveries})
     _mount_approval_inbox(app, service, publications)
     _mount_approval_actions(app, service, publications, approve_obligation)
     _mount_knowledge(app, service)
+
+
+def create_app(
+    service: KernelService, *, auth: http_server.HeaderAuth | None = None, director: Director | None = None,
+    publications: PublicationOutbox | None = None,
+    attempt_detail: Callable[[d.Attempt, d.AccessContext], Mapping] | None = None,
+    approve_obligation: Callable[[d.Obligation, d.AccessContext, Mapping], object] | None = None,
+    run_blade: Callable[[d.AccessContext, str, str, str, d.JSONMap], object] | None = None,
+) -> FastAPI:
+    """Compose the authenticated dashboard and the protocol command routes."""
+    app = http_server.create_app(service, auth=auth)
+    _mount_screens(app)
+    mount_json_projections(
+        app,
+        service,
+        director=director,
+        publications=publications,
+        attempt_detail=attempt_detail,
+        approve_obligation=approve_obligation,
+        run_blade=run_blade,
+    )
     return app
 
 
@@ -917,32 +943,154 @@ def _mount_knowledge(app: FastAPI, service: KernelService) -> None:
                 assigned_by_id[dev_id] = assignment
             if stage.state in {d.StageState.RUNNING, d.StageState.UNKNOWN, d.StageState.EXITED}:
                 occupied.update(ids)
-        result = dict(sampler.snapshot(reserved=reserved, occupied=occupied, unknown_occupancy=unknown))
+        compute = service.compute
+        local_enabled = bool(getattr(compute, "local_enabled", True))
+        local_models_by_idx: dict[int, str] = {}
+        local_res_fn = getattr(compute, "local_resources", None)
+        if local_enabled and callable(local_res_fn):
+            try:
+                for row in local_res_fn(d.PoolRef("local")):
+                    if isinstance(row, Mapping) and row.get("kind") == "accelerator":
+                        g_idx = row.get("gpu_index")
+                        g_mod = row.get("model")
+                        if type(g_idx) is int and isinstance(g_mod, str) and g_mod:
+                            local_models_by_idx[g_idx] = g_mod
+            except (OSError, ValueError, ProtocolError):
+                pass
+
+        if local_enabled:
+            local_reserved = {rid for rid in reserved if rid.count(":") <= 1 or rid.startswith("local:")}
+            local_occupied = {rid for rid in occupied if rid.count(":") <= 1 or rid.startswith("local:")}
+            result = dict(
+                sampler.snapshot(reserved=local_reserved, occupied=local_occupied, unknown_occupancy=unknown),
+            )
+        else:
+            result = {"status": "NO_GPU", "devices": []}
+
+        def _match_assigned(host_id: str, dev_key: str, idx_val: object) -> dict[str, str] | None:
+            if dev_key in assigned_by_id:
+                return assigned_by_id[dev_key]
+            if host_id == "local":
+                if idx_val is not None:
+                    for cand_key in (
+                        f"nvidia:{idx_val}", f"gpu:{idx_val}", f"amd:{idx_val}", f"local:nvidia:{idx_val}",
+                    ):
+                        if cand_key in assigned_by_id:
+                            return assigned_by_id[cand_key]
+                for rk, rv in assigned_by_id.items():
+                    if idx_val is not None and (rk.count(":") <= 1 or rk.startswith("local:")) and rk.endswith(
+                        f":{idx_val}",
+                    ):
+                        return rv
+                return None
+            pref = f"{host_id}:"
+            if not dev_key.startswith(pref) and f"{pref}{dev_key}" in assigned_by_id:
+                return assigned_by_id[f"{pref}{dev_key}"]
+            if idx_val is not None:
+                for cand_key in (f"{pref}nvidia:{idx_val}", f"{pref}gpu:{idx_val}", f"{pref}amd:{idx_val}"):
+                    if cand_key in assigned_by_id:
+                        return assigned_by_id[cand_key]
+            for rk, rv in assigned_by_id.items():
+                if rk.startswith(pref) and idx_val is not None and rk.endswith(f":{idx_val}"):
+                    return rv
+            return None
+
+        def _normalize_device_row(raw_dev: Mapping[str, object], *, host_id: str) -> dict[str, object]:
+            d_copy: dict[str, object] = dict(raw_dev)
+            d_copy.setdefault("host_id", host_id)
+            idx_val = d_copy.get("index", d_copy.get("gpu_index"))
+            if idx_val is not None and "index" not in d_copy:
+                d_copy["index"] = idx_val
+            raw_id = str(d_copy.get("id") or (f"nvidia:{idx_val}" if idx_val is not None else "gpu:?"))
+            if host_id != "local" and not raw_id.startswith(f"{host_id}:"):
+                raw_id = f"{host_id}:{raw_id}"
+            d_copy["id"] = raw_id
+            util_val = (
+                d_copy.get("sm_util_pct")
+                if d_copy.get("sm_util_pct") is not None
+                else d_copy.get("util_gpu_pct", d_copy.get("utilization_gpu_pct", d_copy.get("utilization_pct")))
+            )
+            if util_val is not None:
+                d_copy.setdefault("sm_util_pct", util_val)
+                d_copy.setdefault("util_gpu_pct", util_val)
+            used_val = (
+                d_copy.get("vram_used_mib")
+                if d_copy.get("vram_used_mib") is not None
+                else d_copy.get("mem_used_mib", d_copy.get("memory_used_mib"))
+            )
+            if used_val is not None:
+                d_copy.setdefault("vram_used_mib", used_val)
+                d_copy.setdefault("mem_used_mib", used_val)
+            tot_val = (
+                d_copy.get("vram_total_mib")
+                if d_copy.get("vram_total_mib") is not None
+                else d_copy.get("mem_total_mib", d_copy.get("memory_total_mib", d_copy.get("memory_mib")))
+            )
+            if tot_val is not None:
+                d_copy.setdefault("vram_total_mib", tot_val)
+                d_copy.setdefault("mem_total_mib", tot_val)
+            if not d_copy.get("model") and not d_copy.get("name"):
+                if host_id == "local" and type(idx_val) is int and idx_val in local_models_by_idx:
+                    d_copy["model"] = local_models_by_idx[idx_val]
+            matched = _match_assigned(host_id, raw_id, idx_val)
+            if matched is not None:
+                d_copy["assigned"] = matched
+                d_copy["reserved"] = True
+                if matched.get("state") in {"RUNNING", "UNKNOWN", "EXITED"}:
+                    d_copy["occupied"] = True
+                    d_copy.setdefault("state", "OCCUPIED")
+                else:
+                    d_copy.setdefault("state", "RESERVED")
+            return d_copy
+
+        enriched_devs: list[object] = []
         raw_devs = result.get("devices")
         if isinstance(raw_devs, (list, tuple)):
-            enriched_devs = []
             for dev in raw_devs:
                 if not isinstance(dev, Mapping):
                     enriched_devs.append(dev)
                     continue
-                d_copy = dict(dev)
-                dev_key = str(d_copy.get("id") or "")
-                idx_val = d_copy.get("index", d_copy.get("gpu_index"))
-                matched = assigned_by_id.get(dev_key)
-                if matched is None and idx_val is not None:
-                    for cand_key in (f"nvidia:{idx_val}", f"gpu:{idx_val}", f"amd:{idx_val}"):
-                        if cand_key in assigned_by_id:
-                            matched = assigned_by_id[cand_key]
-                            break
-                if matched is None:
-                    for rk, rv in assigned_by_id.items():
-                        if idx_val is not None and rk.endswith(f":{idx_val}"):
-                            matched = rv
-                            break
-                if matched is not None:
-                    d_copy["assigned"] = matched
-                enriched_devs.append(d_copy)
-            result["devices"] = enriched_devs
+                enriched_devs.append(_normalize_device_row(dev, host_id="local"))
+
+        hosts_summary: dict[str, dict[str, object]] = {
+            "local": {
+                "host_id": "local",
+                "local_enabled": local_enabled,
+                "status": "online" if local_enabled else "disabled",
+            },
+        }
+        list_cached_fn = getattr(compute, "list_workers_cached", None)
+        list_fn = getattr(compute, "list_workers", None)
+        remote_infos: list[Mapping[str, object]] = []
+        if callable(list_cached_fn):
+            remote_infos = list(list_cached_fn())
+        elif callable(list_fn):
+            remote_infos = list(list_fn(refresh=False))
+        for w_info in remote_infos:
+            if not isinstance(w_info, Mapping):
+                continue
+            w_host = str(w_info.get("host_id") or "").strip()
+            if not w_host:
+                continue
+            hosts_summary[w_host] = {
+                "host_id": w_host,
+                "status": w_info.get("status", "unknown"),
+                "accelerators": w_info.get("accelerators", 0),
+                "active_stages": w_info.get("active_stages", 0),
+                "disks": w_info.get("disks", {}),
+                "pressure": w_info.get("pressure", {}),
+            }
+            w_gpus = w_info.get("gpu_telemetry")
+            if isinstance(w_gpus, (list, tuple)):
+                for r_dev in w_gpus:
+                    if isinstance(r_dev, Mapping):
+                        enriched_devs.append(_normalize_device_row(r_dev, host_id=w_host))
+
+        result["devices"] = enriched_devs
+        result["local_enabled"] = local_enabled
+        result["hosts"] = hosts_summary
+        if enriched_devs and result.get("status") in {None, "NO_GPU", "UNKNOWN"}:
+            result["status"] = "LIVE"
         return http_server.json_response(result)
 
     @app.get("/api/knowledge", include_in_schema=False)

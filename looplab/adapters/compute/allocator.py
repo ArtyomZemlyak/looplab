@@ -136,7 +136,7 @@ def _prefetch_seconds(seconds: float) -> float:
 
 def _match_device_groups(
     groups: Mapping[tuple[str, str], list[JSONMap]], sizes: tuple[int, ...], anchor: str | None,
-    *, allow_same_node: bool = True,
+    *, allow_same_node: bool = True, single_host_only: bool = False,
 ) -> tuple[JSONMap, ...] | None:
     """Prefer distinct groups (multi-node / multi-island), falling back to slicing when allowed."""
     passes = (True, False) if allow_same_node else (True,)
@@ -144,9 +144,10 @@ def _match_device_groups(
         available = {key: list(members) for key, members in groups.items()}
         selected: list[JSONMap] = []
         needed_anchor = anchor
+        chosen_host: str | None = anchor if single_host_only else None
         matched = True
         for index, size in enumerate(sizes):
-            required_node = needed_anchor if index == len(sizes) - 1 else None
+            required_node = chosen_host or (needed_anchor if index == len(sizes) - 1 else None)
             chosen_key: tuple[str, str] | None = None
             for key, members in available.items():
                 if len(members) >= size and required_node in (None, key[0]):
@@ -155,6 +156,8 @@ def _match_device_groups(
             if chosen_key is None:
                 matched = False
                 break
+            if single_host_only and chosen_host is None:
+                chosen_host = chosen_key[0]
             members = available[chosen_key]
             selected.extend(members[:size])
             if not allow_same_node:
@@ -174,7 +177,7 @@ def _match_device_groups(
 
 def _device_sets(
     devices: Sequence[JSONMap], requirements: _Requirements, anchor: str | None,
-    *, allow_same_node: bool = True,
+    *, allow_same_node: bool = True, single_host_only: bool = False,
 ) -> Iterator[tuple[JSONMap, ...]]:
     # Keep one model and vendor per gang, and keep TPU chips in one slice.
     compatible: dict[tuple[str, str, str], list[JSONMap]] = defaultdict(list)
@@ -193,7 +196,10 @@ def _device_sets(
             continue
         for device in cohort:
             groups[str(device["node"]), str(device.get("group", ""))].append(device)
-        if (matched := _match_device_groups(groups, sizes, anchor, allow_same_node=allow_same_node)) is not None:
+        matched = _match_device_groups(
+            groups, sizes, anchor, allow_same_node=allow_same_node, single_host_only=single_host_only,
+        )
+        if matched is not None:
             yield matched
 
 
@@ -203,23 +209,55 @@ def _nvidia_model_name(name: str) -> str:
     return re.sub(r" \d+\s*(?:gb|gib)(?: hbm\d+e?)?$", "", name)
 
 
+def _row_sort_key(row: Mapping[str, object]) -> tuple[str, int, int, str]:
+    kind = str(row.get("kind", ""))
+    kind_rank = 0 if kind == "cpu" else (1 if kind == "ram" else (2 if kind == "accelerator" else 3))
+    idx = row.get("gpu_index")
+    idx_key = int(idx) if type(idx) is int else 10**9
+    return (str(row.get("node", "")), kind_rank, idx_key, str(row.get("id", "")))
+
+
+def _effective_reservation_mode(request: ResourceSpec, priority: int) -> str:
+    if not request.node_exclusive:
+        return "none"
+    if request.exclusive:
+        return "drain"
+    if request.node_reservation_mode is not None:
+        return request.node_reservation_mode
+    return "drain" if priority > 0 else "opportunistic"
+
+
 def _placement(
     request: ResourceSpec, inventory: InventorySnapshot, *, allowed: set[str] | None = None,
-    protected: set[str] | None = None, protected_ram: tuple[str, int] | None = None,
+    protected: set[str] | None = None,
+    protected_ram: Mapping[str, int] | tuple[str, int] | None = None,
     allow_same_node_groups: bool = True,
+    single_host_only: bool = False,
+    required_host_id: str | None = None,
+    node_order_hint: Mapping[str, float] | None = None,
 ) -> AllocationPlan | NoPlacement:
     try:
         requirements = _requirements(request)
     except ValueError as exc:
         return NoPlacement(str(exc), retryable=False)
+    effective_host = required_host_id or request.host_id
     cpus: dict[str, list[JSONMap]] = defaultdict(list)
     anchors: dict[str, JSONMap] = {}
     devices = []
+    pressure_nodes: set[str] = set()
+    for row in inventory.resources:
+        node = str(row["node"])
+        if effective_host and node != effective_host:
+            continue
+        if row.get("disk_pressure") is True or row.get("admitting") is False:
+            pressure_nodes.add(node)
     for row in inventory.resources:
         identity, node = str(row["id"]), str(row["node"])
-        if row.get("busy") or (request.node_exclusive and row.get("node_busy")):
+        if effective_host and node != effective_host:
             continue
-        if request.host_id and node != request.host_id:
+        if node in pressure_nodes:
+            continue
+        if row.get("busy") or (request.node_exclusive and row.get("node_busy")):
             continue
         if request.slurm_partition and row.get("slurm_partition") != request.slurm_partition:
             continue
@@ -255,17 +293,34 @@ def _placement(
                 continue
             if int(row.get("memory_mib", 0)) >= request.accelerator_memory_mib:
                 devices.append(row)
-    for node in sorted(anchors) if request.cpu_cores or request.ram_mib else (None,):
+    if request.cpu_cores or request.ram_mib:
+        if node_order_hint is not None:
+            candidate_nodes: Sequence[str | None] = sorted(
+                anchors,
+                key=lambda n: (bool(anchors[n].get("node_busy")), float(node_order_hint.get(n, 0.0)), n),
+            )
+        elif request.node_exclusive:
+            candidate_nodes = sorted(anchors, key=lambda n: (bool(anchors[n].get("node_busy")), n))
+        else:
+            candidate_nodes = sorted(anchors)
+    else:
+        candidate_nodes = (None,)
+    for node in candidate_nodes:
         base: list[JSONMap] = []
         if node is not None:
             ram = int(anchors[node]["free_ram_mib"])
-            if protected_ram is not None and node == protected_ram[0]:
-                ram -= protected_ram[1]
+            if isinstance(protected_ram, Mapping):
+                ram -= int(protected_ram.get(node, 0))
+            elif isinstance(protected_ram, tuple) and node == protected_ram[0]:
+                ram -= int(protected_ram[1])
             if len(cpus[node]) < request.cpu_cores or ram < request.ram_mib:
                 continue
             base = cpus[node][:request.cpu_cores] or [anchors[node]]
         gangs = (
-            _device_sets(devices, requirements, node, allow_same_node=allow_same_node_groups)
+            _device_sets(
+                devices, requirements, node,
+                allow_same_node=allow_same_node_groups, single_host_only=single_host_only,
+            )
             if requirements.count else iter(((),))
         )
         for gang in gangs:
@@ -276,11 +331,21 @@ def _placement(
                 continue
             ids = tuple(sorted(str(row["id"]) for row in (*base, *gang)))
             return AllocationPlan(inventory.pool, inventory.inventory_rev, ids, request)
+    if pressure_nodes and not anchors:
+        return NoPlacement(
+            f"disk_pressure on host(s): {', '.join(sorted(pressure_nodes))}", retryable=True,
+        )
     return NoPlacement("No available resources match the requested topology")
 
 
 def _static_inventory_digest(rows: Sequence[JSONMap]) -> str:
-    dynamic = {"gpu_index", "externally_busy", "external_pids", "busy", "node_busy", "free_ram_mib"}
+    dynamic = {
+        "gpu_index", "externally_busy", "external_pids", "busy", "node_busy", "free_ram_mib",
+        "sm_util_pct", "util_gpu_pct", "mem_util_pct", "util_mem_pct",
+        "vram_used_mib", "mem_used_mib", "vram_total_mib", "mem_total_mib",
+        "power_w", "temperature_c", "age_s", "status", "disk_pressure", "disk_free_gib",
+        "disk_free_gib_by_path", "admitting",
+    }
     return content_digest([{k: v for k, v in row.items() if k not in dynamic} for row in rows])
 
 
@@ -355,10 +420,17 @@ class GangResourceAllocator:
             if row["kind"] == "cpu":
                 nodes[str(row["node"])] = row
         rows.extend({"id": f"ram:{node}", "kind": "ram", "node": node, "ram_mib": info["ram_mib"],
-                     "slurm_partition": info.get("slurm_partition")} for node, info in nodes.items())
+                     "slurm_partition": info.get("slurm_partition"),
+                     **({"disk_pressure": True} if info.get("disk_pressure") is True else {}),
+                     **({"admitting": False} if info.get("admitting") is False else {})}
+                    for node, info in nodes.items())
         if len({row["id"] for row in rows}) != len(rows):
             raise ValueError("Physical resource IDs must be unique in the inventory")
-        return tuple(sorted(rows, key=lambda row: str(row["id"])))
+        return tuple(sorted(rows, key=_row_sort_key))
+
+    @property
+    def _single_host_only(self) -> bool:
+        return bool(getattr(self.provider, "single_host_only", False))
 
     @staticmethod
     def _inventory(db: sqlite3.Connection, pool: PoolRef, rows: tuple[JSONMap, ...]) -> InventorySnapshot:
@@ -394,6 +466,9 @@ class GangResourceAllocator:
         return InventorySnapshot(pool, inventory_rev or _static_inventory_digest(rows), projected)
 
     def inventory(self, pool: PoolRef) -> InventorySnapshot:
+        inv_cache = getattr(self.provider, "invalidate_host_cache", None)
+        if callable(inv_cache):
+            inv_cache()
         rows = self._rows(pool)
         with self._transaction() as db:
             return self._inventory(db, pool, rows)
@@ -406,9 +481,13 @@ class GangResourceAllocator:
     def plan(
         self, request: ResourceSpec, inventory: InventorySnapshot, *,
         allow_same_node_groups: bool | None = None,
+        required_host_id: str | None = None,
     ) -> AllocationPlan | NoPlacement:
         allow = self.allow_same_node_groups if allow_same_node_groups is None else allow_same_node_groups
-        return _placement(request, inventory, allow_same_node_groups=allow)
+        return _placement(
+            request, inventory, allow_same_node_groups=allow,
+            single_host_only=self._single_host_only, required_host_id=required_host_id,
+        )
 
     @staticmethod
     def _held_reservations(db: sqlite3.Connection) -> tuple[tuple[AllocationPlan, str, str], ...]:
@@ -417,9 +496,37 @@ class GangResourceAllocator:
             for record in db.execute("SELECT id, state, plan FROM reservations WHERE state != 'RELEASED'")
         )
 
+    @staticmethod
+    def _node_shadow_drain_s(
+        held: Sequence[tuple[AllocationPlan, str, str]],
+        inventory: InventorySnapshot,
+        running_eta_s: Mapping[ReservationRef, float] | None,
+    ) -> dict[str, float]:
+        """Compute estimated remaining busy time per node (infinity if an active reservation has unknown ETA)."""
+        by_id = {str(row["id"]): str(row["node"]) for row in inventory.resources}
+        etas = {ref.reservation_id: float(val) for ref, val in (running_eta_s or {}).items() if isfinite(float(val))}
+        shadow: dict[str, float] = {}
+        for row in inventory.resources:
+            shadow.setdefault(str(row["node"]), 0.0)
+        for plan, _state, rid in held:
+            nodes = {by_id[item] for item in plan.resource_ids if item in by_id}
+            rem = etas.get(rid)
+            holds_accel = plan.request.accelerator_count > 0 or plan.request.node_exclusive
+            for node in nodes:
+                cur = shadow.get(node, 0.0)
+                if rem is None:
+                    if holds_accel:
+                        shadow[node] = float("inf")
+                elif isfinite(cur):
+                    shadow[node] = max(cur, max(0.0, rem))
+        return shadow
+
     def plan_for(
         self, request: ResourceSpec, pool: PoolRef, key: ActionKey, *,
         allow_same_node_groups: bool | None = None, priority: int | None = None,
+        required_host_id: str | None = None,
+        running_eta_s: Mapping[ReservationRef, float] | None = None,
+        request_duration_s: float | None = None,
     ) -> AllocationPlan | NoPlacement:
         """Plan placement while respecting any higher-priority or aged reservation ahead of key in the queue."""
         allow = self.allow_same_node_groups if allow_same_node_groups is None else allow_same_node_groups
@@ -431,12 +538,15 @@ class GangResourceAllocator:
             inventory = self._project_inventory(pool, rows, active)
             queue = self._queue(db, pool)
             req_prio = self._requester_priority(queue, key.action_id, priority)
+            shadow = self._node_shadow_drain_s(held, inventory, running_eta_s)
             protected, ram = self._blocking_protection(
                 queue, inventory, active, own_active,
                 requester_id=key.action_id, requester_priority=req_prio, allow_same_node_groups=allow,
+                requester_request=request, shadow_drain_s=shadow, request_duration_s=request_duration_s,
             )
             return _placement(
                 request, inventory, protected=protected, protected_ram=ram, allow_same_node_groups=allow,
+                single_host_only=self._single_host_only, required_host_id=required_host_id,
             )
 
     @staticmethod
@@ -478,7 +588,7 @@ class GangResourceAllocator:
             inventory.resources,
             key=lambda row: (
                 not bool(row.get("busy")) if row["kind"] == "cpu" else bool(row.get("busy")),
-                str(row["id"]),
+                *_row_sort_key(row),
             ),
         )
         # Only truly foreign external processes (not our own active reservations whose PIDs also
@@ -500,20 +610,29 @@ class GangResourceAllocator:
         requester_id: str | None = None, requester_priority: int | None = None,
     ) -> tuple[sqlite3.Row, AllocationPlan] | None:
         allow = self.allow_same_node_groups if allow_same_node_groups is None else allow_same_node_groups
+        single_host = self._single_host_only
         now = self._clock()
         static = self._empty_host_inventory(inventory, active)
         for row in queue:
             if requester_id is not None and row["id"] == requester_id:
                 continue
-            higher_prio = requester_priority is not None and int(row["priority"]) > requester_priority
+            row_prio = int(row["priority"])
+            higher_prio = requester_priority is not None and row_prio > requester_priority
             is_aged = not (0 <= now - row["queued_at"] < self.aging_s)
+            request = ResourceSpec(**json.loads(row["request"]))
+            mode = _effective_reservation_mode(request, row_prio)
+            live = _placement(
+                request, inventory, allow_same_node_groups=allow, single_host_only=single_host,
+            )
+            if isinstance(live, AllocationPlan) and (higher_prio or is_aged or mode == "opportunistic"):
+                return row, live
             if not higher_prio and not is_aged:
                 continue
-            request = ResourceSpec(**json.loads(row["request"]))
-            live = _placement(request, inventory, allow_same_node_groups=allow)
-            if isinstance(live, AllocationPlan):
-                return row, live
-            candidate = _placement(request, static, allow_same_node_groups=allow)
+            if mode == "opportunistic":
+                continue
+            candidate = _placement(
+                request, static, allow_same_node_groups=allow, single_host_only=single_host,
+            )
             if isinstance(candidate, AllocationPlan):
                 return row, candidate
         return None
@@ -522,42 +641,78 @@ class GangResourceAllocator:
         self, queue: Sequence[sqlite3.Row], inventory: InventorySnapshot,
         active: Sequence[AllocationPlan], own_active: Sequence[AllocationPlan], *,
         requester_id: str, requester_priority: int, allow_same_node_groups: bool | None = None,
-    ) -> tuple[set[str] | None, tuple[str, int] | None]:
-        """Accumulate resource protection from all strictly higher-priority or aged queue entries ahead of requester."""
+        requester_request: ResourceSpec | None = None,
+        shadow_drain_s: Mapping[str, float] | None = None,
+        request_duration_s: float | None = None,
+    ) -> tuple[set[str] | None, dict[str, int] | None]:
+        """Accumulate resource protection from higher-priority, aged, or ready quiet-slot entries ahead of requester."""
         allow = self.allow_same_node_groups if allow_same_node_groups is None else allow_same_node_groups
+        single_host = self._single_host_only
         now = self._clock()
         static = self._empty_host_inventory(inventory, own_active)
         accum_protected: set[str] = set()
         accum_ram: dict[str, int] = defaultdict(int)
         for row in queue:
-            if row["id"] == requester_id or int(row["priority"]) < requester_priority:
-                # Queue is ordered by priority DESC, sequence ASC: only entries strictly ahead of requester
-                # (with priority > requester_priority, or equal priority and earlier sequence) can block it.
+            row_prio = int(row["priority"])
+            if row["id"] == requester_id or row_prio < requester_priority:
                 break
-            higher_prio = int(row["priority"]) > requester_priority
+            higher_prio = row_prio > requester_priority
             is_aged = not (0 <= now - row["queued_at"] < self.aging_s)
+            waiter_req = ResourceSpec(**json.loads(row["request"]))
+            mode = _effective_reservation_mode(waiter_req, row_prio)
+            live_hold = _placement(
+                waiter_req, inventory, allow_same_node_groups=allow, single_host_only=single_host,
+            )
+            # Quiet-Slot Interception: if a node_exclusive waiter ahead in queue CAN run on a quiet host right now,
+            # protect that quiet host immediately so later-queued normal jobs do not steal the quiet window.
+            if waiter_req.node_exclusive and isinstance(live_hold, AllocationPlan):
+                prot, ram = self._protection(live_hold, inventory, active)
+                accum_protected.update(prot)
+                if ram is not None:
+                    accum_ram[ram[0]] += ram[1]
+                if not higher_prio:
+                    break
+                continue
             if not higher_prio and not is_aged:
                 continue
-            request = ResourceSpec(**json.loads(row["request"]))
-            hold = _placement(request, inventory, allow_same_node_groups=allow)
+            if waiter_req.node_exclusive:
+                if mode == "opportunistic":
+                    # Never block free GPUs or 0-GPU CPU work on busy hosts in opportunistic mode.
+                    continue
+                if mode == "backfill" and requester_request is not None and not requester_request.node_exclusive:
+                    # Always allow 0-GPU CPU backfill while the target host is busy.
+                    if requester_request.accelerator_count == 0:
+                        continue
+            hold: AllocationPlan | NoPlacement = live_hold
             if not isinstance(hold, AllocationPlan):
-                hold = _placement(request, static, allow_same_node_groups=allow)
+                hold = _placement(
+                    waiter_req, static, allow_same_node_groups=allow, single_host_only=single_host,
+                    node_order_hint=shadow_drain_s,
+                )
             if isinstance(hold, AllocationPlan):
+                if (
+                    waiter_req.node_exclusive
+                    and mode == "backfill"
+                    and requester_request is not None
+                    and not requester_request.node_exclusive
+                    and request_duration_s is not None
+                    and shadow_drain_s is not None
+                ):
+                    by_id = {str(r["id"]): str(r["node"]) for r in inventory.resources}
+                    target_nodes = {by_id[item] for item in hold.resource_ids if item in by_id}
+                    if target_nodes:
+                        min_rem = min(shadow_drain_s.get(n, 0.0) for n in target_nodes)
+                        if isfinite(min_rem) and float(request_duration_s) <= min_rem - 60.0:
+                            continue
                 prot, ram = self._protection(hold, inventory, active)
                 accum_protected.update(prot)
                 if ram is not None:
                     accum_ram[ram[0]] += ram[1]
-                # A single aged/higher-priority blocker is enough unless multiple nodes/GPUs are held;
-                # stop after the first aged blocker to match classic head-of-line aging semantics,
-                # while keeping all strictly higher-priority blockers protected.
                 if is_aged and not higher_prio:
                     break
         if not accum_protected and not accum_ram:
             return None, None
-        ram_tuple = next(iter(accum_ram.items())) if len(accum_ram) == 1 else (
-            max(accum_ram.items(), key=lambda kv: kv[1]) if accum_ram else None
-        )
-        return accum_protected or None, ram_tuple
+        return accum_protected or None, dict(accum_ram) if accum_ram else None
 
     @staticmethod
     def _protection(
@@ -585,6 +740,9 @@ class GangResourceAllocator:
 
     def reserve(
         self, plan: AllocationPlan, key: ActionKey, *, priority: int | None = None,
+        required_host_id: str | None = None,
+        running_eta_s: Mapping[ReservationRef, float] | None = None,
+        request_duration_s: float | None = None,
     ) -> ReservationReceipt:
         if not key.action_id:
             raise ProtocolError(ErrorCode.INVALID_REQUEST, "A reservation needs an action key")
@@ -606,15 +764,19 @@ class GangResourceAllocator:
                 raise ProtocolError(ErrorCode.IDEMPOTENCY_PAYLOAD_MISMATCH, "Queued request changed")
             queue = self._queue(db, plan.pool)
             req_prio = self._requester_priority(queue, key.action_id, priority)
+            shadow = self._node_shadow_drain_s(held, inventory, running_eta_s)
             protected, ram = self._blocking_protection(
                 queue, inventory, active, own_active,
                 requester_id=key.action_id, requester_priority=req_prio,
                 allow_same_node_groups=self.allow_same_node_groups,
+                requester_request=plan.request, shadow_drain_s=shadow,
+                request_duration_s=request_duration_s,
             )
             current = _placement(
                 plan.request, inventory, allowed=set(plan.resource_ids),
                 protected=protected, protected_ram=ram,
                 allow_same_node_groups=self.allow_same_node_groups,
+                single_host_only=self._single_host_only, required_host_id=required_host_id,
             )
             if current != plan:
                 raise ProtocolError(
@@ -665,20 +827,23 @@ class GangResourceAllocator:
                 aged_row, aged_hold = aged
                 aged_plan = _placement(
                     aged_hold.request, inventory, allow_same_node_groups=self.allow_same_node_groups,
+                    single_host_only=self._single_host_only,
                 )
                 if isinstance(aged_plan, AllocationPlan):
                     return self._save(db, aged_plan, ActionKey(aged_row["id"]))
             for row in queue:
                 req_prio = int(row["priority"])
+                request = ResourceSpec(**json.loads(row["request"]))
                 protected, ram = self._blocking_protection(
                     queue, inventory, active, own_active,
                     requester_id=str(row["id"]), requester_priority=req_prio,
                     allow_same_node_groups=self.allow_same_node_groups,
+                    requester_request=request,
                 )
-                request = ResourceSpec(**json.loads(row["request"]))
                 plan = _placement(
                     request, inventory, protected=protected, protected_ram=ram,
                     allow_same_node_groups=self.allow_same_node_groups,
+                    single_host_only=self._single_host_only,
                 )
                 if isinstance(plan, AllocationPlan):
                     return self._save(db, plan, ActionKey(row["id"]))
@@ -807,6 +972,22 @@ class GangResourceAllocator:
         if (row["invocation"], row["fence"]) != (invocation_key, canonical_json(fence)):
             raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Execution fence does not hold this reservation")
 
+    def unbind_prelaunch(
+        self, ref: ReservationRef, invocation_key: str, fence: ExecutionFence,
+    ) -> bool:
+        """Revert an ACTIVE reservation back to RESERVED when a pre-launch failure proved never_spawned."""
+        self.validate_fence(invocation_key, fence)
+        with self._transaction() as db:
+            row = db.execute("SELECT * FROM reservations WHERE id=?", (ref.reservation_id,)).fetchone()
+            if row is None or row["state"] == "RELEASED" or row["invocation"] is None:
+                return False
+            self._require_binding(row, invocation_key, fence)
+            db.execute(
+                "UPDATE reservations SET invocation=NULL, fence=NULL, runner=NULL, state='RESERVED' WHERE id=?",
+                (ref.reservation_id,),
+            )
+            return True
+
     def mark_unknown(
         self, ref: ReservationRef | None, invocation_key: str, fence: ExecutionFence, unknown: bool,
     ) -> None:
@@ -824,6 +1005,32 @@ class GangResourceAllocator:
     def leased_devices(self, ref: ReservationRef) -> tuple[JSONMap, ...]:
         return tuple(row for row in self.leased_resources(ref) if row["kind"] == "accelerator")
 
+    @staticmethod
+    def _extract_host_from_resource_id(resource_id: str) -> str | None:
+        if resource_id.startswith("cpu:"):
+            parts = resource_id.split(":", 2)
+            return parts[1] if len(parts) >= 3 else None
+        if resource_id.startswith("ram:"):
+            return resource_id.removeprefix("ram:") or None
+        if ":" in resource_id:
+            prefix = resource_id.split(":", 1)[0]
+            if prefix not in {"nvidia", "amd", "rocm", "tpu", "gpu", "ascend", "cpu", "ram"}:
+                return prefix
+        return None
+
+    def _rows_for_host(self, pool: PoolRef, host_id: str) -> tuple[JSONMap, ...]:
+        for_host = getattr(self.provider, "resources_for_host", None)
+        if not callable(for_host):
+            return self._rows(pool)
+        rows = list(for_host(pool, host_id))
+        nodes = {}
+        for row in rows:
+            if row["kind"] == "cpu":
+                nodes[str(row["node"])] = row
+        rows.extend({"id": f"ram:{node}", "kind": "ram", "node": node, "ram_mib": info["ram_mib"],
+                     "slurm_partition": info.get("slurm_partition")} for node, info in nodes.items())
+        return tuple(sorted(rows, key=_row_sort_key))
+
     def leased_resources(self, ref: ReservationRef) -> tuple[JSONMap, ...]:
         """Return the held physical inventory rows, including host CPU and RAM anchors."""
         with self._transaction() as db:
@@ -831,9 +1038,16 @@ class GangResourceAllocator:
             if record["state"] == "RELEASED":
                 raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Reservation was already released")
             plan = _plan_from_json(record["plan"])
-        rows = self._rows(plan.pool)
-        selected = [row for row in rows if row["id"] in plan.resource_ids]
         dynamic_hosts = bool(getattr(self.provider, "dynamic_hosts", False))
+        hosts = {
+            h for rid in plan.resource_ids
+            if (h := self._extract_host_from_resource_id(rid)) is not None
+        }
+        if dynamic_hosts and len(hosts) == 1:
+            rows = self._rows_for_host(plan.pool, next(iter(hosts)))
+        else:
+            rows = self._rows(plan.pool)
+        selected = [row for row in rows if row["id"] in plan.resource_ids]
         if len(selected) != len(plan.resource_ids) or (
             not dynamic_hosts and _static_inventory_digest(rows) != plan.inventory_rev
         ):

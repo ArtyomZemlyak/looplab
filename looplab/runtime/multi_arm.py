@@ -49,6 +49,7 @@ _COMMON_KEYS = frozenset({
     "preflight_argv", "eval_argv", "benchmark_argv", "parent_attempt_ids", "control_exp_id",
     "stages", "extra_stages", "stage_overrides", "wave_id", "priority", "start_parked",
     "scope_key", "contrast", "vars", "snapshot_include", "argv_append", "argv_remove",
+    "host_id", "host_affinity", "node_reservation_mode", "quiet_host_mode",
 })
 _ARM_KEYS = frozenset({
     "arm_id", "arm", "argv", "overrides", "stage_overrides", "env", "accelerators", "gpus",
@@ -57,17 +58,19 @@ _ARM_KEYS = frozenset({
     "control_exp_id", "hypothesis_id", "stages", "extra_stages", "wave_id", "priority",
     "start_parked", "reuse_stages", "intervention", "contrast", "scope_key", "description",
     "vars", "argv_append", "argv_remove",
+    "host_id", "host_affinity", "node_reservation_mode", "quiet_host_mode",
 })
 _STAGE_KEYS = frozenset({
     "id", "stage_id", "role", "argv", "needs", "inputs", "outputs", "resources",
     "timeout_s", "priority_boost", "optional", "cache", "cwd", "env",
     "evaluator_ref", "checkpoint", "argv_overrides", "overrides",
-    "argv_append", "argv_remove",
+    "argv_append", "argv_remove", "durable_publish",
 })
 _RESOURCE_KEYS = frozenset({
     "cpu_cores", "cpus", "ram_mib", "accelerators", "accelerator_count",
     "gpus", "topology", "vendor", "accelerator_vendor", "model", "accelerator_model",
     "gpu_indices", "quiet_host", "reserve_node", "exclusive", "gang",
+    "host_id", "host_affinity", "node_reservation_mode", "quiet_host_mode",
 })
 
 
@@ -187,7 +190,9 @@ def _merge_stage_override_maps(
                 norm_cur = {"overrides": dict(patch)} if cur_flags_only else dict(patch)
                 combined = dict(norm_prev)
                 for k, v in norm_cur.items():
-                    if k in {"overrides", "argv_overrides", "env", "resources"} and isinstance(v, Mapping):
+                    if k in {"overrides", "argv_overrides", "env", "resources", "durable_publish"} and isinstance(
+                        v, Mapping,
+                    ):
                         combined[k] = {**dict(combined.get(k) or {}), **dict(v)}
                     elif k in {"argv_append", "argv_remove"} and isinstance(v, (list, tuple)):
                         combined[k] = [*list(combined.get(k) or ()), *list(v)]
@@ -433,6 +438,9 @@ def build_arm_resources(
     quiet_host: bool = False,
     exclusive: bool = False,
     gang: int | bool | None = None,
+    host_id: str | None = None,
+    node_reservation_mode: str | None = None,
+    host_affinity: str | None = None,
 ) -> d.ResourceSpec:
     """Construct a cooperative/cluster-compatible ResourceSpec (using reserve_node rather than L0 exclusive)."""
     if cpu_cores < 0 or ram_mib < 0 or accelerators < 0:
@@ -458,6 +466,17 @@ def build_arm_resources(
     resolved_gang: int | bool = (
         gang if gang is not None else (count if (count > 1 and len(groups) <= 1) else False)
     )
+    clean_host_id = host_id.strip() if isinstance(host_id, str) and host_id.strip() else None
+    clean_mode = (
+        node_reservation_mode.strip()
+        if isinstance(node_reservation_mode, str) and node_reservation_mode.strip()
+        else None
+    )
+    clean_affinity = (
+        host_affinity.strip()
+        if isinstance(host_affinity, str) and host_affinity.strip()
+        else None
+    )
     return d.ResourceSpec(
         cpu_cores=cpu_cores,
         ram_mib=ram_mib,
@@ -469,6 +488,9 @@ def build_arm_resources(
         exclusive=bool(exclusive),
         reserve_node=bool(quiet_host),
         gpu_indices=indices,
+        host_id=clean_host_id,
+        node_reservation_mode=clean_mode,
+        host_affinity=clean_affinity,
     )
 
 
@@ -514,6 +536,9 @@ def _resources_from_mapping(raw: Mapping[str, Any], *, strict: bool) -> d.Resour
         quiet_host=bool(raw.get("quiet_host", raw.get("reserve_node", False))),
         exclusive=bool(raw.get("exclusive", False)),
         gang=raw.get("gang"),
+        host_id=raw.get("host_id"),
+        node_reservation_mode=raw.get("node_reservation_mode", raw.get("quiet_host_mode")),
+        host_affinity=raw.get("host_affinity"),
     )
 
 
@@ -643,6 +668,9 @@ class ArmSpec:
     strict_vars: bool = False
     argv_append: tuple[str, ...] = ()
     argv_remove: tuple[str, ...] = ()
+    host_id: str | None = None
+    host_affinity: str | None = None
+    node_reservation_mode: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -724,6 +752,8 @@ def _compile_v23_stages(arm: ArmSpec, *, strict: bool, study_id: str = "") -> tu
                         merged["env"] = {**dict(merged.get("env") or {}), **dict(val)}
                     elif key == "resources" and isinstance(val, Mapping):
                         merged["resources"] = {**dict(merged.get("resources") or {}), **dict(val)}
+                    elif key == "durable_publish" and isinstance(val, Mapping):
+                        merged["durable_publish"] = {**dict(merged.get("durable_publish") or {}), **dict(val)}
                     elif key == "argv_append":
                         if isinstance(val, str) or not isinstance(val, Sequence):
                             raise ValueError(f"Arm {arm.arm_id!r} stage_overrides[{stage_id!r}].argv_append must be a list")
@@ -801,9 +831,28 @@ def _compile_v23_stages(arm: ArmSpec, *, strict: bool, study_id: str = "") -> tu
         if isinstance(raw_res, d.ResourceSpec):
             resources = raw_res
         elif raw_res is not None:
-            resources = _resources_from_mapping(raw_res, strict=strict)
+            if not isinstance(raw_res, Mapping):
+                raise ValueError("Stage resources must be a mapping")
+            res_map = dict(raw_res)
+            if arm.host_id and "host_id" not in res_map:
+                res_map["host_id"] = arm.host_id
+            if arm.host_affinity and "host_affinity" not in res_map:
+                res_map["host_affinity"] = arm.host_affinity
+            if (
+                arm.node_reservation_mode
+                and "node_reservation_mode" not in res_map
+                and "quiet_host_mode" not in res_map
+            ):
+                res_map["node_reservation_mode"] = arm.node_reservation_mode
+            resources = _resources_from_mapping(res_map, strict=strict)
         else:
-            resources = d.ResourceSpec(cpu_cores=max(1, arm.cpu_cores), ram_mib=arm.ram_mib)
+            resources = d.ResourceSpec(
+                cpu_cores=max(1, arm.cpu_cores),
+                ram_mib=arm.ram_mib,
+                host_id=arm.host_id,
+                host_affinity=arm.host_affinity,
+                node_reservation_mode=arm.node_reservation_mode,
+            )
 
         raw_timeout = merged.get("timeout_s", arm.timeout_s)
         timeout_s = float(raw_timeout) if raw_timeout is not None else None
@@ -826,6 +875,13 @@ def _compile_v23_stages(arm: ArmSpec, *, strict: bool, study_id: str = "") -> tu
         outputs = {
             str(k): _substitute_vars_text(str(v), vars_map, strict_vars=strict_vars, context_label=ctx_lbl)
             for k, v in dict(merged.get("outputs") or {}).items()
+        }
+        raw_pub = merged.get("durable_publish")
+        if raw_pub is not None and not isinstance(raw_pub, Mapping):
+            raise ValueError(f"Arm {arm.arm_id!r} stage {stage_id!r} durable_publish must be a mapping")
+        durable_publish = {
+            str(k): _substitute_vars_text(str(v), vars_map, strict_vars=strict_vars, context_label=ctx_lbl)
+            for k, v in dict(raw_pub or {}).items()
         }
         cwd_val = _substitute_vars_text(
             str(merged.get("cwd", ".")), vars_map, strict_vars=strict_vars, context_label=ctx_lbl,
@@ -859,6 +915,7 @@ def _compile_v23_stages(arm: ArmSpec, *, strict: bool, study_id: str = "") -> tu
             evaluator_ref=eval_ref_val,
             optional=bool(merged.get("optional", False)),
             priority_boost=parse_priority(merged.get("priority_boost", 0)),
+            durable_publish=durable_publish,
         )
         if not spec.valid_environment():
             raise ValueError(f"Arm {arm.arm_id!r} stage {stage_id!r} contains forbidden environment keys")
@@ -955,13 +1012,17 @@ def plan_multi_arm(
             ram_mib=arm.ram_mib,
             gpu_indices=arm.gpu_indices,
             quiet_host=arm.quiet_host,
+            host_id=arm.host_id,
+            node_reservation_mode=arm.node_reservation_mode,
+            host_affinity=arm.host_affinity,
         )
         stages: list[d.StageSpec] = []
         fit_needs: tuple[str, ...] = ()
         if arm.preflight_argv:
             stages.append(d.StageSpec(
                 "preflight", "preflight", _substitute_argv(arm.preflight_argv, arm.arm_id),
-                env=dict(substituted_env), resources=d.ResourceSpec(cpu_cores=max(1, arm.cpu_cores)),
+                env=dict(substituted_env),
+                resources=d.ResourceSpec(cpu_cores=max(1, arm.cpu_cores), host_id=arm.host_id),
                 timeout_s=min(arm.timeout_s, 1800.0),
                 outputs={"preflight": "preflight.json"},
             ))
@@ -994,6 +1055,9 @@ def plan_multi_arm(
                 ram_mib=arm.ram_mib,
                 gpu_indices=bench_indices,
                 quiet_host=arm.quiet_host,
+                host_id=arm.host_id,
+                node_reservation_mode=arm.node_reservation_mode,
+                host_affinity=arm.host_affinity,
             )
             bench_needs = ("fit", "eval") if arm.eval_argv else ("fit",)
             stages.append(d.StageSpec(
@@ -1202,6 +1266,15 @@ def _coerce_recipe(
             strict_vars=arm_strict_vars,
             argv_append=(*common_argv_append, *(str(x) for x in raw_arm_append)),
             argv_remove=(*common_argv_remove, *(str(x) for x in raw_arm_remove)),
+            host_id=item.get("host_id", common.get("host_id")),
+            host_affinity=item.get("host_affinity", common.get("host_affinity")),
+            node_reservation_mode=item.get(
+                "node_reservation_mode",
+                item.get(
+                    "quiet_host_mode",
+                    common.get("node_reservation_mode", common.get("quiet_host_mode")),
+                ),
+            ),
         ))
     return MultiArmRecipe(
         study_id=study_id,
@@ -1291,6 +1364,76 @@ def filter_recipe_arms(
     )
 
 
+_OUT_FLAG_LINT_RE = re.compile(
+    r"--(?:[a-z0-9_-]*?(?:out|output|save|dest|report)[a-z0-9_-]*)\Z",
+    re.IGNORECASE,
+)
+_INPUT_FLAG_PREFIXES = (
+    "--in", "--ref", "--anchor", "--base", "--from", "--ctrl", "--control", "--ckpt", "--checkpoint", "--data",
+)
+_MANAGED_OUT_MARKERS = (
+    "$LOOPLAB_OUT_DIR",
+    "${LOOPLAB_OUT_DIR}",
+    "{looplab_out_dir}",
+    "$LOOPLAB_STAGE_DIR",
+    "${LOOPLAB_STAGE_DIR}",
+    "{looplab_stage_dir}",
+    "$LOOPLAB_RUN_DIR",
+    "${LOOPLAB_RUN_DIR}",
+    "{looplab_run_dir}",
+)
+
+
+def lint_stage_output_path_mismatches(stages: Sequence[d.StageSpec]) -> list[dict[str, str]]:
+    """Detect declared relative StageSpec.outputs paired with external absolute output paths in argv."""
+    findings: list[dict[str, str]] = []
+    for spec in stages:
+        if not spec.outputs or not spec.argv:
+            continue
+        argv_text = " ".join(str(t) for t in spec.argv)
+        uses_managed_out = any(marker in argv_text for marker in _MANAGED_OUT_MARKERS)
+        out_by_basename = {Path(str(rel)).name: (str(k), str(rel)) for k, rel in spec.outputs.items()}
+        first_out_key, first_out_rel = next(iter((str(k), str(v)) for k, v in spec.outputs.items()))
+        seen_pairs: set[tuple[str, str]] = set()
+        for idx, raw_tok in enumerate(spec.argv):
+            tok = str(raw_tok)
+            prev_flag = str(spec.argv[idx - 1]) if idx > 0 else ""
+            flag_part, sep, val_part = tok.partition("=")
+            path_val = val_part if (sep and flag_part.startswith("--")) else (tok if not tok.startswith("--") else "")
+            flag_name = flag_part if sep else (prev_flag if prev_flag.startswith("--") else "")
+            if not path_val.startswith("/") or any(marker in path_val for marker in _MANAGED_OUT_MARKERS):
+                continue
+            if flag_name.lower().startswith(_INPUT_FLAG_PREFIXES):
+                continue
+            base_name = Path(path_val).name
+            matched = out_by_basename.get(base_name)
+            is_out_flag = bool(flag_name and _OUT_FLAG_LINT_RE.match(flag_name))
+            if matched is None and not (is_out_flag and not uses_managed_out):
+                continue
+            out_key, rel_out = matched if matched is not None else (first_out_key, first_out_rel)
+            if (out_key, path_val) in seen_pairs:
+                continue
+            seen_pairs.add((out_key, path_val))
+            findings.append({
+                "code": "OUTPUT_PATH_MISMATCH",
+                "stage_id": spec.stage_id,
+                "output": out_key,
+                "declared_rel_path": rel_out,
+                "argv_flag": flag_name,
+                "argv_path": path_val,
+                "message": (
+                    f"OUTPUT_PATH_MISMATCH: stage {spec.stage_id!r} declares relative output "
+                    f"{out_key!r}={rel_out!r} (settled from $LOOPLAB_OUT_DIR) while argv passes "
+                    f"external path {path_val!r}"
+                ),
+                "hint": (
+                    f"Pass '{{looplab_out_dir}}/{rel_out}' in argv and use "
+                    f"durable_publish: {{{out_key!r}: {path_val!r}}} if an external durable copy is needed."
+                ),
+            })
+    return findings
+
+
 def preview_multi_arm(
     recipe: MultiArmRecipe | Mapping[str, Any],
     *,
@@ -1299,6 +1442,7 @@ def preview_multi_arm(
     allow_gpu_indices: bool = False,
     forbid_dirty_git: bool = False,
     only_arms: Sequence[str] | None = None,
+    strict_output_paths: bool = False,
 ) -> dict[str, Any]:
     """Validate a multi-arm recipe without writing to authority or reserving devices."""
     resolved_workspace = Path(workspace).resolve(strict=True) if workspace is not None else None
@@ -1336,6 +1480,7 @@ def preview_multi_arm(
                 errors.append({"code": "INVALID_SNAPSHOT_INCLUDE", "path": inc_path, "message": str(exc)})
 
     stages_by_arm: dict[str, list[dict[str, Any]]] = {}
+    output_path_mismatches: list[dict[str, str]] = []
     total_device_hours = 0.0
     max_accelerators = 0
     shared_resolve_cache: dict[str, Path] = {}
@@ -1345,6 +1490,12 @@ def preview_multi_arm(
         if resolved_workspace is not None:
             for finding in lint_stage_argv_paths(stages, resolved_workspace, resolve_cache=shared_resolve_cache):
                 errors.append({"code": "SNAPSHOT_ABSOLUTE_PATH", "arm_id": arm.arm_id, **finding})
+        for out_mismatch in lint_stage_output_path_mismatches(stages):
+            entry = {"arm_id": arm.arm_id, **out_mismatch}
+            output_path_mismatches.append(entry)
+            warnings.append(f"Arm {arm.arm_id!r}: {out_mismatch['message']} ({out_mismatch['hint']})")
+            if strict_output_paths:
+                errors.append(entry)
         stage_summaries: list[dict[str, Any]] = []
         for spec in stages:
             if spec.resources.accelerator_count > max_accelerators:
@@ -1470,6 +1621,7 @@ def preview_multi_arm(
         "snapshot_include": list(effective_includes),
         "estimated_device_hours": round(total_device_hours, 4),
         "warnings": warnings,
+        "output_path_mismatches": output_path_mismatches,
         "ignored_keys": list(parsed.ignored_keys),
         "errors": errors,
         "next_action": "submit" if ready else "fix_errors",
@@ -1619,6 +1771,7 @@ __all__ = [
     "RECIPE_SCHEMA_V25",
     "build_arm_resources",
     "filter_recipe_arms",
+    "lint_stage_output_path_mismatches",
     "load_recipe_file",
     "override_argv_flags",
     "parse_priority",

@@ -378,13 +378,26 @@ class KernelService:
                 if request.payload.plan and request.protocol_rev is None:
                     raise ProtocolError(E.PROTOCOL_REV_CONFLICT, "Plan changes require the current protocol_rev")
                 return self._amend(request.payload, snapshot, study, revision, access, time, key)
+            post_run_tail_retry = (
+                study.state in {d.StudyState.DRAINING, d.StudyState.COMPLETED}
+                and isinstance(request, cmd.SubmitExperiment)
+                and request.payload.allow_completed_study
+                and bool(request.payload.retry_of_attempt_id)
+                and bool(request.payload.stages)
+                and all(
+                    s.role != "fit" or s.stage_id in request.payload.reuse_stages
+                    for s in request.payload.stages
+                )
+            )
             post_run_evidence = (
                 study.state in {d.StudyState.DRAINING, d.StudyState.COMPLETED, d.StudyState.ABORTED}
                 and isinstance(
                     request,
                     (cmd.SubmitVerdict, cmd.SubmitProblem, cmd.SubmitLesson, cmd.SubmitArtifact),
                 )
-            )
+            ) or post_run_tail_retry
+            if post_run_tail_retry and access.role != "owner":
+                raise ProtocolError(E.FORBIDDEN_CAPABILITY, "Retrying stages in a completed study requires owner role")
             if not (post_run_evidence and study.state in self._rules.state_machine.TERMINAL_STUDIES):
                 self._rules.leases.require_driver(
                     study, self._driver(snapshot, study), access, time, request.driver_term,
@@ -1694,6 +1707,15 @@ class KernelService:
                     or attempt.git_provenance.get("git_dirty") is not False):
                 raise refuse_admission("runtime_gate", gate["attempt_id"], "Runtime differs from verified preflight")
             attempt = replace(attempt, runtime_gate=gate)
+        if isinstance(request, cmd.SubmitExperiment) and payload.plan_metadata:
+            safe_meta = {
+                str(k): v for k, v in payload.plan_metadata.items()
+                if str(k) not in {"parked", "priority", "action"}
+            }
+            if safe_meta:
+                attempt = replace(attempt, plan={**attempt.plan, **safe_meta})
+        if isinstance(request, cmd.SubmitExperiment) and payload.allow_completed_study:
+            attempt = replace(attempt, plan={**attempt.plan, "allow_completed_study": True})
         if isinstance(request, cmd.SubmitExperiment) and payload.priority:
             if type(payload.priority) is not int or not -10000 <= payload.priority <= 10000:
                 raise ProtocolError(E.INVALID_REQUEST, "Attempt priority must be an integer in [-10000, 10000]")
@@ -1717,11 +1739,11 @@ class KernelService:
         built_stages: list[d.StageRun] = []
         satisfied_upstream_ids: set[str] = set()
         reused_source_attempts: list[d.Attempt] = []
-        attempts_in_study = {
-            row.attempt_id: row for row in snapshot.attempts if row.study_id == study.study_id
+        attempts_in_namespace = {
+            row.attempt_id: row for row in snapshot.attempts
         }
         experiments_in_study = {
-            row.experiment_id: row for row in snapshot.experiments if row.study_id == study.study_id
+            row.experiment_id: row for row in snapshot.experiments
         }
         for stage_id in order:
             spec = specs[stage_id]
@@ -1731,8 +1753,13 @@ class KernelService:
                 if not isinstance(info, Mapping):
                     raise ProtocolError(E.INVALID_REQUEST, f"Invalid reuse specification for stage {stage_id!r}")
                 from_attempt = info.get("from_attempt_id") or info.get("from_attempt")
-                if info.get("skipped_optional") is True:
-                    if not spec.optional or not isinstance(from_attempt, str) or from_attempt not in attempts_in_study:
+                if info.get("skipped_optional") is True or info.get("explicit_skip") is True:
+                    explicit_skip = info.get("explicit_skip") is True
+                    if (
+                        (not spec.optional and not explicit_skip)
+                        or not isinstance(from_attempt, str)
+                        or from_attempt not in attempts_in_namespace
+                    ):
                         raise ProtocolError(
                             E.INVALID_REQUEST,
                             f"Optional stage skip reuse for {stage_id!r} requires optional=True and a valid from_attempt_id",
@@ -1754,7 +1781,7 @@ class KernelService:
                         E.INVALID_REQUEST,
                         f"Stage reuse for {stage_id!r} requires from_attempt_id and output_manifest_ref",
                     )
-                source_attempt = attempts_in_study.get(from_attempt)
+                source_attempt = attempts_in_namespace.get(from_attempt)
                 if source_attempt is None:
                     raise refuse_admission(
                         "stage_reuse", from_attempt, f"Reuse producer attempt {from_attempt!r} is unavailable",
@@ -2095,6 +2122,11 @@ class KernelService:
                     None,
                 )
                 if retry_source is None:
+                    retry_source = next(
+                        (row for row in snapshot.attempts if row.attempt_id == payload.retry_of_attempt_id),
+                        None,
+                    )
+                if retry_source is None:
                     raise refuse_admission(
                         "retry_source", payload.retry_of_attempt_id, "Original attempt is unavailable in this study",
                     )
@@ -2105,7 +2137,7 @@ class KernelService:
                     raise refuse_admission(
                         "retry_source", payload.retry_of_attempt_id, "Original experiment is unavailable",
                     )
-                if payload.experiment_id == previous_exp.experiment_id:
+                if retry_source.study_id == study.study_id and payload.experiment_id == previous_exp.experiment_id:
                     if previous_exp.eval_contract != contract:
                         raise refuse_admission(
                             "pinned_eval_contract", previous_exp.experiment_id,
@@ -2119,7 +2151,7 @@ class KernelService:
                         control_exp_id=payload.control_exp_id or previous_exp.control_exp_id,
                         wave_id=payload.wave_id or previous_exp.wave_id,
                     )
-                if not parents:
+                if not parents and retry_source.study_id == study.study_id:
                     parents = (retry_source.attempt_id,)
             experiment = replace(
                 experiment, intervention=payload.intervention, contrast=payload.contrast,
@@ -2141,9 +2173,15 @@ class KernelService:
                         or not isinstance(digest, str) or len(digest) != 64
                         or set(digest) - set("0123456789abcdef")):
                     raise ProtocolError(E.INVALID_REQUEST, "Invalid project skill index entry")
+        prov_level = (
+            d.ExecutionProvenance.STAGED_VERIFIED
+            if isinstance(request, cmd.SubmitExperiment) and payload.source_ref is not None
+            else d.ExecutionProvenance.WRAPPED_OBSERVED
+        )
         attempt = d.Attempt(
             payload.attempt_id, experiment.experiment_id, study.study_id, attempt_no, study.protocol_rev,
             payload.source_digest, payload.applied_config_digest, attempt_kind=request.kind, seed=seed,
+            provenance_level=prov_level,
             source_ref=payload.source_ref if isinstance(request, cmd.SubmitExperiment) else None,
             parent_attempt_id=parents[0] if len(parents) == 1 else None, parent_attempt_ids=parents,
             git_provenance=provenance, project_skill_index=skills, plan=card.plan if card else {},
@@ -3034,7 +3072,9 @@ class KernelService:
 
         def apply(snapshot: d.AuthoritySnapshot, time: d.AuthorityTime, key: d.CommandKey) -> _WriteResult:
             study, revision, attempt, stage = self._stage_context(snapshot, request.stage_key)
-            if study.state not in {d.StudyState.OPEN, d.StudyState.DRAINING}:
+            if study.state not in {d.StudyState.OPEN, d.StudyState.DRAINING} and not (
+                study.state == d.StudyState.COMPLETED and bool(attempt.plan.get("allow_completed_study"))
+            ):
                 raise refuse_admission("study_running", study.study_id, "The study is closed to stage grants")
             if snapshot.store_incarnation_id != time.store_incarnation_id or (
                 request.store_incarnation_id != time.store_incarnation_id

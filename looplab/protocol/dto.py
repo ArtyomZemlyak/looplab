@@ -769,13 +769,24 @@ class StageSpec(FrozenDTO):
     optional: bool = field(default=False, metadata={"omit_empty": True})
     priority_boost: int = field(default=0, metadata={"omit_empty": True})
     source_ref: ArtifactRef | None = field(default=None, metadata={"omit_none": True})
+    durable_publish: Mapping[str, str] = field(default_factory=dict, metadata={"omit_empty": True})
+
+    def __post_init__(self) -> None:
+        FrozenDTO.__post_init__(self)
+        if not isinstance(self.durable_publish, Mapping) or any(
+            not isinstance(k, str) or not k.strip()
+            or not isinstance(v, str) or not v.strip() or "\0" in v
+            or k not in self.outputs
+            for k, v in self.durable_publish.items()
+        ):
+            raise ValueError("durable_publish must map declared output names to non-empty target paths")
 
     def valid_environment(self) -> bool:
         """Only the runner may set resource bindings or configure the trusted evaluator."""
         return isinstance(self.env, Mapping) and (not self.env or (
             self.role != "score" and not self.evaluator_ref and all(
                 re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*", name)
-                and not name.startswith("LOOPLAB_")
+                and not name.upper().startswith(("LOOPLAB_", "_LOOPLAB_"))
                 and name not in {"LD_PRELOAD", "PYTHONSTARTUP"}
                 and not (self.resources.accelerator_count and name in {
                     "MASTER_PORT", "MASTER_ADDR", "PET_MASTER_PORT", "PET_MASTER_ADDR", "PET_RDZV_ENDPOINT",
@@ -1136,6 +1147,8 @@ class ResourceSpec(FrozenDTO):
     reserve_node: bool = field(default=False, metadata={"omit_empty": True})
     gpu_indices: tuple[int, ...] = field(default=(), metadata={"omit_empty": True})
     host_id: str | None = field(default=None, metadata={"omit_none": True})
+    node_reservation_mode: str | None = field(default=None, metadata={"omit_none": True})
+    host_affinity: str | None = field(default=None, metadata={"omit_none": True})
 
     def __post_init__(self) -> None:
         FrozenDTO.__post_init__(self)
@@ -1144,6 +1157,18 @@ class ResourceSpec(FrozenDTO):
 
         if self.host_id is not None and (not isinstance(self.host_id, str) or not self.host_id.strip()):
             raise ValueError("host_id must be a nonempty string when specified")
+
+        if self.node_reservation_mode is not None and self.node_reservation_mode not in {
+            "opportunistic", "backfill", "drain",
+        }:
+            raise ValueError("node_reservation_mode must be one of 'opportunistic', 'backfill', or 'drain'")
+
+        if self.host_affinity is not None:
+            if not isinstance(self.host_affinity, str) or (
+                self.host_affinity not in {"any", "same_host"}
+                and not (self.host_affinity.startswith("stage:") and self.host_affinity[6:].strip())
+            ):
+                raise ValueError("host_affinity must be 'any', 'same_host', or 'stage:<stage_id>'")
 
         if self.gpu_indices and (
             not isinstance(self.gpu_indices, tuple) or len(self.gpu_indices) != self.accelerator_count

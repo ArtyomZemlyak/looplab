@@ -11,6 +11,8 @@ from math import isfinite
 import os
 import re
 import shutil
+import subprocess
+import sys
 import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -47,6 +49,105 @@ _LOG_RATE_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+
+_DURABLE_PUBLISH_SCRIPT = (
+    "import hashlib, json, os, sys\n"
+    "job = json.loads(sys.argv[1])\n"
+    "is_dir = bool(job['is_directory'])\n"
+    "entries = job['entries']\n"
+    "dst_root = job['target']\n"
+    "total_bytes = 0\n"
+    "for item in entries:\n"
+    "    src = item['src']\n"
+    "    rel = item['rel']\n"
+    "    exp_sha = item['sha256']\n"
+    "    dst = dst_root if (not is_dir and rel == '.') else os.path.join(dst_root, rel)\n"
+    "    parent = os.path.dirname(dst) or '.'\n"
+    "    os.makedirs(parent, exist_ok=True)\n"
+    "    tmp = os.path.join(parent, f'.{os.path.basename(dst)}.looplab.{os.getpid()}.tmp')\n"
+    "    try:\n"
+    "        with open(src, 'rb') as rfp, open(tmp, 'wb') as wfp:\n"
+    "            while True:\n"
+    "                chunk = rfp.read(1048576)\n"
+    "                if not chunk:\n"
+    "                    break\n"
+    "                wfp.write(chunk)\n"
+    "            wfp.flush()\n"
+    "            os.fsync(wfp.fileno())\n"
+    "        os.replace(tmp, dst)\n"
+    "    finally:\n"
+    "        if os.path.lexists(tmp):\n"
+    "            try:\n"
+    "                os.unlink(tmp)\n"
+    "            except OSError:\n"
+    "                pass\n"
+    "    h = hashlib.sha256()\n"
+    "    rb_bytes = 0\n"
+    "    with open(dst, 'rb') as vfp:\n"
+    "        while True:\n"
+    "            chunk = vfp.read(1048576)\n"
+    "            if not chunk:\n"
+    "                break\n"
+    "            rb_bytes += len(chunk)\n"
+    "            h.update(chunk)\n"
+    "    if h.hexdigest() != exp_sha:\n"
+    "        print(json.dumps({'ok': False, 'reason': f'readback_sha256_mismatch:{rel}'}))\n"
+    "        raise SystemExit(0)\n"
+    "    total_bytes += rb_bytes\n"
+    "print(json.dumps({'ok': True, 'target': dst_root, 'bytes': total_bytes, 'entry_count': len(entries)}))\n"
+)
+
+_OUTPUT_FLAG_HINT_RE = re.compile(r"--(?:[a-z0-9_-]*?(?:out|output|save|dest|report|pred)[a-z0-9_-]*)\Z", re.IGNORECASE)
+
+
+def _sample_out_dir_entries(out_dir: Path, *, limit: int = 20) -> list[str]:
+    if not out_dir.is_dir():
+        return []
+    found: list[str] = []
+    try:
+        for entry in sorted(out_dir.iterdir(), key=lambda p: p.name):
+            rel = entry.name + ("/" if entry.is_dir() and not entry.is_symlink() else "")
+            found.append(rel)
+            if len(found) >= limit:
+                return found
+            if entry.is_dir() and not entry.is_symlink():
+                for child in sorted(entry.iterdir(), key=lambda p: p.name):
+                    found.append(f"{entry.name}/{child.name}")
+                    if len(found) >= limit:
+                        return found
+    except OSError:
+        return found
+    return found
+
+
+def _scan_argv_output_candidates(argv: Sequence[str], rel_out: str, out_dir: Path) -> list[str]:
+    target_name = Path(rel_out).name
+    out_dir_str = str(out_dir)
+    candidates: list[str] = []
+    for idx, raw_tok in enumerate(argv):
+        tok = str(raw_tok)
+        prev_flag = str(argv[idx - 1]) if idx > 0 else ""
+        flag_part, sep, val_part = tok.partition("=")
+        path_val = val_part if (sep and flag_part.startswith("--")) else (tok if not tok.startswith("--") else "")
+        flag_name = flag_part if sep else (prev_flag if prev_flag.startswith("--") else "")
+        if not path_val:
+            continue
+        is_output_flag = bool(flag_name and _OUTPUT_FLAG_HINT_RE.match(flag_name))
+        matches_name = Path(path_val).name == target_name or path_val.endswith(rel_out)
+        if not (is_output_flag or (path_val.startswith("/") and matches_name)):
+            continue
+        if path_val.startswith(out_dir_str.rstrip("/") + "/") or path_val == out_dir_str:
+            continue
+        exists_tag = ""
+        if path_val.startswith("/"):
+            try:
+                exists_tag = " (EXISTS_OUTSIDE_OUT_DIR)" if Path(path_val).exists() else " (missing)"
+            except OSError:
+                exists_tag = ""
+        label = f"{flag_name}={path_val}{exists_tag}" if flag_name else f"{path_val}{exists_tag}"
+        if label not in candidates:
+            candidates.append(label)
+    return candidates[:8]
 
 
 def capture_source(
@@ -376,6 +477,11 @@ class ManagedStageFiles:
             raise ProtocolError(ErrorCode.INVALID_REQUEST, "The snapshot or stage configuration digest differs")
         try:
             _verify_tree(self._tree(attempt.source_ref, access), self.store, access)
+            verified_refs = {attempt.source_ref}
+            for stage in stages:
+                if stage.source_ref is not None and stage.source_ref not in verified_refs:
+                    _verify_tree(self._tree(stage.source_ref, access), self.store, access)
+                    verified_refs.add(stage.source_ref)
         except (OSError, ValueError) as error:
             raise ProtocolError(ErrorCode.INVALID_REQUEST, "Source snapshot is unavailable or corrupt") from error
         for stage in stages:
@@ -861,11 +967,124 @@ class ManagedStageFiles:
         except OSError:
             pass
 
+    @staticmethod
+    def _read_remote_sync_errors(stage_root: Path) -> list[str]:
+        sync_file = stage_root / "remote_sync_errors.json"
+        if not sync_file.is_file() or sync_file.is_symlink():
+            return []
+        try:
+            parsed = json.loads(sync_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+        if isinstance(parsed, list):
+            return [str(item) for item in parsed[:5]]
+        if isinstance(parsed, Mapping):
+            errs = parsed.get("errors")
+            if isinstance(errs, list):
+                return [str(item) for item in errs[:5]]
+        return []
+
+    def _publish_durable_outputs(
+        self,
+        stage: d.StageRun,
+        out_dir: Path,
+        outputs: Mapping[str, OutputTree],
+    ) -> dict[str, dict[str, object]]:
+        if stage.spec is None or not stage.spec.durable_publish:
+            return {}
+        raw_timeout = (
+            stage.spec.checkpoint.get("durable_publish_timeout_s")
+            if isinstance(stage.spec.checkpoint, Mapping)
+            else None
+        )
+        if raw_timeout is None:
+            raw_timeout = os.environ.get("LOOPLAB_DURABLE_PUBLISH_TIMEOUT_S", "30.0")
+        try:
+            timeout_s = float(raw_timeout)
+        except (TypeError, ValueError):
+            timeout_s = 30.0
+        if not isfinite(timeout_s) or timeout_s <= 0:
+            timeout_s = 30.0
+
+        published: dict[str, dict[str, object]] = {}
+        for out_key, target_uri in sorted(stage.spec.durable_publish.items()):
+            rel_out = stage.spec.outputs.get(out_key)
+            tree = outputs.get(out_key)
+            if not isinstance(rel_out, str) or tree is None:
+                raise ValueError(f"durable_publish key {out_key!r} is missing from captured outputs")
+            src_base = contained_path(out_dir, rel_out)
+            entries_spec: list[dict[str, str]] = []
+            for entry in tree.entries:
+                if not entry.sha256:
+                    continue
+                entry_src = src_base if (not tree.is_directory and entry.path == ".") else contained_path(
+                    src_base, entry.path,
+                )
+                entries_spec.append({
+                    "src": str(entry_src),
+                    "rel": entry.path,
+                    "sha256": entry.sha256,
+                })
+            if not entries_spec:
+                raise ValueError(f"durable_publish output {out_key!r} has no regular file entries")
+            job = {
+                "is_directory": bool(tree.is_directory),
+                "target": str(target_uri),
+                "entries": entries_spec,
+            }
+            try:
+                proc = subprocess.run(
+                    [sys.executable, "-S", "-c", _DURABLE_PUBLISH_SCRIPT, json.dumps(job)],
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_s,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise ValueError(
+                    f"DURABLE_PUBLISH_FAILED stage={stage.stage_id!r} output={out_key!r} "
+                    f"target={target_uri!r}: timed out after {timeout_s:.1f}s"
+                ) from exc
+            except OSError as exc:
+                raise ValueError(
+                    f"DURABLE_PUBLISH_FAILED stage={stage.stage_id!r} output={out_key!r} "
+                    f"target={target_uri!r}: {exc}"
+                ) from exc
+            if proc.returncode != 0:
+                detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[:240]
+                raise ValueError(
+                    f"DURABLE_PUBLISH_FAILED stage={stage.stage_id!r} output={out_key!r} "
+                    f"target={target_uri!r}: {detail}"
+                )
+            try:
+                res = json.loads(proc.stdout.strip() or "{}")
+            except ValueError as exc:
+                raise ValueError(
+                    f"DURABLE_PUBLISH_FAILED stage={stage.stage_id!r} output={out_key!r} "
+                    f"target={target_uri!r}: invalid publisher output"
+                ) from exc
+            if not isinstance(res, Mapping) or not res.get("ok"):
+                reason = res.get("reason") if isinstance(res, Mapping) else "unknown"
+                raise ValueError(
+                    f"DURABLE_PUBLISH_FAILED stage={stage.stage_id!r} output={out_key!r} "
+                    f"target={target_uri!r}: {reason}"
+                )
+            primary_sha = entries_spec[0]["sha256"] if len(entries_spec) == 1 else d.content_digest(tree)
+            published[str(out_key)] = {
+                "durable_uri": str(target_uri),
+                "is_directory": bool(tree.is_directory),
+                "bytes": int(res.get("bytes", 0)),
+                "entry_count": int(res.get("entry_count", len(entries_spec))),
+                "sha256": primary_sha,
+            }
+        return published
+
     def settle(
         self, stage: d.StageRun, observed: d.ExecutionObservation, access: d.AccessContext, *,
         expected_endpoint: str | None = None, log_path: Path | None = None,
     ) -> tuple[d.ExecutionObservation, tuple[d.ArtifactRef, ...]]:
-        work = self.root / stage.invocation_key / "work"
+        stage_root = self.root / stage.invocation_key
+        work = stage_root / "work"
         if observed.state != d.StageState.SUCCEEDED:
             return observed, ()
         if stage.spec is None:
@@ -880,7 +1099,17 @@ class ManagedStageFiles:
                 self._settlement_errors[stage.invocation_key] = reason
                 self._append_stage_log(log_path, reason)
                 return replace(observed, state=d.StageState.FAILED), ()
-            return (replace(observed, state=d.StageState.FAILED) if stage.spec.outputs else observed), ()
+            if stage.spec.outputs:
+                sync_errs = self._read_remote_sync_errors(stage_root)
+                sync_note = f"; remote_sync_errors={sync_errs}" if sync_errs else ""
+                reason = (
+                    f"SETTLEMENT_ERROR: OUTPUT_NOT_FOUND stage={stage.stage_id!r} "
+                    f"workspace {str(work)!r} is missing{sync_note}"
+                )
+                self._settlement_errors[stage.invocation_key] = reason
+                self._append_stage_log(log_path, reason)
+                return replace(observed, state=d.StageState.FAILED), ()
+            return observed, ()
         is_open_score = stage.role == "score" and (
             self._protected_execution is None
             or (stage.spec.evaluator_ref or "") in self.open_evaluators
@@ -907,7 +1136,41 @@ class ManagedStageFiles:
                 self._append_stage_log(log_path, reason)
                 return replace(observed, state=d.StageState.FAILED), ()
         try:
-            outputs = _capture_outputs(stage.spec.outputs, contained_path(work, stage.spec.cwd), self.store,
+            out_dir = contained_path(work, stage.spec.cwd)
+            for out_key, rel_out_raw in stage.spec.outputs.items():
+                rel_out = str(rel_out_raw)
+                expected_path = contained_path(out_dir, rel_out)
+                if expected_path.is_symlink():
+                    reason = (
+                        f"SETTLEMENT_ERROR: OUTPUT_SYMLINK_FORBIDDEN stage={stage.stage_id!r} "
+                        f"output={out_key!r} expected_path={str(expected_path)!r} is a symbolic link"
+                    )
+                    self._settlement_errors[stage.invocation_key] = reason
+                    self._append_stage_log(log_path, reason)
+                    return replace(observed, state=d.StageState.FAILED), ()
+                if not expected_path.exists():
+                    found_listing = _sample_out_dir_entries(out_dir, limit=20)
+                    argv_cands = _scan_argv_output_candidates(stage.spec.argv, rel_out, out_dir)
+                    sync_errs = self._read_remote_sync_errors(stage_root)
+                    extra_parts = [f"found_in_out_dir={found_listing}"]
+                    if argv_cands:
+                        extra_parts.append(f"argv_candidates={argv_cands}")
+                    if sync_errs:
+                        extra_parts.append(f"remote_sync_errors={sync_errs}")
+                    extra_parts.append(
+                        'hint="Write declared outputs inside $LOOPLAB_OUT_DIR (or {looplab_out_dir}) '
+                        'matching StageSpec.outputs relative paths."'
+                    )
+                    reason = (
+                        f"SETTLEMENT_ERROR: OUTPUT_NOT_FOUND stage={stage.stage_id!r} "
+                        f"output={out_key!r} expected={rel_out!r} in LOOPLAB_OUT_DIR={str(out_dir)!r}; "
+                        + "; ".join(extra_parts)
+                    )
+                    self._settlement_errors[stage.invocation_key] = reason
+                    self._append_stage_log(log_path, reason)
+                    return replace(observed, state=d.StageState.FAILED), ()
+
+            outputs = _capture_outputs(stage.spec.outputs, out_dir, self.store,
                                        access, max_bytes=self.max_output_bytes)
             for tree in outputs.values():
                 _verify_tree(tree, self.store, access)
@@ -915,15 +1178,28 @@ class ManagedStageFiles:
             self._extract_output_receipts(outputs, access)
             if self.validate_outputs:
                 self.validate_outputs(stage, outputs, self.store, access)
-            ref = _put_json(self.store, access, {
+            durable_published = self._publish_durable_outputs(stage, out_dir, outputs)
+            manifest_doc: dict[str, object] = {
                 "invocation": stage.invocation_key, "outputs": outputs,
                 "stage_id": stage.stage_id, "attempt_id": stage.attempt_id,
-            })
+            }
+            if durable_published:
+                manifest_doc["durable_published"] = durable_published
+            ref = _put_json(self.store, access, manifest_doc)
         except OSError as error:
             retry = error.errno in {errno.ENOSPC, errno.EDQUOT, errno.EIO, errno.EAGAIN, errno.ETIMEDOUT}
+            if not retry:
+                reason = f"SETTLEMENT_ERROR: {error}"
+                self._settlement_errors[stage.invocation_key] = reason
+                self._append_stage_log(log_path, reason)
             return replace(observed, state=d.StageState.EXITED if retry else d.StageState.FAILED), ()
         except (ValueError, ProtocolError) as error:
             retry = isinstance(error, ProtocolError) and error.detail.retryable
+            if not retry:
+                msg = str(error)
+                reason = msg if msg.startswith("SETTLEMENT_ERROR:") else f"SETTLEMENT_ERROR: {msg}"
+                self._settlement_errors[stage.invocation_key] = reason
+                self._append_stage_log(log_path, reason)
             return replace(observed, state=d.StageState.EXITED if retry else d.StageState.FAILED), ()
         return replace(observed, output_manifest_ref=ref.sha256), (ref,)
 
@@ -945,6 +1221,9 @@ class ManagedStageFiles:
                 if isinstance(raw_outs, Mapping):
                     parsed_outs = {k: OutputTree.from_wire(v) for k, v in raw_outs.items()}
                     external_ckpt = self._extract_output_receipts(parsed_outs, access)
+                raw_pub = manifest.get("durable_published")
+                if isinstance(raw_pub, Mapping) and raw_pub:
+                    external_ckpt["durable_published"] = dict(raw_pub)
             except (OSError, ValueError, ProtocolError):
                 external_ckpt = {}
         if stage.role == "score":

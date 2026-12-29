@@ -105,6 +105,8 @@ class ExperimentPayload(FrozenDTO):
     priority: int = field(default=0, metadata={"omit_empty": True})
     retry_of_attempt_id: Identifier | None = field(default=None, metadata={"omit_none": True})
     reuse_stages: Mapping[str, JSONMap] = field(default_factory=dict, metadata={"omit_empty": True})
+    allow_completed_study: bool = field(default=False, metadata={"omit_empty": True})
+    plan_metadata: JSONMap = field(default_factory=dict, metadata={"omit_empty": True})
 
 
 @dataclass(frozen=True, slots=True)
