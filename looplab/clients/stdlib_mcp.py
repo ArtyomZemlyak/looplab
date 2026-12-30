@@ -257,6 +257,48 @@ _HELPER_TOOLS: tuple[dict[str, Any], ...] = (
             "additionalProperties": False,
         },
     },
+    {
+        "name": "looplab_status",
+        "description": (
+            "Return study status (meter or full) together with reporting_debt and pending_report_obligations."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "study_id": {"type": "string"},
+                "detail": {"type": "string", "enum": ["meter", "full"]},
+                "workspace": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "looplab_report_record",
+        "description": (
+            "Record a validated external report publication and close open report_publication obligations "
+            "(fail-closed)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "study_id": {"type": "string"},
+                "obligation_id": {"type": "string"},
+                "target_ref": {"type": "string"},
+                "connector_id": {"type": "string"},
+                "version": {"type": "string"},
+                "attempt_ids": {"type": "array", "items": {"type": "string"}},
+                "validation_report": {"type": "string"},
+                "validation_passed": {"type": "boolean"},
+                "run_validator": {"type": "boolean"},
+                "evidence_ref": {"type": "string"},
+                "published_at_utc": {"type": "string"},
+                "notes": {"type": "string"},
+                "workspace": {"type": "string"},
+                "state_dir": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+    },
 )
 _HELPER_TOOL_NAMES = frozenset(tool["name"] for tool in _HELPER_TOOLS)
 
@@ -452,6 +494,48 @@ class MCPServer:
                     limit=int(arguments.get("limit", 30)),
                     workspace=ws,
                     as_json=True,
+                )
+            if name == "looplab_status":
+                sid = arguments.get("study_id")
+                detail = str(arguments.get("detail") or "meter")
+                ws = Path(arguments["workspace"]).resolve() if arguments.get("workspace") else None
+                req_args: dict[str, Any] = {"detail": detail}
+                if sid:
+                    req_args["study_id"] = sid
+                st_rep = self.client.invoke("status", req_args)
+                if st_rep.status >= 400:
+                    return st_rep
+                rep_st = cli.report_status_cmd(self.client, study_id=sid, workspace=ws, as_table=False)
+                if rep_st.status < 400 and isinstance(st_rep.body, dict):
+                    merged = dict(st_rep.body)
+                    merged["reporting_debt"] = rep_st.body["reporting_debt"]
+                    merged["pending_report_obligations"] = rep_st.body["pending_report_obligations"]
+                    merged["report_stale"] = rep_st.body["report_stale"]
+                    return Reply(st_rep.status, merged)
+                return st_rep
+            if name == "looplab_report_record":
+                ws = Path(arguments["workspace"]).resolve() if arguments.get("workspace") else None
+                sdir = Path(arguments["state_dir"]).resolve() if arguments.get("state_dir") else None
+                val_path = (
+                    Path(str(arguments["validation_report"])).resolve()
+                    if arguments.get("validation_report") else None
+                )
+                return cli.report_record_cmd(
+                    self.client,
+                    study_id=arguments.get("study_id"),
+                    obligation_id=arguments.get("obligation_id"),
+                    target_ref=arguments.get("target_ref"),
+                    connector_id=arguments.get("connector_id"),
+                    version=arguments.get("version"),
+                    attempt_ids=arguments.get("attempt_ids"),
+                    validation_report_path=val_path,
+                    validation_passed=arguments.get("validation_passed"),
+                    run_validator=bool(arguments.get("run_validator", False)),
+                    evidence_ref=arguments.get("evidence_ref"),
+                    published_at_utc=arguments.get("published_at_utc"),
+                    notes=arguments.get("notes"),
+                    workspace=ws,
+                    state_dir=sdir,
                 )
         except Exception as exc:  # noqa: BLE001 — return structured error to MCP caller
             return Reply(422, {"error": {"code": "INVALID_REQUEST", "message": str(exc), "retryable": False}})

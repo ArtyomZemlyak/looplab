@@ -520,7 +520,7 @@ def experiment_strategy_defaults(
     }
     optional_keys = {
         "parameters", "tiers", "transitions", "promote_if", "stack_if", "kill_if",
-        "pareto_objectives", "auto_report_obligation", "gate_spec",
+        "pareto_objectives", "auto_report_obligation", "gate_spec", "reporting_policy",
     }
     if set(strategy) - set(result) - optional_keys:
         raise ValueError("Unknown experiment strategy field")
@@ -623,6 +623,21 @@ def experiment_strategy_defaults(
                 raise ValueError("Pareto objective constraint must be a bounded expression string")
     if "auto_report_obligation" in result and type(result["auto_report_obligation"]) is not bool:
         raise ValueError("auto_report_obligation must be a boolean")
+    if "reporting_policy" in result and result["reporting_policy"] is not None:
+        rpol = result["reporting_policy"]
+        if not isinstance(rpol, Mapping):
+            raise ValueError("reporting_policy must be a JSON object")
+        allowed_rpol = {
+            "auto_obligations", "enabled", "on_admit", "on_settle", "max_silence_hours",
+            "stale_report_hours", "target_ref", "connector_id", "validator_cmd", "validator_script",
+            "renderer_script", "require_validator_pass", "priority_on_admit", "priority_on_settle",
+            "priority_on_stale", "stale_severity",
+        }
+        if set(rpol) - allowed_rpol:
+            raise ValueError("Unknown field in reporting_policy")
+        for bkey in ("auto_obligations", "enabled", "on_admit", "on_settle", "require_validator_pass"):
+            if bkey in rpol and type(rpol[bkey]) is not bool:
+                raise ValueError(f"reporting_policy.{bkey} must be a boolean")
     return result
 
 
@@ -974,6 +989,7 @@ class AuthoritySnapshot(AuthorityChanges):
     # Public ledger projection. Omit unknown or embargoed values.
     science_meter: JSONMap = field(default_factory=dict)
     settled_targets: tuple[str, ...] = ()
+    reporting_debt: JSONMap = field(default_factory=dict, metadata={"omit_empty": True})
 
 
 @dataclass(frozen=True, slots=True)

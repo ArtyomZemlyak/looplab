@@ -1,6 +1,6 @@
 [project]
 name = "looplab"
-version = "2.7.1"
+version = "2.7.2"
 description = "LoopLab scientific execution and evidence authority"
 readme = "README.md"
 requires-python = ">=3.11"

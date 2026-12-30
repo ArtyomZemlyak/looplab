@@ -475,6 +475,139 @@ class PublicationOutbox:
         return tuple(self.deliver(namespace, job.key, publisher)
                      for job in self.jobs(namespace) if job.status in pending)
 
+    def record_external_publication(
+        self,
+        *,
+        namespace_id: str,
+        study_id: str,
+        obligation_id: str,
+        target_ref: str,
+        version: str,
+        published_at_utc: str,
+        covered_attempt_ids: Sequence[str],
+        validator_passed: bool,
+        evidence_ref: str,
+        connector_id: str = "external",
+        validation_report_ref: str | None = None,
+        phase: PublicationPhase = PublicationPhase.MID_RUN,
+    ) -> PublicationJob:
+        """Record a validated external report publication into the existing publications table (fail-closed)."""
+        if validator_passed is not True:
+            raise ProtocolError(
+                ErrorCode.ADMISSION_REFUSED,
+                "Cannot record an external publication when validator_passed is False",
+            )
+        clean_target = str(target_ref or "").strip()
+        clean_version = str(version or "").strip()
+        clean_ts = str(published_at_utc or "").strip()
+        clean_evidence = str(evidence_ref or "").strip()
+        clean_conn = str(connector_id or "external").strip() or "external"
+        if not namespace_id or not study_id or not clean_target or not clean_version or not clean_ts:
+            raise ProtocolError(
+                ErrorCode.INVALID_REQUEST,
+                "External publication requires namespace_id, study_id, target_ref, version, and published_at_utc",
+            )
+        is_hex64 = len(clean_evidence) == 64 and not (set(clean_evidence.lower()) - set("0123456789abcdef"))
+        content_sha = (
+            clean_evidence.lower()
+            if is_hex64
+            else content_digest((study_id, obligation_id, clean_target, clean_version, clean_evidence, clean_ts))
+        )
+        remote_page_id: str | None = None
+        if ":" in clean_target:
+            _, _, tail = clean_target.rpartition(":")
+            if tail.strip():
+                remote_page_id = tail.strip()
+        target = PublicationTarget(clean_conn, clean_target, namespace_id)
+        meta_entry: dict[str, object] = {
+            "kind": "report_publication_record",
+            "obligation_id": obligation_id,
+            "study_id": study_id,
+            "target_ref": clean_target,
+            "connector_id": clean_conn,
+            "version": clean_version,
+            "published_at_utc": clean_ts,
+            "covered_attempt_ids": [str(a).strip() for a in covered_attempt_ids if isinstance(a, str) and a.strip()],
+            "validator_passed": True,
+            "evidence_ref": clean_evidence or content_sha,
+        }
+        if validation_report_ref:
+            meta_entry["validation_report_ref"] = str(validation_report_ref)
+        draft = PublicationDraft(
+            target=target,
+            preview=PublicationPreview(clean_conn, f"Report {study_id} v{clean_version}", page_id=remote_page_id),
+            content_ref=ArtifactRef(content_sha),
+            phase=phase,
+            study_id=study_id,
+            attachments=(meta_entry,),
+        )
+        action_key = ActionKey(content_digest((
+            "external_report_publication", namespace_id, study_id, obligation_id, clean_target, clean_version, clean_ts,
+        )))
+        receipt = PublicationReceipt(target=target, version=clean_version, digest=content_sha)
+        approval = content_digest((
+            "validated_report_publication", obligation_id, clean_target, clean_version, content_sha,
+        ))
+        reason = f"validated:{clean_ts}"
+        with self._transaction() as db:
+            db.execute(
+                "INSERT OR IGNORE INTO publications "
+                "(namespace, action, draft, status, revision, approval, receipt, reason, write_intent) "
+                "VALUES (?, ?, ?, ?, 1, ?, ?, ?, 1)",
+                (
+                    namespace_id,
+                    action_key.action_id,
+                    canonical_json(draft).decode(),
+                    PublicationStatus.PUBLISHED,
+                    approval,
+                    canonical_json(receipt).decode(),
+                    reason,
+                ),
+            )
+            return self._get(db, namespace_id, action_key)
+
+    def external_publication_records(
+        self, namespace: str, *, study_id: str | None = None,
+    ) -> tuple[dict[str, object], ...]:
+        """Return confirmed PUBLISHED records (including timestamps and covered attempts) for freshness checks."""
+        rows: list[dict[str, object]] = []
+        for job in self.jobs(namespace, status=PublicationStatus.PUBLISHED):
+            if study_id is not None and job.draft.study_id != study_id:
+                continue
+            meta: Mapping[str, object] | None = None
+            for att in job.draft.attachments:
+                if isinstance(att, Mapping) and att.get("kind") == "report_publication_record":
+                    meta = att
+                    break
+            if meta is not None:
+                rows.append({
+                    "status": job.status.value,
+                    "study_id": job.draft.study_id,
+                    "obligation_id": meta.get("obligation_id"),
+                    "target_ref": meta.get("target_ref") or job.draft.target.remote_id,
+                    "connector_id": meta.get("connector_id") or job.draft.target.connector_id,
+                    "version": meta.get("version") or (job.receipt.version if job.receipt else None),
+                    "published_at_utc": meta.get("published_at_utc"),
+                    "covered_attempt_ids": list(meta.get("covered_attempt_ids") or ()),
+                    "validator_passed": bool(meta.get("validator_passed", True)),
+                    "evidence_ref": meta.get("evidence_ref") or job.draft.content_ref.sha256,
+                    "validation_report_ref": meta.get("validation_report_ref"),
+                })
+            elif job.reason.startswith("validated:"):
+                rows.append({
+                    "status": job.status.value,
+                    "study_id": job.draft.study_id,
+                    "obligation_id": None,
+                    "target_ref": job.draft.target.remote_id,
+                    "connector_id": job.draft.target.connector_id,
+                    "version": job.receipt.version if job.receipt else None,
+                    "published_at_utc": job.reason.removeprefix("validated:").strip(),
+                    "covered_attempt_ids": [],
+                    "validator_passed": True,
+                    "evidence_ref": job.draft.content_ref.sha256,
+                })
+        return tuple(rows)
+
 
 class FencedPublisher:
     """Port 7 Publisher facade enforcing PublicationOutbox approval and write fencing."""

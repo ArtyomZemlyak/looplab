@@ -40,6 +40,100 @@ def _render_grid(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> str:
     return "\n".join(lines)
 
 
+def _format_reporting_debt_section(debt: Mapping[str, Any] | None) -> str | None:
+    if not isinstance(debt, Mapping) or not debt:
+        return None
+    has_debt = bool(debt.get("has_debt"))
+    report_stale = bool(debt.get("report_stale"))
+    by_study = debt.get("by_study") if isinstance(debt.get("by_study"), Mapping) else {}
+    if not by_study and not has_debt and not report_stale and debt.get("last_published_at_utc") is None:
+        return None
+    rows: list[list[str]] = []
+    if by_study:
+        for sid, info in sorted(by_study.items()):
+            if not isinstance(info, Mapping):
+                continue
+            age = info.get("report_age_hours")
+            max_h = info.get("max_silence_hours")
+            age_txt = f"{float(age):.2f}h" if _is_num(age) else "—"
+            if _is_num(max_h):
+                age_txt = f"{age_txt}/{float(max_h):.1f}h"
+            rows.append([
+                str(sid)[:24],
+                str(info.get("status") or "FRESH"),
+                str(info.get("pending_obligations_count") or 0),
+                str(info.get("pending_admitted_count") or 0),
+                str(info.get("pending_settled_count") or 0),
+                str(info.get("last_published_at_utc") or "never")[:20],
+                age_txt,
+                str(info.get("target_ref") or "—")[:28],
+            ])
+    else:
+        age = debt.get("report_age_hours", debt.get("age_h"))
+        max_h = debt.get("max_silence_hours", debt.get("max_h"))
+        age_txt = f"{float(age):.2f}h" if _is_num(age) else "—"
+        if _is_num(max_h):
+            age_txt = f"{age_txt}/{float(max_h):.1f}h"
+        rows.append([
+            "—",
+            str(debt.get("status") or ("REPORT_STALE" if report_stale else ("DEBT" if has_debt else "FRESH"))),
+            str(debt.get("pending_obligations_count", debt.get("open", 0)) or 0),
+            str(debt.get("pending_admitted_count", debt.get("admitted", 0)) or 0),
+            str(debt.get("pending_settled_count", debt.get("settled", 0)) or 0),
+            str(debt.get("last_published_at_utc") or "never")[:20],
+            age_txt,
+            str(debt.get("target_ref") or "—")[:28],
+        ])
+    cols = ["STUDY", "STATUS", "OPEN_OBS", "ADMITTED", "SETTLED", "LAST_PUBLISHED", "AGE/MAX", "TARGET"]
+    lines = [
+        "REPORTING DEBT",
+        _render_grid(cols, rows),
+    ]
+    if report_stale:
+        age_v = debt.get("report_age_hours", debt.get("age_h"))
+        max_v = debt.get("max_silence_hours", debt.get("max_h"))
+        age_disp = f"{float(age_v):.2f}h" if _is_num(age_v) else "overdue"
+        max_disp = f"{float(max_v):.1f}h" if _is_num(max_v) else "threshold"
+        lines.append(f"WARN: REPORT_STALE (age={age_disp} >= {max_disp})")
+    if debt.get("hint"):
+        lines.append(f"HINT: {debt['hint']}")
+    return "\n".join(lines)
+
+
+def _format_reporting_debt_banner(debt: Mapping[str, Any] | None) -> str | None:
+    if not isinstance(debt, Mapping):
+        return None
+    has_debt = bool(debt.get("has_debt"))
+    report_stale = bool(debt.get("report_stale"))
+    if not has_debt and not report_stale:
+        return None
+    tag = "REPORT_STALE" if report_stale else "REPORTING DEBT"
+    parts = [
+        f"open_obligations={int(debt.get('pending_obligations_count') or 0)}",
+        f"admitted={int(debt.get('pending_admitted_count') or 0)}",
+        f"settled={int(debt.get('pending_settled_count') or 0)}",
+    ]
+    age = debt.get("report_age_hours")
+    max_h = debt.get("max_silence_hours")
+    if _is_num(age):
+        parts.append(f"age={float(age):.2f}h" + (f"/{float(max_h):.1f}h" if _is_num(max_h) else ""))
+    if debt.get("target_ref"):
+        parts.append(f"target={debt['target_ref']}")
+    banner = f"{tag}: " + " | ".join(parts)
+    if debt.get("hint"):
+        banner += f"\n  -> {debt['hint']}"
+    return banner
+
+
+def format_report_status_table(body: Mapping[str, Any]) -> str:
+    """Format `ll report status --table` into a clear reporting freshness table."""
+    debt = body.get("reporting_debt") if isinstance(body.get("reporting_debt"), Mapping) else body
+    section = _format_reporting_debt_section(debt)
+    if section:
+        return section
+    return "REPORTING DEBT\nStatus: FRESH (no pending report_publication obligations)."
+
+
 def format_status_table(body: Mapping[str, Any]) -> str:
     """Format `ll status --table` into concise Studies, Active Stages, and Attempts tables."""
     if "studies" not in body and "study" in body:
@@ -52,7 +146,13 @@ def format_status_table(body: Mapping[str, Any]) -> str:
             str(res.get("active_slots") or 0),
             f"{float(res.get('gpu_h_spent') or 0.0):.2f}h",
         ]]
-        return "STUDY METER\n" + _render_grid(["STUDY", "STATE", "ATTEMPTS", "ACTIVE_SLOTS", "DEV_HOURS"], rows)
+        out = "STUDY METER\n" + _render_grid(["STUDY", "STATE", "ATTEMPTS", "ACTIVE_SLOTS", "DEV_HOURS"], rows)
+        debt_sec = _format_reporting_debt_section(
+            body.get("reporting_debt") if isinstance(body.get("reporting_debt"), Mapping) else None
+        )
+        if debt_sec:
+            out += "\n\n" + debt_sec
+        return out
     sections: list[str] = []
     studies = [r for r in (body.get("studies") or ()) if isinstance(r, Mapping)]
     all_attempts_raw = [r for r in (body.get("attempts") or ()) if isinstance(r, Mapping)]
@@ -166,6 +266,11 @@ def format_status_table(body: Mapping[str, Any]) -> str:
         sections.append(
             "ATTEMPTS\n" + _render_grid(["STUDY", "ARM", "STATE", "VALIDITY", "VERDICT", "PROGRESS / METRIC"], a_rows)
         )
+    debt_sec = _format_reporting_debt_section(
+        body.get("reporting_debt") if isinstance(body.get("reporting_debt"), Mapping) else None
+    )
+    if debt_sec:
+        sections.append(debt_sec)
     return "\n\n".join(sections) if sections else "No studies recorded."
 
 
@@ -256,8 +361,11 @@ def format_verdict_eval_table(body: Mapping[str, Any]) -> str:
 def format_runs_table(body: Mapping[str, Any]) -> str:
     """Format `ll runs` unified compact active/recent attempts, DAG progress, and GPU telemetry table."""
     items = [r for r in (body.get("runs") or ()) if isinstance(r, Mapping)]
+    debt_banner = _format_reporting_debt_banner(
+        body.get("reporting_debt") if isinstance(body.get("reporting_debt"), Mapping) else None
+    )
     if not items:
-        return "No matching runs."
+        return f"No matching runs.\n{debt_banner}" if debt_banner else "No matching runs."
     has_err = any(bool(r.get("error")) for r in items)
     headers = ["STUDY", "ATTEMPT", "ARM", "STATE", "DAG", "HOST / GPUS", "SM% / VRAM", "PROGRESS", "VALIDITY"]
     if has_err:
@@ -294,7 +402,9 @@ def format_runs_table(body: Mapping[str, Any]) -> str:
                 stage_blocks.append(f"  [{item.get('arm_name') or aid_disp}] " + " -> ".join(st_parts))
     grid = _render_grid(headers, rows)
     if stage_blocks:
-        return grid + "\nSTAGES\n" + "\n".join(stage_blocks)
+        grid = grid + "\nSTAGES\n" + "\n".join(stage_blocks)
+    if debt_banner:
+        grid = grid + "\n" + debt_banner
     return grid
 
 
@@ -306,6 +416,8 @@ def format_reply_table(verb: str, body: Mapping[str, Any]) -> str:
         return format_leaderboard_table(body)
     if body.get("schema") == "looplab.comparison/v1" or verb == "compare":
         return format_comparison_table(body)
+    if body.get("schema") == "looplab.reporting-status/v1":
+        return format_report_status_table(body)
     if verb == "status":
         return format_status_table(body)
     if verb == "doctor":
@@ -324,6 +436,7 @@ __all__ = [
     "format_knowledge_table",
     "format_queue_table",
     "format_reply_table",
+    "format_report_status_table",
     "format_runs_table",
     "format_status_table",
     "format_verdict_eval_table",

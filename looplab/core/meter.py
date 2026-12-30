@@ -258,6 +258,7 @@ def _open_problems(snapshot: AuthoritySnapshot, study: Study) -> list[str]:
 
 def build_meter(
     snapshot: AuthoritySnapshot, study_id: str | None = None, *, scope_key: str = "default",
+    reporting_debt: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     """Return a JSON object bounded when serialized with canonical_json."""
     if study_id is not None:
@@ -405,7 +406,56 @@ def build_meter(
     )
     if provenance_attempt is not None:
         output.add_field(result, "provenance", provenance_attempt.provenance_level.value.lower())
-    if study.state in {StudyState.COMPLETED, StudyState.ABORTED}:
+    compact_debt: dict[str, object] | None = None
+    if isinstance(reporting_debt, Mapping) and reporting_debt:
+        compact_debt = {
+            str(k): compact(v, 32)
+            for k, v in reporting_debt.items()
+            if k in {"status", "report_stale", "open", "admitted", "settled", "age_h", "max_h"}
+        }
+    elif isinstance(snapshot.reporting_debt, Mapping) and snapshot.reporting_debt:
+        rd_src = snapshot.reporting_debt
+        if rd_src.get("has_debt") or rd_src.get("report_stale") or rd_src.get("last_published_at_utc") is not None:
+            compact_debt = {
+                "status": compact(str(rd_src.get("status") or "FRESH"), 24),
+                "report_stale": bool(rd_src.get("report_stale")),
+                "open": int(rd_src.get("pending_obligations_count") or 0),
+                "admitted": int(rd_src.get("pending_admitted_count") or 0),
+                "settled": int(rd_src.get("pending_settled_count") or 0),
+            }
+            if _finite_number(rd_src.get("report_age_hours")):
+                compact_debt["age_h"] = rd_src["report_age_hours"]
+            if _finite_number(rd_src.get("max_silence_hours")):
+                compact_debt["max_h"] = rd_src["max_silence_hours"]
+    else:
+        open_rep = [ob for ob in pending if ob.kind == "report_publication"]
+        if open_rep:
+            admitted_set: set[str] = set()
+            settled_set: set[str] = set()
+            stale_flag = False
+            for ob in open_rep:
+                ctx = ob.envelope.context
+                admitted_set.update(str(x) for x in (ctx.get("admitted_attempt_ids") or ()) if str(x))
+                settled_set.update(str(x) for x in (ctx.get("settled_attempt_ids") or ()) if str(x))
+                if ctx.get("report_stale") is True:
+                    stale_flag = True
+            compact_debt = {
+                "status": "REPORT_STALE" if stale_flag else "DEBT",
+                "report_stale": stale_flag,
+                "open": len(open_rep),
+                "admitted": len(admitted_set),
+                "settled": len(settled_set),
+            }
+    if compact_debt is not None:
+        result["reporting_debt"] = compact_debt
+        if not output._fits():
+            del result["reporting_debt"]
+            output.overflow["fields"] += 1
+    if compact_debt is not None and compact_debt.get("report_stale"):
+        next_hint = "REPORT_STALE: update report & run ll report record."
+    elif compact_debt is not None and int(compact_debt.get("settled") or 0) > 0:
+        next_hint = "Report debt: settled attempts pending publication."
+    elif study.state in {StudyState.COMPLETED, StudyState.ABORTED}:
         next_hint = "Study is closed; inspect lineage."
     elif slots:
         next_hint = "Wait for admitted work to settle."

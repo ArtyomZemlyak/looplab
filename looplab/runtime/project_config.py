@@ -19,6 +19,7 @@ from looplab.runtime.workspace import contained_path, relative_path, secure_regu
 
 EVALUATORS_SCHEMA_ID = "looplab.evaluators/v1"
 REPORTING_SCHEMA_ID = "looplab.reporting/v1"
+PUBLISHER_SCHEMA_ID = "looplab.publisher/v1"
 DOCTOR_SCHEMA_ID = "looplab.doctor/v1"
 GATES_SCHEMA_ID = "looplab.gates/v1"
 SNAPSHOT_SCHEMA_ID = "looplab.snapshot/v1"
@@ -262,22 +263,62 @@ def load_project_templates(workspace: Path) -> dict[str, Path]:
     return found
 
 
+def _validate_reporting_fields(doc: Mapping[str, object], filename: str) -> None:
+    from math import isfinite
+
+    for bkey in ("auto_obligations", "on_admit", "on_settle", "require_validator_pass"):
+        if bkey in doc and doc[bkey] is not None and type(doc[bkey]) is not bool:
+            raise ProtocolError(ErrorCode.INVALID_REQUEST, f"{filename}: {bkey!r} must be a boolean")
+    for hkey in ("max_silence_hours", "stale_report_hours"):
+        if hkey in doc and doc[hkey] is not None and doc[hkey] is not False:
+            val = doc[hkey]
+            if type(val) not in (int, float) or not isfinite(float(val)) or float(val) < 0.0:
+                raise ProtocolError(
+                    ErrorCode.INVALID_REQUEST, f"{filename}: {hkey!r} must be a nonnegative finite number or false",
+                )
+    if "stale_severity" in doc and doc["stale_severity"] is not None:
+        sev = str(doc["stale_severity"]).strip().lower()
+        if sev not in {"warning", "error"}:
+            raise ProtocolError(
+                ErrorCode.INVALID_REQUEST, f"{filename}: 'stale_severity' must be 'warning' or 'error'",
+            )
+    for nested_key in ("obligations", "freshness", "policy"):
+        nested = doc.get(nested_key)
+        if nested is not None:
+            if not isinstance(nested, Mapping):
+                raise ProtocolError(ErrorCode.INVALID_REQUEST, f"{filename}: {nested_key!r} must be a mapping")
+            _validate_reporting_fields(nested, f"{filename}.{nested_key}")
+
+
 def load_project_reporting(workspace: Path) -> dict[str, object]:
-    """Load optional .looplab/reporting.yaml publisher route and validator settings."""
+    """Load optional .looplab/reporting.yaml (and/or .looplab/publisher.yaml) reporting & freshness policy."""
     cfg_dir = locate_project_config_dir(workspace)
     if cfg_dir is None:
         return {}
+    merged: dict[str, object] = {}
+    publisher_file = cfg_dir / "publisher.yaml"
+    if publisher_file.exists():
+        pub_doc = _read_yaml_object(publisher_file)
+        pub_schema = pub_doc.get("schema_version", PUBLISHER_SCHEMA_ID)
+        if pub_schema not in {PUBLISHER_SCHEMA_ID, REPORTING_SCHEMA_ID}:
+            raise ProtocolError(
+                ErrorCode.INVALID_REQUEST,
+                f"Unsupported publisher schema_version {pub_schema!r}; expected {PUBLISHER_SCHEMA_ID!r}",
+            )
+        _validate_reporting_fields(pub_doc, "publisher.yaml")
+        merged.update(pub_doc)
     reporting_file = cfg_dir / "reporting.yaml"
-    if not reporting_file.exists():
-        return {}
-    doc = _read_yaml_object(reporting_file)
-    schema = doc.get("schema_version", REPORTING_SCHEMA_ID)
-    if schema != REPORTING_SCHEMA_ID:
-        raise ProtocolError(
-            ErrorCode.INVALID_REQUEST,
-            f"Unsupported reporting schema_version {schema!r}; expected {REPORTING_SCHEMA_ID!r}",
-        )
-    return dict(doc)
+    if reporting_file.exists():
+        doc = _read_yaml_object(reporting_file)
+        schema = doc.get("schema_version", REPORTING_SCHEMA_ID)
+        if schema != REPORTING_SCHEMA_ID:
+            raise ProtocolError(
+                ErrorCode.INVALID_REQUEST,
+                f"Unsupported reporting schema_version {schema!r}; expected {REPORTING_SCHEMA_ID!r}",
+            )
+        _validate_reporting_fields(doc, "reporting.yaml")
+        merged.update(doc)
+    return merged
 
 
 def load_project_doctor(workspace: Path) -> dict[str, object]:
@@ -416,6 +457,7 @@ __all__ = [
     "EVALUATORS_SCHEMA_ID",
     "GATES_SCHEMA_ID",
     "LoadedEvaluator",
+    "PUBLISHER_SCHEMA_ID",
     "ProjectConfig",
     "REPORTING_SCHEMA_ID",
     "SNAPSHOT_SCHEMA_ID",

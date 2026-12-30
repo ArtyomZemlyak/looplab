@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from math import isfinite
 from typing import Any
 
+from looplab.core.policy import compute_reporting_debt
 from looplab.protocol import dto as d
 
 
@@ -167,6 +168,8 @@ def build_runs_payload(
     limit: int = 25,
     include_stages: bool = False,
     now_utc: datetime | None = None,
+    reporting_config: Mapping[str, object] | None = None,
+    external_publications: Sequence[Mapping[str, object]] = (),
 ) -> dict[str, Any]:
     """Build the canonical `looplab.runs/v1` payload shared by `GET /api/runs`, `ll runs`/`ll ps`, and MCP."""
     wire = d.to_wire(snapshot) if not isinstance(snapshot, Mapping) else snapshot
@@ -506,12 +509,32 @@ def build_runs_payload(
     selected = run_rows[:max_items]
     for r in selected:
         r.pop("_sort", None)
+    precomputed_debt = wire.get("reporting_debt")
+    if (
+        isinstance(precomputed_debt, Mapping)
+        and "open_obligations" in precomputed_debt
+        and reporting_config is None
+        and not external_publications
+        and now_utc is None
+    ):
+        reporting_debt: dict[str, Any] = dict(precomputed_debt)
+    else:
+        reporting_debt = compute_reporting_debt(
+            wire,
+            reporting_config=reporting_config,
+            study_id=study_id,
+            now_utc=ref_now,
+            external_publications=external_publications,
+        )
     return {
         "schema": "looplab.runs/v1",
         "study_id": study_id,
         "count": len(selected),
         "total_matched": len(run_rows),
         "runs": selected,
+        "reporting_debt": reporting_debt,
+        "pending_report_obligations": list(reporting_debt.get("open_obligations") or ()),
+        "report_stale": bool(reporting_debt.get("report_stale")),
     }
 
 

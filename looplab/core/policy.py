@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import ast
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from math import isfinite
 import operator
 import re
+import shlex
+from typing import Any
 
+from looplab.protocol import dto as d
 from looplab.protocol.dto import Budget, Guard, IsolationAttestation, IsolationContour, content_digest
 from looplab.protocol.errors import ErrorCode, ProtocolError, refuse_admission
 
@@ -955,3 +960,933 @@ def evaluate_strategy(
         "ready_for_stack": ready_for_stack,
         "recommendations": recommendations,
     }
+
+
+# ---------------------------------------------------------------------------
+# Reporting freshness policy, obligation coalescing, and debt projection
+# ---------------------------------------------------------------------------
+
+REPORT_PUBLICATION_KIND = "report_publication"
+REPORT_PUBLICATION_SCHEMA_ID = "looplab.report-publication/v1"
+DEFAULT_MAX_SILENCE_HOURS = 3.0
+
+_ACTIVE_OBLIGATION_STATES = frozenset({
+    d.ObligationState.PENDING,
+    d.ObligationState.CLAIMED,
+    d.ObligationState.RUNNING,
+    d.ObligationState.RETRY_WAIT,
+    d.ObligationState.NEEDS_BACKFILL,
+    "PENDING",
+    "OPEN",
+    "CLAIMED",
+    "RUNNING",
+    "RETRY_WAIT",
+    "NEEDS_BACKFILL",
+})
+_RUNNING_ATTEMPT_STATES = frozenset({
+    d.AttemptState.RUNNING,
+    d.AttemptState.STARTING,
+    "RUNNING",
+    "STARTING",
+})
+_RUNNING_STAGE_STATES = frozenset({
+    d.StageState.RUNNING,
+    d.StageState.STARTING,
+    d.StageState.GRANTED,
+    "RUNNING",
+    "STARTING",
+    "GRANTED",
+})
+_PRIORITY_RANK: dict[str, int] = {
+    d.PriorityClass.INFO.value: 0,
+    d.PriorityClass.SHOULD.value: 1,
+    d.PriorityClass.MUST.value: 2,
+}
+_REASON_RANK: dict[str, int] = {
+    "manual": 0,
+    "attempt_admitted": 1,
+    "report_stale": 2,
+    "attempt_settled": 3,
+}
+_MAX_ATTEMPT_EVENTS = 50
+
+
+@dataclass(frozen=True, slots=True)
+class ReportingPolicy:
+    """Normalized, domain-agnostic reporting freshness and obligation policy."""
+
+    auto_obligations: bool = False
+    on_admit: bool = True
+    on_settle: bool = True
+    max_silence_hours: float | None = None
+    target_ref: str | None = None
+    connector_id: str = "external"
+    validator_cmd: tuple[str, ...] = ()
+    validator_script: str | None = None
+    renderer_script: str | None = None
+    require_validator_pass: bool = True
+    priority_on_admit: d.PriorityClass = d.PriorityClass.SHOULD
+    priority_on_settle: d.PriorityClass = d.PriorityClass.MUST
+    priority_on_stale: d.PriorityClass = d.PriorityClass.MUST
+    stale_severity: str = "warning"
+
+
+def _utc_iso(value: datetime | None = None) -> str:
+    stamp = (value or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    return stamp.isoformat().replace("+00:00", "Z")
+
+
+def _parse_iso_utc(raw_val: object) -> datetime | None:
+    if isinstance(raw_val, datetime):
+        return raw_val.astimezone(timezone.utc) if raw_val.tzinfo is not None else raw_val.replace(tzinfo=timezone.utc)
+    if not isinstance(raw_val, str) or not raw_val.strip():
+        return None
+    text = raw_val.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    with suppress(ValueError):
+        dt = datetime.fromisoformat(text)
+        return dt.astimezone(timezone.utc) if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    return None
+
+
+def _finite_pos_float(value: object) -> float | None:
+    if type(value) in (int, float) and isfinite(float(value)) and float(value) > 0.0:
+        return float(value)
+    return None
+
+
+def _parse_priority(raw: object, default: d.PriorityClass) -> d.PriorityClass:
+    if isinstance(raw, d.PriorityClass):
+        return raw
+    if isinstance(raw, str):
+        norm = raw.strip().lower()
+        with suppress(ValueError):
+            return d.PriorityClass(norm)
+    return default
+
+
+def _parse_cmd(raw: object) -> tuple[str, ...]:
+    if isinstance(raw, (list, tuple)):
+        return tuple(str(tok) for tok in raw if isinstance(tok, (str, int, float)) and str(tok).strip())
+    if isinstance(raw, str) and raw.strip():
+        with suppress(ValueError):
+            return tuple(shlex.split(raw.strip()))
+    return ()
+
+
+def _merge_reporting_dict(
+    reporting_config: Mapping[str, object] | None,
+    revision: d.ProtocolRevision | Mapping[str, object] | None = None,
+) -> dict[str, object]:
+    merged: dict[str, object] = {}
+    if isinstance(reporting_config, Mapping):
+        merged.update(reporting_config)
+        for nested_key in ("obligations", "freshness", "policy"):
+            nested = reporting_config.get(nested_key)
+            if isinstance(nested, Mapping):
+                for k, v in nested.items():
+                    merged.setdefault(k, v)
+                if nested_key == "obligations" and "enabled" in nested and "auto_obligations" not in merged:
+                    merged["auto_obligations"] = nested["enabled"]
+    strategy: Mapping[str, object] | None = None
+    if isinstance(revision, d.ProtocolRevision):
+        strategy = revision.experiment_strategy
+    elif isinstance(revision, Mapping):
+        raw_strat = revision.get("experiment_strategy")
+        if isinstance(raw_strat, Mapping):
+            strategy = raw_strat
+    if isinstance(strategy, Mapping):
+        study_policy = strategy.get("reporting_policy")
+        if isinstance(study_policy, Mapping):
+            merged.update(study_policy)
+            if "enabled" in study_policy and "auto_obligations" not in study_policy:
+                merged["auto_obligations"] = study_policy["enabled"]
+    return merged
+
+
+def _resolve_target_ref(merged: Mapping[str, object]) -> str | None:
+    raw_ref = merged.get("target_ref")
+    if isinstance(raw_ref, str) and raw_ref.strip():
+        return raw_ref.strip()
+    raw_target = merged.get("target")
+    if isinstance(raw_target, str) and raw_target.strip():
+        return raw_target.strip()
+    if isinstance(raw_target, Mapping):
+        for key in ("ref", "target_ref", "id", "page_id"):
+            val = raw_target.get(key)
+            if isinstance(val, (str, int)) and str(val).strip():
+                return str(val).strip()
+    raw_pub = merged.get("publisher")
+    if isinstance(raw_pub, Mapping):
+        pub_ref = raw_pub.get("target_ref") or raw_pub.get("target")
+        if isinstance(pub_ref, str) and pub_ref.strip():
+            return pub_ref.strip()
+    return None
+
+
+def _resolve_connector_id(merged: Mapping[str, object], target_ref: str | None) -> str:
+    raw_conn = merged.get("connector_id")
+    if isinstance(raw_conn, str) and raw_conn.strip():
+        return raw_conn.strip()
+    raw_pub = merged.get("publisher")
+    if isinstance(raw_pub, str) and raw_pub.strip():
+        return raw_pub.strip()
+    if isinstance(raw_pub, Mapping):
+        for key in ("connector_id", "mode", "type"):
+            val = raw_pub.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    if target_ref and ":" in target_ref:
+        prefix = target_ref.split(":", 1)[0].strip().lower()
+        if prefix:
+            return prefix
+    return "external"
+
+
+def resolve_reporting_policy(
+    reporting_config: Mapping[str, object] | None,
+    revision: d.ProtocolRevision | Mapping[str, object] | None = None,
+) -> ReportingPolicy:
+    """Resolve effective universal reporting obligation & freshness policy for a study."""
+    merged = _merge_reporting_dict(reporting_config, revision)
+    auto_obligations = bool(merged.get("auto_obligations") is True)
+    on_admit = merged.get("on_admit") is not False
+    on_settle = merged.get("on_settle") is not False
+
+    raw_silence = merged.get("max_silence_hours")
+    if raw_silence is None:
+        raw_silence = merged.get("stale_report_hours")
+    if raw_silence is False or raw_silence == 0 or raw_silence == 0.0:
+        max_silence_hours: float | None = None
+    else:
+        max_silence_hours = _finite_pos_float(raw_silence)
+        if max_silence_hours is None and auto_obligations:
+            max_silence_hours = DEFAULT_MAX_SILENCE_HOURS
+
+    target_ref = _resolve_target_ref(merged)
+    connector_id = _resolve_connector_id(merged, target_ref)
+    validator_cmd = _parse_cmd(merged.get("validator_cmd"))
+    raw_vscript = merged.get("validator_script")
+    validator_script = raw_vscript.strip() if isinstance(raw_vscript, str) and raw_vscript.strip() else None
+    raw_rscript = merged.get("renderer_script")
+    renderer_script = raw_rscript.strip() if isinstance(raw_rscript, str) and raw_rscript.strip() else None
+    require_validator_pass = merged.get("require_validator_pass") is not False
+    prio_admit = _parse_priority(merged.get("priority_on_admit"), d.PriorityClass.SHOULD)
+    prio_settle = _parse_priority(merged.get("priority_on_settle"), d.PriorityClass.MUST)
+    prio_stale = _parse_priority(merged.get("priority_on_stale"), d.PriorityClass.MUST)
+    raw_sev = str(merged.get("stale_severity") or "warning").strip().lower()
+    stale_severity = raw_sev if raw_sev in {"warning", "error"} else "warning"
+
+    return ReportingPolicy(
+        auto_obligations=auto_obligations,
+        on_admit=on_admit,
+        on_settle=on_settle,
+        max_silence_hours=max_silence_hours,
+        target_ref=target_ref,
+        connector_id=connector_id,
+        validator_cmd=validator_cmd,
+        validator_script=validator_script,
+        renderer_script=renderer_script,
+        require_validator_pass=require_validator_pass,
+        priority_on_admit=prio_admit,
+        priority_on_settle=prio_settle,
+        priority_on_stale=prio_stale,
+        stale_severity=stale_severity,
+    )
+
+
+def _max_priority(first: d.PriorityClass, second: d.PriorityClass) -> d.PriorityClass:
+    return first if _PRIORITY_RANK[first.value] >= _PRIORITY_RANK[second.value] else second
+
+
+def _coalesce_key(study_id: str) -> str:
+    return f"{REPORT_PUBLICATION_KIND}:{study_id}"
+
+
+def _dedupe_str_list(items: Sequence[object]) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if isinstance(item, str):
+            tok = item.strip()
+            if tok and tok not in seen:
+                seen.add(tok)
+                result.append(tok)
+    return result
+
+
+def _build_description(
+    study_id: str,
+    *,
+    admitted: Sequence[str],
+    settled: Sequence[str],
+    target_ref: str | None,
+    report_stale: bool,
+    report_age_hours: float | None,
+) -> str:
+    parts: list[str] = [f"Study {study_id!r} report update required"]
+    counts: list[str] = []
+    if admitted:
+        counts.append(f"{len(admitted)} admitted ({', '.join(admitted[:4])})")
+    if settled:
+        counts.append(f"{len(settled)} settled ({', '.join(settled[:4])})")
+    if counts:
+        parts.append("; ".join(counts))
+    if report_stale:
+        age_txt = f"{report_age_hours:.2f}h" if report_age_hours is not None else "overdue"
+        parts.append(f"REPORT_STALE ({age_txt})")
+    if target_ref:
+        parts.append(f"target={target_ref}")
+    return " | ".join(parts)
+
+
+def upsert_report_publication_obligation(
+    snapshot: d.AuthoritySnapshot,
+    study: d.Study,
+    policy: ReportingPolicy,
+    *,
+    reason: str,
+    now_utc: datetime,
+    attempt: d.Attempt | None = None,
+    experiment: d.Experiment | None = None,
+    report_age_hours: float | None = None,
+    extra_context: Mapping[str, object] | None = None,
+) -> tuple[d.Obligation, bool]:
+    """Create or coalesce the single open report_publication obligation for a study."""
+    key_str = _coalesce_key(study.study_id)
+    now_iso = _utc_iso(now_utc)
+    existing: d.Obligation | None = None
+    study_report_obs = [
+        row for row in snapshot.obligations
+        if row.study_id == study.study_id and row.kind == REPORT_PUBLICATION_KIND
+    ]
+    for row in study_report_obs:
+        if row.state in _ACTIVE_OBLIGATION_STATES and row.coalesce_key == key_str:
+            existing = row
+            break
+    if existing is None:
+        for row in study_report_obs:
+            if row.state in _ACTIVE_OBLIGATION_STATES:
+                existing = row
+                break
+
+    if reason == "attempt_settled":
+        desired_priority = policy.priority_on_settle
+    elif reason == "report_stale":
+        desired_priority = policy.priority_on_stale
+    elif reason == "attempt_admitted":
+        desired_priority = policy.priority_on_admit
+    else:
+        desired_priority = d.PriorityClass.SHOULD
+
+    old_ctx: Mapping[str, object] = existing.envelope.context if existing is not None else {}
+    raw_pending = old_ctx.get("pending_attempt_ids")
+    raw_admitted = old_ctx.get("admitted_attempt_ids")
+    raw_settled = old_ctx.get("settled_attempt_ids")
+    raw_reasons = old_ctx.get("reasons")
+    pending_ids = _dedupe_str_list(raw_pending if isinstance(raw_pending, (list, tuple)) else ())
+    admitted_ids = _dedupe_str_list(raw_admitted if isinstance(raw_admitted, (list, tuple)) else ())
+    settled_ids = _dedupe_str_list(raw_settled if isinstance(raw_settled, (list, tuple)) else ())
+    reasons = _dedupe_str_list(raw_reasons if isinstance(raw_reasons, (list, tuple)) else ())
+    if reason and reason not in reasons:
+        reasons.append(reason)
+
+    raw_events = old_ctx.get("attempt_events")
+    attempt_events: list[dict[str, object]] = [
+        dict(item) for item in (raw_events if isinstance(raw_events, (list, tuple)) else ())
+        if isinstance(item, Mapping)
+    ]
+
+    if attempt is not None:
+        aid = attempt.attempt_id
+        if aid not in pending_ids:
+            pending_ids.append(aid)
+        if reason == "attempt_admitted" and aid not in admitted_ids:
+            admitted_ids.append(aid)
+        if reason == "attempt_settled" and aid not in settled_ids:
+            settled_ids.append(aid)
+        ev_entry: dict[str, object] = {
+            "attempt_id": aid,
+            "experiment_id": attempt.experiment_id,
+            "arm_name": experiment.arm_name if experiment is not None else aid,
+            "event": reason,
+            "state": attempt.state.value,
+            "measurement_validity": attempt.measurement_validity.value,
+            "at_utc": now_iso,
+        }
+        attempt_events.append(ev_entry)
+        if len(attempt_events) > _MAX_ATTEMPT_EVENTS:
+            attempt_events = attempt_events[-_MAX_ATTEMPT_EVENTS:]
+
+    if isinstance(extra_context, Mapping):
+        for raw_list_key, target_list in (
+            ("pending_attempt_ids", pending_ids),
+            ("admitted_attempt_ids", admitted_ids),
+            ("settled_attempt_ids", settled_ids),
+        ):
+            extra_vals = extra_context.get(raw_list_key)
+            if isinstance(extra_vals, (list, tuple)):
+                for item in extra_vals:
+                    if isinstance(item, str) and item.strip() and item.strip() not in target_list:
+                        target_list.append(item.strip())
+                        if item.strip() not in pending_ids:
+                            pending_ids.append(item.strip())
+
+    old_reason = str(old_ctx.get("reason") or "")
+    effective_reason = (
+        reason
+        if _REASON_RANK.get(reason, 0) >= _REASON_RANK.get(old_reason, 0)
+        else old_reason
+    ) or reason
+
+    target_ref = policy.target_ref or (
+        str(old_ctx["target_ref"]) if isinstance(old_ctx.get("target_ref"), str) and old_ctx["target_ref"] else None
+    )
+    extra_target = extra_context.get("target_ref") if isinstance(extra_context, Mapping) else None
+    if isinstance(extra_target, str) and extra_target.strip():
+        target_ref = extra_target.strip()
+
+    report_stale = bool(old_ctx.get("report_stale")) or reason == "report_stale"
+    eff_age = (
+        round(float(report_age_hours), 2)
+        if report_age_hours is not None and isfinite(float(report_age_hours))
+        else old_ctx.get("report_age_hours")
+    )
+
+    if existing is not None:
+        cycle_no = int(old_ctx.get("cycle", 1) or 1)
+        ob_id = existing.obligation_id
+        priority = _max_priority(existing.priority_class, desired_priority)
+        opened_at = str(old_ctx.get("opened_at_utc") or now_iso)
+    else:
+        cycle_no = len(study_report_obs) + 1
+        ob_id = f"report-pub:{d.content_digest((study.study_id, cycle_no))[:16]}"
+        priority = desired_priority
+        opened_at = now_iso
+
+    ctx: dict[str, object] = {
+        "study_id": study.study_id,
+        "cycle": cycle_no,
+        "reason": effective_reason,
+        "reasons": reasons,
+        "pending_attempt_ids": pending_ids,
+        "admitted_attempt_ids": admitted_ids,
+        "settled_attempt_ids": settled_ids,
+        "attempt_events": attempt_events,
+        "target_ref": target_ref,
+        "connector_id": policy.connector_id,
+        "validator_cmd": list(policy.validator_cmd) if policy.validator_cmd else None,
+        "validator_script": policy.validator_script,
+        "renderer_script": policy.renderer_script,
+        "max_silence_hours": policy.max_silence_hours,
+        "require_validator_pass": policy.require_validator_pass,
+        "report_stale": report_stale,
+        "report_age_hours": eff_age,
+        "opened_at_utc": opened_at,
+        "updated_at_utc": now_iso,
+        "description": _build_description(
+            study.study_id,
+            admitted=admitted_ids,
+            settled=settled_ids,
+            target_ref=target_ref,
+            report_stale=report_stale,
+            report_age_hours=float(eff_age) if type(eff_age) in (int, float) else None,
+        ),
+    }
+    input_digest = d.content_digest({
+        "study_id": study.study_id,
+        "cycle": cycle_no,
+        "pending_attempt_ids": pending_ids,
+        "admitted_attempt_ids": admitted_ids,
+        "settled_attempt_ids": settled_ids,
+        "reasons": reasons,
+        "report_stale": report_stale,
+    })
+    envelope = d.TaskEnvelope(
+        ob_id,
+        input_digest,
+        study.protocol_rev,
+        REPORT_PUBLICATION_SCHEMA_ID,
+        ctx,
+    )
+    if existing is not None:
+        updated = replace(
+            existing,
+            envelope=envelope,
+            priority_class=priority,
+            coalesce_key=existing.coalesce_key or key_str,
+        )
+        return updated, False
+    created = d.Obligation(
+        obligation_id=ob_id,
+        namespace_id=study.namespace_id,
+        study_id=study.study_id,
+        kind=REPORT_PUBLICATION_KIND,
+        envelope=envelope,
+        priority_class=priority,
+        state=d.ObligationState.PENDING,
+        acceptance=d.AcceptanceMode.SCHEMA_READBACK,
+        coalesce_key=key_str,
+    )
+    return created, True
+
+
+def _as_wire(snapshot: d.AuthoritySnapshot | Mapping[str, object]) -> Mapping[str, object]:
+    if isinstance(snapshot, Mapping):
+        return snapshot
+    wire = d.to_wire(snapshot)
+    return wire if isinstance(wire, Mapping) else {}
+
+
+def extract_publication_records(
+    snapshot: d.AuthoritySnapshot | Mapping[str, object],
+    *,
+    study_id: str | None = None,
+    external_publications: Sequence[Mapping[str, object]] = (),
+) -> list[dict[str, Any]]:
+    """Extract confirmed publication timestamps and metadata from authority obligations and outbox."""
+    wire = _as_wire(snapshot)
+    records: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str, str, str]] = set()
+
+    for ob in wire.get("obligations") or ():
+        if not isinstance(ob, Mapping):
+            continue
+        ob_study = str(ob.get("study_id") or "")
+        if study_id is not None and ob_study != study_id:
+            continue
+        kind = str(ob.get("kind") or "")
+        state = str(ob.get("state") or "")
+        if state != d.ObligationState.SATISFIED.value:
+            continue
+        rcpt = ob.get("receipt") if isinstance(ob.get("receipt"), Mapping) else {}
+        if rcpt.get("accepted") is not True:
+            continue
+        payload = rcpt.get("payload") if isinstance(rcpt.get("payload"), Mapping) else {}
+        env = ob.get("envelope") if isinstance(ob.get("envelope"), Mapping) else {}
+        ctx = env.get("context") if isinstance(env.get("context"), Mapping) else {}
+
+        if kind == REPORT_PUBLICATION_KIND:
+            if payload.get("validator_passed") is not True:
+                continue
+            pub_at = _parse_iso_utc(payload.get("published_at_utc") or ctx.get("updated_at_utc"))
+            if pub_at is None:
+                continue
+            target_ref = str(payload.get("target_ref") or ctx.get("target_ref") or "") or None
+            version = str(payload.get("version") or "") or None
+            evidence_ref = str(payload.get("evidence_ref") or rcpt.get("evidence_ref") or "") or None
+            dedupe = (ob_study, target_ref or "", version or "", _utc_iso(pub_at))
+            if dedupe in seen_keys:
+                continue
+            seen_keys.add(dedupe)
+            records.append({
+                "source": "obligation",
+                "obligation_id": str(ob.get("obligation_id") or ""),
+                "study_id": ob_study,
+                "target_ref": target_ref,
+                "version": version,
+                "published_at_utc": _utc_iso(pub_at),
+                "_dt": pub_at,
+                "covered_attempt_ids": list(payload.get("covered_attempt_ids") or ()),
+                "validator_passed": True,
+                "evidence_ref": evidence_ref,
+            })
+        elif kind == "publish" and ob.get("delivery_ref"):
+            pub_at = _parse_iso_utc(payload.get("published_at_utc") or ctx.get("published_at_utc"))
+            if pub_at is None:
+                continue
+            target_ref = str(ctx.get("target") or "") or None
+            version = str(payload.get("version") or "") or None
+            dedupe = (ob_study, target_ref or "", version or "", _utc_iso(pub_at))
+            if dedupe in seen_keys:
+                continue
+            seen_keys.add(dedupe)
+            records.append({
+                "source": "publish_obligation",
+                "obligation_id": str(ob.get("obligation_id") or ""),
+                "study_id": ob_study,
+                "target_ref": target_ref,
+                "version": version,
+                "published_at_utc": _utc_iso(pub_at),
+                "_dt": pub_at,
+                "covered_attempt_ids": [],
+                "validator_passed": True,
+                "evidence_ref": str(ob.get("delivery_ref") or "") or None,
+            })
+
+    for item in external_publications:
+        if not isinstance(item, Mapping):
+            continue
+        if str(item.get("status") or "PUBLISHED") != "PUBLISHED":
+            continue
+        if item.get("validator_passed") is False:
+            continue
+        pub_study = str(item.get("study_id") or "")
+        if study_id is not None and pub_study != study_id:
+            continue
+        pub_at = _parse_iso_utc(item.get("published_at_utc"))
+        if pub_at is None:
+            continue
+        target_ref = str(item.get("target_ref") or "") or None
+        version = str(item.get("version") or "") or None
+        dedupe = (pub_study, target_ref or "", version or "", _utc_iso(pub_at))
+        if dedupe in seen_keys:
+            continue
+        seen_keys.add(dedupe)
+        records.append({
+            "source": "publications_outbox",
+            "obligation_id": str(item.get("obligation_id") or "") or None,
+            "study_id": pub_study,
+            "target_ref": target_ref,
+            "version": version,
+            "published_at_utc": _utc_iso(pub_at),
+            "_dt": pub_at,
+            "covered_attempt_ids": list(item.get("covered_attempt_ids") or ()),
+            "validator_passed": True,
+            "evidence_ref": str(item.get("evidence_ref") or "") or None,
+        })
+
+    records.sort(key=lambda r: r["_dt"])
+    return records
+
+
+def _remediation_hint(
+    study_id: str,
+    target_ref: str | None,
+    *,
+    has_validator_cmd: bool,
+) -> str:
+    parts = ["ll report record", "--study", study_id]
+    if target_ref:
+        parts.extend(["--target-ref", target_ref])
+    parts.extend(["--version", "<VER>"])
+    if has_validator_cmd:
+        parts.append("--run-validator")
+    else:
+        parts.extend(["--validation-report", "<VALIDATION_JSON>"])
+    return " ".join(parts)
+
+
+def compute_reporting_debt(
+    snapshot: d.AuthoritySnapshot | Mapping[str, object],
+    *,
+    reporting_config: Mapping[str, object] | None = None,
+    study_id: str | None = None,
+    now_utc: datetime | None = None,
+    external_publications: Sequence[Mapping[str, object]] = (),
+) -> dict[str, Any]:
+    """Compute reporting freshness, pending obligations, and REPORT_STALE status."""
+    wire = _as_wire(snapshot)
+    ref_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+
+    studies_all = [row for row in (wire.get("studies") or ()) if isinstance(row, Mapping) and row.get("study_id")]
+    revisions_by_key: dict[tuple[str, int], Mapping[str, object]] = {}
+    for rev in wire.get("revisions") or ():
+        if isinstance(rev, Mapping) and rev.get("study_id") is not None and rev.get("protocol_rev") is not None:
+            revisions_by_key[(str(rev["study_id"]), int(rev["protocol_rev"]))] = rev
+
+    obs_by_study: dict[str, list[Mapping[str, object]]] = {}
+    for ob in wire.get("obligations") or ():
+        if isinstance(ob, Mapping) and str(ob.get("kind") or "") == REPORT_PUBLICATION_KIND:
+            sid = str(ob.get("study_id") or "")
+            if sid:
+                obs_by_study.setdefault(sid, []).append(ob)
+
+    if study_id is not None:
+        target_studies = [row for row in studies_all if str(row["study_id"]) == study_id]
+    else:
+        active_or_indebted_ids = {
+            str(s["study_id"]) for s in studies_all
+            if str(s.get("state") or "") in {"OPEN", "DRAINING"}
+        } | {
+            sid for sid, rows in obs_by_study.items()
+            if any(str(r.get("state") or "") in _ACTIVE_OBLIGATION_STATES for r in rows)
+        }
+        if active_or_indebted_ids:
+            target_studies = [row for row in studies_all if str(row["study_id"]) in active_or_indebted_ids]
+        else:
+            target_studies = studies_all[-1:] if studies_all else []
+
+    attempts_by_study: dict[str, list[Mapping[str, object]]] = {}
+    for att in wire.get("attempts") or ():
+        if isinstance(att, Mapping) and att.get("study_id") and att.get("state") != "SUPERSEDED":
+            attempts_by_study.setdefault(str(att["study_id"]), []).append(att)
+
+    stages_by_att: dict[str, list[Mapping[str, object]]] = {}
+    for st in wire.get("stages") or ():
+        if isinstance(st, Mapping) and st.get("attempt_id"):
+            stages_by_att.setdefault(str(st["attempt_id"]), []).append(st)
+
+    existing_server_debt = wire.get("reporting_debt") if isinstance(wire.get("reporting_debt"), Mapping) else {}
+    existing_by_study = (
+        existing_server_debt.get("by_study")
+        if isinstance(existing_server_debt.get("by_study"), Mapping) else {}
+    )
+
+    pub_records_all = extract_publication_records(
+        wire, study_id=study_id, external_publications=external_publications,
+    )
+    pubs_by_study: dict[str, list[dict[str, Any]]] = {}
+    for rec in pub_records_all:
+        pubs_by_study.setdefault(str(rec["study_id"]), []).append(rec)
+
+    by_study: dict[str, dict[str, Any]] = {}
+    all_open_obs: list[dict[str, Any]] = []
+    all_pending_ids: list[str] = []
+    all_admitted_ids: list[str] = []
+    all_settled_ids: list[str] = []
+    total_running = 0
+    any_stale = False
+    any_open = False
+    worst_age: float | None = None
+    eff_max_silence: float | None = None
+    latest_pub_dt: datetime | None = None
+    latest_pub_iso: str | None = None
+    primary_target_ref: str | None = None
+    primary_hint: str | None = None
+    stale_severity_worst = "warning"
+
+    for st_row in target_studies:
+        sid = str(st_row["study_id"])
+        rev_no = int(st_row.get("protocol_rev", 1) or 1)
+        rev = revisions_by_key.get((sid, rev_no))
+        policy = resolve_reporting_policy(reporting_config, rev)
+        server_study_meta = existing_by_study.get(sid) if isinstance(existing_by_study.get(sid), Mapping) else {}
+
+        study_obs = obs_by_study.get(sid, [])
+        open_obs = [ob for ob in study_obs if str(ob.get("state") or "") in _ACTIVE_OBLIGATION_STATES]
+
+        study_attempts = attempts_by_study.get(sid, [])
+        running_atts = [
+            att for att in study_attempts
+            if str(att.get("state") or "") in _RUNNING_ATTEMPT_STATES
+            or any(
+                str(st.get("state") or "") in _RUNNING_STAGE_STATES and not st.get("termination_confirmed")
+                for st in stages_by_att.get(str(att.get("attempt_id") or ""), ())
+            )
+        ]
+        has_running = bool(running_atts)
+        total_running += len(running_atts)
+
+        earliest_running_dt: datetime | None = None
+        for att in running_atts:
+            for st in stages_by_att.get(str(att.get("attempt_id") or ""), ()):
+                if str(st.get("state") or "") in _RUNNING_STAGE_STATES:
+                    dt = _parse_iso_utc(st.get("started_at_utc"))
+                    if dt is not None and (earliest_running_dt is None or dt < earliest_running_dt):
+                        earliest_running_dt = dt
+
+        study_pubs = pubs_by_study.get(sid, [])
+        last_pub = study_pubs[-1] if study_pubs else None
+        last_pub_dt: datetime | None = last_pub["_dt"] if last_pub is not None else None
+        last_pub_iso: str | None = last_pub["published_at_utc"] if last_pub is not None else None
+        if last_pub_dt is not None and (latest_pub_dt is None or last_pub_dt > latest_pub_dt):
+            latest_pub_dt = last_pub_dt
+            latest_pub_iso = last_pub_iso
+
+        s_pending: list[str] = []
+        s_admitted: list[str] = []
+        s_settled: list[str] = []
+        s_open_summaries: list[dict[str, Any]] = []
+        earliest_open_dt: datetime | None = None
+        ob_max_silence: float | None = None
+        ob_target_ref: str | None = None
+        ob_has_validator = bool(policy.validator_cmd or policy.validator_script)
+        ob_marked_stale = False
+        highest_prio: str | None = None
+        validation_failures = 0
+        last_failure_reason: str | None = None
+
+        for ob in open_obs:
+            env = ob.get("envelope") if isinstance(ob.get("envelope"), Mapping) else {}
+            ctx = env.get("context") if isinstance(env.get("context"), Mapping) else {}
+            rcpt = ob.get("receipt") if isinstance(ob.get("receipt"), Mapping) else {}
+            raw_p = ctx.get("pending_attempt_ids")
+            raw_a = ctx.get("admitted_attempt_ids")
+            raw_t = ctx.get("settled_attempt_ids")
+            p_ids = _dedupe_str_list(raw_p if isinstance(raw_p, (list, tuple)) else ())
+            a_ids = _dedupe_str_list(raw_a if isinstance(raw_a, (list, tuple)) else ())
+            t_ids = _dedupe_str_list(raw_t if isinstance(raw_t, (list, tuple)) else ())
+            for x in p_ids:
+                if x not in s_pending:
+                    s_pending.append(x)
+            for x in a_ids:
+                if x not in s_admitted:
+                    s_admitted.append(x)
+            for x in t_ids:
+                if x not in s_settled:
+                    s_settled.append(x)
+            odt = _parse_iso_utc(ctx.get("opened_at_utc") or ctx.get("updated_at_utc"))
+            if odt is not None and (earliest_open_dt is None or odt < earliest_open_dt):
+                earliest_open_dt = odt
+            if ob_max_silence is None:
+                ob_max_silence = _finite_pos_float(ctx.get("max_silence_hours"))
+            if ob_target_ref is None and isinstance(ctx.get("target_ref"), str) and ctx["target_ref"].strip():
+                ob_target_ref = ctx["target_ref"].strip()
+            if ctx.get("validator_cmd") or ctx.get("validator_script"):
+                ob_has_validator = True
+            if ctx.get("report_stale") is True:
+                ob_marked_stale = True
+            prio = str(ob.get("priority_class") or "should")
+            if highest_prio is None or _PRIORITY_RANK.get(prio, 0) > _PRIORITY_RANK.get(highest_prio, 0):
+                highest_prio = prio
+            fail_reason: str | None = None
+            if rcpt and rcpt.get("accepted") is False:
+                validation_failures += 1
+                fail_reason = str(rcpt.get("reason") or "Validation failed")
+                last_failure_reason = fail_reason
+            s_open_summaries.append({
+                "obligation_id": str(ob.get("obligation_id") or ""),
+                "study_id": sid,
+                "state": str(ob.get("state") or ""),
+                "priority_class": prio,
+                "reason": str(ctx.get("reason") or "manual"),
+                "reasons": list(ctx.get("reasons") or ()),
+                "pending_attempt_ids": p_ids,
+                "admitted_attempt_ids": a_ids,
+                "settled_attempt_ids": t_ids,
+                "target_ref": ob_target_ref or policy.target_ref,
+                "opened_at_utc": ctx.get("opened_at_utc"),
+                "updated_at_utc": ctx.get("updated_at_utc"),
+                "last_failure_reason": fail_reason,
+                "description": ctx.get("description"),
+            })
+
+        s_max_silence = (
+            policy.max_silence_hours
+            if policy.max_silence_hours is not None
+            else (
+                ob_max_silence
+                if ob_max_silence is not None
+                else _finite_pos_float(server_study_meta.get("max_silence_hours"))
+            )
+        )
+        srv_target = server_study_meta.get("target_ref")
+        srv_target_str = str(srv_target) if isinstance(srv_target, str) and srv_target else None
+        s_target_ref = (
+            policy.target_ref
+            or ob_target_ref
+            or srv_target_str
+            or (last_pub["target_ref"] if last_pub is not None else None)
+        )
+
+        report_age_hours: float | None = None
+        if last_pub_dt is not None:
+            report_age_hours = round(max(0.0, (ref_now - last_pub_dt).total_seconds() / 3600.0), 2)
+        elif has_running and earliest_running_dt is not None:
+            report_age_hours = round(max(0.0, (ref_now - earliest_running_dt).total_seconds() / 3600.0), 2)
+        elif earliest_open_dt is not None:
+            report_age_hours = round(max(0.0, (ref_now - earliest_open_dt).total_seconds() / 3600.0), 2)
+
+        report_stale = bool(
+            has_running
+            and (
+                (s_max_silence is not None and report_age_hours is not None and report_age_hours >= s_max_silence)
+                or ob_marked_stale
+            )
+        )
+        has_debt = bool(open_obs or report_stale)
+        s_status = "REPORT_STALE" if report_stale else ("DEBT" if open_obs else "FRESH")
+        s_hint = _remediation_hint(sid, s_target_ref, has_validator_cmd=ob_has_validator) if has_debt else None
+
+        by_study[sid] = {
+            "study_id": sid,
+            "status": s_status,
+            "has_debt": has_debt,
+            "report_stale": report_stale,
+            "stale_severity": policy.stale_severity,
+            "auto_obligations": policy.auto_obligations,
+            "pending_obligations_count": len(open_obs),
+            "open_obligation_ids": [o["obligation_id"] for o in s_open_summaries],
+            "highest_priority": highest_prio,
+            "pending_attempt_ids": s_pending,
+            "pending_admitted_attempts": s_admitted,
+            "pending_settled_attempts": s_settled,
+            "pending_admitted_count": len(s_admitted),
+            "pending_settled_count": len(s_settled),
+            "running_attempts_count": len(running_atts),
+            "last_published_at_utc": last_pub_iso,
+            "last_publication_version": last_pub["version"] if last_pub is not None else None,
+            "last_publication_evidence_ref": last_pub["evidence_ref"] if last_pub is not None else None,
+            "never_published": last_pub is None,
+            "report_age_hours": report_age_hours,
+            "max_silence_hours": s_max_silence,
+            "target_ref": s_target_ref,
+            "validation_failures": validation_failures,
+            "last_failure_reason": last_failure_reason,
+            "hint": s_hint,
+        }
+
+        all_open_obs.extend(s_open_summaries)
+        for x in s_pending:
+            if x not in all_pending_ids:
+                all_pending_ids.append(x)
+        for x in s_admitted:
+            if x not in all_admitted_ids:
+                all_admitted_ids.append(x)
+        for x in s_settled:
+            if x not in all_settled_ids:
+                all_settled_ids.append(x)
+        if report_stale:
+            any_stale = True
+            if policy.stale_severity == "error":
+                stale_severity_worst = "error"
+        if open_obs:
+            any_open = True
+        if report_age_hours is not None and (worst_age is None or report_age_hours > worst_age):
+            worst_age = report_age_hours
+        if s_max_silence is not None and (eff_max_silence is None or s_max_silence < eff_max_silence):
+            eff_max_silence = s_max_silence
+        if primary_target_ref is None and s_target_ref is not None:
+            primary_target_ref = s_target_ref
+        if primary_hint is None and s_hint is not None:
+            primary_hint = s_hint
+
+    has_debt_overall = any_open or any_stale
+    warning_code = "REPORT_STALE" if any_stale else ("REPORT_DEBT" if any_open else None)
+    return {
+        "status": "REPORT_STALE" if any_stale else ("DEBT" if any_open else "FRESH"),
+        "has_debt": has_debt_overall,
+        "report_stale": any_stale,
+        "stale_severity": stale_severity_worst,
+        "warning_code": warning_code,
+        "pending_obligations_count": len(all_open_obs),
+        "pending_admitted_count": len(all_admitted_ids),
+        "pending_settled_count": len(all_settled_ids),
+        "pending_attempt_ids": all_pending_ids,
+        "pending_admitted_attempts": all_admitted_ids,
+        "pending_settled_attempts": all_settled_ids,
+        "running_attempts_count": total_running,
+        "last_published_at_utc": latest_pub_iso,
+        "report_age_hours": worst_age,
+        "max_silence_hours": eff_max_silence,
+        "target_ref": primary_target_ref,
+        "open_obligations": all_open_obs,
+        "by_study": by_study,
+        "hint": primary_hint,
+    }
+
+
+def compact_reporting_debt_for_meter(debt: Mapping[str, object] | None) -> dict[str, object] | None:
+    """Project reporting debt into a tiny bounded dictionary suitable for the 2048 B status meter."""
+    if not isinstance(debt, Mapping):
+        return None
+    has_debt = bool(debt.get("has_debt"))
+    report_stale = bool(debt.get("report_stale"))
+    last_pub = debt.get("last_published_at_utc")
+    max_sil = debt.get("max_silence_hours")
+    if not has_debt and not report_stale and last_pub is None and max_sil is None:
+        return None
+    compact: dict[str, object] = {
+        "status": str(debt.get("status") or ("REPORT_STALE" if report_stale else ("DEBT" if has_debt else "FRESH"))),
+        "report_stale": report_stale,
+        "open": int(debt.get("pending_obligations_count") or 0),
+        "admitted": int(debt.get("pending_admitted_count") or 0),
+        "settled": int(debt.get("pending_settled_count") or 0),
+    }
+    if debt.get("report_age_hours") is not None:
+        compact["age_h"] = debt["report_age_hours"]
+    if max_sil is not None:
+        compact["max_h"] = max_sil
+    return compact

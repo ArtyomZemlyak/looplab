@@ -686,6 +686,20 @@ def _parser() -> argparse.ArgumentParser:
             "--min-state-free-gib", type=float, default=None,
             help="Minimum free GiB on local state_dir before pausing new local stage admissions",
         )
+        serve.add_argument(
+            "--auto-report-obligations",
+            action=argparse.BooleanOptionalAction,
+            default=None,
+            help="Automatically create/update study-level report_publication obligations on attempt admit/settle",
+        )
+        serve.add_argument(
+            "--report-max-silence-hours", type=float, default=None,
+            help="Emit REPORT_STALE warning when running attempts have no confirmed report within this window (hours)",
+        )
+        serve.add_argument(
+            "--report-target-ref", default=None,
+            help="Default external report target reference (e.g. confluence:<id> or markdown:<path>)",
+        )
         _add_subparser_globals(serve, has_state_dir=True, has_socket=True)
     worker_parser = verbs.add_parser(
         "worker",
@@ -953,12 +967,48 @@ def _parser() -> argparse.ArgumentParser:
     rep_export.add_argument("--state-dir", type=Path, default=None)
     rep_export.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
     _add_subparser_globals(rep_export, has_state_dir=True)
-    rep_ack = report_sub.add_parser("ack", help="Claim and acknowledge an author_report_card obligation")
+    rep_ack = report_sub.add_parser("ack", help="Claim and acknowledge a report obligation")
     rep_ack.add_argument("obligation_id", help="Obligation ID (or unique prefix)")
     rep_ack.add_argument("--file", dest="card_file", type=Path, required=True,
-                         help="Path to looplab.report-card/v1 JSON")
+                         help="Path to report card or report publication JSON")
     rep_ack.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
     _add_subparser_globals(rep_ack)
+    for rec_verb, rec_help in (
+        ("record", "Record a validated external report publication and close open report_publication obligations"),
+        ("publish", "Alias for 'report record': record a validated report publication and close obligations"),
+    ):
+        rep_rec = report_sub.add_parser(rec_verb, help=rec_help)
+        rep_rec.add_argument("--study", "--study-id", dest="study_id", default=None)
+        rep_rec.add_argument("--obligation", "--obligation-id", dest="obligation_id", default=None,
+                             help="Optional specific report_publication obligation ID or prefix")
+        rep_rec.add_argument("--target-ref", dest="target_ref", default=None,
+                             help="External report target reference (defaults to config/obligation target_ref)")
+        rep_rec.add_argument("--connector-id", dest="connector_id", default=None)
+        rep_rec.add_argument("--version", dest="version", default=None,
+                             help="Published report version/revision identifier")
+        rep_rec.add_argument("--attempts", "--attempt-ids", dest="attempt_ids", default=None,
+                             help="Optional comma-separated covered attempt IDs")
+        rep_rec.add_argument("--validation-report", dest="validation_report", type=Path, default=None,
+                             help="Path to validator JSON output (fail-closed if errors > 0 or overall_ok=false)")
+        rep_rec.add_argument("--validation-passed", dest="validation_passed",
+                             action=argparse.BooleanOptionalAction, default=None,
+                             help="Explicit validator pass/fail flag (fail-closed on --no-validation-passed)")
+        rep_rec.add_argument("--run-validator", dest="run_validator", action="store_true", default=False,
+                             help="Execute configured validator_cmd/validator_script before recording")
+        rep_rec.add_argument("--evidence-ref", dest="evidence_ref", default=None,
+                             help="Optional evidence SHA-256 or reference")
+        rep_rec.add_argument("--published-at", dest="published_at_utc", default=None,
+                             help="Optional ISO-8601 UTC publication timestamp")
+        rep_rec.add_argument("--notes", dest="notes", default=None)
+        rep_rec.add_argument("--workspace", type=Path, default=None)
+        rep_rec.add_argument("--state-dir", type=Path, default=None)
+        rep_rec.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
+        _add_subparser_globals(rep_rec, has_state_dir=True)
+    rep_status = report_sub.add_parser("status", help="Inspect reporting freshness, debt, and REPORT_STALE alerts")
+    rep_status.add_argument("--study", "--study-id", dest="study_id", default=None)
+    rep_status.add_argument("--workspace", type=Path, default=None)
+    rep_status.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
+    _add_subparser_globals(rep_status)
 
     eval_parser = verbs.add_parser("eval", help="Batch 0-GPU CPU re-evaluation of settled attempts under a contract")
     eval_parser.add_argument("--study", "--study-id", dest="study_id", required=True)
@@ -3588,7 +3638,11 @@ def _serve(options: argparse.Namespace) -> int:
         registry = BackendRegistry.from_yaml(options.agent_registry) if options.agent_registry else None
         serve_workspace = getattr(options, "workspace", None)
         if serve_workspace is None and not os.getenv("LOOPLAB_PROJECT_DIR"):
-            if (Path.cwd() / ".looplab" / "evaluators.yaml").is_file():
+            cfg_probe = Path.cwd() / ".looplab"
+            if any(
+                (cfg_probe / fname).is_file()
+                for fname in ("evaluators.yaml", "reporting.yaml", "publisher.yaml")
+            ):
                 serve_workspace = Path.cwd()
         runtime = build_local_runtime(
             options.state_dir, namespace_id=options.namespace, volatile_demo=options.volatile_demo,
@@ -3600,6 +3654,9 @@ def _serve(options: argparse.Namespace) -> int:
             min_root_free_gib=getattr(options, "min_root_free_gib", None),
             min_shm_free_gib=getattr(options, "min_shm_free_gib", None),
             min_state_free_gib=getattr(options, "min_state_free_gib", None),
+            auto_report_obligations=getattr(options, "auto_report_obligations", None),
+            report_max_silence_hours=getattr(options, "report_max_silence_hours", None),
+            report_target_ref=getattr(options, "report_target_ref", None),
         )
         service = runtime.service
     try:
@@ -4916,8 +4973,17 @@ def runs_cmd(
 
     snap = client.status(study_id=study_id, detail="full") if study_id else client.status(detail="full")
     telemetry_devices: list[Mapping[str, Any]] = []
+    extra_runs_kwargs: dict[str, Any] = {}
     if getattr(client, "_service", None) is not None:
-        telemetry_devices.extend(collect_service_gpu_devices(client._service))
+        svc = client._service
+        telemetry_devices.extend(collect_service_gpu_devices(svc))
+        ns_id = (
+            getattr(getattr(client, "_access", None), "namespace_id", None)
+            or str(snap.get("namespace_id") or "local")
+        )
+        extra_runs_kwargs["now_utc"] = svc._authority_now()
+        extra_runs_kwargs["reporting_config"] = getattr(svc, "_reporting_config", None)
+        extra_runs_kwargs["external_publications"] = svc._external_publications(ns_id, study_id)
     elif client.http is not None:
         with suppress(Exception):
             t_rep = client.http.request("GET", "/api/telemetry")
@@ -4935,6 +5001,7 @@ def runs_cmd(
         show_all=show_all,
         limit=max_items,
         include_stages=include_stages,
+        **extra_runs_kwargs,
     )
     if not as_json:
         body["_rendered_text"] = format_runs_table(body)
@@ -5272,7 +5339,7 @@ def report_ack_cmd(client: LoopLabClient, *, obligation_id: str, card_payload: M
     ob = obs[matched_id]
     study_id = ob["study_id"]
     claim_rev = (ob.get("claim") or {}).get("claim_rev")
-    if ob.get("state") in {"OPEN", "RETRY_WAIT"} or claim_rev is None:
+    if ob.get("state") in {"PENDING", "OPEN", "RETRY_WAIT"} or claim_rev is None:
         claim_reply = client.invoke("next", {
             "study_id": study_id,
             "kinds": [ob["kind"]],
@@ -5300,9 +5367,543 @@ def report_ack_cmd(client: LoopLabClient, *, obligation_id: str, card_payload: M
         return Reply(422, {
             "obligation": acked_ob,
             "accepted": False,
-            "reason": rcpt.get("reason") or "Report card failed acceptance verification",
+            "reason": rcpt.get("reason") or "Report obligation failed acceptance verification",
         })
     return Reply(200, {"obligation": acked_ob, "accepted": True, "evidence_ref": rcpt.get("evidence_ref")})
+
+
+def _eval_validation_json(doc: Mapping[str, Any]) -> tuple[bool, str | None]:
+    """Fail-closed evaluation of a validator JSON summary."""
+    err_val = doc.get("errors")
+    err_cnt = doc.get("errors_count")
+    has_errors = (
+        (type(err_val) is int and err_val > 0)
+        or (isinstance(err_val, (list, tuple)) and len(err_val) > 0)
+        or (type(err_cnt) is int and err_cnt > 0)
+        or doc.get("overall_ok") is False
+        or doc.get("passed") is False
+        or doc.get("ok") is False
+        or doc.get("validator_passed") is False
+    )
+    if has_errors:
+        reason = str(doc.get("reason") or doc.get("error") or "Validation report recorded errors")
+        return False, reason
+    has_positive = (
+        doc.get("overall_ok") is True
+        or doc.get("passed") is True
+        or doc.get("ok") is True
+        or doc.get("validator_passed") is True
+        or (type(err_val) is int and err_val == 0)
+        or (isinstance(err_val, (list, tuple)) and len(err_val) == 0)
+        or (type(err_cnt) is int and err_cnt == 0)
+    )
+    if not has_positive:
+        return False, "Validation report lacks an explicit pass indicator (errors=0 / overall_ok=true / passed=true)"
+    return True, None
+
+
+def _run_reporting_validator_cmd(
+    *,
+    validator_cmd: Sequence[str] | None,
+    validator_script: str | None,
+    workspace: Path,
+    study_id: str,
+    target_ref: str | None,
+    version: str | None,
+    timeout_s: float = 30.0,
+) -> tuple[bool, dict[str, Any], str | None]:
+    """Run configured project report validator command strictly on CPU (CUDA_VISIBLE_DEVICES='')."""
+    import json
+    import subprocess
+    from tempfile import TemporaryDirectory
+
+    from looplab.runtime.workspace import contained_path
+
+    if not validator_cmd and not validator_script:
+        return False, {}, "No validator_cmd or validator_script configured in .looplab/reporting.yaml"
+    page_id = ""
+    if target_ref and ":" in target_ref:
+        page_id = target_ref.rpartition(":")[2].strip()
+    elif target_ref:
+        page_id = target_ref.strip()
+    with TemporaryDirectory(prefix="looplab-rep-pub-val-") as tmp:
+        output_json = Path(tmp) / "validator_output.json"
+        subs = {
+            "study_id": study_id,
+            "target_ref": target_ref or "",
+            "page_id": page_id,
+            "version": version or "",
+            "output_json": str(output_json),
+        }
+        if validator_cmd:
+            argv = [str(tok).format(**subs) for tok in validator_cmd]
+        else:
+            script_p = Path(str(validator_script))
+            if not script_p.is_absolute():
+                script_p = contained_path(workspace, str(validator_script))
+            argv = [sys.executable, str(script_p)]
+        env = {
+            **os.environ,
+            "CUDA_VISIBLE_DEVICES": "",
+            "LOOPLAB_STUDY_ID": study_id,
+            "LOOPLAB_REPORT_TARGET_REF": target_ref or "",
+            "LOOPLAB_REPORT_PAGE_ID": page_id,
+            "LOOPLAB_REPORT_VERSION": version or "",
+            "LOOPLAB_REPORT_OUTPUT_JSON": str(output_json),
+        }
+        try:
+            proc = subprocess.run(
+                argv, capture_output=True, text=True, timeout=max(1.0, float(timeout_s)),
+                cwd=str(workspace), env=env,
+            )
+        except subprocess.TimeoutExpired:
+            return False, {"timed_out": True}, "Configured report validator timed out"
+        except OSError as exc:
+            return False, {"error": str(exc)}, f"Configured report validator failed to start: {exc}"
+
+        parsed: dict[str, Any] = {}
+        for raw_src in (
+            output_json.read_text(encoding="utf-8") if output_json.is_file() else "",
+            proc.stdout.strip(),
+        ):
+            if raw_src:
+                try:
+                    val = json.loads(raw_src)
+                    if isinstance(val, Mapping):
+                        parsed = dict(val)
+                        break
+                except ValueError:
+                    continue
+        if proc.returncode != 0:
+            reason = str(
+                parsed.get("reason")
+                or proc.stderr.strip()
+                or f"Report validator exited with status {proc.returncode}"
+            )
+            parsed.setdefault("exit_code", proc.returncode)
+            parsed["overall_ok"] = False
+            return False, parsed, reason
+        if parsed:
+            ok_json, reason_json = _eval_validation_json(parsed)
+            if not ok_json:
+                return False, parsed, reason_json
+            return True, parsed, None
+        return True, {"exit_code": 0, "overall_ok": True}, None
+
+
+def report_status_cmd(
+    client: LoopLabClient,
+    *,
+    study_id: str | None = None,
+    workspace: Path | None = None,
+    as_table: bool = False,
+) -> Reply:
+    """Inspect current reporting freshness, pending obligations, and REPORT_STALE alerts."""
+    from looplab.clients.tables import format_report_status_table
+    from looplab.core.policy import compute_reporting_debt
+    from looplab.runtime.project_config import load_project_reporting
+
+    snap = client.status(study_id=study_id, detail="full") if study_id else client.status(detail="full")
+    local_reporting: dict[str, object] = {}
+    if workspace is not None:
+        with suppress(Exception):
+            local_reporting = load_project_reporting(Path(workspace).resolve())
+    server_debt = snap.get("reporting_debt") if isinstance(snap.get("reporting_debt"), Mapping) else None
+    if server_debt is not None and not local_reporting:
+        debt = dict(server_debt)
+    else:
+        ext_pubs: tuple[Mapping[str, object], ...] = ()
+        now_utc = None
+        merged_cfg: dict[str, object] = {}
+        if getattr(client, "_service", None) is not None:
+            svc = client._service
+            merged_cfg.update(getattr(svc, "_reporting_config", {}) or {})
+            ns_id = (
+                getattr(getattr(client, "_access", None), "namespace_id", None)
+                or str(snap.get("namespace_id") or "local")
+            )
+            ext_pubs = svc._external_publications(ns_id, study_id)
+            now_utc = svc._authority_now()
+        merged_cfg.update(local_reporting)
+        debt = compute_reporting_debt(
+            snap,
+            reporting_config=merged_cfg or None,
+            study_id=study_id,
+            now_utc=now_utc,
+            external_publications=ext_pubs,
+        )
+    body: dict[str, Any] = {
+        "schema": "looplab.reporting-status/v1",
+        "study_id": study_id,
+        "reporting_debt": debt,
+        "pending_report_obligations": list(debt.get("open_obligations") or ()),
+        "report_stale": bool(debt.get("report_stale")),
+    }
+    if as_table:
+        body["_rendered_text"] = format_report_status_table(body)
+    return Reply(200, body)
+
+
+def report_record_cmd(
+    client: LoopLabClient,
+    *,
+    study_id: str | None = None,
+    obligation_id: str | None = None,
+    target_ref: str | None = None,
+    connector_id: str | None = None,
+    version: str | None = None,
+    attempt_ids: Sequence[str] | None = None,
+    validation_report_path: Path | None = None,
+    validation_passed: bool | None = None,
+    run_validator: bool = False,
+    evidence_ref: str | None = None,
+    published_at_utc: str | None = None,
+    notes: str | None = None,
+    workspace: Path | None = None,
+    state_dir: Path | None = None,
+) -> Reply:
+    """Record a validated external report publication and close open report_publication obligations (fail-closed)."""
+    from hashlib import sha256
+    import json
+
+    from looplab.adapters.artifacts.local_cas import LocalCASArtifactStore
+    from looplab.core.policy import REPORT_PUBLICATION_KIND, resolve_reporting_policy
+    from looplab.protocol.dto import BlobPut
+    from looplab.runtime.project_config import load_project_reporting
+
+    snap = client.status(study_id=study_id, detail="full") if study_id else client.status(detail="full")
+    all_obs = [row for row in (snap.get("obligations") or ()) if isinstance(row, Mapping)]
+    obs_by_id = {str(row["obligation_id"]): row for row in all_obs if row.get("obligation_id")}
+    active_states = {"PENDING", "OPEN", "CLAIMED", "RUNNING", "RETRY_WAIT", "NEEDS_BACKFILL"}
+
+    explicit_ob: Mapping[str, Any] | None = None
+    if obligation_id:
+        matched_id = obligation_id
+        if matched_id not in obs_by_id:
+            pref = [oid for oid in obs_by_id if oid.startswith(obligation_id)]
+            if len(pref) != 1:
+                raise ValueError(f"Report obligation {obligation_id!r} not found or ambiguous")
+            matched_id = pref[0]
+        explicit_ob = obs_by_id[matched_id]
+        if study_id is None and explicit_ob.get("study_id"):
+            study_id = str(explicit_ob["study_id"])
+
+    resolved_study_id = study_id
+    if resolved_study_id is None:
+        indebted_studies = sorted({
+            str(row["study_id"])
+            for row in all_obs
+            if row.get("kind") == REPORT_PUBLICATION_KIND
+            and row.get("state") in active_states
+            and row.get("study_id")
+        })
+        if len(indebted_studies) == 1:
+            resolved_study_id = indebted_studies[0]
+        else:
+            open_studies = [
+                str(s["study_id"]) for s in (snap.get("studies") or ())
+                if isinstance(s, Mapping) and s.get("state") == "OPEN" and s.get("study_id")
+            ]
+            if len(open_studies) == 1:
+                resolved_study_id = open_studies[0]
+            else:
+                raise ValueError("Specify --study <STUDY_ID> or --obligation <OBLIGATION_ID>")
+
+    study_row = next(
+        (s for s in (snap.get("studies") or ()) if isinstance(s, Mapping) and s.get("study_id") == resolved_study_id),
+        None,
+    )
+    if study_row is None:
+        raise ValueError(f"Study {resolved_study_id!r} is unavailable")
+    rev_row = next(
+        (
+            r for r in (snap.get("revisions") or ())
+            if isinstance(r, Mapping)
+            and r.get("study_id") == resolved_study_id
+            and r.get("protocol_rev") == study_row.get("protocol_rev")
+        ),
+        None,
+    )
+
+    ws_root = Path(workspace).resolve() if workspace is not None else Path.cwd().resolve()
+    local_rep_cfg: dict[str, object] = {}
+    if getattr(client, "_service", None) is not None:
+        local_rep_cfg.update(getattr(client._service, "_reporting_config", {}) or {})
+    with suppress(Exception):
+        local_rep_cfg.update(load_project_reporting(ws_root))
+    policy = resolve_reporting_policy(local_rep_cfg or None, rev_row)
+
+    if explicit_ob is not None:
+        target_obs = [explicit_ob]
+    else:
+        target_obs = [
+            row for row in all_obs
+            if row.get("study_id") == resolved_study_id
+            and row.get("kind") == REPORT_PUBLICATION_KIND
+            and row.get("state") in active_states
+        ]
+
+    ob_ctx_first = (
+        target_obs[0].get("envelope", {}).get("context", {})
+        if target_obs and isinstance(target_obs[0].get("envelope"), Mapping) else {}
+    )
+    eff_target_ref = (
+        (target_ref.strip() if isinstance(target_ref, str) and target_ref.strip() else None)
+        or (str(ob_ctx_first.get("target_ref")).strip() if ob_ctx_first.get("target_ref") else None)
+        or policy.target_ref
+    )
+    eff_connector_id = (
+        (connector_id.strip() if isinstance(connector_id, str) and connector_id.strip() else None)
+        or (str(ob_ctx_first.get("connector_id")).strip() if ob_ctx_first.get("connector_id") else None)
+        or policy.connector_id
+    )
+    eff_validator_cmd = tuple(policy.validator_cmd)
+    if not eff_validator_cmd and isinstance(ob_ctx_first.get("validator_cmd"), (list, tuple)):
+        eff_validator_cmd = tuple(str(x) for x in ob_ctx_first["validator_cmd"] if str(x).strip())
+    eff_validator_script = policy.validator_script or (
+        str(ob_ctx_first["validator_script"]) if ob_ctx_first.get("validator_script") else None
+    )
+
+    validation_summary: dict[str, Any] = {}
+    validation_report_ref: str | None = None
+    report_passed: bool | None = None
+    failure_reason: str | None = None
+
+    if validation_report_path is not None:
+        raw_bytes = Path(validation_report_path).read_bytes()
+        parsed_report = json.loads(raw_bytes.decode("utf-8"))
+        if not isinstance(parsed_report, Mapping):
+            raise ValueError("Validation report file must contain a JSON object")
+        validation_summary = dict(parsed_report)
+        report_sha = sha256(raw_bytes).hexdigest()
+        validation_report_ref = report_sha
+        artifacts = None
+        access = getattr(client, "_access", None)
+        if getattr(client, "_service", None) is not None and client._service.artifacts is not None:
+            artifacts = client._service.artifacts
+        elif state_dir is not None and (Path(state_dir).resolve() / "artifacts").is_dir():
+            artifacts = LocalCASArtifactStore(Path(state_dir).resolve() / "artifacts")
+            if access is None:
+                ns = str(snap.get("namespace_id") or "local")
+                access = AccessContext("local-owner", ns, "local-cli", "owner")
+        if artifacts is not None and access is not None:
+            with suppress(Exception):
+                put_r = artifacts.put(
+                    BlobPut(media_type="application/json", size_bytes=len(raw_bytes), expected_sha256=report_sha),
+                    (raw_bytes,),
+                    access,
+                )
+                validation_report_ref = put_r.ref.sha256
+        report_passed, failure_reason = _eval_validation_json(validation_summary)
+
+    cmd_passed: bool | None = None
+    should_run_cmd = bool(run_validator) or (
+        validation_report_path is None
+        and validation_passed is None
+        and bool(eff_validator_cmd or eff_validator_script)
+    )
+    if should_run_cmd:
+        cmd_ok, cmd_summary, cmd_reason = _run_reporting_validator_cmd(
+            validator_cmd=eff_validator_cmd or None,
+            validator_script=eff_validator_script,
+            workspace=ws_root,
+            study_id=resolved_study_id,
+            target_ref=eff_target_ref,
+            version=version,
+            timeout_s=float(local_rep_cfg.get("validator_timeout_s", 30.0) or 30.0),
+        )
+        cmd_passed = cmd_ok
+        if cmd_summary:
+            validation_summary = {**validation_summary, **cmd_summary}
+        if not cmd_ok and failure_reason is None:
+            failure_reason = cmd_reason
+
+    if validation_passed is False:
+        effective_passed = False
+        failure_reason = failure_reason or "Caller indicated validator did not pass (--no-validation-passed)"
+    elif report_passed is False or cmd_passed is False:
+        effective_passed = False
+        failure_reason = failure_reason or "Report validator reported failure (fail-closed)"
+    elif report_passed is True or cmd_passed is True or validation_passed is True:
+        effective_passed = True
+    else:
+        effective_passed = False
+        failure_reason = (
+            "Missing validator confirmation (fail-closed): pass --validation-report <json>, "
+            "--run-validator, or --validation-passed"
+        )
+
+    val_ver = (
+        validation_summary.get("version")
+        or validation_summary.get("page_version")
+        or validation_summary.get("new_version")
+    )
+    if not val_ver and isinstance(validation_summary.get("pages"), (list, tuple)):
+        for p_item in validation_summary["pages"]:
+            if isinstance(p_item, Mapping):
+                cand_ver = p_item.get("new_version") or p_item.get("version")
+                if cand_ver is not None and str(cand_ver).strip():
+                    val_ver = cand_ver
+                    break
+    eff_version = (
+        (str(version).strip() if version is not None and str(version).strip() else None)
+        or (str(val_ver).strip() if val_ver is not None and str(val_ver).strip() else None)
+    )
+    if not eff_target_ref:
+        raise ValueError(
+            "Report target_ref is required (pass --target-ref or configure target_ref in .looplab/reporting.yaml)",
+        )
+    if not eff_version:
+        if effective_passed:
+            raise ValueError(
+                "Report version is required (pass --version <VER> or include version in validation report)",
+            )
+        eff_version = "unverified"
+
+    if attempt_ids is not None:
+        covered_ids = [str(a).strip() for a in attempt_ids if str(a).strip()]
+    else:
+        covered_ids = []
+        for ob_item in target_obs:
+            o_env = ob_item.get("envelope")
+            o_ctx = o_env.get("context", {}) if isinstance(o_env, Mapping) else {}
+            for aid in o_ctx.get("pending_attempt_ids") or ():
+                if isinstance(aid, str) and aid.strip() and aid.strip() not in covered_ids:
+                    covered_ids.append(aid.strip())
+        if not covered_ids:
+            covered_ids = [
+                str(a["attempt_id"]) for a in (snap.get("attempts") or ())
+                if isinstance(a, Mapping)
+                and a.get("study_id") == resolved_study_id
+                and a.get("state") != "SUPERSEDED"
+                and a.get("attempt_id")
+            ]
+
+    pub_payload: dict[str, Any] = {
+        "study_id": resolved_study_id,
+        "target_ref": eff_target_ref,
+        "connector_id": eff_connector_id,
+        "version": eff_version,
+        "covered_attempt_ids": covered_ids,
+        "validator_passed": effective_passed,
+    }
+    if published_at_utc:
+        pub_payload["published_at_utc"] = published_at_utc
+    if evidence_ref:
+        pub_payload["evidence_ref"] = evidence_ref
+    if validation_report_ref:
+        pub_payload["validation_report_ref"] = validation_report_ref
+    if validation_summary:
+        pub_payload["validation_summary"] = validation_summary
+    if failure_reason:
+        pub_payload["failure_reason"] = failure_reason
+    if notes:
+        pub_payload["notes"] = notes
+
+    # Proactive publication when no report_publication obligation is currently open
+    if not target_obs:
+        if not effective_passed:
+            return Reply(422, {
+                "accepted": False,
+                "validator_passed": False,
+                "study_id": resolved_study_id,
+                "target_ref": eff_target_ref,
+                "version": eff_version,
+                "closed_obligations": [],
+                "open_obligations": [],
+                "reason": failure_reason or "Validation failed (fail-closed)",
+            })
+        open_req: dict[str, Any] = {
+            "kind": "amend",
+            "study_id": resolved_study_id,
+            **_fences(study_row),
+            "payload": {
+                "reason": f"Record validated report publication ({eff_target_ref} v{eff_version})",
+                "plan": {
+                    "obligations": [{
+                        "kind": REPORT_PUBLICATION_KIND,
+                        "reason": "manual",
+                        "target_ref": eff_target_ref,
+                        "pending_attempt_ids": covered_ids,
+                    }],
+                },
+            },
+        }
+        open_req["idempotency_key"] = "report-rec-open-" + content_digest((
+            resolved_study_id, eff_target_ref, eff_version, covered_ids, study_row.get("protocol_rev"),
+        ))
+        open_reply = client.invoke("submit", open_req)
+        if open_reply.status >= 400:
+            return open_reply
+        created_ids = list(open_reply.body.get("response", {}).get("created_obligations") or ())
+        fresh_snap = client.status(study_id=resolved_study_id, detail="full")
+        fresh_obs = {
+            str(r["obligation_id"]): r for r in (fresh_snap.get("obligations") or ())
+            if isinstance(r, Mapping) and r.get("obligation_id")
+        }
+        target_obs = [fresh_obs[oid] for oid in created_ids if oid in fresh_obs]
+        if not target_obs:
+            target_obs = [
+                r for r in fresh_obs.values()
+                if r.get("kind") == REPORT_PUBLICATION_KIND and r.get("state") in active_states
+            ]
+
+    closed_ids: list[str] = []
+    still_open_ids: list[str] = []
+    acked_obs: list[dict[str, Any]] = []
+    last_reason: str | None = failure_reason
+    last_evidence_ref: str | None = evidence_ref
+    last_published_at: str | None = published_at_utc
+
+    for ob_item in target_obs:
+        oid = str(ob_item["obligation_id"])
+        rep = report_ack_cmd(client, obligation_id=oid, card_payload=pub_payload)
+        if rep.status >= 400:
+            acked_o = rep.body.get("obligation")
+            if isinstance(acked_o, Mapping):
+                acked_obs.append(dict(acked_o))
+            still_open_ids.append(oid)
+            err_msg = (rep.body.get("error") or {}).get("message") if isinstance(rep.body.get("error"), Mapping) else ""
+            last_reason = str(rep.body.get("reason") or err_msg or last_reason or "Validation failed")
+        else:
+            acked_o = rep.body.get("obligation")
+            if isinstance(acked_o, Mapping):
+                acked_obs.append(dict(acked_o))
+                rcpt = acked_o.get("receipt") if isinstance(acked_o.get("receipt"), Mapping) else {}
+                rcpt_p = rcpt.get("payload") if isinstance(rcpt.get("payload"), Mapping) else {}
+                if rcpt.get("evidence_ref"):
+                    last_evidence_ref = str(rcpt["evidence_ref"])
+                if rcpt_p.get("published_at_utc"):
+                    last_published_at = str(rcpt_p["published_at_utc"])
+            closed_ids.append(oid)
+
+    if still_open_ids or not effective_passed:
+        return Reply(422, {
+            "accepted": False,
+            "validator_passed": False,
+            "study_id": resolved_study_id,
+            "target_ref": eff_target_ref,
+            "version": eff_version,
+            "covered_attempt_ids": covered_ids,
+            "closed_obligations": closed_ids,
+            "open_obligations": still_open_ids,
+            "obligations": acked_obs,
+            "reason": last_reason or "Report publication rejected by fail-closed validator gate",
+        })
+    return Reply(200, {
+        "accepted": True,
+        "validator_passed": True,
+        "study_id": resolved_study_id,
+        "target_ref": eff_target_ref,
+        "connector_id": eff_connector_id,
+        "version": eff_version,
+        "published_at_utc": last_published_at,
+        "covered_attempt_ids": covered_ids,
+        "evidence_ref": last_evidence_ref,
+        "validation_report_ref": validation_report_ref,
+        "closed_obligations": closed_ids,
+        "obligations": acked_obs,
+    })
 
 
 def _report_cmd(options: argparse.Namespace, client: LoopLabClient) -> Reply:
@@ -5375,6 +5976,35 @@ def _report_cmd(options: argparse.Namespace, client: LoopLabClient) -> Reply:
         if not isinstance(parsed_card, Mapping):
             raise ValueError("Report card file must contain a JSON object")
         return report_ack_cmd(client, obligation_id=options.obligation_id, card_payload=parsed_card)
+    if options.report_action in {"record", "publish"}:
+        parsed_attempts = (
+            [tok.strip() for tok in str(options.attempt_ids).split(",") if tok.strip()]
+            if getattr(options, "attempt_ids", None) else None
+        )
+        return report_record_cmd(
+            client,
+            study_id=options.study_id,
+            obligation_id=options.obligation_id,
+            target_ref=options.target_ref,
+            connector_id=options.connector_id,
+            version=options.version,
+            attempt_ids=parsed_attempts,
+            validation_report_path=options.validation_report,
+            validation_passed=options.validation_passed,
+            run_validator=bool(options.run_validator),
+            evidence_ref=options.evidence_ref,
+            published_at_utc=options.published_at_utc,
+            notes=options.notes,
+            workspace=options.workspace,
+            state_dir=sdir,
+        )
+    if options.report_action == "status":
+        return report_status_cmd(
+            client,
+            study_id=options.study_id,
+            workspace=options.workspace,
+            as_table=bool(getattr(options, "as_table", False)) and not bool(getattr(options, "as_json", False)),
+        )
     # ll report open <attempt_id>
     snap = client.status(study_id=options.study_id, detail="full") if options.study_id else client.status(detail="full")
     attempts_map = {r["attempt_id"]: r for r in snap.get("attempts", ())}
@@ -6344,7 +6974,7 @@ def run_doctor(
         ]
         pending_obs = [
             o["obligation_id"] for o in body.get("obligations", ())
-            if o.get("state") in {"OPEN", "CLAIMED", "RUNNING", "RETRY_WAIT"}
+            if o.get("state") in {"PENDING", "OPEN", "CLAIMED", "RUNNING", "RETRY_WAIT", "NEEDS_BACKFILL"}
         ]
         checks.append({
             "check": "control_plane",
@@ -6611,6 +7241,74 @@ def run_doctor(
         checks.append({"check": "git_workspace", "ok": True, **prov})
         if prov.get("git_dirty"):
             warnings.append("Workspace has uncommitted Git changes (managed snapshots still capture frozen files)")
+
+    if status_body is not None:
+        from looplab.core.policy import compute_reporting_debt
+
+        doc_rep_cfg: dict[str, object] = {}
+        if getattr(probe_client, "_service", None) is not None:
+            doc_rep_cfg.update(getattr(probe_client._service, "_reporting_config", {}) or {})
+        ws_cfg_reporting = (
+            cfg.reporting if workspace is not None and "cfg" in locals() and cfg is not None and cfg.reporting else {}
+        )
+        doc_rep_cfg.update(ws_cfg_reporting)
+        server_debt = (
+            status_body.get("reporting_debt")
+            if isinstance(status_body.get("reporting_debt"), Mapping) else None
+        )
+        if server_debt is not None and not ws_cfg_reporting:
+            rep_debt = dict(server_debt)
+        else:
+            doc_ext_pubs: tuple[Mapping[str, object], ...] = ()
+            doc_now = None
+            if getattr(probe_client, "_service", None) is not None:
+                svc = probe_client._service
+                ns_id = (
+                    getattr(getattr(probe_client, "_access", None), "namespace_id", None)
+                    or str(status_body.get("namespace_id") or "local")
+                )
+                doc_ext_pubs = svc._external_publications(ns_id, None)
+                doc_now = svc._authority_now()
+            rep_debt = compute_reporting_debt(
+                status_body,
+                reporting_config=doc_rep_cfg or None,
+                now_utc=doc_now,
+                external_publications=doc_ext_pubs,
+            )
+        rep_stale = bool(rep_debt.get("report_stale"))
+        rep_has_debt = bool(rep_debt.get("has_debt"))
+        checks.append({
+            "check": "reporting_freshness",
+            "ok": not rep_has_debt and not rep_stale,
+            "status": str(rep_debt.get("status") or "FRESH"),
+            "report_stale": rep_stale,
+            "pending_obligations": int(rep_debt.get("pending_obligations_count") or 0),
+            "pending_admitted": int(rep_debt.get("pending_admitted_count") or 0),
+            "pending_settled": int(rep_debt.get("pending_settled_count") or 0),
+            "report_age_hours": rep_debt.get("report_age_hours"),
+            "max_silence_hours": rep_debt.get("max_silence_hours"),
+            "last_published_at_utc": rep_debt.get("last_published_at_utc"),
+            "target_ref": rep_debt.get("target_ref"),
+            "hint": rep_debt.get("hint"),
+        })
+        default_rep_hint = "ll report record --study <STUDY_ID> --version <VER> --validation-report <JSON>"
+        if rep_stale:
+            age_h = rep_debt.get("report_age_hours")
+            max_h = rep_debt.get("max_silence_hours")
+            msg = (
+                f"REPORT_STALE: report age {age_h}h >= max_silence_hours {max_h}h "
+                f"(pending: {rep_debt.get('pending_admitted_count', 0)} admitted, "
+                f"{rep_debt.get('pending_settled_count', 0)} settled). "
+                f"Hint: {rep_debt.get('hint') or default_rep_hint}"
+            )
+            (errors if rep_debt.get("stale_severity") == "error" else warnings).append(msg)
+        elif rep_has_debt:
+            warnings.append(
+                f"reporting_debt: {rep_debt.get('pending_obligations_count', 0)} open report_publication obligation(s) "
+                f"({rep_debt.get('pending_admitted_count', 0)} admitted, "
+                f"{rep_debt.get('pending_settled_count', 0)} settled attempt(s) unpublished). "
+                f"Hint: {rep_debt.get('hint') or default_rep_hint}"
+            )
 
     ok = not errors
     hint = (

@@ -603,9 +603,12 @@ def _mount_overview(
     @app.get("/api/overview", include_in_schema=False)
     def overview(request: Request, study_id: str | None = None, collapse: bool = True,
                  scope: str = "default") -> Response:
+        from looplab.core.policy import compact_reporting_debt_for_meter
+
         actor = _access(request)
         full = _snapshot(service, actor, study_id)
-        meter = build_meter(full, study_id, scope_key=scope)
+        compact_debt = compact_reporting_debt_for_meter(full.reporting_debt)
+        meter = build_meter(full, study_id, scope_key=scope, reporting_debt=compact_debt)
         if study_id is None:
             cluster_slots = _cluster_active_slots(full)
         else:
@@ -631,6 +634,7 @@ def _mount_overview(
             "leaderboard": _build_leaderboard(full, selected_study),
             "comparison_matrix": comparison_matrix,
             "graph": graph_projection(full, meter, collapse=collapse),
+            "reporting_debt": full.reporting_debt,
             "cursor": full.cursor,
         })
 
@@ -669,6 +673,7 @@ def _mount_overview(
         actor = _access(request)
         full = _snapshot(service, actor, study_id)
         devs = collect_service_gpu_devices(service)
+        ext_pubs = service._external_publications(actor.namespace_id, study_id)
         payload = build_runs_payload(
             full,
             telemetry_devices=devs,
@@ -678,6 +683,9 @@ def _mount_overview(
             show_all=bool(all),
             limit=max(1, min(500, int(limit))),
             include_stages=bool(stages),
+            now_utc=service._authority_now(),
+            reporting_config=getattr(service, "_reporting_config", None),
+            external_publications=ext_pubs,
         )
         return http_server.json_response(payload)
 

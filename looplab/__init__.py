@@ -20,7 +20,7 @@ from looplab.protocol.dto import (
 if TYPE_CHECKING:
     from looplab.bootstrap import LocalRuntime
 
-__version__ = "2.7.1"
+__version__ = "2.7.2"
 
 
 def create_kernel(
@@ -39,6 +39,8 @@ def create_kernel(
     resolve_blades: Callable[[Study], tuple[FrozenManifest, ...]] | None = None,
     build_report_bundle: Callable[[AuthoritySnapshot, str, AccessContext], tuple[str, JSONMap]] | None = None,
     reporting_config: Mapping[str, object] | None = None,
+    record_external_publication: Callable[[Study, Obligation, AcceptanceReceipt], None] | None = None,
+    list_external_publications: Callable[[str, str | None], tuple[JSONMap, ...]] | None = None,
 ) -> KernelService:
     """Compose the kernel with the frozen rules and the application's port adapters."""
     from looplab.core import leases, meter, policy, state_machine
@@ -52,6 +54,8 @@ def create_kernel(
         validate_execution=validate_execution, validate_admission=validate_admission,
         resolve_blades=resolve_blades, verify_protected=verify_protected, verify_fidelity=verify_fidelity,
         build_report_bundle=build_report_bundle, reporting_config=reporting_config,
+        record_external_publication=record_external_publication,
+        list_external_publications=list_external_publications,
     )
 
 

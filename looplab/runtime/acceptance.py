@@ -158,6 +158,25 @@ BUILTIN_SCHEMAS: dict[str, dict[str, object]] = {
         },
         "additionalProperties": True,
     },
+    "looplab.report-publication/v1": {
+        "type": "object",
+        "required": ["target_ref", "version", "validator_passed"],
+        "properties": {
+            "input_digest": {"type": "string", "minLength": 1},
+            "study_id": {"type": "string", "minLength": 1},
+            "target_ref": {"type": "string", "minLength": 1},
+            "connector_id": {"type": "string", "minLength": 1},
+            "version": {"type": "string", "minLength": 1},
+            "published_at_utc": {"type": "string", "minLength": 1},
+            "covered_attempt_ids": {"type": "array", "items": {"type": "string", "minLength": 1}},
+            "validator_passed": {"type": "boolean"},
+            "evidence_ref": {"type": "string", "minLength": 1},
+            "validation_report_ref": {"type": "string", "minLength": 1},
+            "validation_summary": {"type": "object"},
+            "notes": {"type": "string"},
+        },
+        "additionalProperties": True,
+    },
     "looplab-review/v1": {
         "type": "object",
         "required": [
@@ -459,6 +478,69 @@ class SchemaReadbackVerifier:
                     extra_payload["attachments"] = list(target["attachments"])
                 if isinstance(target.get("target"), Mapping) and isinstance(target["target"].get("attachments"), (list, tuple)):
                     extra_payload.setdefault("attachments", list(target["target"]["attachments"]))
+            elif envelope.output_schema_ref == "looplab.report-publication/v1":
+                v_sum = target.get("validation_summary")
+                summary_failed = False
+                if isinstance(v_sum, Mapping):
+                    ev_val = v_sum.get("errors")
+                    ec_val = v_sum.get("errors_count")
+                    summary_failed = (
+                        (type(ev_val) is int and ev_val > 0)
+                        or (isinstance(ev_val, (list, tuple)) and len(ev_val) > 0)
+                        or (type(ec_val) is int and ec_val > 0)
+                        or v_sum.get("overall_ok") is False
+                        or v_sum.get("passed") is False
+                        or v_sum.get("ok") is False
+                    )
+                if target.get("validator_passed") is not True or summary_failed:
+                    reason_text = ""
+                    if isinstance(target.get("failure_reason"), str) and target["failure_reason"].strip():
+                        reason_text = target["failure_reason"].strip()
+                    elif (
+                        isinstance(v_sum, Mapping)
+                        and isinstance(v_sum.get("reason"), str)
+                        and v_sum["reason"].strip()
+                    ):
+                        reason_text = v_sum["reason"].strip()
+                    elif summary_failed:
+                        reason_text = "Report publication rejected: validation_summary indicates validator failure"
+                    else:
+                        reason_text = "Report publication rejected: validator_passed must be True (fail-closed)"
+                    return d.AcceptanceReceipt(
+                        False,
+                        evidence_ref,
+                        retryable=True,
+                        reason=reason_text,
+                        payload={
+                            "schema_ref": envelope.output_schema_ref,
+                            "validator_passed": False,
+                            "target_ref": str(target.get("target_ref") or ""),
+                            "version": str(target.get("version") or ""),
+                            "validation_summary": dict(v_sum) if isinstance(v_sum, Mapping) else {},
+                        },
+                    )
+                covered = target.get("covered_attempt_ids")
+                if not isinstance(covered, (list, tuple)):
+                    covered = envelope.context.get("pending_attempt_ids", ())
+                extra_payload.update({
+                    "target_ref": str(target["target_ref"]).strip(),
+                    "connector_id": str(
+                        target.get("connector_id") or envelope.context.get("connector_id") or "external"
+                    ).strip() or "external",
+                    "version": str(target["version"]).strip(),
+                    "covered_attempt_ids": [str(a).strip() for a in covered if isinstance(a, str) and a.strip()],
+                    "validator_passed": True,
+                })
+                if isinstance(target.get("published_at_utc"), str) and target["published_at_utc"].strip():
+                    extra_payload["published_at_utc"] = target["published_at_utc"].strip()
+                if isinstance(target.get("evidence_ref"), str) and target["evidence_ref"].strip():
+                    extra_payload["evidence_ref"] = target["evidence_ref"].strip()
+                if isinstance(target.get("validation_report_ref"), str) and target["validation_report_ref"].strip():
+                    extra_payload["validation_report_ref"] = target["validation_report_ref"].strip()
+                if isinstance(v_sum, Mapping):
+                    extra_payload["validation_summary"] = dict(v_sum)
+                if isinstance(target.get("notes"), str) and target["notes"].strip():
+                    extra_payload["notes"] = target["notes"].strip()
             with self._lock:
                 custom_validator = self._validators.get(envelope.output_schema_ref)
             if custom_validator is not None:
@@ -495,7 +577,8 @@ class SchemaReadbackVerifier:
                 "schema_ref": envelope.output_schema_ref, **(gate or {}), **extra_payload,
             })
         except (OSError, TypeError, ValueError, RecursionError) as exc:
-            return d.AcceptanceReceipt(False, reason=f"Schema validation failed: {exc}")
+            is_rep_pub = envelope.output_schema_ref == "looplab.report-publication/v1"
+            return d.AcceptanceReceipt(False, retryable=is_rep_pub, reason=f"Schema validation failed: {exc}")
 
 
 class WaveManifestVerifier:

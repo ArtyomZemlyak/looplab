@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from math import isfinite
 from threading import Condition
 from time import monotonic
@@ -62,6 +63,8 @@ class KernelService:
         resolve_blades: Callable[[d.Study], tuple[d.FrozenManifest, ...]] | None = None,
         build_report_bundle: Callable[[d.AuthoritySnapshot, str, d.AccessContext], tuple[str, d.JSONMap]] | None = None,
         reporting_config: Mapping[str, object] | None = None,
+        record_external_publication: Callable[[d.Study, d.Obligation, d.AcceptanceReceipt], None] | None = None,
+        list_external_publications: Callable[[str, str | None], tuple[d.JSONMap, ...]] | None = None,
     ) -> None:
         # The composition root types injected adapters against the ports to keep this module independent.
         self._rules = rules
@@ -87,6 +90,8 @@ class KernelService:
         self._verify_fidelity = verify_fidelity
         self._build_report_bundle = build_report_bundle
         self._reporting_config = dict(reporting_config or {})
+        self.record_external_publication = record_external_publication
+        self.list_external_publications = list_external_publications
         self._condition = Condition()
         self._latest: dict[str, int] = {}
 
@@ -459,9 +464,153 @@ class KernelService:
         if not isinstance(raw_obs, (list, tuple)) or not raw_obs:
             return False
         return all(
-            isinstance(item, Mapping) and item.get("kind") in {"author_report_card", "review_cycle"}
+            isinstance(item, Mapping)
+            and item.get("kind") in {"author_report_card", "review_cycle", "report_publication"}
             for item in raw_obs
         )
+
+    def _authority_now(self) -> datetime:
+        clock = getattr(self.authority, "authority_time", None)
+        if callable(clock):
+            with suppress(Exception):
+                return clock().now.astimezone(timezone.utc)
+        raw_now = getattr(self.authority, "now", None)
+        if isinstance(raw_now, datetime):
+            return raw_now.astimezone(timezone.utc)
+        return datetime.now(timezone.utc)
+
+    def _external_publications(
+        self, namespace_id: str, study_id: str | None = None,
+    ) -> tuple[d.JSONMap, ...]:
+        if self.list_external_publications is None:
+            return ()
+        with suppress(Exception):
+            return tuple(self.list_external_publications(namespace_id, study_id))
+        return ()
+
+    def _maybe_upsert_report_publication(
+        self,
+        snapshot: d.AuthoritySnapshot,
+        study: d.Study,
+        revision: d.ProtocolRevision | None,
+        *,
+        reason: str,
+        now_utc: datetime,
+        attempt: d.Attempt | None = None,
+        experiment: d.Experiment | None = None,
+        report_age_hours: float | None = None,
+        force: bool = False,
+        extra_context: Mapping[str, object] | None = None,
+    ) -> tuple[d.Obligation | None, bool]:
+        rep_mod = self._rules.policy
+        if rep_mod is None:
+            return None, False
+        policy = rep_mod.resolve_reporting_policy(self._reporting_config, revision)
+        if not force:
+            if not policy.auto_obligations:
+                return None, False
+            if reason == "attempt_admitted" and not policy.on_admit:
+                return None, False
+            if reason == "attempt_settled" and not policy.on_settle:
+                return None, False
+        return rep_mod.upsert_report_publication_obligation(
+            snapshot,
+            study,
+            policy,
+            reason=reason,
+            now_utc=now_utc,
+            attempt=attempt,
+            experiment=experiment,
+            report_age_hours=report_age_hours,
+            extra_context=extra_context,
+        )
+
+    def ensure_stale_report_obligations(self, access: d.AccessContext) -> tuple[d.Obligation, ...]:
+        """Idempotently open/update report_publication obligations when running studies exceed max_silence_hours."""
+        self._require(access, "drive", "outbox:deliver")
+        rep_mod = self._rules.policy
+        if rep_mod is None:
+            return ()
+
+        updated_obs: list[d.Obligation] = []
+
+        def apply(view: Any, time: d.AuthorityTime) -> d.CommitPlan:
+            nonlocal updated_obs
+            updated_obs = []
+            snapshot = view.get_snapshot(d.AuthorityQuery(access.namespace_id))
+            ext_pubs = self._external_publications(access.namespace_id, None)
+            debt = rep_mod.compute_reporting_debt(
+                snapshot,
+                reporting_config=self._reporting_config,
+                now_utc=time.now,
+                external_publications=ext_pubs,
+            )
+            by_study = debt.get("by_study") if isinstance(debt.get("by_study"), Mapping) else {}
+            if not by_study:
+                return d.CommitPlan()
+            studies_by_id = {row.study_id: row for row in snapshot.studies}
+            revs_by_key = {(row.study_id, row.protocol_rev): row for row in snapshot.revisions}
+            new_obs: list[d.Obligation] = []
+            events: list[d.AuthorityEvent] = []
+            outbox: list[d.OutboxItem] = []
+            for sid, info in by_study.items():
+                if not isinstance(info, Mapping) or not info.get("report_stale"):
+                    continue
+                study = studies_by_id.get(sid)
+                if study is None or study.state != d.StudyState.OPEN:
+                    continue
+                rev = revs_by_key.get((sid, study.protocol_rev))
+                policy = rep_mod.resolve_reporting_policy(self._reporting_config, rev)
+                if not policy.auto_obligations and policy.max_silence_hours is None:
+                    continue
+                already_stale = any(
+                    ob.study_id == sid
+                    and ob.kind == rep_mod.REPORT_PUBLICATION_KIND
+                    and ob.state not in self._rules.state_machine.TERMINAL_OBLIGATIONS
+                    and ob.envelope.context.get("report_stale") is True
+                    for ob in snapshot.obligations
+                )
+                if already_stale:
+                    continue
+                age_val = info.get("report_age_hours")
+                ob, is_new = rep_mod.upsert_report_publication_obligation(
+                    snapshot,
+                    study,
+                    policy,
+                    reason="report_stale",
+                    now_utc=time.now,
+                    report_age_hours=float(age_val) if type(age_val) in (int, float) else None,
+                )
+                key = d.CommandKey(
+                    access.principal_id,
+                    d.content_digest((access.namespace_id, sid)),
+                    f"report-stale:{ob.obligation_id}:{ob.envelope.input_digest}",
+                )
+                new_obs.append(ob)
+                events.append(self._event(
+                    key, access, time, study, "report.stale_detected",
+                    {
+                        "obligation_id": ob.obligation_id,
+                        "report_age_hours": age_val,
+                        "max_silence_hours": info.get("max_silence_hours"),
+                    },
+                    discriminator=ob.obligation_id,
+                ))
+                if is_new:
+                    outbox.append(self._outbox(key, study, "obligation_available", ob.obligation_id))
+            if not new_obs:
+                return d.CommitPlan()
+            updated_obs = new_obs
+            return d.CommitPlan(
+                events=tuple(events),
+                changes=d.AuthorityChanges(obligations=tuple(new_obs)),
+                outbox=tuple(outbox),
+            )
+
+        committed = self.authority.transact(d.LockScope(access.namespace_id, ("namespace",)), apply)
+        if updated_obs:
+            self._notify(access.namespace_id, committed.cursor)
+        return tuple(updated_obs)
 
     def _amend(
         self, payload: cmd.AmendPayload, snapshot: d.AuthoritySnapshot, study: d.Study, current: d.ProtocolRevision,
@@ -581,20 +730,44 @@ class KernelService:
         merged_cards = tuple({card.card_id: card for card in (*cards, *changed_cards)}.values())
         affected = {card.card_id for card in merged_cards
                     if card.state in {d.CardState.STALE, d.CardState.SUPERSEDED}}
-        obligations = tuple(
-            self._rules.state_machine.transition_obligation(ob, d.ObligationState.SUPERSEDED)
-            for ob in snapshot.obligations if ob.study_id == study.study_id
-            and ob.state not in self._rules.state_machine.TERMINAL_OBLIGATIONS
-            and ob.kind == "prepare_card" and ob.envelope.context.get("card_id") in affected
-        )
+        obligations_by_id: dict[str, d.Obligation] = {}
+        for ob in snapshot.obligations:
+            if (
+                ob.study_id == study.study_id
+                and ob.state not in self._rules.state_machine.TERMINAL_OBLIGATIONS
+                and ob.kind == "prepare_card"
+                and ob.envelope.context.get("card_id") in affected
+            ):
+                sup = self._rules.state_machine.transition_obligation(ob, d.ObligationState.SUPERSEDED)
+                obligations_by_id[sup.obligation_id] = sup
+        # Trigger 2 for attempts directly cancelled during queue revision
+        prior_states = {row.attempt_id: row.state for row in snapshot.attempts if row.study_id == study.study_id}
+        exps_by_id = {row.experiment_id: row for row in snapshot.experiments if row.study_id == study.study_id}
+        working_snap = snapshot
+        for att_row in attempts:
+            if (
+                att_row.state == d.AttemptState.CANCELLED
+                and prior_states.get(att_row.attempt_id) != d.AttemptState.CANCELLED
+            ):
+                rep_ob, is_new = self._maybe_upsert_report_publication(
+                    working_snap, study, revision, reason="attempt_settled",
+                    now_utc=time.now, attempt=att_row, experiment=exps_by_id.get(att_row.experiment_id),
+                )
+                if rep_ob is not None:
+                    obligations_by_id[rep_ob.obligation_id] = rep_ob
+                    working_snap = self._project(working_snap, d.AuthorityChanges(obligations=(rep_ob,)))
+                    if is_new:
+                        outbox = (*outbox, self._outbox(key, study, "obligation_available", rep_ob.obligation_id))
         plan_obligations: tuple[d.Obligation, ...] = ()
         plan_ob_outbox: tuple[d.OutboxItem, ...] = ()
         if "obligations" in plan:
             plan_obligations, plan_ob_outbox = self._build_plan_obligations(
-                snapshot, study, revision, plan["obligations"], key, access,
+                working_snap, study, revision, plan["obligations"], key, access, now_utc=time.now,
             )
-            obligations = (*obligations, *plan_obligations)
+            for ob in plan_obligations:
+                obligations_by_id[ob.obligation_id] = ob
             outbox = (*outbox, *plan_ob_outbox)
+        obligations = tuple(obligations_by_id.values())
         event = self._event(key, access, time, study, "protocol_amended",
                             {"reason": payload.reason, "measurement_digest": revision.measurement_digest,
                              "admission_digest": revision.admission_digest, "stale_cards": sorted(affected),
@@ -654,6 +827,7 @@ class KernelService:
     def _build_plan_obligations(
         self, snapshot: d.AuthoritySnapshot, study: d.Study, revision: d.ProtocolRevision,
         raw_items: object, key: d.CommandKey, access: d.AccessContext,
+        *, now_utc: datetime | None = None,
     ) -> tuple[tuple[d.Obligation, ...], tuple[d.OutboxItem, ...]]:
         if not isinstance(raw_items, (list, tuple)) or not raw_items or len(raw_items) > 20:
             raise ProtocolError(E.INVALID_REQUEST, "plan.obligations requires a nonempty list of up to 20 items")
@@ -662,6 +836,8 @@ class KernelService:
         existing_ids = {row.obligation_id for row in snapshot.obligations}
         attempts_by_id = {row.attempt_id: row for row in snapshot.attempts if row.study_id == study.study_id}
         experiments_by_id = {row.experiment_id: row for row in snapshot.experiments if row.study_id == study.study_id}
+        effective_now = now_utc or datetime.now(timezone.utc)
+        working_snap = snapshot
         for raw in raw_items:
             if not isinstance(raw, Mapping):
                 raise ProtocolError(E.INVALID_REQUEST, "Each obligation entry must be a mapping")
@@ -679,6 +855,19 @@ class KernelService:
                     existing_ids.add(ob.obligation_id)
                     created.append(ob)
                     outbox.append(self._outbox(key, study, "obligation_available", ob.obligation_id))
+            elif kind == "report_publication":
+                reason = str(raw.get("reason") or "manual").strip() or "manual"
+                ob, is_new = self._maybe_upsert_report_publication(
+                    working_snap, study, revision, reason=reason, now_utc=effective_now,
+                    force=True, extra_context=raw,
+                )
+                if ob is not None:
+                    working_snap = self._project(working_snap, d.AuthorityChanges(obligations=(ob,)))
+                    created = [row for row in created if row.obligation_id != ob.obligation_id]
+                    created.append(ob)
+                    if is_new and ob.obligation_id not in existing_ids:
+                        existing_ids.add(ob.obligation_id)
+                        outbox.append(self._outbox(key, study, "obligation_available", ob.obligation_id))
             elif kind == "review_cycle":
                 role = str(raw.get("role") or "arbiter").strip()
                 attempt_ids = tuple(str(a) for a in (raw.get("attempt_ids") or ()) if str(a).strip())
@@ -1636,6 +1825,7 @@ class KernelService:
             pinned = replace(study, protocol_rev=previous.protocol_rev)
             body, events, changes, outbox = self._adopt_experiment(
                 payload, pinned, current, previous, access, time, key, preverified=preverified,
+                snapshot=snapshot, revision=revision,
             )
             changes, terminal = self._settle_study(snapshot, changes, study, key, access, time)
             return body, (*events, *terminal), changes, outbox
@@ -1647,6 +1837,7 @@ class KernelService:
         if isinstance(request, cmd.SubmitAdopt):
             body, events, changes, outbox = self._adopt_experiment(
                 request.payload, study, experiment, attempt, access, time, key, preverified=preverified,
+                snapshot=snapshot, revision=revision,
             )
             if card is not None:
                 admitted = self._rules.state_machine.transition_card(card, d.CardState.ADMITTED)
@@ -1898,7 +2089,10 @@ class KernelService:
                 d.AuthorityChanges(obligations=gates),
                 tuple(self._outbox(key, study, "obligation_available", ob.obligation_id) for ob in gates),
             )
-        return self._admit_experiment(study, experiment, attempt, card, stages, order, access, time, key)
+        return self._admit_experiment(
+            study, experiment, attempt, card, stages, order, access, time, key,
+            snapshot=snapshot, revision=revision,
+        )
 
     def _admit_protected(
         self, request: cmd.SubmitExperiment | cmd.SubmitEval | cmd.SubmitAdopt, snapshot: d.AuthoritySnapshot,
@@ -2210,6 +2404,8 @@ class KernelService:
         self, payload: cmd.AdoptPayload, study: d.Study, experiment: d.Experiment, attempt: d.Attempt,
         access: d.AccessContext, time: d.AuthorityTime, key: d.CommandKey,
         *, preverified: Mapping[d.ArtifactRef, d.ArtifactVerification] | None = None,
+        snapshot: d.AuthoritySnapshot | None = None,
+        revision: d.ProtocolRevision | None = None,
     ) -> _WriteResult:
         """Record adopted artifacts without promoting self-reported metrics to measured evidence."""
         self._verified_artifacts(payload.artifacts, access, preverified=preverified)
@@ -2252,7 +2448,23 @@ class KernelService:
         if process and payload.observed_exit_code is None:
             body = {"observation_id": attempt.attempt_id, "observe_only": True, "attempt": attempt}
             event = self._event(key, access, time, study, "attempt_adoption_observed", body)
-            return body, (event,), d.AuthorityChanges(experiments=(experiment,), attempts=(attempt,)), ()
+            admit_obs: tuple[d.Obligation, ...] = ()
+            admit_outbox: tuple[d.OutboxItem, ...] = ()
+            if snapshot is not None and payload.observe_only:
+                rep_ob, is_new = self._maybe_upsert_report_publication(
+                    snapshot, study, revision, reason="attempt_admitted",
+                    now_utc=time.now, attempt=attempt, experiment=experiment,
+                )
+                if rep_ob is not None:
+                    admit_obs = (rep_ob,)
+                    if is_new:
+                        admit_outbox = (self._outbox(key, study, "obligation_available", rep_ob.obligation_id),)
+            return (
+                body,
+                (event,),
+                d.AuthorityChanges(experiments=(experiment,), attempts=(attempt,), obligations=admit_obs),
+                admit_outbox,
+            )
         fact_ref = (
             payload.artifacts[-1].sha256
             if (attempt.state in {d.AttemptState.SUCCEEDED, d.AttemptState.FAILED} and payload.artifacts)
@@ -2264,8 +2476,22 @@ class KernelService:
         if fact_ref:
             event_body["fact_ref"] = fact_ref
         event = self._event(key, access, time, study, "attempt_adopted", event_body)
-        return {"attempt": attempt}, (event,), d.AuthorityChanges(experiments=(experiment,), attempts=(attempt,)), (
-            self._outbox(key, study, "project_knowledge", attempt.attempt_id),
+        settle_obs: tuple[d.Obligation, ...] = ()
+        extra_outbox: tuple[d.OutboxItem, ...] = ()
+        if snapshot is not None and attempt.state in self._rules.state_machine.TERMINAL_ATTEMPTS:
+            rep_ob, is_new = self._maybe_upsert_report_publication(
+                snapshot, study, revision, reason="attempt_settled",
+                now_utc=time.now, attempt=attempt, experiment=experiment,
+            )
+            if rep_ob is not None:
+                settle_obs = (rep_ob,)
+                if is_new:
+                    extra_outbox = (self._outbox(key, study, "obligation_available", rep_ob.obligation_id),)
+        return (
+            {"attempt": attempt},
+            (event,),
+            d.AuthorityChanges(experiments=(experiment,), attempts=(attempt,), obligations=settle_obs),
+            (self._outbox(key, study, "project_knowledge", attempt.attempt_id), *extra_outbox),
         )
 
     def _validate_pipeline(
@@ -2369,7 +2595,8 @@ class KernelService:
     def _admit_experiment(
         self, study: d.Study, experiment: d.Experiment, attempt: d.Attempt, card: d.Card | None,
         stages: tuple[d.StageRun, ...], order: tuple[str, ...], access: d.AccessContext, time: d.AuthorityTime,
-        key: d.CommandKey,
+        key: d.CommandKey, *, snapshot: d.AuthoritySnapshot | None = None,
+        revision: d.ProtocolRevision | None = None,
     ) -> _WriteResult:
         """Commit the frozen entities and placement intent for ready stages."""
         attempt = self._rules.state_machine.transition_attempt(attempt, d.AttemptState.READY)
@@ -2386,9 +2613,19 @@ class KernelService:
             )
             for stage in stages if stage.state == d.StageState.READY and not attempt.plan.get("parked")
         )
+        admit_obs: tuple[d.Obligation, ...] = ()
+        if snapshot is not None:
+            rep_ob, is_new = self._maybe_upsert_report_publication(
+                snapshot, study, revision, reason="attempt_admitted",
+                now_utc=time.now, attempt=attempt, experiment=experiment,
+            )
+            if rep_ob is not None:
+                admit_obs = (rep_ob,)
+                if is_new:
+                    outbox = (*outbox, self._outbox(key, study, "obligation_available", rep_ob.obligation_id))
         return {"attempt": attempt, "stages": stages}, (event,), d.AuthorityChanges(
             cards=admitted, experiments=(experiment,) if attempt.attempt_no == 1 else (),
-            attempts=(attempt,), stages=stages,
+            attempts=(attempt,), stages=stages, obligations=admit_obs,
         ), outbox
 
     def _blocking_gates(
@@ -2448,8 +2685,11 @@ class KernelService:
 
     def ack(self, request: cmd.AckCommand, access: d.AccessContext) -> d.CommandReceipt:
         self._require(access, "ack", "drive", *(cap for cap in access.capabilities if cap.startswith("ack:")))
+        post_commit_pub: tuple[d.Study, d.Obligation, d.AcceptanceReceipt] | None = None
 
         def apply(snapshot: d.AuthoritySnapshot, time: d.AuthorityTime, key: d.CommandKey) -> _WriteResult:
+            nonlocal post_commit_pub
+            post_commit_pub = None
             ob = next((row for row in snapshot.obligations if row.obligation_id == request.obligation_id), None)
             if ob is None:
                 raise ProtocolError(E.INVALID_REQUEST, "Obligation is unavailable")
@@ -2487,10 +2727,80 @@ class KernelService:
             else:
                 receipt = d.AcceptanceReceipt(False, reason="Worker reported failure")
                 target = d.ObligationState.FAILED
+            extra_events: tuple[d.AuthorityEvent, ...] = ()
+            delivery_ref: str | None = ob.delivery_ref
+            if (
+                ob.kind == "report_publication"
+                and receipt.accepted
+                and target == d.ObligationState.SATISFIED
+            ):
+                rcpt_payload = dict(receipt.payload)
+                pub_at = rcpt_payload.get("published_at_utc")
+                if not isinstance(pub_at, str) or not pub_at.strip():
+                    pub_at = time.now.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+                    rcpt_payload["published_at_utc"] = pub_at
+                target_ref = str(
+                    rcpt_payload.get("target_ref")
+                    or ob.envelope.context.get("target_ref")
+                    or ""
+                )
+                version_str = str(rcpt_payload.get("version") or "")
+                connector_id = str(
+                    rcpt_payload.get("connector_id")
+                    or ob.envelope.context.get("connector_id")
+                    or "external"
+                )
+                covered = list(
+                    rcpt_payload.get("covered_attempt_ids")
+                    or ob.envelope.context.get("pending_attempt_ids")
+                    or ()
+                )
+                rcpt_payload["target_ref"] = target_ref
+                rcpt_payload["version"] = version_str
+                rcpt_payload["connector_id"] = connector_id
+                rcpt_payload["covered_attempt_ids"] = covered
+                rcpt_payload["validator_passed"] = True
+                receipt = replace(receipt, payload=rcpt_payload)
+                delivery_ref = d.content_digest((
+                    "report_publication",
+                    study.study_id if study is not None else "",
+                    ob.obligation_id,
+                    target_ref,
+                    version_str,
+                    pub_at,
+                ))
             ob = self._rules.state_machine.transition_obligation(replace(ob, receipt=receipt), target)
+            if delivery_ref is not None and ob.delivery_ref != delivery_ref:
+                ob = replace(ob, delivery_ref=delivery_ref)
+            if (
+                study is not None
+                and ob.kind == "report_publication"
+                and ob.state == d.ObligationState.SATISFIED
+                and receipt.accepted
+            ):
+                rcpt_p = receipt.payload
+                extra_events = (self._event(
+                    key, access, time, study, "report.published",
+                    {
+                        "obligation_id": ob.obligation_id,
+                        "study_id": study.study_id,
+                        "target_ref": rcpt_p.get("target_ref"),
+                        "connector_id": rcpt_p.get("connector_id"),
+                        "version": rcpt_p.get("version"),
+                        "published_at_utc": rcpt_p.get("published_at_utc"),
+                        "covered_attempt_ids": rcpt_p.get("covered_attempt_ids", ()),
+                        "validator_passed": True,
+                        "evidence_ref": rcpt_p.get("evidence_ref") or receipt.evidence_ref,
+                        "validation_report_ref": rcpt_p.get("validation_report_ref"),
+                        "delivery_ref": ob.delivery_ref,
+                        "fact_ref": receipt.evidence_ref,
+                    },
+                    discriminator=ob.obligation_id,
+                ),)
+                post_commit_pub = (study, ob, receipt)
             event = self._event(key, access, time, study, "obligation_acknowledged", {"obligation": ob})
             changes = d.AuthorityChanges(obligations=(ob,))
-            events, outbox = (event,), ()
+            events, outbox = (event, *extra_events), ()
             if study and receipt.accepted and ob.kind == "paired_comparison":
                 changes, findings = self._accept_comparison(snapshot, study, ob, changes, key, access, time)
                 events += findings
@@ -2528,7 +2838,17 @@ class KernelService:
                         outbox = (self._outbox(key, study, "publish", ob.obligation_id, draft=draft_copy),)
             return {"obligation": ob}, events, changes, outbox
 
-        return self._write("ack", request, access, request.obligation_id, apply).receipt
+        committed = self._write("ack", request, access, request.obligation_id, apply)
+        if (
+            post_commit_pub is not None
+            and self.record_external_publication is not None
+            and not committed.replayed
+            and committed.receipt is not None
+            and committed.receipt.http_status < 400
+        ):
+            pub_study, pub_ob, pub_rcpt = post_commit_pub
+            self.record_external_publication(pub_study, pub_ob, pub_rcpt)
+        return committed.receipt
 
     @staticmethod
     def _acceptance_target(receipt: d.AcceptanceReceipt) -> d.ObligationState:
@@ -2676,9 +2996,33 @@ class KernelService:
             raise ProtocolError(E.PROTOCOL_REV_CONFLICT, "The requested snapshot cursor is no longer current")
         if request.study_id is not None:
             self._study(snapshot, request.study_id)
+        rep_mod = self._rules.policy
+        debt: dict[str, object] | None = None
+        if rep_mod is not None:
+            debt = rep_mod.compute_reporting_debt(
+                snapshot,
+                reporting_config=self._reporting_config,
+                study_id=request.study_id,
+                now_utc=self._authority_now(),
+                external_publications=self._external_publications(access.namespace_id, request.study_id),
+            )
+            if (
+                debt.get("has_debt")
+                or debt.get("report_stale")
+                or debt.get("last_published_at_utc") is not None
+                or debt.get("max_silence_hours") is not None
+                or bool(self._reporting_config)
+            ):
+                snapshot = replace(snapshot, reporting_debt=debt)
         if request.detail == "full":
             return snapshot
-        return self._rules.meter.build_meter(snapshot, request.study_id, scope_key=request.scope_key)
+        compact_debt = (
+            rep_mod.compact_reporting_debt_for_meter(debt)
+            if (rep_mod is not None and debt is not None) else None
+        )
+        return self._rules.meter.build_meter(
+            snapshot, request.study_id, scope_key=request.scope_key, reporting_debt=compact_debt,
+        )
 
     @staticmethod
     def _resolve_wait_targets(snapshot: d.AuthoritySnapshot, raw_targets: tuple[str, ...]) -> set[str]:
@@ -3187,7 +3531,7 @@ class KernelService:
             if observed.progress:
                 attempt = replace(attempt, progress={**attempt.progress, **observed.progress})
             changes, outbox = self._advance_attempt(
-                snapshot, study, revision, attempt, stage, evidence, key, access=access,
+                snapshot, study, revision, attempt, stage, evidence, key, access=access, now_utc=time.now,
             )
             settled_attempt = changes.attempts[0]
             fact_ref = evidence.evidence_ref
@@ -3441,7 +3785,7 @@ class KernelService:
     def _advance_attempt(
         self, snapshot: d.AuthoritySnapshot, study: d.Study, revision: d.ProtocolRevision, attempt: d.Attempt,
         current: d.StageRun, evidence: d.StageEvidence, key: d.CommandKey, *,
-        access: d.AccessContext | None = None,
+        access: d.AccessContext | None = None, now_utc: datetime | None = None,
     ) -> tuple[d.AuthorityChanges, tuple[d.OutboxItem, ...]]:
         stages = {row.stage_id: row for row in snapshot.stages if row.attempt_id == attempt.attempt_id}
         stages[current.stage_id] = current
@@ -3526,6 +3870,12 @@ class KernelService:
                 for row in snapshot.cards if row.card_id == experiment.card_id and row.state == d.CardState.ADMITTED
             )
             obligations = self._comparison_obligations(snapshot, study, attempt)
+            rep_pub_ob, _ = self._maybe_upsert_report_publication(
+                snapshot, study, revision, reason="attempt_settled",
+                now_utc=now_utc or datetime.now(timezone.utc), attempt=attempt, experiment=experiment,
+            )
+            if rep_pub_ob is not None:
+                obligations += (rep_pub_ob,)
             if (
                 attempt.state in {d.AttemptState.SUCCEEDED, d.AttemptState.REUSED}
                 and revision.experiment_strategy.get("auto_report_obligation") is True

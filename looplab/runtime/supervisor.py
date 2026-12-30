@@ -283,6 +283,8 @@ class RuntimeSupervisor:
         self._pub_dirty: bool = True
         self._pending_stage_prune: bool = False
         self._last_prune_at: float = 0.0
+        self._last_stale_report_check_at: float = 0.0
+        self._stale_report_interval_s: float = 30.0
         add_listener = getattr(self.authority, "add_write_listener", None)
         if callable(add_listener):
             add_listener(self.wake)
@@ -634,6 +636,27 @@ class RuntimeSupervisor:
                 with suppress(Exception):
                     comp_wal("PASSIVE")
 
+    def _check_stale_reports(self, snapshot: d.AuthoritySnapshot, now_mono: float, *, force: bool = False) -> bool:
+        """Open/update report_publication obligations when running studies exceed max_silence_hours."""
+        if not force and (now_mono - self._last_stale_report_check_at) < self._stale_report_interval_s:
+            return False
+        has_running = any(
+            att.state in {d.AttemptState.RUNNING, d.AttemptState.STARTING} for att in snapshot.attempts
+        ) or any(
+            st.state in {d.StageState.RUNNING, d.StageState.STARTING} and not st.termination_confirmed
+            for st in snapshot.stages
+        )
+        if not has_running:
+            return False
+        self._last_stale_report_check_at = now_mono
+        ensure_fn = getattr(self.service, "ensure_stale_report_obligations", None)
+        if not callable(ensure_fn):
+            return False
+        with suppress(Exception):
+            updated = ensure_fn(self.access)
+            return bool(updated)
+        return False
+
     def _step(self) -> tuple[SupervisorTickReport, d.AuthoritySnapshot | None, tuple[d.AuthorityEvent, ...]]:
         ns = self.access.namespace_id
         knowledge = self.service.knowledge
@@ -667,7 +690,8 @@ class RuntimeSupervisor:
             if still_idle:
                 self._passive_wal_checkpoint(now_mono)
                 observations = self._observe_active(self._idle_incarnation, errors, snapshot=self._idle_snapshot)
-                if observations or errors:
+                stale_updated = self._check_stale_reports(self._idle_snapshot, now_mono)
+                if observations or stale_updated or errors:
                     self._idle_token = None
                 report = SupervisorTickReport(
                     self._idle_watermark, 0, 0,
@@ -706,10 +730,12 @@ class RuntimeSupervisor:
 
         snapshot = self._snapshot()
         acknowledged, deferred, observations = self._drain(incarnation, snapshot, watermark, errors)
+        stale_updated = self._check_stale_reports(snapshot, now_mono)
         blade_events = self._blade_events(errors) if self.dispatcher is not None else ()
         if (
             token is not None
             and not errors
+            and not stale_updated
             and projected == 0
             and queued == 0
             and acknowledged == 0

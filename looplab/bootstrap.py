@@ -6,6 +6,7 @@ from bisect import bisect_right
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack, closing, suppress
 from dataclasses import dataclass, field
+from datetime import datetime
 from functools import cache
 from hashlib import sha256
 import json
@@ -503,6 +504,11 @@ def build_local_runtime(
     min_root_free_gib: float | None = None,
     min_shm_free_gib: float | None = None,
     min_state_free_gib: float | None = None,
+    auto_report_obligations: bool | None = None,
+    report_max_silence_hours: float | None = None,
+    report_target_ref: str | None = None,
+    reporting_config: Mapping[str, object] | None = None,
+    clock: Callable[[], datetime] | None = None,
 ) -> LocalRuntime:
     """Wire all concrete local adapters and return a runnable LocalRuntime."""
     if publisher is not None and publisher_factory is not None:
@@ -520,7 +526,7 @@ def build_local_runtime(
         return authority.health().store_incarnation_id
 
     authority = SQLiteAuthorityStore(
-        root / "authority.sqlite", volatile_demo=volatile_demo, reservation_lookup=lookup_reservation,
+        root / "authority.sqlite", volatile_demo=volatile_demo, reservation_lookup=lookup_reservation, clock=clock,
     )
     default_owner = d.AccessContext(owner_principal, namespace_id, owner_principal, "owner")
     effective_prefetch = (
@@ -662,6 +668,57 @@ def build_local_runtime(
             )
             return receipt.ref.sha256, bundle
 
+        effective_reporting: dict[str, object] = {}
+        if project_config is not None and project_config.reporting:
+            effective_reporting.update(project_config.reporting)
+        if reporting_config:
+            effective_reporting.update(reporting_config)
+        env_auto_rep = os.getenv("LOOPLAB_AUTO_REPORT_OBLIGATIONS", "").strip().lower()
+        if env_auto_rep in {"1", "true", "yes"}:
+            effective_reporting["auto_obligations"] = True
+        elif env_auto_rep in {"0", "false", "no"}:
+            effective_reporting["auto_obligations"] = False
+        env_silence = os.getenv("LOOPLAB_REPORT_MAX_SILENCE_HOURS", "").strip()
+        if env_silence:
+            with suppress(ValueError):
+                effective_reporting["max_silence_hours"] = float(env_silence)
+        env_target_ref = os.getenv("LOOPLAB_REPORT_TARGET_REF", "").strip()
+        if env_target_ref:
+            effective_reporting["target_ref"] = env_target_ref
+        if auto_report_obligations is not None:
+            effective_reporting["auto_obligations"] = bool(auto_report_obligations)
+        if report_max_silence_hours is not None:
+            effective_reporting["max_silence_hours"] = float(report_max_silence_hours)
+        if report_target_ref is not None and str(report_target_ref).strip():
+            effective_reporting["target_ref"] = str(report_target_ref).strip()
+
+        def _record_external_publication(
+            study: d.Study, obligation: d.Obligation, receipt: d.AcceptanceReceipt,
+        ) -> None:
+            rcpt_p = receipt.payload if isinstance(receipt.payload, Mapping) else {}
+            publications.record_external_publication(
+                namespace_id=study.namespace_id,
+                study_id=study.study_id,
+                obligation_id=obligation.obligation_id,
+                target_ref=str(rcpt_p.get("target_ref") or obligation.envelope.context.get("target_ref") or ""),
+                version=str(rcpt_p.get("version") or "1"),
+                published_at_utc=str(rcpt_p.get("published_at_utc") or ""),
+                covered_attempt_ids=tuple(
+                    str(a) for a in (rcpt_p.get("covered_attempt_ids") or ()) if isinstance(a, str) and a.strip()
+                ),
+                validator_passed=bool(rcpt_p.get("validator_passed") is True and receipt.accepted),
+                evidence_ref=str(rcpt_p.get("evidence_ref") or receipt.evidence_ref or ""),
+                connector_id=str(
+                    rcpt_p.get("connector_id") or obligation.envelope.context.get("connector_id") or "external"
+                ),
+                validation_report_ref=(
+                    str(rcpt_p["validation_report_ref"]) if rcpt_p.get("validation_report_ref") else None
+                ),
+            )
+
+        def _list_external_publications(ns_id: str, study_id: str | None = None) -> tuple[d.JSONMap, ...]:
+            return publications.external_publication_records(ns_id, study_id=study_id)
+
         service = create_kernel(
             authority, knowledge=knowledge, knowledge_sync=knowledge_sync, artifacts=artifacts, compute=compute,
             allocator=allocator, isolation=isolation, agent=agent, waves=waves, event_sink=event_sink,
@@ -670,7 +727,9 @@ def build_local_runtime(
             verify_fidelity=stage_files.verify_fidelity,
             resolve_blades=resolve_blades, verify_protected=verify_protected,
             build_report_bundle=_build_and_store_report_bundle,
-            reporting_config=project_config.reporting if project_config is not None else None,
+            reporting_config=effective_reporting or None,
+            record_external_publication=_record_external_publication,
+            list_external_publications=_list_external_publications,
         )
         supervisor = RuntimeSupervisor(
             service, default_owner, state_path=root / "supervisor.sqlite",
