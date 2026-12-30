@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from datetime import datetime, timezone
 import errno
 import json
@@ -228,6 +229,8 @@ class ManagedStageFiles:
         self._prepared_evaluators: dict[str, tuple[str, ...]] = {}
         self._prepared_score_endpoints: dict[str, str] = {}
         self._settlement_errors: dict[str, str] = {}
+        self._durable_publish_failures: dict[str, int] = {}
+        self._stage_study_ids: dict[str, str] = {}
         self._evaluator_history: dict[tuple[str, str], LoadedEvaluator] = {}
         self.open_evaluator_specs = dict(open_evaluator_specs or {})
         self.open_evaluators = dict(self._static_open_evaluators)
@@ -551,6 +554,7 @@ class ManagedStageFiles:
     ) -> tuple[Path, dict[str, str]] | None:
         self._refresh_workspace_evaluators()
         attempt = next(row for row in snapshot.attempts if row.attempt_id == stage.attempt_id)
+        self._stage_study_ids[stage.invocation_key] = attempt.study_id
         if stage.spec is None:
             raise ProtocolError(ErrorCode.INVALID_REQUEST, "Managed stage preparation requires a frozen StageSpec")
         if stage.role == "score" and (
@@ -824,6 +828,9 @@ class ManagedStageFiles:
             if num is not None:
                 progress["device_hours"] = num
                 break
+        raw_log_age = cls._finite_number(row.get("last_log_age_s"))
+        if raw_log_age is not None and float(raw_log_age) >= 0.0:
+            progress["last_log_age_s"] = round(float(raw_log_age), 1)
         cls._complete_eta(progress)
         return progress if len(progress) > 1 else None
 
@@ -942,9 +949,19 @@ class ManagedStageFiles:
                 continue
             normalized = self._normalize_progress_row(stage.stage_id, row)
             if normalized is not None:
+                reported_age = normalized.get("last_log_age_s")
                 log_age = self._log_age_seconds(log_path)
                 if log_age is not None:
                     normalized["last_log_age_s"] = log_age
+                elif (
+                    type(reported_age) in (int, float)
+                    and isfinite(float(reported_age))
+                    and float(reported_age) >= 0.0
+                ):
+                    extra_age = 0.0
+                    with suppress(OSError):
+                        extra_age = max(0.0, time.time() - float(candidate.stat().st_mtime))
+                    normalized["last_log_age_s"] = round(float(reported_age) + extra_age, 1)
                 else:
                     try:
                         normalized["last_log_age_s"] = round(max(0.0, time.time() - float(candidate.stat().st_mtime)), 1)
@@ -982,13 +999,42 @@ class ManagedStageFiles:
             errs = parsed.get("errors")
             if isinstance(errs, list):
                 return [str(item) for item in errs[:5]]
+            return [f"{k}: {v}" for k, v in list(parsed.items())[:5]]
         return []
+
+    def _record_durable_publish_transient_failure(
+        self,
+        stage: d.StageRun,
+        out_key: str,
+        target_uri: str,
+        detail: str,
+        *,
+        max_retries: int,
+        log_path: Path | None = None,
+    ) -> None:
+        fail_count = self._durable_publish_failures.get(stage.invocation_key, 0) + 1
+        if fail_count < max_retries:
+            self._durable_publish_failures[stage.invocation_key] = fail_count
+            retry_msg = (
+                f"DURABLE_PUBLISH_RETRY ({fail_count}/{max_retries}) stage={stage.stage_id!r} "
+                f"output={out_key!r} target={target_uri!r}: {detail}"
+            )
+            self._append_stage_log(log_path, retry_msg)
+            raise ProtocolError(ErrorCode.RESOURCE_BUSY, retry_msg, retryable=True)
+        self._durable_publish_failures.pop(stage.invocation_key, None)
+        raise ValueError(
+            f"DURABLE_PUBLISH_FAILED stage={stage.stage_id!r} output={out_key!r} "
+            f"target={target_uri!r} (after {fail_count} attempts): {detail}"
+        )
 
     def _publish_durable_outputs(
         self,
         stage: d.StageRun,
         out_dir: Path,
         outputs: Mapping[str, OutputTree],
+        *,
+        study_id: str | None = None,
+        log_path: Path | None = None,
     ) -> dict[str, dict[str, object]]:
         if stage.spec is None or not stage.spec.durable_publish:
             return {}
@@ -1006,8 +1052,21 @@ class ManagedStageFiles:
         if not isfinite(timeout_s) or timeout_s <= 0:
             timeout_s = 30.0
 
+        raw_retries = (
+            stage.spec.checkpoint.get("durable_publish_retries")
+            if isinstance(stage.spec.checkpoint, Mapping)
+            else None
+        )
+        if raw_retries is None:
+            raw_retries = os.environ.get("LOOPLAB_DURABLE_PUBLISH_RETRIES", "3")
+        try:
+            max_retries = max(1, int(raw_retries))
+        except (TypeError, ValueError):
+            max_retries = 3
+
+        eff_study_id = study_id if study_id is not None else self._stage_study_ids.get(stage.invocation_key, "")
         published: dict[str, dict[str, object]] = {}
-        for out_key, target_uri in sorted(stage.spec.durable_publish.items()):
+        for out_key, target_spec in sorted(stage.spec.durable_publish.items()):
             rel_out = stage.spec.outputs.get(out_key)
             tree = outputs.get(out_key)
             if not isinstance(rel_out, str) or tree is None:
@@ -1027,56 +1086,101 @@ class ManagedStageFiles:
                 })
             if not entries_spec:
                 raise ValueError(f"durable_publish output {out_key!r} has no regular file entries")
-            job = {
-                "is_directory": bool(tree.is_directory),
-                "target": str(target_uri),
-                "entries": entries_spec,
-            }
-            try:
-                proc = subprocess.run(
-                    [sys.executable, "-S", "-c", _DURABLE_PUBLISH_SCRIPT, json.dumps(job)],
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_s,
-                    check=False,
-                )
-            except subprocess.TimeoutExpired as exc:
-                raise ValueError(
-                    f"DURABLE_PUBLISH_FAILED stage={stage.stage_id!r} output={out_key!r} "
-                    f"target={target_uri!r}: timed out after {timeout_s:.1f}s"
-                ) from exc
-            except OSError as exc:
-                raise ValueError(
-                    f"DURABLE_PUBLISH_FAILED stage={stage.stage_id!r} output={out_key!r} "
-                    f"target={target_uri!r}: {exc}"
-                ) from exc
-            if proc.returncode != 0:
-                detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[:240]
-                raise ValueError(
-                    f"DURABLE_PUBLISH_FAILED stage={stage.stage_id!r} output={out_key!r} "
-                    f"target={target_uri!r}: {detail}"
-                )
-            try:
-                res = json.loads(proc.stdout.strip() or "{}")
-            except ValueError as exc:
-                raise ValueError(
-                    f"DURABLE_PUBLISH_FAILED stage={stage.stage_id!r} output={out_key!r} "
-                    f"target={target_uri!r}: invalid publisher output"
-                ) from exc
-            if not isinstance(res, Mapping) or not res.get("ok"):
-                reason = res.get("reason") if isinstance(res, Mapping) else "unknown"
-                raise ValueError(
-                    f"DURABLE_PUBLISH_FAILED stage={stage.stage_id!r} output={out_key!r} "
-                    f"target={target_uri!r}: {reason}"
-                )
+
+            raw_targets = (target_spec,) if isinstance(target_spec, str) else tuple(target_spec)
+            expanded_targets: list[str] = []
+            for raw_t in raw_targets:
+                exp_t = str(raw_t).replace("{attempt_id}", stage.attempt_id).replace("{stage_id}", stage.stage_id)
+                if eff_study_id:
+                    exp_t = exp_t.replace("{study_id}", eff_study_id)
+                expanded_targets.append(exp_t)
+
+            last_bytes = 0
+            last_entry_count = len(entries_spec)
+            for target_uri in expanded_targets:
+                job = {
+                    "is_directory": bool(tree.is_directory),
+                    "target": str(target_uri),
+                    "entries": entries_spec,
+                }
+                try:
+                    proc = subprocess.run(
+                        [sys.executable, "-S", "-c", _DURABLE_PUBLISH_SCRIPT, json.dumps(job)],
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout_s,
+                        check=False,
+                    )
+                except subprocess.TimeoutExpired:
+                    self._record_durable_publish_transient_failure(
+                        stage, out_key, target_uri, f"timed out after {timeout_s:.1f}s",
+                        max_retries=max_retries, log_path=log_path,
+                    )
+                    continue
+                except OSError as exc:
+                    self._record_durable_publish_transient_failure(
+                        stage, out_key, target_uri, str(exc),
+                        max_retries=max_retries, log_path=log_path,
+                    )
+                    continue
+                if proc.returncode != 0:
+                    detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[:240]
+                    low_detail = detail.lower()
+                    if any(
+                        tok in low_detail for tok in (
+                            "timed out", "timeout", "input/output error", "transport endpoint",
+                            "resource temporarily unavailable", "stale file handle", "remote i/o",
+                            "etimedout", "eio", "eagain", "ebusy",
+                        )
+                    ):
+                        self._record_durable_publish_transient_failure(
+                            stage, out_key, target_uri, detail,
+                            max_retries=max_retries, log_path=log_path,
+                        )
+                    self._durable_publish_failures.pop(stage.invocation_key, None)
+                    raise ValueError(
+                        f"DURABLE_PUBLISH_FAILED stage={stage.stage_id!r} output={out_key!r} "
+                        f"target={target_uri!r}: {detail}"
+                    )
+                try:
+                    res = json.loads(proc.stdout.strip() or "{}")
+                except ValueError as exc:
+                    self._durable_publish_failures.pop(stage.invocation_key, None)
+                    raise ValueError(
+                        f"DURABLE_PUBLISH_FAILED stage={stage.stage_id!r} output={out_key!r} "
+                        f"target={target_uri!r}: invalid publisher output"
+                    ) from exc
+                if not isinstance(res, Mapping) or not res.get("ok"):
+                    reason = str(res.get("reason") if isinstance(res, Mapping) else "unknown")
+                    low_reason = reason.lower()
+                    if any(
+                        tok in low_reason for tok in (
+                            "timed out", "timeout", "input/output error", "transport endpoint",
+                            "resource temporarily unavailable", "stale file handle", "remote i/o",
+                        )
+                    ):
+                        self._record_durable_publish_transient_failure(
+                            stage, out_key, target_uri, reason,
+                            max_retries=max_retries, log_path=log_path,
+                        )
+                    self._durable_publish_failures.pop(stage.invocation_key, None)
+                    raise ValueError(
+                        f"DURABLE_PUBLISH_FAILED stage={stage.stage_id!r} output={out_key!r} "
+                        f"target={target_uri!r}: {reason}"
+                    )
+                last_bytes = int(res.get("bytes", 0))
+                last_entry_count = int(res.get("entry_count", len(entries_spec)))
+
             primary_sha = entries_spec[0]["sha256"] if len(entries_spec) == 1 else d.content_digest(tree)
             published[str(out_key)] = {
-                "durable_uri": str(target_uri),
+                "durable_uri": expanded_targets[0],
+                "durable_uris": expanded_targets,
                 "is_directory": bool(tree.is_directory),
-                "bytes": int(res.get("bytes", 0)),
-                "entry_count": int(res.get("entry_count", len(entries_spec))),
+                "bytes": last_bytes,
+                "entry_count": last_entry_count,
                 "sha256": primary_sha,
             }
+        self._durable_publish_failures.pop(stage.invocation_key, None)
         return published
 
     def settle(
@@ -1178,7 +1282,7 @@ class ManagedStageFiles:
             self._extract_output_receipts(outputs, access)
             if self.validate_outputs:
                 self.validate_outputs(stage, outputs, self.store, access)
-            durable_published = self._publish_durable_outputs(stage, out_dir, outputs)
+            durable_published = self._publish_durable_outputs(stage, out_dir, outputs, log_path=log_path)
             manifest_doc: dict[str, object] = {
                 "invocation": stage.invocation_key, "outputs": outputs,
                 "stage_id": stage.stage_id, "attempt_id": stage.attempt_id,

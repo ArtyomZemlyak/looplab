@@ -7,7 +7,7 @@ from math import isfinite
 from typing import Any
 
 from looplab.protocol.dto import canonical_json
-from looplab.runtime.compare import format_comparison_table
+from looplab.runtime.compare import format_comparison_table, format_leaderboard_table
 
 
 def _is_num(val: object) -> bool:
@@ -55,18 +55,26 @@ def format_status_table(body: Mapping[str, Any]) -> str:
         return "STUDY METER\n" + _render_grid(["STUDY", "STATE", "ATTEMPTS", "ACTIVE_SLOTS", "DEV_HOURS"], rows)
     sections: list[str] = []
     studies = [r for r in (body.get("studies") or ()) if isinstance(r, Mapping)]
+    all_attempts_raw = [r for r in (body.get("attempts") or ()) if isinstance(r, Mapping)]
+    spent_by_study: dict[str, float] = {}
+    for a_row in all_attempts_raw:
+        a_sid = str(a_row.get("study_id") or "")
+        a_hrs = a_row.get("device_hours_spent")
+        if a_sid and _is_num(a_hrs) and float(a_hrs) > 0.0:
+            spent_by_study[a_sid] = spent_by_study.get(a_sid, 0.0) + float(a_hrs)
     if studies:
-        s_rows = [
-            [
-                str(s.get("study_id") or "—"),
+        s_rows = []
+        for s in studies:
+            s_id = str(s.get("study_id") or "")
+            dev_h = max(float(s.get("device_hours_spent", 0.0) or 0.0), spent_by_study.get(s_id, 0.0))
+            s_rows.append([
+                s_id or "—",
                 str(s.get("state") or "—"),
                 str(s.get("domain_id") or "—"),
                 str(s.get("preset_id") or "—"),
                 str(s.get("protocol_rev") or 1),
-                f"{float(s.get('device_hours_spent', 0.0)):.2f}h",
-            ]
-            for s in studies
-        ]
+                f"{dev_h:.2f}h",
+            ])
         sections.append("STUDIES\n" + _render_grid(["STUDY", "STATE", "DOMAIN", "PRESET", "REV", "DEV_HOURS"], s_rows))
 
     gpu_tel = body.get("gpu_telemetry")
@@ -100,32 +108,51 @@ def format_status_table(body: Mapping[str, Any]) -> str:
         if g_rows:
             sections.append("ACCELERATORS\n" + _render_grid(["GPU", "MODEL", "SM%", "VRAM", "ASSIGNED"], g_rows))
 
-    attempts = [r for r in (body.get("attempts") or ()) if isinstance(r, Mapping) and r.get("state") != "SUPERSEDED"]
+    attempts = [r for r in all_attempts_raw if r.get("state") != "SUPERSEDED"]
     exps = {
         str(e["experiment_id"]): e
         for e in (body.get("experiments") or ())
         if isinstance(e, Mapping) and e.get("experiment_id")
     }
+    active_stage_by_att: dict[str, str] = {}
+    for st_row in body.get("stages") or ():
+        if isinstance(st_row, Mapping) and st_row.get("state") in {"RUNNING", "STARTING", "GRANTED"}:
+            active_stage_by_att[str(st_row.get("attempt_id") or "")] = str(st_row.get("stage_id") or "")
     if attempts:
+        live_states = {"RUNNING", "STARTING", "UNKNOWN", "READY", "QUEUED"}
+        live_atts = [a for a in attempts if a.get("state") in live_states]
+        done_atts = [a for a in attempts if a.get("state") not in live_states]
+        display_atts = live_atts + done_atts[-max(0, 30 - len(live_atts)):]
         a_rows = []
-        for att in attempts[-30:]:
+        for att in display_atts[:30]:
+            aid_str = str(att.get("attempt_id") or "")
             exp = exps.get(str(att.get("experiment_id") or ""), {})
-            arm = str(att.get("arm_name") or exp.get("arm_name") or att.get("attempt_id") or "—")
+            arm = str(att.get("arm_name") or exp.get("arm_name") or aid_str or "—")
             prog = att.get("progress") if isinstance(att.get("progress"), Mapping) else {}
-            if _is_num(prog.get("step")) and _is_num(prog.get("total_steps")):
+            cur_stg = active_stage_by_att.get(aid_str)
+            prog_stg = str(prog.get("stage_id")) if prog.get("stage_id") is not None else None
+            stale_prog = cur_stg is not None and prog_stg is not None and prog_stg != cur_stg
+            metrics = att.get("metrics") if isinstance(att.get("metrics"), Mapping) else {}
+            is_live_att = att.get("state") in live_states
+            if is_live_att and not stale_prog and _is_num(prog.get("step")) and _is_num(prog.get("total_steps")):
                 prog_str = f"{prog['step']}/{prog['total_steps']}"
                 if _is_num(prog.get("loss")):
                     prog_str += f" loss={float(prog['loss']):.4f}"
                 if _is_num(prog.get("eta_s")):
                     prog_str += f" ETA={_fmt_duration(prog['eta_s'])}"
+            elif is_live_att and cur_stg:
+                prog_str = f"stage:{cur_stg}"
             else:
-                metrics = att.get("metrics") if isinstance(att.get("metrics"), Mapping) else {}
                 ep = (exp.get("eval_contract") or {}).get("endpoint") if isinstance(exp, Mapping) else None
                 if ep and _is_num(metrics.get(ep)):
-                    prog_str = f"{ep}={float(metrics[ep]):.4f}"
+                    ep_lbl = f"..{str(ep)[-18:]}" if len(str(ep)) > 20 else str(ep)
+                    prog_str = f"{ep_lbl}={float(metrics[ep]):.4f}"
                 elif metrics:
                     mk, mv = next(iter(sorted(metrics.items())))
-                    prog_str = f"{mk}={mv}"
+                    mk_lbl = f"..{str(mk)[-18:]}" if len(str(mk)) > 20 else str(mk)
+                    prog_str = f"{mk_lbl}={float(mv):.4f}" if isinstance(mv, float) else f"{mk_lbl}={mv}"
+                elif _is_num(prog.get("step")) and _is_num(prog.get("total_steps")):
+                    prog_str = f"{prog['step']}/{prog['total_steps']}"
                 else:
                     prog_str = "—"
             a_rows.append([
@@ -236,28 +263,47 @@ def format_runs_table(body: Mapping[str, Any]) -> str:
     if has_err:
         headers.append("ERROR")
     rows: list[list[str]] = []
+    stage_blocks: list[str] = []
     for item in items:
+        raw_aid = str(item.get("attempt_id") or "—")
+        aid_disp = f"{raw_aid[:6]}..{raw_aid[-8:]}" if len(raw_aid) > 16 else raw_aid
         row = [
             str(item.get("study_id") or "—")[:20],
-            str(item.get("attempt_id") or "—")[:14],
+            aid_disp,
             str(item.get("arm_name") or "—")[:24],
             str(item.get("state") or "—"),
             str(item.get("dag_summary") or "—")[:28],
             str(item.get("gpu_summary") or "—")[:22],
             str(item.get("telemetry_summary") or "—")[:22],
-            str(item.get("progress_summary") or "—")[:28],
+            str(item.get("progress_summary") or "—")[:56],
             str(item.get("measurement_validity") or "—"),
         ]
         if has_err:
             row.append(str(item.get("error") or "—")[:44])
         rows.append(row)
-    return _render_grid(headers, rows)
+        raw_stages = item.get("stages")
+        if isinstance(raw_stages, Sequence) and raw_stages:
+            st_parts: list[str] = []
+            for st in raw_stages:
+                if not isinstance(st, Mapping):
+                    continue
+                opt_tag = "?" if st.get("optional") else ""
+                dur_txt = f" {_fmt_duration(st.get('elapsed_s'))}" if _is_num(st.get("elapsed_s")) else ""
+                st_parts.append(f"{st.get('stage_id')}{opt_tag}:{st.get('state')}{dur_txt}")
+            if st_parts:
+                stage_blocks.append(f"  [{item.get('arm_name') or aid_disp}] " + " -> ".join(st_parts))
+    grid = _render_grid(headers, rows)
+    if stage_blocks:
+        return grid + "\nSTAGES\n" + "\n".join(stage_blocks)
+    return grid
 
 
 def format_reply_table(verb: str, body: Mapping[str, Any]) -> str:
     """Dispatch human-readable `--table` rendering by verb, falling back to indented JSON."""
     if body.get("schema") == "looplab.runs/v1" or verb in {"runs", "ps"}:
         return format_runs_table(body)
+    if body.get("schema") == "looplab.leaderboard/v1" or verb == "leaderboard":
+        return format_leaderboard_table(body)
     if body.get("schema") == "looplab.comparison/v1" or verb == "compare":
         return format_comparison_table(body)
     if verb == "status":

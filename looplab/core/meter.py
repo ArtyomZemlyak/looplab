@@ -346,18 +346,48 @@ def build_meter(
     if display_attempt:
         if display_attempt.observed_process:
             output.add_field(resources, "observed_accelerators", display_attempt.observed_accelerator_count)
-        for key in ("step", "total_steps", "eta_s", "sec_per_step"):
-            if key in display_attempt.progress:
-                output.add_field(resources, key, display_attempt.progress[key])
+        output.add_field(resources, "active_attempt", display_attempt.attempt_id)
         active_stages = [
             row for row in snapshot.stages
             if row.attempt_id == display_attempt.attempt_id
             and not row.termination_confirmed
             and row.state in _OCCUPIED_STAGES
         ]
-        if active_stages:
-            active_stage = max(active_stages, key=lambda row: (row.run_no, row.stage_id))
+        active_stage = max(active_stages, key=lambda row: (row.run_no, row.stage_id)) if active_stages else None
+        prog_stage = display_attempt.progress.get("stage_id")
+        if active_stage is None or prog_stage in {None, active_stage.stage_id}:
+            for key in ("step", "total_steps", "eta_s", "sec_per_step", "timeout_risk"):
+                if key in display_attempt.progress:
+                    output.add_field(resources, key, display_attempt.progress[key])
+        if active_stage is not None:
             output.add_field(resources, "active_stage", active_stage.stage_id)
+    att_by_id = {row.attempt_id: row for row in attempts}
+    latest_occupied: dict[tuple[str, str], StageRun] = {}
+    for st_item in snapshot.stages:
+        if st_item.attempt_id in att_by_id and not st_item.termination_confirmed and st_item.state in _OCCUPIED_STAGES:
+            st_key = (st_item.attempt_id, st_item.stage_id)
+            if st_key not in latest_occupied or st_item.run_no > latest_occupied[st_key].run_no:
+                latest_occupied[st_key] = st_item
+    if latest_occupied:
+        compact_runs: list[dict[str, object]] = []
+        for st_row in sorted(latest_occupied.values(), key=lambda r: (r.attempt_id, r.stage_id))[:4]:
+            att_obj = att_by_id.get(st_row.attempt_id)
+            exp_obj = experiments.get(att_obj.experiment_id) if att_obj is not None else None
+            arm_lbl = exp_obj.arm_name if exp_obj is not None else st_row.attempt_id
+            run_entry: dict[str, object] = {
+                "attempt": compact(st_row.attempt_id, 32),
+                "arm": compact(arm_lbl, 24),
+                "stage": compact(st_row.stage_id, 24),
+            }
+            if att_obj is not None and att_obj.progress.get("stage_id") in {None, st_row.stage_id}:
+                for pk in ("step", "total_steps", "eta_s", "timeout_risk"):
+                    if pk in att_obj.progress:
+                        run_entry[pk] = compact(att_obj.progress[pk])
+            compact_runs.append(run_entry)
+        resources["active_runs"] = compact_runs
+        if not output._fits():
+            del resources["active_runs"]
+            output.overflow["fields"] += 1
     if "pool" in snapshot.resource_meter:
         output.add_field(resources, "pool", snapshot.resource_meter["pool"])
     if best is not None and "ci95" in best:

@@ -40,7 +40,7 @@ if TYPE_CHECKING:
 
 _READONLY_EXACT_PATHS = frozenset({
     "/api/overview", "/api/pipeline", "/api/health", "/api/approvals",
-    "/api/knowledge", "/api/telemetry", "/api/compare",
+    "/api/knowledge", "/api/telemetry", "/api/compare", "/api/runs", "/api/leaderboard",
 })
 _READONLY_PREFIX_PATHS = ("/api/attempts/", "/api/knowledge/")
 

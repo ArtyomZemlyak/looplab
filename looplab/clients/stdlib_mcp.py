@@ -223,6 +223,40 @@ _HELPER_TOOLS: tuple[dict[str, Any], ...] = (
             "additionalProperties": False,
         },
     },
+    {
+        "name": "looplab_runs",
+        "description": "Return unified active/recent attempts, DAG progress, GPU indices, and SM%/VRAM telemetry.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "study_id": {"type": "string"},
+                "active": {"type": "boolean"},
+                "failed": {"type": "boolean"},
+                "all": {"type": "boolean"},
+                "stages": {"type": "boolean"},
+                "limit": {"type": "integer"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "looplab_leaderboard",
+        "description": "Rank VALID_OBSERVED / VALID_PROTECTED attempts with anchor deltas, gates, and partial-valid.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "study_id": {"type": "string"},
+                "anchor": {"type": "string"},
+                "sort_by": {"type": "string"},
+                "direction": {"type": "string"},
+                "gate": {"type": "string"},
+                "include_partial_valid": {"type": "boolean"},
+                "limit": {"type": "integer"},
+                "workspace": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+    },
 )
 _HELPER_TOOL_NAMES = frozenset(tool["name"] for tool in _HELPER_TOOLS)
 
@@ -393,6 +427,31 @@ class MCPServer:
                     tail_bytes=int(arguments.get("tail_bytes", 65536)),
                     tail_lines=int(arguments["tail_lines"]) if arguments.get("tail_lines") is not None else 100,
                     state_dir=sdir,
+                )
+            if name == "looplab_runs":
+                return cli.runs_cmd(
+                    self.client,
+                    study_id=arguments.get("study_id"),
+                    active_only=bool(arguments.get("active", False)),
+                    failed_only=bool(arguments.get("failed", False)),
+                    show_all=bool(arguments.get("all", False)),
+                    limit=int(arguments.get("limit", 25)),
+                    include_stages=bool(arguments.get("stages", False)),
+                    as_json=True,
+                )
+            if name == "looplab_leaderboard":
+                ws = Path(arguments["workspace"]).resolve() if arguments.get("workspace") else None
+                return cli.leaderboard_cmd(
+                    self.client,
+                    study_id=arguments.get("study_id"),
+                    anchor_ref=arguments.get("anchor"),
+                    sort_by=arguments.get("sort_by"),
+                    direction=arguments.get("direction"),
+                    gate_ref=arguments.get("gate"),
+                    include_partial_valid=bool(arguments.get("include_partial_valid", False)),
+                    limit=int(arguments.get("limit", 30)),
+                    workspace=ws,
+                    as_json=True,
                 )
         except Exception as exc:  # noqa: BLE001 — return structured error to MCP caller
             return Reply(422, {"error": {"code": "INVALID_REQUEST", "message": str(exc), "retryable": False}})

@@ -856,10 +856,324 @@ def format_comparison_gate_matrix(
     return "\n".join(lines)
 
 
+def build_leaderboard(
+    snapshot: object,
+    *,
+    study_id: str | None = None,
+    anchor_ref: str | None = None,
+    sort_by: str | None = None,
+    direction: str | None = None,
+    gate_spec: Mapping[str, object] | None = None,
+    include_partial_valid: bool = False,
+    limit: int = 30,
+) -> dict[str, Any]:
+    """Rank VALID_OBSERVED / VALID_PROTECTED attempts using compare_attempts(), optionally including partial-valid."""
+    wire = d.to_wire(snapshot) if not isinstance(snapshot, Mapping) else snapshot
+    if not isinstance(wire, Mapping):
+        raise ProtocolError(ErrorCode.INVALID_REQUEST, "Snapshot must serialize to a mapping")
+    if direction is not None and direction not in {"max", "min"}:
+        raise ProtocolError(ErrorCode.INVALID_REQUEST, "direction must be 'max' or 'min'")
+
+    eff_study = study_id
+    if eff_study is None:
+        studies = [r for r in wire.get("studies", ()) if isinstance(r, Mapping) and r.get("study_id")]
+        if len(studies) == 1:
+            eff_study = str(studies[0]["study_id"])
+
+    candidate_pool = [
+        r for r in wire.get("attempts", ())
+        if isinstance(r, Mapping)
+        and r.get("attempt_kind") != "eval"
+        and r.get("state") != "SUPERSEDED"
+        and (eff_study is None or r.get("study_id") == eff_study)
+    ]
+    if not candidate_pool:
+        return {
+            "schema": "looplab.leaderboard/v1",
+            "study_id": eff_study,
+            "sort_by": sort_by,
+            "direction": direction or "max",
+            "include_partial_valid": bool(include_partial_valid),
+            "hidden_partial_valid_count": 0,
+            "anchor": None,
+            "count": 0,
+            "total_matched": 0,
+            "entries": [],
+            "comparability_warnings": [],
+        }
+
+    target_refs = [
+        f"{r.get('study_id')}:{r.get('attempt_id')}" if eff_study is None else str(r.get("attempt_id"))
+        for r in candidate_pool
+    ]
+    comp = compare_attempts(
+        wire,
+        target_refs,
+        anchor_ref=anchor_ref,
+        default_study_id=eff_study,
+        gate_spec=gate_spec,
+    )
+
+    stages_by_att: dict[str, list[Mapping[str, Any]]] = {}
+    for st in wire.get("stages", ()):
+        if isinstance(st, Mapping) and st.get("attempt_id"):
+            stages_by_att.setdefault(str(st["attempt_id"]), []).append(st)
+
+    eff_sort_by = sort_by
+    anchor_info = comp.get("anchor") if isinstance(comp.get("anchor"), Mapping) else None
+    if not eff_sort_by and anchor_info is not None:
+        for c_info in (anchor_info.get("eval_contracts") or {}).values():
+            if isinstance(c_info, Mapping) and isinstance(c_info.get("endpoint"), str) and c_info["endpoint"]:
+                eff_sort_by = str(c_info["endpoint"])
+                break
+    if not eff_sort_by:
+        for r_item in comp.get("rows", ()):
+            if not isinstance(r_item, Mapping):
+                continue
+            for c_info in (r_item.get("eval_contracts") or {}).values():
+                if isinstance(c_info, Mapping) and isinstance(c_info.get("endpoint"), str) and c_info["endpoint"]:
+                    eff_sort_by = str(c_info["endpoint"])
+                    break
+            if eff_sort_by:
+                break
+    if not eff_sort_by:
+        comp_metrics = comp.get("metrics") or []
+        eff_sort_by = str(comp_metrics[0]) if comp_metrics else None
+
+    metric_dirs = comp.get("metric_directions") if isinstance(comp.get("metric_directions"), Mapping) else {}
+    eff_dir = direction or (str(metric_dirs.get(eff_sort_by, "max")) if eff_sort_by else "max")
+
+    hidden_partial_valid = 0
+    entries_raw: list[dict[str, Any]] = []
+    for row in comp.get("rows", ()):
+        if not isinstance(row, Mapping):
+            continue
+        validity = str(row.get("measurement_validity") or "NOT_MEASURED")
+        if validity not in _VALID_MEASUREMENTS:
+            continue
+        state = str(row.get("state") or "UNKNOWN")
+        is_clean_success = state in _SUCCESS_STATES
+        is_partial = not is_clean_success
+        if is_partial and not include_partial_valid and not row.get("is_anchor"):
+            hidden_partial_valid += 1
+            continue
+
+        aid = str(row.get("attempt_id") or "")
+        dedup_st: dict[str, Mapping[str, Any]] = {}
+        st_order: list[str] = []
+        for s_item in stages_by_att.get(aid, ()):
+            sid_name = str(s_item.get("stage_id") or "")
+            if not sid_name:
+                continue
+            if sid_name not in dedup_st:
+                st_order.append(sid_name)
+                dedup_st[sid_name] = s_item
+            elif int(s_item.get("run_no", 1) or 1) >= int(dedup_st[sid_name].get("run_no", 1) or 1):
+                dedup_st[sid_name] = s_item
+        ordered_st = [dedup_st[k] for k in st_order]
+        total_st = len(ordered_st)
+        done_st = sum(1 for s in ordered_st if s.get("state") in _SUCCESS_STATES)
+        fail_st = next(
+            (s for s in ordered_st if s.get("state") in {"FAILED", "CRASHED", "TIMED_OUT", "CANCELLED"}),
+            None,
+        )
+        failed_stage_id = str(fail_st.get("stage_id")) if fail_st is not None else None
+        if fail_st is not None:
+            dag_summary = f"{done_st}/{total_st} {failed_stage_id}:{fail_st.get('state')}"
+        elif total_st > 0:
+            dag_summary = f"{done_st}/{total_st} ok"
+        else:
+            dag_summary = state
+
+        row_metrics = row.get("metrics") if isinstance(row.get("metrics"), Mapping) else {}
+        primary_cell = (
+            row_metrics.get(eff_sort_by)
+            if (eff_sort_by and isinstance(row_metrics.get(eff_sort_by), Mapping))
+            else {}
+        )
+        primary_val = primary_cell.get("value") if _is_finite_number(primary_cell.get("value")) else None
+        delta_val = (
+            primary_cell.get("delta_vs_anchor")
+            if _is_finite_number(primary_cell.get("delta_vs_anchor"))
+            else None
+        )
+
+        ge = row.get("gate_evaluation") if isinstance(row.get("gate_evaluation"), Mapping) else None
+        gate_summary: str | None = None
+        if ge is not None:
+            gate_summary = (
+                f"{ge.get('status', '—')} "
+                f"({ge.get('passed_count', 0)}P/{ge.get('failed_count', 0)}F/{ge.get('missing_count', 0)}M)"
+            )
+
+        flat_metrics = {
+            str(mk): mc.get("value")
+            for mk, mc in row_metrics.items()
+            if isinstance(mc, Mapping) and _is_finite_number(mc.get("value"))
+        }
+        entry: dict[str, Any] = {
+            "study_id": row.get("study_id"),
+            "attempt_id": aid,
+            "arm_name": row.get("arm_name"),
+            "state": state,
+            "partial_valid": is_partial,
+            "failed_stage": failed_stage_id,
+            "dag_summary": dag_summary,
+            "is_anchor": bool(row.get("is_anchor")),
+            "eval_contract_id": row.get("eval_contract_id"),
+            "measurement_validity": validity,
+            "scientific_assessment": row.get("scientific_assessment", "PENDING"),
+            "metric": eff_sort_by,
+            "value": primary_val,
+            "delta_vs_anchor": delta_val,
+            "gate_status": ge.get("status") if ge is not None else None,
+            "gate_summary": gate_summary,
+            "metrics": flat_metrics,
+        }
+        if ge is not None:
+            entry["gate_evaluation"] = ge
+        entries_raw.append(entry)
+
+    def _lb_sort_key(item: Mapping[str, Any]) -> tuple[int, float, str]:
+        val = item.get("value")
+        if not _is_finite_number(val):
+            return (1, float("inf"), str(item.get("attempt_id") or ""))
+        f_val = float(val)
+        return (0, f_val if eff_dir == "min" else -f_val, str(item.get("attempt_id") or ""))
+
+    entries_raw.sort(key=_lb_sort_key)
+    max_items = max(1, int(limit))
+    ranked = entries_raw[:max_items]
+    for idx, item in enumerate(ranked, start=1):
+        item["rank"] = idx
+
+    return {
+        "schema": "looplab.leaderboard/v1",
+        "study_id": eff_study,
+        "sort_by": eff_sort_by,
+        "direction": eff_dir,
+        "include_partial_valid": bool(include_partial_valid),
+        "hidden_partial_valid_count": hidden_partial_valid,
+        "anchor": comp.get("anchor"),
+        "count": len(ranked),
+        "total_matched": len(entries_raw),
+        "entries": ranked,
+        "comparability_warnings": comp.get("comparability_warnings", []),
+    }
+
+
+def format_leaderboard_table(payload: Mapping[str, Any]) -> str:
+    """Render a compact ASCII leaderboard table for terminal inspection."""
+    entries = [r for r in (payload.get("entries") or ()) if isinstance(r, Mapping)]
+    if not entries:
+        hidden = int(payload.get("hidden_partial_valid_count", 0) or 0)
+        if hidden > 0:
+            return (
+                f"No clean SUCCEEDED valid attempts ({hidden} VALID_OBSERVED attempt(s) with failed optional/post "
+                "stages hidden; pass --include-partial-valid to display them)."
+            )
+        return "No valid measured attempts in leaderboard."
+
+    metric_col = str(payload.get("sort_by") or "VALUE")
+    has_anchor = payload.get("anchor") is not None
+    has_gate = any(r.get("gate_summary") for r in entries)
+    headers = ["RANK", "STUDY", "ARM", "STATE", metric_col[:24]]
+    if has_anchor:
+        headers.append("DELTA")
+    if has_gate:
+        headers.append("GATES")
+    headers.extend(["VERDICT", "DAG"])
+
+    rows: list[list[str]] = []
+    for item in entries:
+        state_lbl = f"{item.get('state')}*" if item.get("partial_valid") else str(item.get("state") or "—")
+        arm_lbl = str(item.get("arm_name") or item.get("attempt_id") or "—")
+        if item.get("is_anchor"):
+            arm_lbl = f"{arm_lbl} [anchor]"
+        cells = [
+            f"#{item.get('rank')}",
+            str(item.get("study_id") or "—")[:20],
+            arm_lbl[:30],
+            state_lbl,
+            _fmt_num(item.get("value")),
+        ]
+        if has_anchor:
+            cells.append("ANCHOR" if item.get("is_anchor") else _fmt_num(item.get("delta_vs_anchor"), signed=True))
+        if has_gate:
+            cells.append(str(item.get("gate_summary") or "—"))
+        cells.extend([
+            str(item.get("scientific_assessment") or "PENDING"),
+            str(item.get("dag_summary") or "—")[:28],
+        ])
+        rows.append(cells)
+
+    widths = [len(h) for h in headers]
+    for r_cells in rows:
+        for idx, c_txt in enumerate(r_cells):
+            if len(c_txt) > widths[idx]:
+                widths[idx] = len(c_txt)
+    lines = [
+        "  ".join(h.ljust(widths[i]) for i, h in enumerate(headers)),
+        "  ".join("-" * widths[i] for i in range(len(headers))),
+    ]
+    for r_cells in rows:
+        lines.append("  ".join(c_txt.ljust(widths[i]) for i, c_txt in enumerate(r_cells)))
+    hidden = int(payload.get("hidden_partial_valid_count", 0) or 0)
+    if hidden > 0:
+        lines.append(
+            f"Note: {hidden} additional VALID_OBSERVED attempt(s) with failed post-stages hidden "
+            "(pass --include-partial-valid to include)."
+        )
+    return "\n".join(lines)
+
+
+def format_leaderboard_markdown(payload: Mapping[str, Any]) -> str:
+    """Render a GitHub-flavored Markdown leaderboard table."""
+    entries = [r for r in (payload.get("entries") or ()) if isinstance(r, Mapping)]
+    if not entries:
+        return "_No valid measured attempts in leaderboard._"
+    metric_col = str(payload.get("sort_by") or "Value")
+    has_anchor = payload.get("anchor") is not None
+    has_gate = any(r.get("gate_summary") for r in entries)
+    headers = ["Rank", "Study", "Arm", "State", f"`{metric_col}`"]
+    if has_anchor:
+        headers.append("Delta vs Anchor")
+    if has_gate:
+        headers.append("Gates")
+    headers.extend(["Verdict", "DAG"])
+    lines = [
+        "| " + " | ".join(headers) + " |",
+        "| " + " | ".join(["---"] * len(headers)) + " |",
+    ]
+    for item in entries:
+        state_lbl = f"`{item.get('state')}*`" if item.get("partial_valid") else f"`{item.get('state')}`"
+        arm_lbl = f"**{item.get('arm_name')}** *(anchor)*" if item.get("is_anchor") else f"`{item.get('arm_name')}`"
+        cells = [
+            str(item.get("rank")),
+            f"`{item.get('study_id')}`",
+            arm_lbl,
+            state_lbl,
+            _fmt_num(item.get("value")),
+        ]
+        if has_anchor:
+            cells.append("`ANCHOR`" if item.get("is_anchor") else _fmt_num(item.get("delta_vs_anchor"), signed=True))
+        if has_gate:
+            cells.append(str(item.get("gate_summary") or "—"))
+        cells.extend([
+            f"`{item.get('scientific_assessment', 'PENDING')}`",
+            f"`{item.get('dag_summary', '—')}`",
+        ])
+        lines.append("| " + " | ".join(cells) + " |")
+    return "\n".join(lines)
+
+
 __all__ = [
+    "build_leaderboard",
     "compare_attempts",
     "format_comparison_gate_matrix",
     "format_comparison_markdown",
     "format_comparison_table",
+    "format_leaderboard_markdown",
+    "format_leaderboard_table",
     "resolve_cross_study_attempt",
 ]

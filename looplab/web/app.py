@@ -554,7 +554,9 @@ def _build_active_runs(
             continue
         exp = exps_by_id.get(att.experiment_id)
         arm_name = exp.arm_name if exp is not None else att.attempt_id
-        prog = dict(att.progress) if isinstance(att.progress, Mapping) else {}
+        raw_prog = dict(att.progress) if isinstance(att.progress, Mapping) else {}
+        prog_matches = raw_prog.get("stage_id") in {None, st.stage_id}
+        prog = raw_prog if prog_matches else {}
         log_file = _resolve_stage_log_file(app, service, st.invocation_key)
         log_age_s: float | None = None
         if log_file is not None:
@@ -583,6 +585,7 @@ def _build_active_runs(
             "loss": prog.get("loss"),
             "sec_per_step": prog.get("sec_per_step"),
             "eta_s": prog.get("eta_s"),
+            "timeout_risk": bool(prog.get("timeout_risk")),
             "elapsed_s": elapsed_s,
             "last_log_age_s": log_age_s,
         })
@@ -650,6 +653,79 @@ def _mount_overview(
             full, target_list, anchor_ref=vs, default_study_id=study_id, metrics=metric_list,
         )
         return http_server.json_response(result)
+
+    @app.get("/api/runs", include_in_schema=False)
+    def runs_route(
+        request: Request,
+        study_id: str | None = None,
+        active: bool = False,
+        failed: bool = False,
+        all: bool = False,
+        limit: int = 25,
+        stages: bool = False,
+    ) -> Response:
+        from looplab.runtime.runs_view import build_runs_payload, collect_service_gpu_devices
+
+        actor = _access(request)
+        full = _snapshot(service, actor, study_id)
+        devs = collect_service_gpu_devices(service)
+        payload = build_runs_payload(
+            full,
+            telemetry_devices=devs,
+            study_id=study_id,
+            active_only=bool(active),
+            failed_only=bool(failed),
+            show_all=bool(all),
+            limit=max(1, min(500, int(limit))),
+            include_stages=bool(stages),
+        )
+        return http_server.json_response(payload)
+
+    @app.get("/api/leaderboard", include_in_schema=False)
+    def leaderboard_route(
+        request: Request,
+        study_id: str | None = None,
+        anchor: str | None = None,
+        vs: str | None = None,
+        sort_by: str | None = None,
+        direction: str | None = None,
+        gate: str | None = None,
+        include_partial_valid: bool = False,
+        limit: int = 30,
+    ) -> Response:
+        from contextlib import suppress
+        from looplab.runtime.compare import build_leaderboard
+        from looplab.runtime.project_config import discover_project_config
+
+        actor = _access(request)
+        eff_anchor = anchor or vs
+        full = _snapshot(service, actor, None if (eff_anchor and ":" in eff_anchor) else study_id)
+        if eff_anchor and ":" in eff_anchor and study_id:
+            full = _snapshot(service, actor, None)
+        gate_spec: Mapping[str, object] | None = None
+        ws_raw = getattr(app.state, "workspace", None)
+        if ws_raw:
+            with suppress(Exception):
+                cfg = discover_project_config(Path(str(ws_raw)))
+                if gate:
+                    if gate not in cfg.gates:
+                        raise _refuse(f"Gate {gate!r} not found in .looplab/gates.yaml")
+                    gate_spec = cfg.gates[gate]
+                elif len(cfg.gates) == 1:
+                    gate_spec = next(iter(cfg.gates.values()))
+        elif gate:
+            raise _refuse("Server has no configured workspace to resolve named gate; pass gate via CLI --gates")
+        payload = build_leaderboard(
+            full,
+            study_id=study_id,
+            anchor_ref=eff_anchor,
+            sort_by=sort_by,
+            direction=direction,
+            gate_spec=gate_spec,
+            include_partial_valid=bool(include_partial_valid),
+            limit=max(1, min(500, int(limit))),
+        )
+        return http_server.json_response(payload)
 
     @app.get("/api/attempts/{attempt_id:path}", include_in_schema=False)
     def attempt(request: Request, attempt_id: str) -> Response:

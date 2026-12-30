@@ -1146,7 +1146,7 @@ def test_ui_active_study_topological_dag_pss_and_auth_modes(
             # Authorization: Bearer works on protected /api/health:
             h_bearer = http.get("/api/health", headers={"Authorization": "Bearer tok-owner"})
             assert h_bearer.status_code == 200
-            assert h_bearer.json()["version"] in {"2.4.0", "2.5.0", "2.5.1", "2.6.0", "2.7.0"}
+            assert h_bearer.json()["version"] in {"2.4.0", "2.5.0", "2.5.1", "2.6.0", "2.7.0", "2.7.1"}
             assert "publisher_configured" in h_bearer.json()
 
             # Conflicting X-LoopLab-Owner + Bearer -> 401!

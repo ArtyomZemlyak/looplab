@@ -1113,7 +1113,7 @@ class LocalProcessBackend:
     def _terminate(self, path: Path, record: dict) -> bool:
         pid = record["pid"]
         delivered = False
-        for sig, duration in ((signal.SIGTERM, self._term_grace_s + 0.3), (signal.SIGKILL, 3.0)):
+        for sig, duration in ((signal.SIGTERM, self._term_grace_s + 1.5), (signal.SIGKILL, 3.0)):
             try:
                 if _pid_reused(pid, record["started"]):
                     return delivered

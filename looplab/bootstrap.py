@@ -159,6 +159,8 @@ class LocalRuntime:
         )
         app.state.external_pack_errors = self.external_pack_errors
         app.state.state_dir = str(self.state_dir)
+        if self.project_config is not None and self.project_config.workspace is not None:
+            app.state.workspace = str(self.project_config.workspace)
         app.state.on_mutation = self.supervisor.wake
         return app
 
@@ -175,6 +177,8 @@ class LocalRuntime:
         )
         app.state.external_pack_errors = self.external_pack_errors
         app.state.state_dir = str(self.state_dir)
+        if self.project_config is not None and self.project_config.workspace is not None:
+            app.state.workspace = str(self.project_config.workspace)
         app.state.on_mutation = self.supervisor.wake
         return app
 
@@ -493,6 +497,12 @@ def build_local_runtime(
     wait_for_change: Callable[[d.Cursor, float, d.AccessContext], None] | None = None,
     remote_workers: Sequence[Mapping[str, str]] | None = None,
     enable_local_compute: bool = True,
+    worker_token_file: str | Path | None = None,
+    default_worker_token: str | None = None,
+    min_free_disk_gib: float | None = None,
+    min_root_free_gib: float | None = None,
+    min_shm_free_gib: float | None = None,
+    min_state_free_gib: float | None = None,
 ) -> LocalRuntime:
     """Wire all concrete local adapters and return a runnable LocalRuntime."""
     if publisher is not None and publisher_factory is not None:
@@ -545,6 +555,12 @@ def build_local_runtime(
             local_inventory=local_inventory,
             state_dir=root / "processes",
             store_incarnation=incarnation,
+            default_worker_token=default_worker_token,
+            default_worker_token_file=worker_token_file,
+            min_free_disk_gib=min_free_disk_gib,
+            min_root_free_gib=min_root_free_gib,
+            min_shm_free_gib=min_shm_free_gib,
+            min_state_free_gib=min_state_free_gib,
         )
         allocator = GangResourceAllocator(
             compute, database=allocator_path, prefetch_depth=effective_prefetch, store_incarnation=incarnation,
@@ -561,11 +577,13 @@ def build_local_runtime(
             compute.attach_local(local_compute)
         compute.attach_allocator(allocator)
         for worker_spec in remote_workers or ():
+            spec_tok_file = worker_spec.get("token_file") or worker_token_file
             compute.register_worker(
                 url=str(worker_spec["url"]),
                 token=str(worker_spec["token"]),
                 host_id=str(worker_spec["host_id"]),
                 verify=False,
+                token_file=spec_tok_file,
             )
         isolation = _build_isolation(root, isolation_backends)
         agent = ExecBackend(agent_registry, state_path=root / "agent_invocations.sqlite")

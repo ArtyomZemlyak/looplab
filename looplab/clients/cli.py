@@ -623,6 +623,8 @@ def _parser() -> argparse.ArgumentParser:
                                  help="Show strictly FAILED, CRASHED, or TIMED_OUT runs")
         runs_parser.add_argument("--all", dest="show_all", action="store_true", default=False,
                                  help="Include all historical attempts up to --limit")
+        runs_parser.add_argument("--stages", action="store_true", default=False,
+                                 help="Include per-stage DAG breakdown (stage_id, role, state, host, duration, error)")
         runs_parser.add_argument("--limit", type=int, default=25, help="Maximum attempts to display (default: 25)")
         runs_parser.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
         _add_subparser_globals(runs_parser)
@@ -667,6 +669,22 @@ def _parser() -> argparse.ArgumentParser:
         serve.add_argument(
             "--no-local-compute", action="store_true", default=False,
             help="Disable local execution/GPU pool and dispatch strictly to remote workers",
+        )
+        serve.add_argument(
+            "--min-free-disk-gib", type=float, default=None,
+            help="Minimum free GiB on state_dir/remote workers before pausing new stage admissions",
+        )
+        serve.add_argument(
+            "--min-root-free-gib", type=float, default=None,
+            help="Minimum free GiB on local / before pausing new local stage admissions",
+        )
+        serve.add_argument(
+            "--min-shm-free-gib", type=float, default=None,
+            help="Minimum free GiB on local /dev/shm before pausing new local stage admissions",
+        )
+        serve.add_argument(
+            "--min-state-free-gib", type=float, default=None,
+            help="Minimum free GiB on local state_dir before pausing new local stage admissions",
         )
         _add_subparser_globals(serve, has_state_dir=True, has_socket=True)
     worker_parser = verbs.add_parser(
@@ -842,6 +860,30 @@ def _parser() -> argparse.ArgumentParser:
     compare_parser.add_argument("--workspace", type=Path, default=None)
     compare_parser.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
     _add_subparser_globals(compare_parser)
+
+    lb_parser = verbs.add_parser(
+        "leaderboard",
+        help="Rank VALID_OBSERVED / VALID_PROTECTED attempts with anchor deltas, gates, and partial-valid support",
+    )
+    lb_parser.add_argument("study_pos", nargs="?", default=None, help="Optional study ID filter")
+    lb_parser.add_argument("--study", "--study-id", dest="study_id", default=None)
+    lb_parser.add_argument("--anchor", "--vs", dest="anchor_ref", default=None,
+                           help="Control anchor (<study:attempt> or <attempt/arm>)")
+    lb_parser.add_argument("--sort-by", dest="sort_by", default=None,
+                           help="Metric name to rank by (defaults to primary contract endpoint)")
+    lb_parser.add_argument("--direction", choices=["max", "min"], default=None,
+                           help="Override sort direction (max or min)")
+    lb_parser.add_argument("--gate", "--gates", dest="gate", default=None,
+                           help="Optional gate ID in .looplab/gates.yaml or @file")
+    lb_parser.add_argument("--include-partial-valid", action="store_true", default=False,
+                           help="Include FAILED/CANCELLED attempts that already hold VALID_OBSERVED metrics")
+    lb_parser.add_argument("--limit", type=int, default=30, help="Maximum ranked entries (default: 30)")
+    lb_parser.add_argument("--markdown", action="store_true", default=False,
+                           help="Render GitHub-flavored Markdown leaderboard table")
+    lb_parser.add_argument("--out", type=Path, default=None, help="Write rendered leaderboard output to FILE")
+    lb_parser.add_argument("--workspace", type=Path, default=None)
+    lb_parser.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
+    _add_subparser_globals(lb_parser)
 
     kg_parser = verbs.add_parser("knowledge", help="Record or full-text search Problems, Lessons, and Attempts")
     kg_sub = kg_parser.add_subparsers(dest="knowledge_action", required=True)
@@ -3552,11 +3594,13 @@ def _serve(options: argparse.Namespace) -> int:
             options.state_dir, namespace_id=options.namespace, volatile_demo=options.volatile_demo,
             agent_registry=registry, workspace=serve_workspace,
             remote_workers=worker_specs or None, enable_local_compute=enable_local_compute,
+            worker_token_file=getattr(options, "worker_token_file", None),
+            default_worker_token=default_worker_token,
+            min_free_disk_gib=getattr(options, "min_free_disk_gib", None),
+            min_root_free_gib=getattr(options, "min_root_free_gib", None),
+            min_shm_free_gib=getattr(options, "min_shm_free_gib", None),
+            min_state_free_gib=getattr(options, "min_state_free_gib", None),
         )
-        if getattr(options, "worker_token_file", None) is not None:
-            tok_f_str = str(Path(options.worker_token_file).resolve())
-            if hasattr(runtime.compute, "_default_worker_token_file"):
-                runtime.compute._default_worker_token_file = tok_f_str
         service = runtime.service
     try:
         state_dir = runtime.state_dir if runtime is not None else options.state_dir
@@ -4841,34 +4885,39 @@ def runs_cmd(
     failed_only: bool = False,
     show_all: bool = False,
     limit: int = 25,
+    include_stages: bool = False,
     as_json: bool = False,
 ) -> Reply:
     """Build a unified compact active/recent attempts, DAG progress, and GPU telemetry summary."""
-    from looplab.clients.tables import _fmt_duration, format_runs_table
+    from urllib.parse import urlencode
+    from looplab.clients.tables import format_runs_table
+    from looplab.runtime.runs_view import build_runs_payload, collect_service_gpu_devices
+
+    max_items = max(1, int(limit))
+    if getattr(client, "_service", None) is None and client.http is not None:
+        q_params: dict[str, str] = {"limit": str(max_items)}
+        if study_id:
+            q_params["study_id"] = study_id
+        if active_only:
+            q_params["active"] = "1"
+        if failed_only:
+            q_params["failed"] = "1"
+        if show_all:
+            q_params["all"] = "1"
+        if include_stages:
+            q_params["stages"] = "1"
+        with suppress(Exception):
+            r_rep = client.http.request("GET", f"/api/runs?{urlencode(q_params)}")
+            if r_rep.status < 400 and isinstance(r_rep.body, Mapping) and r_rep.body.get("schema") == "looplab.runs/v1":
+                body = dict(r_rep.body)
+                if not as_json:
+                    body["_rendered_text"] = format_runs_table(body)
+                return Reply(200, body)
 
     snap = client.status(study_id=study_id, detail="full") if study_id else client.status(detail="full")
     telemetry_devices: list[Mapping[str, Any]] = []
     if getattr(client, "_service", None) is not None:
-        svc = client._service
-        compute = svc.compute
-        local_enabled = bool(getattr(compute, "local_enabled", True))
-        if local_enabled:
-            from looplab.adapters.compute.accelerators import GPUTelemetry
-
-            with suppress(Exception):
-                loc_snap = GPUTelemetry(ttl_s=10.0).snapshot()
-                for d_item in loc_snap.get("devices") or ():
-                    if isinstance(d_item, Mapping):
-                        telemetry_devices.append({"host_id": "local", **dict(d_item)})
-        list_cached = getattr(compute, "list_workers_cached", None)
-        if callable(list_cached):
-            with suppress(Exception):
-                for w_info in list_cached():
-                    if isinstance(w_info, Mapping):
-                        wh = str(w_info.get("host_id") or "")
-                        for gd in w_info.get("gpu_telemetry") or ():
-                            if isinstance(gd, Mapping):
-                                telemetry_devices.append({"host_id": wh, **dict(gd)})
+        telemetry_devices.extend(collect_service_gpu_devices(client._service))
     elif client.http is not None:
         with suppress(Exception):
             t_rep = client.http.request("GET", "/api/telemetry")
@@ -4877,228 +4926,100 @@ def runs_cmd(
                     if isinstance(d_item, Mapping):
                         telemetry_devices.append(d_item)
 
-    dev_by_id: dict[str, Mapping[str, Any]] = {}
-    for dev in telemetry_devices:
-        did = str(dev.get("id") or "")
-        hid = str(dev.get("host_id") or "local")
-        idx = dev.get("index", dev.get("gpu_index"))
-        if did:
-            dev_by_id[did] = dev
-            if hid != "local" and not did.startswith(f"{hid}:"):
-                dev_by_id[f"{hid}:{did}"] = dev
-        if idx is not None:
-            if hid == "local":
-                dev_by_id.setdefault(f"nvidia:{idx}", dev)
-                dev_by_id.setdefault(f"gpu:{idx}", dev)
-            else:
-                dev_by_id.setdefault(f"{hid}:nvidia:{idx}", dev)
-                dev_by_id.setdefault(f"{hid}:gpu:{idx}", dev)
-
-    studies_by_id = {
-        str(s["study_id"]): s for s in (snap.get("studies") or ()) if isinstance(s, Mapping) and s.get("study_id")
-    }
-    exps_by_id = {
-        str(e["experiment_id"]): e
-        for e in (snap.get("experiments") or ())
-        if isinstance(e, Mapping) and e.get("experiment_id")
-    }
-    stages_by_att: dict[str, list[Mapping[str, Any]]] = {}
-    for st in snap.get("stages") or ():
-        if isinstance(st, Mapping) and st.get("attempt_id"):
-            stages_by_att.setdefault(str(st["attempt_id"]), []).append(st)
-
-    open_study_ids = {
-        sid for sid, s in studies_by_id.items() if s.get("state") in {"OPEN", "DRAINING"}
-    }
-    active_att_states = {"RUNNING", "STARTING", "READY", "UNKNOWN"}
-    failed_att_states = {"FAILED", "CRASHED", "TIMED_OUT"}
-
-    raw_attempts = [
-        a for a in (snap.get("attempts") or ())
-        if isinstance(a, Mapping)
-        and a.get("attempt_kind") != "eval"
-        and a.get("state") != "SUPERSEDED"
-        and (study_id is None or a.get("study_id") == study_id)
-    ]
-
-    def _is_num(val: object) -> bool:
-        return type(val) is int or (type(val) is float and isfinite(val))
-
-    run_rows: list[dict[str, Any]] = []
-    for att in raw_attempts:
-        aid = str(att.get("attempt_id") or "")
-        sid = str(att.get("study_id") or "")
-        plan = att.get("plan") if isinstance(att.get("plan"), Mapping) else {}
-        raw_state = str(att.get("state") or "UNKNOWN")
-        state = "PARKED" if (raw_state == "READY" and plan.get("parked")) else raw_state
-        is_active = raw_state in active_att_states
-        is_failed = raw_state in failed_att_states
-        if active_only and not is_active:
-            continue
-        if failed_only and not is_failed:
-            continue
-        if not (active_only or failed_only or show_all or study_id):
-            if open_study_ids and not is_active and sid not in open_study_ids:
-                continue
-
-        dedup_st: dict[str, Mapping[str, Any]] = {}
-        st_order: list[str] = []
-        for s_row in stages_by_att.get(aid, ()):
-            st_id = str(s_row.get("stage_id") or "")
-            if not st_id:
-                continue
-            if st_id not in dedup_st:
-                st_order.append(st_id)
-                dedup_st[st_id] = s_row
-            elif int(s_row.get("run_no", 1)) >= int(dedup_st[st_id].get("run_no", 1)):
-                dedup_st[st_id] = s_row
-        ordered_stages = [dedup_st[k] for k in st_order]
-        total_st = len(ordered_stages)
-        done_st = sum(1 for s in ordered_stages if s.get("state") in {"SUCCEEDED", "REUSED"})
-        reused_st = sum(1 for s in ordered_stages if s.get("state") == "REUSED")
-        cur_stage = next(
-            (s for s in ordered_stages if s.get("state") in {"RUNNING", "STARTING", "GRANTED"}),
-            None,
-        )
-        fail_stage = next(
-            (s for s in ordered_stages if s.get("state") in {"FAILED", "CRASHED", "TIMED_OUT"}),
-            None,
-        )
-        if cur_stage is not None:
-            dag_summary = f"{done_st}/{total_st} {cur_stage.get('stage_id')}:{cur_stage.get('state')}"
-        elif fail_stage is not None:
-            raw_ext = fail_stage.get("external_checkpoint")
-            ext_f = raw_ext if isinstance(raw_ext, Mapping) else {}
-            tag = "TIMEOUT" if ext_f.get("timed_out") else str(fail_stage.get("state"))
-            dag_summary = f"{done_st}/{total_st} {fail_stage.get('stage_id')}:{tag}"
-        elif total_st > 0:
-            reused_note = f" ({reused_st}R)" if reused_st > 0 else ""
-            dag_summary = f"{done_st}/{total_st} ok{reused_note}"
-        else:
-            dag_summary = "—"
-
-        focus_stage = cur_stage or fail_stage or (ordered_stages[-1] if ordered_stages else None)
-        res_ids = list((focus_stage or {}).get("reserved_resource_ids") or ())
-        accel_rids = [str(r) for r in res_ids if not str(r).startswith(("cpu:", "ram:"))]
-        host_name = "local"
-        gpu_nums: list[str] = []
-        for rid in accel_rids:
-            parts = rid.split(":")
-            if len(parts) >= 3:
-                host_name = parts[0]
-                gpu_nums.append(parts[-1])
-            elif len(parts) == 2:
-                gpu_nums.append(parts[-1])
-        if accel_rids:
-            gpu_summary = f"{host_name}:{','.join(gpu_nums)}"
-        elif focus_stage is not None and isinstance(focus_stage.get("spec"), Mapping):
-            res_spec = focus_stage["spec"].get("resources") or {}
-            req_g = int(res_spec.get("accelerator_count") or 0)
-            req_c = int(res_spec.get("cpu_cores") or 1)
-            req_h = res_spec.get("host_id") or ""
-            h_pref = f"{req_h}:" if req_h else ""
-            gpu_summary = f"{h_pref}{req_g}xGPU (queued)" if req_g > 0 else f"{h_pref}0-GPU ({req_c}c)"
-        else:
-            gpu_summary = "—"
-
-        sm_vals: list[float] = []
-        vram_used: list[float] = []
-        vram_tot: list[float] = []
-        if cur_stage is not None and accel_rids:
-            for rid in accel_rids:
-                d_match = dev_by_id.get(rid)
-                if d_match is None:
-                    continue
-                u_val = d_match.get("sm_util_pct", d_match.get("util_gpu_pct", d_match.get("utilization_gpu_pct")))
-                if _is_num(u_val):
-                    sm_vals.append(float(u_val))
-                m_u = d_match.get("vram_used_mib", d_match.get("mem_used_mib", d_match.get("memory_used_mib")))
-                m_t = d_match.get("vram_total_mib", d_match.get("mem_total_mib", d_match.get("memory_total_mib")))
-                if _is_num(m_u):
-                    vram_used.append(float(m_u))
-                if _is_num(m_t):
-                    vram_tot.append(float(m_t))
-        if sm_vals or vram_used:
-            sm_txt = f"{round(sum(sm_vals) / len(sm_vals))}%" if sm_vals else "—%"
-            if vram_used and vram_tot:
-                vr_txt = f"{max(vram_used) / 1024:.1f}/{max(vram_tot) / 1024:.1f}G"
-            elif vram_used:
-                vr_txt = f"{max(vram_used) / 1024:.1f}G"
-            else:
-                vr_txt = "—"
-            telemetry_summary = f"{sm_txt} {vr_txt}"
-        else:
-            telemetry_summary = "—"
-
-        exp = exps_by_id.get(str(att.get("experiment_id") or ""), {})
-        arm_name = str(att.get("arm_name") or exp.get("arm_name") or aid)
-        prog = att.get("progress") if isinstance(att.get("progress"), Mapping) else {}
-        if _is_num(prog.get("step")) and _is_num(prog.get("total_steps")):
-            progress_summary = f"{int(prog['step'])}/{int(prog['total_steps'])}"
-            if _is_num(prog.get("eta_s")):
-                progress_summary += f" ETA={_fmt_duration(prog['eta_s'])}"
-        else:
-            att_m = att.get("metrics") if isinstance(att.get("metrics"), Mapping) else {}
-            ep = (exp.get("eval_contract") or {}).get("endpoint") if isinstance(exp, Mapping) else None
-            if ep and _is_num(att_m.get(ep)):
-                progress_summary = f"{ep}={float(att_m[ep]):.4f}"
-            elif att_m:
-                mk, mv = next(iter(sorted(att_m.items())))
-                progress_summary = f"{mk}={float(mv):.4f}" if isinstance(mv, float) else f"{mk}={mv}"
-            else:
-                progress_summary = "—"
-
-        err_text: str | None = None
-        if fail_stage is not None:
-            f_ext = (
-                fail_stage.get("external_checkpoint")
-                if isinstance(fail_stage.get("external_checkpoint"), Mapping)
-                else {}
-            )
-            err_raw = f_ext.get("settlement_error") or f_ext.get("preparation_error")
-            if err_raw:
-                err_text = str(err_raw)
-            elif f_ext.get("timed_out"):
-                err_text = f"TIMED_OUT ({fail_stage.get('stage_id')})"
-            elif fail_stage.get("exit_code") is not None:
-                err_text = f"exit={fail_stage.get('exit_code')} ({fail_stage.get('stage_id')})"
-
-        state_rank = {
-            "RUNNING": 0, "STARTING": 1, "UNKNOWN": 2, "READY": 3, "PARKED": 4,
-            "FAILED": 5, "CRASHED": 5, "TIMED_OUT": 5, "SUCCEEDED": 6, "REUSED": 6, "CANCELLED": 7,
-        }.get(state, 8)
-        run_rows.append({
-            "study_id": sid,
-            "attempt_id": aid,
-            "arm_name": arm_name,
-            "state": state,
-            "dag_summary": dag_summary,
-            "active_stage": cur_stage.get("stage_id") if cur_stage is not None else None,
-            "host_id": host_name if accel_rids else None,
-            "gpu_summary": gpu_summary,
-            "telemetry_summary": telemetry_summary,
-            "progress_summary": progress_summary,
-            "measurement_validity": str(att.get("measurement_validity") or "NOT_MEASURED"),
-            "scientific_assessment": str(att.get("scientific_assessment") or "PENDING"),
-            "error": err_text,
-            "_sort": (state_rank, -int(att.get("attempt_no", 1)), sid, arm_name),
-        })
-
-    run_rows.sort(key=lambda r: r["_sort"])
-    max_items = max(1, int(limit))
-    selected = run_rows[:max_items]
-    for r in selected:
-        r.pop("_sort", None)
-    body: dict[str, Any] = {
-        "schema": "looplab.runs/v1",
-        "study_id": study_id,
-        "count": len(selected),
-        "total_matched": len(run_rows),
-        "runs": selected,
-    }
+    body = build_runs_payload(
+        snap,
+        telemetry_devices=telemetry_devices,
+        study_id=study_id,
+        active_only=active_only,
+        failed_only=failed_only,
+        show_all=show_all,
+        limit=max_items,
+        include_stages=include_stages,
+    )
     if not as_json:
         body["_rendered_text"] = format_runs_table(body)
     return Reply(200, body)
+
+
+def leaderboard_cmd(
+    client: LoopLabClient,
+    *,
+    study_id: str | None = None,
+    anchor_ref: str | None = None,
+    sort_by: str | None = None,
+    direction: str | None = None,
+    gate_ref: str | None = None,
+    include_partial_valid: bool = False,
+    limit: int = 30,
+    workspace: Path | None = None,
+    as_markdown: bool = False,
+    out_path: Path | None = None,
+    as_json: bool = False,
+) -> Reply:
+    """Rank VALID_OBSERVED / VALID_PROTECTED attempts using `build_leaderboard`."""
+    import json
+    from urllib.parse import urlencode
+    from looplab.runtime.compare import (
+        build_leaderboard,
+        format_leaderboard_markdown,
+        format_leaderboard_table,
+    )
+
+    gate_spec = _load_gate_spec_arg(gate_ref, workspace=workspace) if gate_ref else None
+    max_items = max(1, int(limit))
+    report: dict[str, Any] | None = None
+    if gate_spec is None and getattr(client, "_service", None) is None and client.http is not None:
+        q_params: dict[str, str] = {"limit": str(max_items)}
+        if study_id:
+            q_params["study_id"] = study_id
+        if anchor_ref:
+            q_params["anchor"] = anchor_ref
+        if sort_by:
+            q_params["sort_by"] = sort_by
+        if direction:
+            q_params["direction"] = direction
+        if include_partial_valid:
+            q_params["include_partial_valid"] = "1"
+        with suppress(Exception):
+            lb_rep = client.http.request("GET", f"/api/leaderboard?{urlencode(q_params)}")
+            if (
+                lb_rep.status < 400
+                and isinstance(lb_rep.body, Mapping)
+                and lb_rep.body.get("schema") == "looplab.leaderboard/v1"
+            ):
+                report = dict(lb_rep.body)
+
+    if report is None:
+        need_full = study_id is None or (anchor_ref is not None and ":" in anchor_ref)
+        snap = client.status(detail="full") if need_full else client.status(study_id=study_id, detail="full")
+        report = build_leaderboard(
+            snap,
+            study_id=study_id,
+            anchor_ref=anchor_ref,
+            sort_by=sort_by,
+            direction=direction,
+            gate_spec=gate_spec,
+            include_partial_valid=include_partial_valid,
+            limit=max_items,
+        )
+
+    rendered: str | None = None
+    if as_markdown:
+        rendered = format_leaderboard_markdown(report)
+    elif not as_json:
+        rendered = format_leaderboard_table(report)
+    if rendered is not None:
+        report = {**report, "_rendered_text": rendered}
+    if out_path is not None:
+        target_out = _outside_git(Path(out_path))
+        target_out.parent.mkdir(parents=True, exist_ok=True)
+        if rendered is not None:
+            content_out = rendered if rendered.endswith("\n") else rendered + "\n"
+            target_out.write_text(content_out, encoding="utf-8")
+        else:
+            clean_rep = {k: v for k, v in report.items() if not str(k).startswith("_")}
+            target_out.write_text(json.dumps(clean_rep, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return Reply(200, report)
 
 
 def knowledge_query_cmd(
@@ -6439,6 +6360,20 @@ def run_doctor(
             warnings.append(
                 f"{len(unknown_stages)} stage(s) in UNKNOWN custody state; inspect with 'll recover-local --list'"
             )
+        for att_row in body.get("attempts", ()):
+            if not isinstance(att_row, Mapping) or att_row.get("state") != "RUNNING":
+                continue
+            a_prog = att_row.get("progress") if isinstance(att_row.get("progress"), Mapping) else {}
+            if a_prog.get("timeout_risk") is True:
+                t_aid = str(att_row.get("attempt_id") or "")
+                t_stg = str(a_prog.get("stage_id") or "fit")
+                rec_t = a_prog.get("recommended_timeout_s")
+                over_t = a_prog.get("projected_overrun_s")
+                sug_t = int(rec_t) if type(rec_t) in (int, float) else 54000
+                warnings.append(
+                    f"TIMEOUT_RISK on running attempt {t_aid!r} stage {t_stg!r} (projected overrun +{over_t}s); "
+                    f"extend live deadline with: ll stage extend-timeout {t_aid} --stage {t_stg} --timeout-s {sug_t}"
+                )
         # Check 2: stale_open_studies
         if len(open_studies) > 1:
             att_study = {a["attempt_id"]: a["study_id"] for a in body.get("attempts", ())}
@@ -6943,6 +6878,24 @@ def main(
                 failed_only=bool(getattr(options, "failed", False)),
                 show_all=bool(getattr(options, "show_all", False)),
                 limit=int(getattr(options, "limit", 25)),
+                include_stages=bool(getattr(options, "stages", False)),
+                as_json=bool(options.as_json),
+            )
+            return _print_reply(verb, reply, as_json=options.as_json, out=target, as_table=as_table)
+        if verb == "leaderboard":
+            eff_lb_study = getattr(options, "study_id", None) or getattr(options, "study_pos", None)
+            reply = leaderboard_cmd(
+                active,
+                study_id=eff_lb_study,
+                anchor_ref=getattr(options, "anchor_ref", None),
+                sort_by=getattr(options, "sort_by", None),
+                direction=getattr(options, "direction", None),
+                gate_ref=getattr(options, "gate", None),
+                include_partial_valid=bool(getattr(options, "include_partial_valid", False)),
+                limit=int(getattr(options, "limit", 30)),
+                workspace=getattr(options, "workspace", None),
+                as_markdown=bool(getattr(options, "markdown", False)),
+                out_path=getattr(options, "out", None),
                 as_json=bool(options.as_json),
             )
             return _print_reply(verb, reply, as_json=options.as_json, out=target, as_table=as_table)

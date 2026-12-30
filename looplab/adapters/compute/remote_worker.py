@@ -662,7 +662,7 @@ class WorkerHTTPApp:
             reasons.append(f"shm '/dev/shm' low: {shm_free} GiB < {self.min_shm_free_gib} GiB")
         if state_low:
             reasons.append(f"state_dir low: {state_free} GiB < {self.min_state_free_gib} GiB")
-        guard_blocked = False
+        guard_blocked = bool(root_low or shm_low or state_low)
         if self.min_free_disk_gib is not None:
             for p_str, p_free in sorted(by_path.items()):
                 if p_free < self.min_free_disk_gib:
@@ -2155,6 +2155,9 @@ class CompositeComputeBackend:
         default_worker_token: str | None = None,
         default_worker_token_file: str | Path | None = None,
         min_free_disk_gib: float | None = None,
+        min_root_free_gib: float | None = None,
+        min_shm_free_gib: float | None = None,
+        min_state_free_gib: float | None = None,
     ) -> None:
         self._lock = RLock()
         self._local = local
@@ -2175,6 +2178,9 @@ class CompositeComputeBackend:
         self._inventory_ttl_s = max(0.0, float(inventory_ttl_s))
         self._clock = clock
         self._min_free_disk_gib = float(min_free_disk_gib) if min_free_disk_gib is not None else None
+        self._min_root_free_gib = float(min_root_free_gib) if min_root_free_gib is not None else None
+        self._min_shm_free_gib = float(min_shm_free_gib) if min_shm_free_gib is not None else None
+        self._min_state_free_gib = float(min_state_free_gib) if min_state_free_gib is not None else None
         self._workers: dict[str, RemoteHTTPComputeBackend] = {}
         self._worker_meta: dict[str, dict[str, Any]] = {}
         self._worker_status: dict[str, dict[str, Any]] = {}
@@ -2544,19 +2550,61 @@ class CompositeComputeBackend:
         info, _ = self._poll_worker_cached(host_id, worker, force_refresh=False)
         return [info]
 
+    def local_disk_health(self) -> dict[str, Any]:
+        """Evaluate local host disk pressure thresholds on /, /dev/shm, and state_dir."""
+        reasons: list[str] = []
+        disks: dict[str, float] = {}
+        root_low = False
+        shm_low = False
+        state_low = False
+        if self._min_root_free_gib is not None:
+            with suppress(OSError):
+                root_free = round(shutil.disk_usage(Path("/")).free / (1024**3), 2)
+                disks["root"] = root_free
+                if root_free < self._min_root_free_gib:
+                    root_low = True
+                    reasons.append(f"root '/' low: {root_free} GiB < {self._min_root_free_gib} GiB")
+        shm_path = Path("/dev/shm")
+        if self._min_shm_free_gib is not None and shm_path.exists():
+            with suppress(OSError):
+                shm_free = round(shutil.disk_usage(shm_path).free / (1024**3), 2)
+                disks["shm"] = shm_free
+                if shm_free < self._min_shm_free_gib:
+                    shm_low = True
+                    reasons.append(f"shm '/dev/shm' low: {shm_free} GiB < {self._min_shm_free_gib} GiB")
+        if self._min_state_free_gib is not None or self._min_free_disk_gib is not None:
+            with suppress(OSError):
+                state_free = round(shutil.disk_usage(self._state_dir).free / (1024**3), 2)
+                disks["state_dir"] = state_free
+                if self._min_state_free_gib is not None and state_free < self._min_state_free_gib:
+                    state_low = True
+                    reasons.append(f"state_dir low: {state_free} GiB < {self._min_state_free_gib} GiB")
+                if self._min_free_disk_gib is not None and state_free < self._min_free_disk_gib:
+                    state_low = True
+                    reasons.append(f"state_dir low: {state_free} GiB < {self._min_free_disk_gib} GiB")
+        blocked = bool(root_low or shm_low or state_low or reasons)
+        return {
+            "disk_pressure": blocked,
+            "admitting": not blocked,
+            "root_low": root_low,
+            "shm_low": shm_low,
+            "state_low": state_low,
+            "reasons": reasons,
+            "disks": disks,
+        }
+
     def local_resources(self, pool: PoolRef) -> tuple[JSONMap, ...]:
         """Return strictly local host inventory without querying any remote workers."""
         if self._local_inventory is None:
             return ()
         rows = [dict(r) for r in self._local_inventory.resources(pool)]
-        if self._min_free_disk_gib is not None:
-            with suppress(OSError):
-                free_gib = shutil.disk_usage(self._state_dir).free / (1024**3)
-                if free_gib < self._min_free_disk_gib:
-                    for row in rows:
-                        if row.get("kind") == "cpu":
-                            row["disk_pressure"] = True
-                            row["admitting"] = False
+        health = self.local_disk_health()
+        if health["disk_pressure"]:
+            for row in rows:
+                if row.get("kind") == "cpu":
+                    row["disk_pressure"] = True
+                    row["admitting"] = False
+                    row["disk_pressure_reasons"] = tuple(health["reasons"])
         return tuple(rows)
 
     def resources_for_host(self, pool: PoolRef, host_id: str) -> tuple[JSONMap, ...]:

@@ -28,6 +28,10 @@ _MAX_RECIPE_BYTES = 512 * 1024
 _MAX_EXTENDS_DEPTH = 4
 _ARM_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}\Z")
 _PLACEHOLDER_RE = re.compile(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}")
+_RUNTIME_PLACEHOLDERS = frozenset({
+    "looplab_out_dir", "looplab_stage_dir", "looplab_run_dir",
+    "attempt_id", "study_id", "stage_id",
+})
 _RESERVED_FLAGS = frozenset({
     "--eval-contract-id", "--master-port", "--master-addr", "--rdzv-endpoint",
     *RESERVED_ACCELERATOR_FLAGS,
@@ -568,6 +572,8 @@ def _substitute_vars_text(
         name = match.group(1)
         if name in vars_map:
             return vars_map[name]
+        if name in _RUNTIME_PLACEHOLDERS:
+            return match.group(0)
         if strict_vars:
             where = f" in {context_label}" if context_label else ""
             raise ValueError(f"Unresolved template variable '{{{name}}}'{where}")
@@ -879,10 +885,26 @@ def _compile_v23_stages(arm: ArmSpec, *, strict: bool, study_id: str = "") -> tu
         raw_pub = merged.get("durable_publish")
         if raw_pub is not None and not isinstance(raw_pub, Mapping):
             raise ValueError(f"Arm {arm.arm_id!r} stage {stage_id!r} durable_publish must be a mapping")
-        durable_publish = {
-            str(k): _substitute_vars_text(str(v), vars_map, strict_vars=strict_vars, context_label=ctx_lbl)
-            for k, v in dict(raw_pub or {}).items()
-        }
+        pub_vars = {**vars_map, "stage_id": stage_id}
+        durable_publish: dict[str, str | tuple[str, ...]] = {}
+        for k, v in dict(raw_pub or {}).items():
+            if isinstance(v, (list, tuple)):
+                if not v or any(not isinstance(it, str) or not it.strip() for it in v):
+                    raise ValueError(
+                        f"Arm {arm.arm_id!r} stage {stage_id!r} durable_publish[{k!r}] must contain non-empty paths"
+                    )
+                durable_publish[str(k)] = tuple(
+                    _substitute_vars_text(str(it), pub_vars, strict_vars=strict_vars, context_label=ctx_lbl)
+                    for it in v
+                )
+            elif isinstance(v, str):
+                durable_publish[str(k)] = _substitute_vars_text(
+                    v, pub_vars, strict_vars=strict_vars, context_label=ctx_lbl,
+                )
+            else:
+                raise ValueError(
+                    f"Arm {arm.arm_id!r} stage {stage_id!r} durable_publish[{k!r}] must be a path or list of paths"
+                )
         cwd_val = _substitute_vars_text(
             str(merged.get("cwd", ".")), vars_map, strict_vars=strict_vars, context_label=ctx_lbl,
         )
@@ -1484,6 +1506,10 @@ def preview_multi_arm(
     total_device_hours = 0.0
     max_accelerators = 0
     shared_resolve_cache: dict[str, Path] = {}
+    used_contract_ids: set[str] = {parsed.eval_contract_id} if parsed.eval_contract_id else set()
+    pinned_hosts: list[tuple[str, str, str]] = []
+    unpinned_dependent_stages: list[tuple[str, str, list[str]]] = []
+    has_score_stage = False
     for arm in parsed.arms:
         stages = stage_plans[arm.arm_id]
         total_device_hours += _estimate_arm_device_hours(arm, stages)
@@ -1498,6 +1524,28 @@ def preview_multi_arm(
                 errors.append(entry)
         stage_summaries: list[dict[str, Any]] = []
         for spec in stages:
+            if spec.role == "score":
+                has_score_stage = True
+            if isinstance(spec.evaluator_ref, str) and spec.evaluator_ref.startswith("contract:"):
+                used_contract_ids.add(spec.evaluator_ref.removeprefix("contract:"))
+            if spec.resources.host_id:
+                pinned_hosts.append((arm.arm_id, spec.stage_id, spec.resources.host_id))
+            elif spec.needs and spec.resources.host_affinity in {None, "any"}:
+                unpinned_dependent_stages.append((arm.arm_id, spec.stage_id, list(spec.needs)))
+            if spec.role == "benchmark" and not spec.optional:
+                warnings.append(
+                    f"Arm {arm.arm_id!r} benchmark stage {spec.stage_id!r} has optional=False; "
+                    "a benchmark failure will mark the entire attempt FAILED even after VALID_OBSERVED scoring "
+                    "(consider setting optional: true)."
+                )
+            for pub_key, pub_val in spec.durable_publish.items():
+                pub_targets = (pub_val,) if isinstance(pub_val, str) else tuple(pub_val)
+                ephemeral = [pt for pt in pub_targets if str(pt).startswith(("/tmp/", "/var/tmp/", "/dev/shm/"))]
+                if ephemeral:
+                    warnings.append(
+                        f"Arm {arm.arm_id!r} stage {spec.stage_id!r} durable_publish[{pub_key!r}] targets ephemeral "
+                        f"path(s) {ephemeral}; include a persistent storage path to survive restarts."
+                    )
             if spec.resources.accelerator_count > max_accelerators:
                 max_accelerators = spec.resources.accelerator_count
             if spec.resources.gpu_indices and not allow_gpu_indices:
@@ -1522,8 +1570,24 @@ def preview_multi_arm(
             })
         stages_by_arm[arm.arm_id] = stage_summaries
 
+    workspace_eval_shas: dict[str, str] = {}
+    if resolved_workspace is not None and (resolved_workspace / ".looplab" / "evaluators.yaml").is_file():
+        from looplab.runtime.project_config import load_project_evaluators
+
+        try:
+            for ev_item in load_project_evaluators(resolved_workspace):
+                workspace_eval_shas[ev_item.contract.eval_contract_id] = ev_item.contract.closure_sha256
+        except Exception as ev_exc:  # noqa: BLE001
+            if has_score_stage or any(cid in str(ev_exc) for cid in used_contract_ids):
+                errors.append({
+                    "code": "CLOSURE_SHA256_DRIFT",
+                    "message": str(ev_exc),
+                    "hint": "Update closure_sha256 in .looplab/evaluators.yaml (or set closure_sha256: auto).",
+                })
+
     budget_check: dict[str, Any] | None = None
     if client is not None:
+        from contextlib import suppress
         from looplab.clients.cli import _study_context
 
         try:
@@ -1533,15 +1597,138 @@ def preview_multi_arm(
                     "code": "STUDY_NOT_OPEN",
                     "message": f"Study {parsed.study_id!r} is in state {study.get('state')!r}, not OPEN",
                 })
-            contracts = {row["eval_contract_id"] for row in revision.get("eval_contracts", ())}
-            if parsed.eval_contract_id not in contracts:
-                errors.append({
-                    "code": "UNKNOWN_CONTRACT",
-                    "message": (
-                        f"eval_contract_id {parsed.eval_contract_id!r} is not active in study {parsed.study_id!r}. "
-                        f"Active contracts: {sorted(contracts)}"
-                    ),
-                })
+            rev_contracts_map = {
+                str(row["eval_contract_id"]): str(row.get("closure_sha256") or "")
+                for row in revision.get("eval_contracts", ())
+                if isinstance(row, Mapping) and row.get("eval_contract_id")
+            }
+            contracts = set(rev_contracts_map)
+            for req_cid in sorted(used_contract_ids):
+                if req_cid not in contracts:
+                    errors.append({
+                        "code": "UNKNOWN_CONTRACT",
+                        "eval_contract_id": req_cid,
+                        "message": (
+                            f"eval_contract_id {req_cid!r} is not active in study {parsed.study_id!r}. "
+                            f"Active contracts: {sorted(contracts)}"
+                        ),
+                        "hint": f"ll amend {parsed.study_id} --add-contract {req_cid}",
+                    })
+                elif req_cid in workspace_eval_shas:
+                    rev_sha = rev_contracts_map[req_cid]
+                    ws_sha = workspace_eval_shas[req_cid]
+                    if rev_sha and ws_sha and rev_sha != ws_sha:
+                        errors.append({
+                            "code": "CLOSURE_SHA256_DRIFT",
+                            "eval_contract_id": req_cid,
+                            "revision_sha256": rev_sha,
+                            "workspace_sha256": ws_sha,
+                            "message": (
+                                f"Evaluator {req_cid!r} closure_sha256 in study {parsed.study_id!r} "
+                                f"({rev_sha[:12]}) differs from workspace .looplab/evaluators.yaml ({ws_sha[:12]})"
+                            ),
+                            "hint": f"ll amend {parsed.study_id} --add-contract {req_cid}",
+                        })
+
+            known_hosts: dict[str, dict[str, Any]] = {}
+            if getattr(client, "_service", None) is not None:
+                comp_backend = client._service.compute
+                loc_on = bool(getattr(comp_backend, "local_enabled", comp_backend is not None))
+                loc_press: dict[str, Any] = {}
+                loc_disk_fn = getattr(comp_backend, "local_disk_health", None)
+                if loc_on and callable(loc_disk_fn):
+                    with suppress(Exception):
+                        loc_press = dict(loc_disk_fn())
+                known_hosts["local"] = {
+                    "status": "online" if loc_on else "disabled",
+                    "pressure": loc_press,
+                }
+                list_w_fn = (
+                    getattr(comp_backend, "list_workers_cached", None)
+                    or getattr(comp_backend, "list_workers", None)
+                )
+                if callable(list_w_fn):
+                    with suppress(Exception):
+                        for w_info in list_w_fn():
+                            if isinstance(w_info, Mapping) and w_info.get("host_id"):
+                                known_hosts[str(w_info["host_id"])] = {
+                                    "status": str(w_info.get("status") or "unknown"),
+                                    "pressure": (
+                                        dict(w_info["pressure"])
+                                        if isinstance(w_info.get("pressure"), Mapping)
+                                        else {}
+                                    ),
+                                }
+            elif client.http is not None:
+                with suppress(Exception):
+                    w_rep = client.http.request("GET", "/api/workers?refresh=false")
+                    if w_rep.status < 400 and isinstance(w_rep.body, Mapping):
+                        loc_on = bool(w_rep.body.get("local_enabled", True))
+                        known_hosts["local"] = {"status": "online" if loc_on else "disabled", "pressure": {}}
+                        for w_info in w_rep.body.get("workers") or ():
+                            if isinstance(w_info, Mapping) and w_info.get("host_id"):
+                                known_hosts[str(w_info["host_id"])] = {
+                                    "status": str(w_info.get("status") or "unknown"),
+                                    "pressure": (
+                                        dict(w_info["pressure"])
+                                        if isinstance(w_info.get("pressure"), Mapping)
+                                        else {}
+                                    ),
+                                }
+                    else:
+                        t_rep = client.http.request("GET", "/api/telemetry")
+                        if t_rep.status < 400 and isinstance(t_rep.body, Mapping) and isinstance(
+                            t_rep.body.get("hosts"), Mapping
+                        ):
+                            for hk, hv in t_rep.body["hosts"].items():
+                                if isinstance(hv, Mapping):
+                                    known_hosts[str(hk)] = {
+                                        "status": str(hv.get("status") or "unknown"),
+                                        "pressure": (
+                                            dict(hv["pressure"])
+                                            if isinstance(hv.get("pressure"), Mapping)
+                                            else {}
+                                        ),
+                                    }
+
+            if known_hosts:
+                online_hosts = [hk for hk, hv in known_hosts.items() if hv.get("status") == "online"]
+                for p_arm, p_stg, p_host in pinned_hosts:
+                    h_info = known_hosts.get(p_host)
+                    if h_info is None or h_info.get("status") != "online":
+                        h_state = "unregistered" if h_info is None else str(h_info.get("status"))
+                        errors.append({
+                            "code": "UNKNOWN_OR_OFFLINE_HOST",
+                            "arm_id": p_arm,
+                            "stage_id": p_stg,
+                            "host_id": p_host,
+                            "message": (
+                                f"Arm {p_arm!r} stage {p_stg!r} pins host_id={p_host!r} ({h_state}); "
+                                f"online hosts: {sorted(online_hosts)}"
+                            ),
+                        })
+                warned_press_hosts: set[str] = set()
+                candidate_hosts = {p_host for _, _, p_host in pinned_hosts} or set(online_hosts)
+                for ch in sorted(candidate_hosts):
+                    h_press = (known_hosts.get(ch) or {}).get("pressure") or {}
+                    if (
+                        isinstance(h_press, Mapping)
+                        and (h_press.get("disk_pressure") is True or h_press.get("admitting") is False)
+                        and ch not in warned_press_hosts
+                    ):
+                        warned_press_hosts.add(ch)
+                        warnings.append(
+                            f"Host {ch!r} currently reports disk_pressure (admitting=False; "
+                            f"reasons={h_press.get('reasons', [])}); free disk space before new stages can start."
+                        )
+                if len(online_hosts) >= 2 and unpinned_dependent_stages:
+                    first_arm, first_stg, first_needs = unpinned_dependent_stages[0]
+                    warnings.append(
+                        f"Multi-host pool ({sorted(online_hosts)}) detected while dependent stage "
+                        f"{first_arm!r}:{first_stg!r} (needs={first_needs}) lacks host_id or "
+                        "host_affinity ('same_host' or 'stage:<producer>'); set host_affinity: same_host "
+                        "if downstream stages read local files outside CAS."
+                    )
             terminal_attempts = {"SUCCEEDED", "REUSED", "FAILED", "CANCELLED", "SUPERSEDED", "CRASHED"}
             study_attempts = [
                 row for row in full_snap.get("attempts", ())

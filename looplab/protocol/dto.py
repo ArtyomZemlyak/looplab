@@ -769,17 +769,27 @@ class StageSpec(FrozenDTO):
     optional: bool = field(default=False, metadata={"omit_empty": True})
     priority_boost: int = field(default=0, metadata={"omit_empty": True})
     source_ref: ArtifactRef | None = field(default=None, metadata={"omit_none": True})
-    durable_publish: Mapping[str, str] = field(default_factory=dict, metadata={"omit_empty": True})
+    durable_publish: Mapping[str, str | tuple[str, ...]] = field(
+        default_factory=dict, metadata={"omit_empty": True},
+    )
 
     def __post_init__(self) -> None:
         FrozenDTO.__post_init__(self)
         if not isinstance(self.durable_publish, Mapping) or any(
-            not isinstance(k, str) or not k.strip()
-            or not isinstance(v, str) or not v.strip() or "\0" in v
+            not isinstance(k, str)
+            or not k.strip()
             or k not in self.outputs
+            or not (
+                (isinstance(v, str) and bool(v.strip()) and "\0" not in v)
+                or (
+                    isinstance(v, tuple)
+                    and len(v) > 0
+                    and all(isinstance(item, str) and bool(item.strip()) and "\0" not in item for item in v)
+                )
+            )
             for k, v in self.durable_publish.items()
         ):
-            raise ValueError("durable_publish must map declared output names to non-empty target paths")
+            raise ValueError("durable_publish must map declared output names to non-empty target path(s)")
 
     def valid_environment(self) -> bool:
         """Only the runner may set resource bindings or configure the trusted evaluator."""
@@ -1168,7 +1178,10 @@ class ResourceSpec(FrozenDTO):
                 self.host_affinity not in {"any", "same_host"}
                 and not (self.host_affinity.startswith("stage:") and self.host_affinity[6:].strip())
             ):
-                raise ValueError("host_affinity must be 'any', 'same_host', or 'stage:<stage_id>'")
+                raise ValueError(
+                    "host_affinity must be 'any', 'same_host', or 'stage:<stage_id>' "
+                    f"(got {self.host_affinity!r}; to pin a named host use host_id={self.host_affinity!r})"
+                )
 
         if self.gpu_indices and (
             not isinstance(self.gpu_indices, tuple) or len(self.gpu_indices) != self.accelerator_count

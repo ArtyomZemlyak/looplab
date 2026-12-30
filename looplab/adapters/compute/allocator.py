@@ -41,7 +41,8 @@ _SCHEMA_STATEMENTS = (
     CREATE TABLE IF NOT EXISTS queue (
         sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, pool TEXT NOT NULL,
         request BLOB NOT NULL, queued_at REAL NOT NULL,
-        priority INTEGER NOT NULL DEFAULT 0
+        priority INTEGER NOT NULL DEFAULT 0,
+        required_host_id TEXT
     )
     """,
 )
@@ -224,7 +225,7 @@ def _effective_reservation_mode(request: ResourceSpec, priority: int) -> str:
         return "drain"
     if request.node_reservation_mode is not None:
         return request.node_reservation_mode
-    return "drain" if priority > 0 else "opportunistic"
+    return "drain" if priority > 0 else "backfill"
 
 
 def _placement(
@@ -385,8 +386,11 @@ class GangResourceAllocator:
                     db.execute("BEGIN IMMEDIATE")
                     for statement in _SCHEMA_STATEMENTS:
                         db.execute(statement)
-                    if "priority" not in {row["name"] for row in db.execute("PRAGMA table_info(queue)")}:
+                    q_cols = {row["name"] for row in db.execute("PRAGMA table_info(queue)")}
+                    if "priority" not in q_cols:
                         db.execute("ALTER TABLE queue ADD COLUMN priority INTEGER NOT NULL DEFAULT 0")
+                    if "required_host_id" not in q_cols:
+                        db.execute("ALTER TABLE queue ADD COLUMN required_host_id TEXT")
 
             retry_sqlite_busy(bootstrap_schema, timeout=15)
         except sqlite3.Error:
@@ -604,6 +608,13 @@ class GangResourceAllocator:
             "free_ram_mib": row.get("ram_mib", 0),
         } for row in ordered))
 
+    @staticmethod
+    def _row_request_and_host(row: sqlite3.Row) -> tuple[ResourceSpec, str | None]:
+        req = ResourceSpec(**json.loads(row["request"]))
+        raw_host = row["required_host_id"] if "required_host_id" in row.keys() else None
+        req_host = str(raw_host).strip() if isinstance(raw_host, str) and raw_host.strip() else None
+        return req, req_host
+
     def _aged(
         self, queue: Sequence[sqlite3.Row], inventory: InventorySnapshot,
         active: Sequence[AllocationPlan] = (), *, allow_same_node_groups: bool | None = None,
@@ -619,12 +630,13 @@ class GangResourceAllocator:
             row_prio = int(row["priority"])
             higher_prio = requester_priority is not None and row_prio > requester_priority
             is_aged = not (0 <= now - row["queued_at"] < self.aging_s)
-            request = ResourceSpec(**json.loads(row["request"]))
+            request, row_req_host = self._row_request_and_host(row)
             mode = _effective_reservation_mode(request, row_prio)
             live = _placement(
                 request, inventory, allow_same_node_groups=allow, single_host_only=single_host,
+                required_host_id=row_req_host,
             )
-            if isinstance(live, AllocationPlan) and (higher_prio or is_aged or mode == "opportunistic"):
+            if isinstance(live, AllocationPlan) and (higher_prio or is_aged or request.node_exclusive):
                 return row, live
             if not higher_prio and not is_aged:
                 continue
@@ -632,6 +644,7 @@ class GangResourceAllocator:
                 continue
             candidate = _placement(
                 request, static, allow_same_node_groups=allow, single_host_only=single_host,
+                required_host_id=row_req_host,
             )
             if isinstance(candidate, AllocationPlan):
                 return row, candidate
@@ -658,10 +671,15 @@ class GangResourceAllocator:
                 break
             higher_prio = row_prio > requester_priority
             is_aged = not (0 <= now - row["queued_at"] < self.aging_s)
-            waiter_req = ResourceSpec(**json.loads(row["request"]))
+            waiter_req, waiter_req_host = self._row_request_and_host(row)
             mode = _effective_reservation_mode(waiter_req, row_prio)
             live_hold = _placement(
-                waiter_req, inventory, allow_same_node_groups=allow, single_host_only=single_host,
+                waiter_req, inventory,
+                protected=accum_protected or None,
+                protected_ram=accum_ram or None,
+                allow_same_node_groups=allow,
+                single_host_only=single_host,
+                required_host_id=waiter_req_host,
             )
             # Quiet-Slot Interception: if a node_exclusive waiter ahead in queue CAN run on a quiet host right now,
             # protect that quiet host immediately so later-queued normal jobs do not steal the quiet window.
@@ -670,8 +688,6 @@ class GangResourceAllocator:
                 accum_protected.update(prot)
                 if ram is not None:
                     accum_ram[ram[0]] += ram[1]
-                if not higher_prio:
-                    break
                 continue
             if not higher_prio and not is_aged:
                 continue
@@ -686,7 +702,12 @@ class GangResourceAllocator:
             hold: AllocationPlan | NoPlacement = live_hold
             if not isinstance(hold, AllocationPlan):
                 hold = _placement(
-                    waiter_req, static, allow_same_node_groups=allow, single_host_only=single_host,
+                    waiter_req, static,
+                    protected=accum_protected or None,
+                    protected_ram=accum_ram or None,
+                    allow_same_node_groups=allow,
+                    single_host_only=single_host,
+                    required_host_id=waiter_req_host,
                     node_order_hint=shadow_drain_s,
                 )
             if isinstance(hold, AllocationPlan):
@@ -708,8 +729,6 @@ class GangResourceAllocator:
                 accum_protected.update(prot)
                 if ram is not None:
                     accum_ram[ram[0]] += ram[1]
-                if is_aged and not higher_prio:
-                    break
         if not accum_protected and not accum_ram:
             return None, None
         return accum_protected or None, dict(accum_ram) if accum_ram else None
@@ -762,6 +781,14 @@ class GangResourceAllocator:
                 plan.pool.pool_id, canonical_json(plan.request)
             ):
                 raise ProtocolError(ErrorCode.IDEMPOTENCY_PAYLOAD_MISMATCH, "Queued request changed")
+            eff_req_host = required_host_id
+            if (
+                eff_req_host is None
+                and queued is not None
+                and "required_host_id" in queued.keys()
+                and queued["required_host_id"]
+            ):
+                eff_req_host = str(queued["required_host_id"])
             queue = self._queue(db, plan.pool)
             req_prio = self._requester_priority(queue, key.action_id, priority)
             shadow = self._node_shadow_drain_s(held, inventory, running_eta_s)
@@ -776,7 +803,7 @@ class GangResourceAllocator:
                 plan.request, inventory, allowed=set(plan.resource_ids),
                 protected=protected, protected_ram=ram,
                 allow_same_node_groups=self.allow_same_node_groups,
-                single_host_only=self._single_host_only, required_host_id=required_host_id,
+                single_host_only=self._single_host_only, required_host_id=eff_req_host,
             )
             if current != plan:
                 raise ProtocolError(
@@ -784,7 +811,10 @@ class GangResourceAllocator:
                 )
             return self._save(db, plan, key)
 
-    def enqueue(self, request: ResourceSpec, pool: PoolRef, key: ActionKey, *, priority: int = 0) -> None:
+    def enqueue(
+        self, request: ResourceSpec, pool: PoolRef, key: ActionKey, *,
+        priority: int = 0, required_host_id: str | None = None,
+    ) -> None:
         if type(priority) is not int or not -10000 <= priority <= 10000:
             raise ProtocolError(ErrorCode.INVALID_REQUEST, "Invalid placement priority")
         try:
@@ -793,6 +823,11 @@ class GangResourceAllocator:
             raise ProtocolError(ErrorCode.INVALID_REQUEST, str(exc)) from exc
         if not key.action_id:
             raise ProtocolError(ErrorCode.INVALID_REQUEST, "A queue entry needs an action key")
+        clean_host = (
+            str(required_host_id).strip()
+            if isinstance(required_host_id, str) and required_host_id.strip()
+            else None
+        )
         with self._transaction() as db:
             prior = self._prior(db, key)
             queued = db.execute("SELECT * FROM queue WHERE id=?", (key.action_id,)).fetchone()
@@ -800,12 +835,16 @@ class GangResourceAllocator:
                 plan = _plan_from_json(prior["plan"])
                 matches = (plan.pool, plan.request) == (pool, request)
             elif queued is not None:
-                matches = (queued["pool"], queued["request"], queued["priority"]) == (
-                    pool.pool_id, canonical_json(request), priority,
+                q_host = queued["required_host_id"] if "required_host_id" in queued.keys() else None
+                matches = (queued["pool"], queued["request"], queued["priority"], q_host) == (
+                    pool.pool_id, canonical_json(request), priority, clean_host,
                 )
             else:
-                db.execute("INSERT INTO queue(id, pool, request, queued_at, priority) VALUES (?, ?, ?, ?, ?)",
-                           (key.action_id, pool.pool_id, canonical_json(request), self._clock(), priority))
+                db.execute(
+                    "INSERT INTO queue(id, pool, request, queued_at, priority, required_host_id) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (key.action_id, pool.pool_id, canonical_json(request), self._clock(), priority, clean_host),
+                )
                 return
             if not matches:
                 raise ProtocolError(ErrorCode.IDEMPOTENCY_PAYLOAD_MISMATCH, "Queued request changed")
@@ -825,15 +864,16 @@ class GangResourceAllocator:
             aged = self._aged(queue, inventory, own_active)
             if aged:
                 aged_row, aged_hold = aged
+                _, aged_req_host = self._row_request_and_host(aged_row)
                 aged_plan = _placement(
                     aged_hold.request, inventory, allow_same_node_groups=self.allow_same_node_groups,
-                    single_host_only=self._single_host_only,
+                    single_host_only=self._single_host_only, required_host_id=aged_req_host,
                 )
                 if isinstance(aged_plan, AllocationPlan):
                     return self._save(db, aged_plan, ActionKey(aged_row["id"]))
             for row in queue:
                 req_prio = int(row["priority"])
-                request = ResourceSpec(**json.loads(row["request"]))
+                request, row_req_host = self._row_request_and_host(row)
                 protected, ram = self._blocking_protection(
                     queue, inventory, active, own_active,
                     requester_id=str(row["id"]), requester_priority=req_prio,
@@ -843,7 +883,7 @@ class GangResourceAllocator:
                 plan = _placement(
                     request, inventory, protected=protected, protected_ram=ram,
                     allow_same_node_groups=self.allow_same_node_groups,
-                    single_host_only=self._single_host_only,
+                    single_host_only=self._single_host_only, required_host_id=row_req_host,
                 )
                 if isinstance(plan, AllocationPlan):
                     return self._save(db, plan, ActionKey(row["id"]))

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter
-from collections.abc import Callable, Coroutine, Iterator
+from collections.abc import Callable, Coroutine, Iterator, Mapping
 from concurrent.futures import Future
 from contextlib import closing, contextmanager, suppress
 from contextvars import ContextVar
@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 import fcntl
 import json
 import logging
-from math import isfinite
+from math import ceil, isfinite
 import os
 from pathlib import Path
 import sqlite3
@@ -1038,7 +1038,11 @@ class RuntimeSupervisor:
             if st.state not in {d.StageState.GRANTED, d.StageState.STARTING, d.StageState.RUNNING}:
                 continue
             att = attempts_by_id.get(st.attempt_id)
-            if att is not None and isinstance(att.progress, dict):
+            if (
+                att is not None
+                and isinstance(att.progress, Mapping)
+                and att.progress.get("stage_id") in {None, st.stage_id}
+            ):
                 raw_eta = att.progress.get("eta_s")
                 if type(raw_eta) in (int, float) and isfinite(float(raw_eta)) and float(raw_eta) >= 0.0:
                     etas[st.reservation_ref] = float(raw_eta)
@@ -1147,10 +1151,12 @@ class RuntimeSupervisor:
         if saved is None:
             enqueue = getattr(allocator, "enqueue", None)
             if callable(enqueue):
+                enq_kwargs: dict[str, object] = {}
                 if supports_prio and priority != 0:
-                    enqueue(resources, self.pool, action, priority=priority)
-                else:
-                    enqueue(resources, self.pool, action)
+                    enq_kwargs["priority"] = priority
+                if is_gang_alloc and required_host_id is not None:
+                    enq_kwargs["required_host_id"] = required_host_id
+                enqueue(resources, self.pool, action, **enq_kwargs)
             compute = getattr(self.service, "compute", None)
             distinct_hosts = bool(
                 compute is not None and "distinct_host_groups" in compute.capabilities().features
@@ -1574,6 +1580,17 @@ class RuntimeSupervisor:
         if observed.timed_out:
             merged_ckpt = dict(evidence.external_checkpoint or {})
             merged_ckpt["timed_out"] = True
+            if self._stage_files is not None and "last_progress" not in merged_ckpt:
+                with suppress(Exception):
+                    last_prog = self._stage_files.read_live_progress(
+                        stage, log_path=self._process_log_path(stage),
+                    )
+                    if isinstance(last_prog, Mapping) and last_prog:
+                        merged_ckpt["last_progress"] = dict(last_prog)
+                        if last_prog.get("step") is not None:
+                            merged_ckpt.setdefault("step", last_prog["step"])
+                        if last_prog.get("total_steps") is not None:
+                            merged_ckpt.setdefault("total_steps", last_prog["total_steps"])
             evidence = replace(evidence, external_checkpoint=merged_ckpt)
         if observed.state in TERMINAL_STAGES and observed.elapsed_s is not None and stage.spec is not None:
             hours = observed.elapsed_s * stage.spec.resources.accelerator_count / 3600
@@ -1702,8 +1719,37 @@ class RuntimeSupervisor:
                         reconciled_stage, log_path=self._process_log_path(reconciled_stage),
                     )
                     if live_progress:
+                        if (
+                            reconciled_stage.spec is not None
+                            and reconciled_stage.spec.timeout_s is not None
+                            and reconciled_stage.started_at_utc is not None
+                        ):
+                            t_limit = float(reconciled_stage.spec.timeout_s)
+                            elapsed_now = max(
+                                0.0, (self._utcnow() - reconciled_stage.started_at_utc).total_seconds(),
+                            )
+                            rem_timeout = max(0.0, t_limit - elapsed_now)
+                            raw_eta_val = live_progress.get("eta_s")
+                            if (
+                                type(raw_eta_val) in (int, float)
+                                and isfinite(float(raw_eta_val))
+                                and float(raw_eta_val) > 0.0
+                                and float(raw_eta_val) > rem_timeout * 0.90
+                            ):
+                                eta_f = float(raw_eta_val)
+                                live_progress["timeout_risk"] = True
+                                live_progress["timeout_s"] = round(t_limit, 1)
+                                live_progress["elapsed_s"] = round(elapsed_now, 1)
+                                live_progress["remaining_timeout_s"] = round(rem_timeout, 1)
+                                live_progress["projected_overrun_s"] = round(max(0.0, eta_f - rem_timeout), 1)
+                                live_progress["recommended_timeout_s"] = int(
+                                    ceil((elapsed_now + eta_f) * 1.25 / 600.0) * 600
+                                )
                         inv_key = reconciled_stage.invocation_key
-                        stable_progress = {k: v for k, v in live_progress.items() if k != "last_log_age_s"}
+                        stable_progress = {
+                            k: v for k, v in live_progress.items()
+                            if k not in {"last_log_age_s", "elapsed_s", "remaining_timeout_s", "projected_overrun_s"}
+                        }
                         prog_digest = d.content_digest(stable_progress)
                         now_prog = time.monotonic()
                         prev_at = self._last_progress_at.get(inv_key)

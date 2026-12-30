@@ -20,7 +20,7 @@ from looplab.protocol.dto import (
 if TYPE_CHECKING:
     from looplab.bootstrap import LocalRuntime
 
-__version__ = "2.7.0"
+__version__ = "2.7.1"
 
 
 def create_kernel(
