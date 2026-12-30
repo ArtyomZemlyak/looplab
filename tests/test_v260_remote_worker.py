@@ -127,7 +127,7 @@ def test_worker_auth_and_proxy_bypass(tmp_path: Path, monkeypatch: pytest.Monkey
         assert health["ok"] is True
         assert health["host_id"] == "node-remote"
         assert health["version"] == looplab.__version__
-        assert looplab.__version__ in {"2.6.0", "2.7.0", "2.7.1", "2.7.2"}
+        assert looplab.__version__ in {"2.6.0", "2.7.0", "2.7.1", "2.7.2", "2.7.3"}
         accels = [row for row in health["inventory"] if row["kind"] == "accelerator"]
         assert len(accels) == 2
         assert all(row["node"] == "node-remote" and row["host_id"] == "node-remote" for row in accels)
@@ -722,7 +722,7 @@ def test_v260_purity_zero_domain_words_zero_new_core_or_sqlite() -> None:
     assert core_files == [
         "__init__.py", "leases.py", "meter.py", "policy.py", "ports.py", "service.py", "state_machine.py",
     ]
-    assert looplab.__version__ in {"2.6.0", "2.7.0", "2.7.1", "2.7.2"}
+    assert looplab.__version__ in {"2.6.0", "2.7.0", "2.7.1", "2.7.2", "2.7.3"}
 
 
 def test_remote_multistage_dag_with_stage_inputs_and_snapshot_include(tmp_path: Path) -> None:

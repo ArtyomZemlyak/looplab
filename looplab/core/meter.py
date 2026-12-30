@@ -413,9 +413,16 @@ def build_meter(
             for k, v in reporting_debt.items()
             if k in {"status", "report_stale", "open", "admitted", "settled", "age_h", "max_h"}
         }
+        raw_tmap = reporting_debt.get("targets")
+        if isinstance(raw_tmap, Mapping) and raw_tmap:
+            compact_debt["targets"] = {
+                compact(str(tk), 40): compact(str(tv), 16)
+                for tk, tv in list(raw_tmap.items())[:6]
+            }
     elif isinstance(snapshot.reporting_debt, Mapping) and snapshot.reporting_debt:
         rd_src = snapshot.reporting_debt
-        if rd_src.get("has_debt") or rd_src.get("report_stale") or rd_src.get("last_published_at_utc") is not None:
+        rd_targets = rd_src.get("by_target") if isinstance(rd_src.get("by_target"), Mapping) else {}
+        if rd_src.get("has_debt") or rd_src.get("report_stale") or rd_src.get("last_published_at_utc") is not None or rd_targets:
             compact_debt = {
                 "status": compact(str(rd_src.get("status") or "FRESH"), 24),
                 "report_stale": bool(rd_src.get("report_stale")),
@@ -427,6 +434,12 @@ def build_meter(
                 compact_debt["age_h"] = rd_src["report_age_hours"]
             if _finite_number(rd_src.get("max_silence_hours")):
                 compact_debt["max_h"] = rd_src["max_silence_hours"]
+            if rd_targets:
+                compact_debt["targets"] = {
+                    compact(str(tk), 40): compact(str(tv.get("status") or "FRESH"), 16)
+                    for tk, tv in list(rd_targets.items())[:6]
+                    if isinstance(tv, Mapping)
+                }
     else:
         open_rep = [ob for ob in pending if ob.kind == "report_publication"]
         if open_rep:
@@ -448,6 +461,9 @@ def build_meter(
             }
     if compact_debt is not None:
         result["reporting_debt"] = compact_debt
+        if not output._fits() and "targets" in compact_debt:
+            trimmed = {k: v for k, v in compact_debt.items() if k != "targets"}
+            result["reporting_debt"] = trimmed
         if not output._fits():
             del result["reporting_debt"]
             output.overflow["fields"] += 1

@@ -5766,7 +5766,12 @@ def report_record_cmd(
     import json
 
     from looplab.adapters.artifacts.local_cas import LocalCASArtifactStore
-    from looplab.core.policy import REPORT_PUBLICATION_KIND, resolve_reporting_policy
+    from looplab.core.policy import (
+        REPORT_PUBLICATION_KIND,
+        find_configured_target,
+        policy_for_target,
+        resolve_reporting_policy,
+    )
     from looplab.protocol.dto import BlobPut
     from looplab.runtime.project_config import load_project_reporting
 
@@ -5774,6 +5779,13 @@ def report_record_cmd(
     all_obs = [row for row in (snap.get("obligations") or ()) if isinstance(row, Mapping)]
     obs_by_id = {str(row["obligation_id"]): row for row in all_obs if row.get("obligation_id")}
     active_states = {"PENDING", "OPEN", "CLAIMED", "RUNNING", "RETRY_WAIT", "NEEDS_BACKFILL"}
+    req_target_ref = target_ref.strip() if isinstance(target_ref, str) and target_ref.strip() else None
+
+    def _ob_target_ref(ob_row: Mapping[str, Any]) -> str | None:
+        env = ob_row.get("envelope")
+        ctx = env.get("context", {}) if isinstance(env, Mapping) else {}
+        raw = ctx.get("target_ref") if isinstance(ctx, Mapping) else None
+        return raw.strip() if isinstance(raw, str) and raw.strip() else None
 
     explicit_ob: Mapping[str, Any] | None = None
     if obligation_id:
@@ -5789,24 +5801,33 @@ def report_record_cmd(
 
     resolved_study_id = study_id
     if resolved_study_id is None:
-        indebted_studies = sorted({
-            str(row["study_id"])
-            for row in all_obs
+        open_rep_obs = [
+            row for row in all_obs
             if row.get("kind") == REPORT_PUBLICATION_KIND
             and row.get("state") in active_states
             and row.get("study_id")
-        })
-        if len(indebted_studies) == 1:
-            resolved_study_id = indebted_studies[0]
-        else:
-            open_studies = [
-                str(s["study_id"]) for s in (snap.get("studies") or ())
-                if isinstance(s, Mapping) and s.get("state") == "OPEN" and s.get("study_id")
-            ]
-            if len(open_studies) == 1:
-                resolved_study_id = open_studies[0]
+        ]
+        if req_target_ref is not None:
+            matching_target_studies = sorted({
+                str(row["study_id"])
+                for row in open_rep_obs
+                if _ob_target_ref(row) == req_target_ref
+            })
+            if len(matching_target_studies) == 1:
+                resolved_study_id = matching_target_studies[0]
+        if resolved_study_id is None:
+            indebted_studies = sorted({str(row["study_id"]) for row in open_rep_obs})
+            if len(indebted_studies) == 1:
+                resolved_study_id = indebted_studies[0]
             else:
-                raise ValueError("Specify --study <STUDY_ID> or --obligation <OBLIGATION_ID>")
+                open_studies = [
+                    str(s["study_id"]) for s in (snap.get("studies") or ())
+                    if isinstance(s, Mapping) and s.get("state") == "OPEN" and s.get("study_id")
+                ]
+                if len(open_studies) == 1:
+                    resolved_study_id = open_studies[0]
+                else:
+                    raise ValueError("Specify --study <STUDY_ID> or --obligation <OBLIGATION_ID>")
 
     study_row = next(
         (s for s in (snap.get("studies") or ()) if isinstance(s, Mapping) and s.get("study_id") == resolved_study_id),
@@ -5830,27 +5851,47 @@ def report_record_cmd(
         local_rep_cfg.update(getattr(client._service, "_reporting_config", {}) or {})
     with suppress(Exception):
         local_rep_cfg.update(load_project_reporting(ws_root))
-    policy = resolve_reporting_policy(local_rep_cfg or None, rev_row)
+    base_policy = resolve_reporting_policy(local_rep_cfg or None, rev_row)
 
     if explicit_ob is not None:
         target_obs = [explicit_ob]
     else:
-        target_obs = [
+        study_open_obs = [
             row for row in all_obs
             if row.get("study_id") == resolved_study_id
             and row.get("kind") == REPORT_PUBLICATION_KIND
             and row.get("state") in active_states
         ]
+        if req_target_ref is not None:
+            exact_matches = [row for row in study_open_obs if _ob_target_ref(row) == req_target_ref]
+            if exact_matches:
+                target_obs = exact_matches
+            elif study_open_obs and all(_ob_target_ref(row) is None for row in study_open_obs):
+                target_obs = study_open_obs
+            else:
+                target_obs = []
+        else:
+            distinct_refs = sorted({
+                ref for ref in (_ob_target_ref(row) for row in study_open_obs) if ref is not None
+            })
+            if len(distinct_refs) > 1:
+                raise ValueError(
+                    f"Study {resolved_study_id!r} has multiple open report targets ({', '.join(distinct_refs)}); "
+                    "specify --target-ref <REF> or --obligation <OBLIGATION_ID>"
+                )
+            target_obs = study_open_obs
 
     ob_ctx_first = (
         target_obs[0].get("envelope", {}).get("context", {})
         if target_obs and isinstance(target_obs[0].get("envelope"), Mapping) else {}
     )
     eff_target_ref = (
-        (target_ref.strip() if isinstance(target_ref, str) and target_ref.strip() else None)
+        req_target_ref
         or (str(ob_ctx_first.get("target_ref")).strip() if ob_ctx_first.get("target_ref") else None)
-        or policy.target_ref
+        or base_policy.target_ref
     )
+    matched_target_cfg = find_configured_target(local_rep_cfg or None, eff_target_ref)
+    policy = policy_for_target(base_policy, matched_target_cfg) if matched_target_cfg is not None else base_policy
     eff_connector_id = (
         (connector_id.strip() if isinstance(connector_id, str) and connector_id.strip() else None)
         or (str(ob_ctx_first.get("connector_id")).strip() if ob_ctx_first.get("connector_id") else None)
@@ -6044,7 +6085,9 @@ def report_record_cmd(
         if not target_obs:
             target_obs = [
                 r for r in fresh_obs.values()
-                if r.get("kind") == REPORT_PUBLICATION_KIND and r.get("state") in active_states
+                if r.get("kind") == REPORT_PUBLICATION_KIND
+                and r.get("state") in active_states
+                and _ob_target_ref(r) == eff_target_ref
             ]
 
     closed_ids: list[str] = []
@@ -7530,6 +7573,11 @@ def run_doctor(
             )
         rep_stale = bool(rep_debt.get("report_stale"))
         rep_has_debt = bool(rep_debt.get("has_debt"))
+        rep_by_target = rep_debt.get("by_target") if isinstance(rep_debt.get("by_target"), Mapping) else {}
+        rep_active_targets = list(rep_debt.get("active_targets") or list(rep_by_target.keys()))
+        rep_stale_targets = list(rep_debt.get("stale_targets") or [
+            str(k) for k, v in rep_by_target.items() if isinstance(v, Mapping) and v.get("report_stale")
+        ])
         checks.append({
             "check": "reporting_freshness",
             "ok": not rep_has_debt and not rep_stale,
@@ -7542,23 +7590,50 @@ def run_doctor(
             "max_silence_hours": rep_debt.get("max_silence_hours"),
             "last_published_at_utc": rep_debt.get("last_published_at_utc"),
             "target_ref": rep_debt.get("target_ref"),
+            "active_targets": rep_active_targets,
+            "stale_targets": rep_stale_targets,
+            "by_target": dict(rep_by_target),
             "hint": rep_debt.get("hint"),
         })
         default_rep_hint = "ll report record --study <STUDY_ID> --version <VER> --validation-report <JSON>"
         if rep_stale:
-            age_h = rep_debt.get("report_age_hours")
-            max_h = rep_debt.get("max_silence_hours")
-            msg = (
-                f"REPORT_STALE: report age {age_h}h >= max_silence_hours {max_h}h "
-                f"(pending: {rep_debt.get('pending_admitted_count', 0)} admitted, "
-                f"{rep_debt.get('pending_settled_count', 0)} settled). "
-                f"Hint: {rep_debt.get('hint') or default_rep_hint}"
-            )
-            (errors if rep_debt.get("stale_severity") == "error" else warnings).append(msg)
+            stale_target_entries = [
+                (str(tref), tinfo)
+                for tref, tinfo in rep_by_target.items()
+                if isinstance(tinfo, Mapping) and tinfo.get("report_stale")
+            ]
+            if stale_target_entries:
+                for tref, tinfo in stale_target_entries:
+                    t_age = tinfo.get("report_age_hours")
+                    t_max = tinfo.get("max_silence_hours")
+                    t_sev = str(tinfo.get("stale_severity") or rep_debt.get("stale_severity") or "warning")
+                    msg = (
+                        f"REPORT_STALE [{tref}]: report age {t_age}h >= max_silence_hours {t_max}h "
+                        f"(pending: {tinfo.get('pending_admitted_count', 0)} admitted, "
+                        f"{tinfo.get('pending_settled_count', 0)} settled). "
+                        f"Hint: {tinfo.get('hint') or rep_debt.get('hint') or default_rep_hint}"
+                    )
+                    (errors if t_sev == "error" else warnings).append(msg)
+            else:
+                age_h = rep_debt.get("report_age_hours")
+                max_h = rep_debt.get("max_silence_hours")
+                msg = (
+                    f"REPORT_STALE: report age {age_h}h >= max_silence_hours {max_h}h "
+                    f"(pending: {rep_debt.get('pending_admitted_count', 0)} admitted, "
+                    f"{rep_debt.get('pending_settled_count', 0)} settled). "
+                    f"Hint: {rep_debt.get('hint') or default_rep_hint}"
+                )
+                (errors if rep_debt.get("stale_severity") == "error" else warnings).append(msg)
         elif rep_has_debt:
+            indebted_targets = [
+                str(tref)
+                for tref, tinfo in rep_by_target.items()
+                if isinstance(tinfo, Mapping) and tinfo.get("has_debt")
+            ]
+            targets_suffix = f" [targets: {', '.join(indebted_targets)}]" if indebted_targets else ""
             warnings.append(
-                f"reporting_debt: {rep_debt.get('pending_obligations_count', 0)} open report_publication obligation(s) "
-                f"({rep_debt.get('pending_admitted_count', 0)} admitted, "
+                f"reporting_debt{targets_suffix}: {rep_debt.get('pending_obligations_count', 0)} open "
+                f"report_publication obligation(s) ({rep_debt.get('pending_admitted_count', 0)} admitted, "
                 f"{rep_debt.get('pending_settled_count', 0)} settled attempt(s) unpublished). "
                 f"Hint: {rep_debt.get('hint') or default_rep_hint}"
             )

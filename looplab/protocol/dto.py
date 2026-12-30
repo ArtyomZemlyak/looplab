@@ -633,6 +633,7 @@ def experiment_strategy_defaults(
             "redteam_every_settled_attempts", "validator_timeout_s", "target_ref", "connector_id",
             "validator_cmd", "validator_script", "renderer_script", "require_validator_pass",
             "priority_on_admit", "priority_on_settle", "priority_on_stale", "stale_severity",
+            "targets", "tags",
         }
         if set(rpol) - allowed_rpol:
             raise ValueError("Unknown field in reporting_policy")
@@ -646,6 +647,19 @@ def experiment_strategy_defaults(
             rt_n = rpol["redteam_every_settled_attempts"]
             if type(rt_n) is not int or rt_n < 0:
                 raise ValueError("reporting_policy.redteam_every_settled_attempts must be a nonnegative integer")
+        if "tags" in rpol and rpol["tags"] is not None:
+            raw_tags = rpol["tags"]
+            if not isinstance(raw_tags, (list, tuple)) or any(
+                not isinstance(t, str) or not t.strip() for t in raw_tags
+            ):
+                raise ValueError("reporting_policy.tags must be a list of nonempty strings")
+        if "targets" in rpol and rpol["targets"] is not None:
+            raw_targets = rpol["targets"]
+            if not isinstance(raw_targets, (list, tuple)):
+                raise ValueError("reporting_policy.targets must be a list of target objects")
+            for t_item in raw_targets:
+                if not isinstance(t_item, Mapping) or not isinstance(t_item.get("target_ref"), str) or not t_item["target_ref"].strip():
+                    raise ValueError("Each reporting_policy.targets entry must be an object with a nonempty target_ref")
     return result
 
 

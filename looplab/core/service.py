@@ -488,6 +488,83 @@ class KernelService:
             return tuple(self.list_external_publications(namespace_id, study_id))
         return ()
 
+    def _maybe_upsert_report_publications(
+        self,
+        snapshot: d.AuthoritySnapshot,
+        study: d.Study,
+        revision: d.ProtocolRevision | None,
+        *,
+        reason: str,
+        now_utc: datetime,
+        attempt: d.Attempt | None = None,
+        experiment: d.Experiment | None = None,
+        report_age_hours: float | None = None,
+        force: bool = False,
+        extra_context: Mapping[str, object] | None = None,
+    ) -> tuple[tuple[d.Obligation, bool], ...]:
+        rep_mod = self._rules.policy
+        if rep_mod is None:
+            return ()
+        policy = rep_mod.resolve_reporting_policy(self._reporting_config, revision)
+        if not force:
+            if study.state in {d.StudyState.ABORTING, d.StudyState.ABORTED}:
+                return ()
+            if attempt is not None and attempt.attempt_kind == "eval":
+                return ()
+            if not policy.auto_obligations:
+                return ()
+            if reason == "attempt_admitted" and not policy.on_admit:
+                return ()
+            if reason == "attempt_settled" and not policy.on_settle:
+                return ()
+        merged_cfg = rep_mod._merge_reporting_dict(self._reporting_config, revision)
+        extra_target = extra_context.get("target_ref") if isinstance(extra_context, Mapping) else None
+        if isinstance(extra_target, str) and extra_target.strip():
+            req_ref = extra_target.strip()
+            found_spec = rep_mod.find_configured_target(merged_cfg, req_ref)
+            if found_spec is not None:
+                resolved_targets = [found_spec]
+            else:
+                resolved_targets = [{"id": None, "target_ref": req_ref}]
+        else:
+            arm_name = experiment.arm_name if experiment is not None else None
+            tags = rep_mod.extract_attempt_report_tags(
+                attempt=attempt,
+                experiment=experiment,
+                merged_cfg=merged_cfg,
+                extra_context=extra_context,
+            )
+            resolved_targets = rep_mod.resolve_report_targets(
+                merged_cfg,
+                study.study_id,
+                arm_name,
+                tags=tags,
+            )
+
+        results: list[tuple[d.Obligation, bool]] = []
+        working_snap = snapshot
+        for tspec in resolved_targets:
+            t_policy = rep_mod.policy_for_target(policy, tspec)
+            t_extra: dict[str, object] = dict(extra_context) if isinstance(extra_context, Mapping) else {}
+            if tspec.get("target_ref"):
+                t_extra["target_ref"] = tspec["target_ref"]
+            if tspec.get("id") and not t_extra.get("target_id"):
+                t_extra["target_id"] = tspec["id"]
+            ob, is_new = rep_mod.upsert_report_publication_obligation(
+                working_snap,
+                study,
+                t_policy,
+                reason=reason,
+                now_utc=now_utc,
+                attempt=attempt,
+                experiment=experiment,
+                report_age_hours=report_age_hours,
+                extra_context=t_extra or None,
+            )
+            working_snap = self._project(working_snap, d.AuthorityChanges(obligations=(ob,)))
+            results.append((ob, is_new))
+        return tuple(results)
+
     def _maybe_upsert_report_publication(
         self,
         snapshot: d.AuthoritySnapshot,
@@ -502,35 +579,22 @@ class KernelService:
         force: bool = False,
         extra_context: Mapping[str, object] | None = None,
     ) -> tuple[d.Obligation | None, bool]:
-        rep_mod = self._rules.policy
-        if rep_mod is None:
-            return None, False
-        policy = rep_mod.resolve_reporting_policy(self._reporting_config, revision)
-        if not force:
-            if study.state in {d.StudyState.ABORTING, d.StudyState.ABORTED}:
-                return None, False
-            if attempt is not None and attempt.attempt_kind == "eval":
-                return None, False
-            if not policy.auto_obligations:
-                return None, False
-            if reason == "attempt_admitted" and not policy.on_admit:
-                return None, False
-            if reason == "attempt_settled" and not policy.on_settle:
-                return None, False
-        return rep_mod.upsert_report_publication_obligation(
+        items = self._maybe_upsert_report_publications(
             snapshot,
             study,
-            policy,
+            revision,
             reason=reason,
             now_utc=now_utc,
             attempt=attempt,
             experiment=experiment,
             report_age_hours=report_age_hours,
+            force=force,
             extra_context=extra_context,
         )
+        return items[0] if items else (None, False)
 
     def ensure_stale_report_obligations(self, access: d.AccessContext) -> tuple[d.Obligation, ...]:
-        """Idempotently open/update report_publication obligations when running studies exceed max_silence_hours."""
+        """Idempotently open/update per-target report_publication obligations when studies exceed max_silence_hours."""
         self._require(access, "drive", "outbox:deliver")
         rep_mod = self._rules.policy
         if rep_mod is None:
@@ -557,6 +621,7 @@ class KernelService:
             new_obs: list[d.Obligation] = []
             events: list[d.AuthorityEvent] = []
             outbox: list[d.OutboxItem] = []
+            working_snap = snapshot
             for sid, info in by_study.items():
                 if not isinstance(info, Mapping) or not info.get("report_stale"):
                     continue
@@ -564,44 +629,75 @@ class KernelService:
                 if study is None or study.state != d.StudyState.OPEN:
                     continue
                 rev = revs_by_key.get((sid, study.protocol_rev))
+                merged_cfg = rep_mod._merge_reporting_dict(self._reporting_config, rev)
                 policy = rep_mod.resolve_reporting_policy(self._reporting_config, rev)
-                if not policy.auto_obligations and policy.max_silence_hours is None:
-                    continue
-                already_stale = any(
-                    ob.study_id == sid
-                    and ob.kind == rep_mod.REPORT_PUBLICATION_KIND
-                    and ob.state not in self._rules.state_machine.TERMINAL_OBLIGATIONS
-                    and ob.envelope.context.get("report_stale") is True
-                    for ob in snapshot.obligations
-                )
-                if already_stale:
-                    continue
-                age_val = info.get("report_age_hours")
-                ob, is_new = rep_mod.upsert_report_publication_obligation(
-                    snapshot,
-                    study,
-                    policy,
-                    reason="report_stale",
-                    now_utc=time.now,
-                    report_age_hours=float(age_val) if type(age_val) in (int, float) else None,
-                )
-                key = d.CommandKey(
-                    access.principal_id,
-                    d.content_digest((access.namespace_id, sid)),
-                    f"report-stale:{ob.obligation_id}:{ob.envelope.input_digest}",
-                )
-                new_obs.append(ob)
-                events.append(self._event(
-                    key, access, time, study, "report.stale_detected",
-                    {
-                        "obligation_id": ob.obligation_id,
-                        "report_age_hours": age_val,
-                        "max_silence_hours": info.get("max_silence_hours"),
-                    },
-                    discriminator=ob.obligation_id,
-                ))
-                if is_new:
-                    outbox.append(self._outbox(key, study, "obligation_available", ob.obligation_id))
+                study_by_target = info.get("by_target") if isinstance(info.get("by_target"), Mapping) else {}
+                stale_targets_to_process: list[tuple[str | None, Mapping[str, object]]] = []
+                if study_by_target:
+                    for tref, tinfo in study_by_target.items():
+                        if isinstance(tinfo, Mapping) and tinfo.get("report_stale"):
+                            stale_targets_to_process.append((str(tref), tinfo))
+                if not stale_targets_to_process:
+                    stale_targets_to_process.append((None, info))
+
+                for tref, tinfo in stale_targets_to_process:
+                    tspec = rep_mod.find_configured_target(merged_cfg, tref) if tref is not None else None
+                    t_policy = rep_mod.policy_for_target(policy, tspec) if tspec is not None else (
+                        replace(policy, target_ref=tref) if tref is not None else policy
+                    )
+                    if not t_policy.auto_obligations and t_policy.max_silence_hours is None:
+                        continue
+                    already_stale = any(
+                        ob.study_id == sid
+                        and ob.kind == rep_mod.REPORT_PUBLICATION_KIND
+                        and ob.state not in self._rules.state_machine.TERMINAL_OBLIGATIONS
+                        and ob.envelope.context.get("report_stale") is True
+                        and (
+                            (
+                                str(ob.envelope.context.get("target_ref")).strip()
+                                if isinstance(ob.envelope.context.get("target_ref"), str)
+                                and ob.envelope.context.get("target_ref").strip()
+                                else None
+                            ) == tref
+                        )
+                        for ob in working_snap.obligations
+                    )
+                    if already_stale:
+                        continue
+                    age_val = tinfo.get("report_age_hours")
+                    extra_ctx: dict[str, object] = {}
+                    if tref is not None:
+                        extra_ctx["target_ref"] = tref
+                    if tinfo.get("target_id"):
+                        extra_ctx["target_id"] = tinfo["target_id"]
+                    ob, is_new = rep_mod.upsert_report_publication_obligation(
+                        working_snap,
+                        study,
+                        t_policy,
+                        reason="report_stale",
+                        now_utc=time.now,
+                        report_age_hours=float(age_val) if type(age_val) in (int, float) else None,
+                        extra_context=extra_ctx or None,
+                    )
+                    working_snap = self._project(working_snap, d.AuthorityChanges(obligations=(ob,)))
+                    key = d.CommandKey(
+                        access.principal_id,
+                        d.content_digest((access.namespace_id, sid, tref or "")),
+                        f"report-stale:{ob.obligation_id}:{ob.envelope.input_digest}",
+                    )
+                    new_obs.append(ob)
+                    events.append(self._event(
+                        key, access, time, study, "report.stale_detected",
+                        {
+                            "obligation_id": ob.obligation_id,
+                            "target_ref": tref,
+                            "report_age_hours": age_val,
+                            "max_silence_hours": tinfo.get("max_silence_hours"),
+                        },
+                        discriminator=ob.obligation_id,
+                    ))
+                    if is_new:
+                        outbox.append(self._outbox(key, study, "obligation_available", ob.obligation_id))
             if not new_obs:
                 return d.CommitPlan()
             updated_obs = new_obs
@@ -753,11 +849,10 @@ class KernelService:
                 att_row.state == d.AttemptState.CANCELLED
                 and prior_states.get(att_row.attempt_id) != d.AttemptState.CANCELLED
             ):
-                rep_ob, is_new = self._maybe_upsert_report_publication(
+                for rep_ob, is_new in self._maybe_upsert_report_publications(
                     working_snap, study, revision, reason="attempt_settled",
                     now_utc=time.now, attempt=att_row, experiment=exps_by_id.get(att_row.experiment_id),
-                )
-                if rep_ob is not None:
+                ):
                     obligations_by_id[rep_ob.obligation_id] = rep_ob
                     working_snap = self._project(working_snap, d.AuthorityChanges(obligations=(rep_ob,)))
                     if is_new:
@@ -861,11 +956,10 @@ class KernelService:
                     outbox.append(self._outbox(key, study, "obligation_available", ob.obligation_id))
             elif kind == "report_publication":
                 reason = str(raw.get("reason") or "manual").strip() or "manual"
-                ob, is_new = self._maybe_upsert_report_publication(
+                for ob, is_new in self._maybe_upsert_report_publications(
                     working_snap, study, revision, reason=reason, now_utc=effective_now,
                     force=True, extra_context=raw,
-                )
-                if ob is not None:
+                ):
                     working_snap = self._project(working_snap, d.AuthorityChanges(obligations=(ob,)))
                     created = [row for row in created if row.obligation_id != ob.obligation_id]
                     created.append(ob)
@@ -2455,14 +2549,17 @@ class KernelService:
             admit_obs: tuple[d.Obligation, ...] = ()
             admit_outbox: tuple[d.OutboxItem, ...] = ()
             if snapshot is not None and payload.observe_only:
-                rep_ob, is_new = self._maybe_upsert_report_publication(
+                admit_list: list[d.Obligation] = []
+                outbox_list: list[d.OutboxItem] = []
+                for rep_ob, is_new in self._maybe_upsert_report_publications(
                     snapshot, study, revision, reason="attempt_admitted",
                     now_utc=time.now, attempt=attempt, experiment=experiment,
-                )
-                if rep_ob is not None:
-                    admit_obs = (rep_ob,)
+                ):
+                    admit_list.append(rep_ob)
                     if is_new:
-                        admit_outbox = (self._outbox(key, study, "obligation_available", rep_ob.obligation_id),)
+                        outbox_list.append(self._outbox(key, study, "obligation_available", rep_ob.obligation_id))
+                admit_obs = tuple(admit_list)
+                admit_outbox = tuple(outbox_list)
             return (
                 body,
                 (event,),
@@ -2483,14 +2580,17 @@ class KernelService:
         settle_obs: tuple[d.Obligation, ...] = ()
         extra_outbox: tuple[d.OutboxItem, ...] = ()
         if snapshot is not None and attempt.state in self._rules.state_machine.TERMINAL_ATTEMPTS:
-            rep_ob, is_new = self._maybe_upsert_report_publication(
+            settle_list: list[d.Obligation] = []
+            extra_out_list: list[d.OutboxItem] = []
+            for rep_ob, is_new in self._maybe_upsert_report_publications(
                 snapshot, study, revision, reason="attempt_settled",
                 now_utc=time.now, attempt=attempt, experiment=experiment,
-            )
-            if rep_ob is not None:
-                settle_obs = (rep_ob,)
+            ):
+                settle_list.append(rep_ob)
                 if is_new:
-                    extra_outbox = (self._outbox(key, study, "obligation_available", rep_ob.obligation_id),)
+                    extra_out_list.append(self._outbox(key, study, "obligation_available", rep_ob.obligation_id))
+            settle_obs = tuple(settle_list)
+            extra_outbox = tuple(extra_out_list)
         return (
             {"attempt": attempt},
             (event,),
@@ -2619,14 +2719,15 @@ class KernelService:
         )
         admit_obs: tuple[d.Obligation, ...] = ()
         if snapshot is not None:
-            rep_ob, is_new = self._maybe_upsert_report_publication(
+            admit_list_exp: list[d.Obligation] = []
+            for rep_ob, is_new in self._maybe_upsert_report_publications(
                 snapshot, study, revision, reason="attempt_admitted",
                 now_utc=time.now, attempt=attempt, experiment=experiment,
-            )
-            if rep_ob is not None:
-                admit_obs = (rep_ob,)
+            ):
+                admit_list_exp.append(rep_ob)
                 if is_new:
                     outbox = (*outbox, self._outbox(key, study, "obligation_available", rep_ob.obligation_id))
+            admit_obs = tuple(admit_list_exp)
         return {"attempt": attempt, "stages": stages}, (event,), d.AuthorityChanges(
             cards=admitted, experiments=(experiment,) if attempt.attempt_no == 1 else (),
             attempts=(attempt,), stages=stages, obligations=admit_obs,
@@ -3905,11 +4006,10 @@ class KernelService:
                 for row in snapshot.cards if row.card_id == experiment.card_id and row.state == d.CardState.ADMITTED
             )
             obligations = self._comparison_obligations(snapshot, study, attempt)
-            rep_pub_ob, _ = self._maybe_upsert_report_publication(
+            for rep_pub_ob, _ in self._maybe_upsert_report_publications(
                 snapshot, study, revision, reason="attempt_settled",
                 now_utc=now_utc or datetime.now(timezone.utc), attempt=attempt, experiment=experiment,
-            )
-            if rep_pub_ob is not None:
+            ):
                 obligations += (rep_pub_ob,)
             if (
                 attempt.state in {d.AttemptState.SUCCEEDED, d.AttemptState.REUSED}

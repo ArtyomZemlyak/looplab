@@ -146,7 +146,7 @@ def _init_project_repo(ws: Path) -> None:
 def test_v271_disk_pressure_guard_worker_local_serve_flags_and_token_file_order(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _chk(__version__ in {"2.7.1", "2.7.2"}, f"Expected version 2.7.1/2.7.2, got {__version__}")
+    _chk(__version__ in {"2.7.1", "2.7.2", "2.7.3"}, f"Expected version 2.7.1/2.7.2/2.7.3, got {__version__}")
     sim_inv = SimulatedAcceleratorProvider("nvidia", count=2, cpu_cores=8, ram_mib=32000)
 
     # 1. Worker Disk Pressure Guard MUST block admissions on root/shm/state thresholds even when min_free_disk_gib=None!

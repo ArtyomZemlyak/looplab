@@ -12,7 +12,7 @@ from typing import Any
 
 import yaml
 
-from looplab.core.policy import validate_gate_spec
+from looplab.core.policy import resolve_report_targets, validate_gate_spec
 from looplab.protocol import dto as d
 from looplab.protocol.errors import ErrorCode, ProtocolError
 from looplab.runtime.workspace import contained_path, relative_path, secure_regular
@@ -292,6 +292,57 @@ def _validate_reporting_fields(doc: Mapping[str, object], filename: str) -> None
             raise ProtocolError(
                 ErrorCode.INVALID_REQUEST, f"{filename}: 'stale_severity' must be 'warning' or 'error'",
             )
+    if "targets" in doc and doc["targets"] is not None:
+        raw_targets = doc["targets"]
+        if not isinstance(raw_targets, list):
+            raise ProtocolError(ErrorCode.INVALID_REQUEST, f"{filename}: 'targets' must be a list")
+        seen_target_ids: set[str] = set()
+        for idx, entry in enumerate(raw_targets):
+            t_label = f"{filename}.targets[{idx}]"
+            if not isinstance(entry, Mapping):
+                raise ProtocolError(ErrorCode.INVALID_REQUEST, f"{t_label} must be a mapping")
+            raw_tid = entry.get("id")
+            if not isinstance(raw_tid, str) or not raw_tid.strip():
+                raise ProtocolError(ErrorCode.INVALID_REQUEST, f"{t_label}: 'id' must be a nonempty string")
+            tid_norm = raw_tid.strip()
+            if tid_norm in seen_target_ids:
+                raise ProtocolError(ErrorCode.INVALID_REQUEST, f"{t_label}: duplicate target id {tid_norm!r}")
+            seen_target_ids.add(tid_norm)
+            raw_tref = entry.get("target_ref")
+            if not isinstance(raw_tref, str) or not raw_tref.strip():
+                raise ProtocolError(ErrorCode.INVALID_REQUEST, f"{t_label}: 'target_ref' must be a nonempty string")
+            if "default" in entry and entry["default"] is not None and type(entry["default"]) is not bool:
+                raise ProtocolError(ErrorCode.INVALID_REQUEST, f"{t_label}: 'default' must be a boolean")
+            if "connector_id" in entry and entry["connector_id"] is not None and (
+                not isinstance(entry["connector_id"], str) or not entry["connector_id"].strip()
+            ):
+                raise ProtocolError(ErrorCode.INVALID_REQUEST, f"{t_label}: 'connector_id' must be a nonempty string")
+            if "validator_cmd" in entry and entry["validator_cmd"] is not None:
+                vcmd = entry["validator_cmd"]
+                valid_list = (
+                    isinstance(vcmd, list) and bool(vcmd)
+                    and all(isinstance(tok, str) and bool(tok.strip()) for tok in vcmd)
+                )
+                valid_str = isinstance(vcmd, str) and bool(vcmd.strip())
+                if not (valid_list or valid_str):
+                    raise ProtocolError(
+                        ErrorCode.INVALID_REQUEST,
+                        f"{t_label}: 'validator_cmd' must be a nonempty string or list of strings",
+                    )
+            for skey in ("validator_script", "renderer_script"):
+                if skey in entry and entry[skey] is not None and not isinstance(entry[skey], str):
+                    raise ProtocolError(ErrorCode.INVALID_REQUEST, f"{t_label}: {skey!r} must be a string")
+            for gkey in ("match_study_globs", "match_arm_globs", "match_tags"):
+                if gkey in entry and entry[gkey] is not None:
+                    raw_g = entry[gkey]
+                    if not isinstance(raw_g, list) or any(
+                        not isinstance(item, str) or not item.strip() for item in raw_g
+                    ):
+                        raise ProtocolError(
+                            ErrorCode.INVALID_REQUEST,
+                            f"{t_label}: {gkey!r} must be a list of nonempty strings",
+                        )
+            _validate_reporting_fields(entry, t_label)
     for nested_key in ("obligations", "freshness", "policy"):
         nested = doc.get(nested_key)
         if nested is not None:
@@ -506,4 +557,5 @@ __all__ = [
     "load_project_snapshot_config",
     "load_project_templates",
     "locate_project_config_dir",
+    "resolve_report_targets",
 ]

@@ -88,7 +88,7 @@ def test_v272_trigger1_admit_dedupe_and_trigger2_settle_upgrade(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Trigger 1 creates/coalesces per study; Trigger 2 upgrades priority on SUCCEEDED/FAILED/CANCELLED."""
-    _chk(__version__ == "2.7.2", f"Expected version 2.7.2, got {__version__}")
+    _chk(__version__ in {"2.7.2", "2.7.3"}, f"Expected version 2.7.2/2.7.3, got {__version__}")
     state_dir = tmp_path / "state"
     ws = tmp_path / "ws"
     monkeypatch.setenv("LOOPLAB_STATE_DIR", str(state_dir))
@@ -169,7 +169,13 @@ def test_v272_trigger1_admit_dedupe_and_trigger2_settle_upgrade(
         _chk(ob1["state"] == "PENDING", f"Unexpected state: {ob1['state']}")
         _chk(ob1["priority_class"] == "should", f"Expected priority=should on admit, got {ob1['priority_class']}")
         _chk(ob1.get("blocks_transition") is None, f"report_publication must not block GPU release: {ob1}")
-        _chk(ob1["coalesce_key"] == f"{REPORT_PUBLICATION_KIND}:s-rep-1", "Unexpected coalesce_key")
+        _chk(
+            ob1["coalesce_key"] in {
+                f"{REPORT_PUBLICATION_KIND}:s-rep-1",
+                f"{REPORT_PUBLICATION_KIND}:s-rep-1:wiki:live-report",
+            },
+            f"Unexpected coalesce_key: {ob1['coalesce_key']}",
+        )
         ctx1 = ob1["envelope"]["context"]
         _chk(ctx1["reason"] == "attempt_admitted", f"Expected attempt_admitted, got {ctx1['reason']}")
         _chk(ctx1["target_ref"] == "wiki:live-report", f"Unexpected target_ref: {ctx1['target_ref']}")

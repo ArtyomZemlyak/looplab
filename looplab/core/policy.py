@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from fnmatch import fnmatchcase
 from math import isfinite
 import operator
 import re
@@ -1145,6 +1146,296 @@ def _resolve_connector_id(merged: Mapping[str, object], target_ref: str | None) 
     return "external"
 
 
+def _resolve_silence_hours(
+    mapping: Mapping[str, object],
+    *,
+    default_if_auto: bool = False,
+    fallback: float | None = None,
+) -> float | None:
+    if "max_silence_hours" in mapping:
+        raw_silence = mapping.get("max_silence_hours")
+    elif "stale_report_hours" in mapping:
+        raw_silence = mapping.get("stale_report_hours")
+    else:
+        if fallback is not None:
+            return fallback
+        return DEFAULT_MAX_SILENCE_HOURS if default_if_auto else None
+    if raw_silence is False or raw_silence == 0 or raw_silence == 0.0:
+        return None
+    parsed = _finite_pos_float(raw_silence)
+    if parsed is not None:
+        return parsed
+    if fallback is not None:
+        return fallback
+    return DEFAULT_MAX_SILENCE_HOURS if default_if_auto else None
+
+
+def _normalize_target_entries(
+    merged: Mapping[str, object],
+) -> list[dict[str, object]]:
+    """Normalize configured multi-target entries inheriting top-level defaults."""
+    raw_targets = merged.get("targets")
+    if not isinstance(raw_targets, (list, tuple)) or not raw_targets:
+        return []
+    auto_obligations = bool(merged.get("auto_obligations") is True)
+    base_max_silence = _resolve_silence_hours(merged, default_if_auto=auto_obligations)
+    base_validator_cmd = list(_parse_cmd(merged.get("validator_cmd")))
+    raw_vscript = merged.get("validator_script")
+    base_validator_script = raw_vscript.strip() if isinstance(raw_vscript, str) and raw_vscript.strip() else None
+    raw_rscript = merged.get("renderer_script")
+    base_renderer_script = raw_rscript.strip() if isinstance(raw_rscript, str) and raw_rscript.strip() else None
+    base_require_val = merged.get("require_validator_pass") is not False
+    raw_sev = str(merged.get("stale_severity") or "warning").strip().lower()
+    base_stale_sev = raw_sev if raw_sev in {"warning", "error"} else "warning"
+
+    normalized: list[dict[str, object]] = []
+    for idx, item in enumerate(raw_targets):
+        if not isinstance(item, Mapping):
+            continue
+        tref = str(item.get("target_ref") or "").strip()
+        if not tref:
+            continue
+        tid = str(item.get("id") or tref or f"target-{idx + 1}").strip()
+        raw_conn = item.get("connector_id")
+        if isinstance(raw_conn, str) and raw_conn.strip():
+            t_conn = raw_conn.strip()
+        elif ":" in tref and tref.split(":", 1)[0].strip():
+            t_conn = tref.split(":", 1)[0].strip().lower()
+        else:
+            t_conn = _resolve_connector_id(merged, tref)
+        t_max_silence = _resolve_silence_hours(item, default_if_auto=False, fallback=base_max_silence)
+        t_val_cmd = (
+            list(_parse_cmd(item.get("validator_cmd")))
+            if "validator_cmd" in item and item.get("validator_cmd") is not None
+            else list(base_validator_cmd)
+        )
+        if "validator_script" in item:
+            rv = item.get("validator_script")
+            t_vscript = rv.strip() if isinstance(rv, str) and rv.strip() else None
+        else:
+            t_vscript = base_validator_script
+        if "renderer_script" in item:
+            rr = item.get("renderer_script")
+            t_rscript = rr.strip() if isinstance(rr, str) and rr.strip() else None
+        else:
+            t_rscript = base_renderer_script
+        t_req_val = (
+            item["require_validator_pass"] is not False
+            if "require_validator_pass" in item and item.get("require_validator_pass") is not None
+            else base_require_val
+        )
+        raw_tsev = str(item.get("stale_severity") or "").strip().lower()
+        t_stale_sev = raw_tsev if raw_tsev in {"warning", "error"} else base_stale_sev
+        raw_study_globs = item.get("match_study_globs")
+        raw_arm_globs = item.get("match_arm_globs")
+        raw_tags = item.get("match_tags")
+        normalized.append({
+            "id": tid,
+            "target_ref": tref,
+            "connector_id": t_conn,
+            "max_silence_hours": t_max_silence,
+            "validator_cmd": t_val_cmd,
+            "validator_script": t_vscript,
+            "renderer_script": t_rscript,
+            "require_validator_pass": t_req_val,
+            "stale_severity": t_stale_sev,
+            "default": bool(item.get("default") is True),
+            "match_study_globs": _dedupe_str_list(raw_study_globs if isinstance(raw_study_globs, (list, tuple)) else ()),
+            "match_arm_globs": _dedupe_str_list(raw_arm_globs if isinstance(raw_arm_globs, (list, tuple)) else ()),
+            "match_tags": _dedupe_str_list(raw_tags if isinstance(raw_tags, (list, tuple)) else ()),
+        })
+    return normalized
+
+
+def find_configured_target(
+    reporting_cfg: Mapping[str, object] | None,
+    target_ref: str | None,
+) -> dict[str, object] | None:
+    """Return normalized target spec matching target_ref from reporting_cfg['targets'], if configured."""
+    if not target_ref or not isinstance(target_ref, str) or not target_ref.strip():
+        return None
+    want = target_ref.strip()
+    merged = _merge_reporting_dict(reporting_cfg)
+    for item in _normalize_target_entries(merged):
+        if item.get("target_ref") == want:
+            return dict(item)
+    return None
+
+
+def resolve_report_targets(
+    reporting_cfg: Mapping[str, object] | None,
+    study_id: str | None = None,
+    arm_name: str | None = None,
+    tags: Sequence[str] = (),
+) -> list[dict[str, object]]:
+    """Deterministically route (study_id, arm_name, tags) to 1..N configured reporting targets.
+
+    - If `targets` is not configured, returns a single legacy target derived from top-level `target_ref`.
+    - If `targets` is configured, returns all targets where at least one matcher
+      (`match_study_globs`, `match_arm_globs`, `match_tags`) matches; if none match,
+      falls back to targets with `default: true` (or the first configured target).
+    """
+    merged = _merge_reporting_dict(reporting_cfg)
+    normalized = _normalize_target_entries(merged)
+    if not normalized:
+        auto_obligations = bool(merged.get("auto_obligations") is True)
+        legacy_ref = _resolve_target_ref(merged)
+        legacy_conn = _resolve_connector_id(merged, legacy_ref)
+        raw_vscript = merged.get("validator_script")
+        raw_rscript = merged.get("renderer_script")
+        raw_sev = str(merged.get("stale_severity") or "warning").strip().lower()
+        return [{
+            "id": "default",
+            "target_ref": legacy_ref,
+            "connector_id": legacy_conn,
+            "max_silence_hours": _resolve_silence_hours(merged, default_if_auto=auto_obligations),
+            "validator_cmd": list(_parse_cmd(merged.get("validator_cmd"))),
+            "validator_script": raw_vscript.strip() if isinstance(raw_vscript, str) and raw_vscript.strip() else None,
+            "renderer_script": raw_rscript.strip() if isinstance(raw_rscript, str) and raw_rscript.strip() else None,
+            "require_validator_pass": merged.get("require_validator_pass") is not False,
+            "stale_severity": raw_sev if raw_sev in {"warning", "error"} else "warning",
+            "default": True,
+            "match_study_globs": [],
+            "match_arm_globs": [],
+            "match_tags": [],
+            "matched_by": ["legacy"],
+        }]
+
+    study_norm = study_id.strip().lower() if isinstance(study_id, str) and study_id.strip() else ""
+    arm_norm = arm_name.strip().lower() if isinstance(arm_name, str) and arm_name.strip() else ""
+    tags_norm = {
+        t.strip().lower()
+        for t in (tags or ())
+        if isinstance(t, str) and t.strip()
+    }
+
+    matched: list[dict[str, object]] = []
+    seen_refs: set[str] = set()
+    for entry in normalized:
+        reasons: list[str] = []
+        if study_norm:
+            for pat in entry["match_study_globs"]:
+                if fnmatchcase(study_norm, str(pat).lower()):
+                    reasons.append(f"study_glob:{pat}")
+        if arm_norm:
+            for pat in entry["match_arm_globs"]:
+                if fnmatchcase(arm_norm, str(pat).lower()):
+                    reasons.append(f"arm_glob:{pat}")
+        if tags_norm:
+            for tag in entry["match_tags"]:
+                if str(tag).lower() in tags_norm:
+                    reasons.append(f"tag:{tag}")
+        if reasons:
+            ref_key = str(entry["target_ref"])
+            if ref_key not in seen_refs:
+                seen_refs.add(ref_key)
+                matched.append({**entry, "matched_by": reasons})
+
+    if matched:
+        return matched
+
+    defaults: list[dict[str, object]] = []
+    for entry in normalized:
+        if entry.get("default") is True:
+            ref_key = str(entry["target_ref"])
+            if ref_key not in seen_refs:
+                seen_refs.add(ref_key)
+                defaults.append({**entry, "matched_by": ["default"]})
+    if defaults:
+        return defaults
+    return [{**normalized[0], "matched_by": ["fallback_first"]}]
+
+
+def policy_for_target(
+    base_policy: ReportingPolicy,
+    target_spec: Mapping[str, object] | None,
+) -> ReportingPolicy:
+    """Return a ReportingPolicy specialized with a resolved target's overrides."""
+    if not isinstance(target_spec, Mapping):
+        return base_policy
+    raw_ref = target_spec.get("target_ref")
+    target_ref = raw_ref.strip() if isinstance(raw_ref, str) and raw_ref.strip() else base_policy.target_ref
+    raw_conn = target_spec.get("connector_id")
+    connector_id = raw_conn.strip() if isinstance(raw_conn, str) and raw_conn.strip() else base_policy.connector_id
+    if "max_silence_hours" in target_spec:
+        raw_ms = target_spec.get("max_silence_hours")
+        max_silence = _finite_pos_float(raw_ms) if raw_ms is not None else None
+    else:
+        max_silence = base_policy.max_silence_hours
+    raw_vcmd = target_spec.get("validator_cmd")
+    validator_cmd = _parse_cmd(raw_vcmd) if raw_vcmd is not None else base_policy.validator_cmd
+    if "validator_script" in target_spec:
+        rv = target_spec.get("validator_script")
+        validator_script = rv.strip() if isinstance(rv, str) and rv.strip() else None
+    else:
+        validator_script = base_policy.validator_script
+    if "renderer_script" in target_spec:
+        rr = target_spec.get("renderer_script")
+        renderer_script = rr.strip() if isinstance(rr, str) and rr.strip() else None
+    else:
+        renderer_script = base_policy.renderer_script
+    req_val = (
+        target_spec["require_validator_pass"] is not False
+        if "require_validator_pass" in target_spec and target_spec.get("require_validator_pass") is not None
+        else base_policy.require_validator_pass
+    )
+    raw_sev = str(target_spec.get("stale_severity") or "").strip().lower()
+    stale_sev = raw_sev if raw_sev in {"warning", "error"} else base_policy.stale_severity
+    return replace(
+        base_policy,
+        target_ref=target_ref,
+        connector_id=connector_id,
+        max_silence_hours=max_silence,
+        validator_cmd=validator_cmd,
+        validator_script=validator_script,
+        renderer_script=renderer_script,
+        require_validator_pass=req_val,
+        stale_severity=stale_sev,
+    )
+
+
+def extract_attempt_report_tags(
+    *,
+    attempt: d.Attempt | Mapping[str, object] | None = None,
+    experiment: d.Experiment | Mapping[str, object] | None = None,
+    merged_cfg: Mapping[str, object] | None = None,
+    extra_context: Mapping[str, object] | None = None,
+) -> tuple[str, ...]:
+    """Collect normalized reporting routing tags from attempt plan, experiment metadata, and config."""
+    collected: list[str] = []
+
+    def _add(raw: object) -> None:
+        if isinstance(raw, str) and raw.strip():
+            collected.append(raw.strip())
+        elif isinstance(raw, (list, tuple, set)):
+            for item in raw:
+                if isinstance(item, str) and item.strip():
+                    collected.append(item.strip())
+
+    if isinstance(merged_cfg, Mapping):
+        _add(merged_cfg.get("tags"))
+    if isinstance(attempt, d.Attempt):
+        _add(attempt.plan.get("tags"))
+        _add(attempt.plan.get("report_tags"))
+    elif isinstance(attempt, Mapping):
+        plan = attempt.get("plan")
+        if isinstance(plan, Mapping):
+            _add(plan.get("tags"))
+            _add(plan.get("report_tags"))
+        _add(attempt.get("tags"))
+    if isinstance(experiment, d.Experiment):
+        if experiment.wave_id:
+            _add(experiment.wave_id)
+    elif isinstance(experiment, Mapping):
+        if experiment.get("wave_id"):
+            _add(experiment.get("wave_id"))
+        _add(experiment.get("tags"))
+    if isinstance(extra_context, Mapping):
+        _add(extra_context.get("tags"))
+        _add(extra_context.get("report_tags"))
+    return tuple(_dedupe_str_list(collected))
+
+
 def resolve_reporting_policy(
     reporting_config: Mapping[str, object] | None,
     revision: d.ProtocolRevision | Mapping[str, object] | None = None,
@@ -1170,17 +1461,14 @@ def resolve_reporting_policy(
         else None
     )
 
-    raw_silence = merged.get("max_silence_hours")
-    if raw_silence is None:
-        raw_silence = merged.get("stale_report_hours")
-    if raw_silence is False or raw_silence == 0 or raw_silence == 0.0:
-        max_silence_hours: float | None = None
-    else:
-        max_silence_hours = _finite_pos_float(raw_silence)
-        if max_silence_hours is None and auto_obligations:
-            max_silence_hours = DEFAULT_MAX_SILENCE_HOURS
+    max_silence_hours = _resolve_silence_hours(merged, default_if_auto=auto_obligations)
 
     target_ref = _resolve_target_ref(merged)
+    if target_ref is None:
+        norm_targets = _normalize_target_entries(merged)
+        if norm_targets:
+            def_t = next((t for t in norm_targets if t.get("default") is True), norm_targets[0])
+            target_ref = str(def_t.get("target_ref") or "") or None
     connector_id = _resolve_connector_id(merged, target_ref)
     validator_cmd = _parse_cmd(merged.get("validator_cmd"))
     raw_vscript = merged.get("validator_script")
@@ -1217,7 +1505,9 @@ def _max_priority(first: d.PriorityClass, second: d.PriorityClass) -> d.Priority
     return first if _PRIORITY_RANK[first.value] >= _PRIORITY_RANK[second.value] else second
 
 
-def _coalesce_key(study_id: str) -> str:
+def _coalesce_key(study_id: str, target_ref: str | None = None) -> str:
+    if isinstance(target_ref, str) and target_ref.strip():
+        return f"{REPORT_PUBLICATION_KIND}:{study_id}:{target_ref.strip()}"
     return f"{REPORT_PUBLICATION_KIND}:{study_id}"
 
 
@@ -1270,21 +1560,35 @@ def upsert_report_publication_obligation(
     report_age_hours: float | None = None,
     extra_context: Mapping[str, object] | None = None,
 ) -> tuple[d.Obligation, bool]:
-    """Create or coalesce the single open report_publication obligation for a study."""
-    key_str = _coalesce_key(study.study_id)
+    """Create or coalesce the open report_publication obligation for (study_id, target_ref)."""
+    extra_target = extra_context.get("target_ref") if isinstance(extra_context, Mapping) else None
+    requested_target = (
+        extra_target.strip()
+        if isinstance(extra_target, str) and extra_target.strip()
+        else (policy.target_ref.strip() if isinstance(policy.target_ref, str) and policy.target_ref.strip() else None)
+    )
+    key_str = _coalesce_key(study.study_id, requested_target)
+    legacy_key_str = _coalesce_key(study.study_id, None)
     now_iso = _utc_iso(now_utc)
     existing: d.Obligation | None = None
     study_report_obs = [
         row for row in snapshot.obligations
         if row.study_id == study.study_id and row.kind == REPORT_PUBLICATION_KIND
     ]
-    for row in study_report_obs:
-        if row.state in _ACTIVE_OBLIGATION_STATES and row.coalesce_key == key_str:
+    active_obs = [row for row in study_report_obs if row.state in _ACTIVE_OBLIGATION_STATES]
+    for row in active_obs:
+        if row.coalesce_key == key_str:
             existing = row
             break
     if existing is None:
-        for row in study_report_obs:
-            if row.state in _ACTIVE_OBLIGATION_STATES:
+        for row in active_obs:
+            row_tref_raw = row.envelope.context.get("target_ref")
+            row_tref = row_tref_raw.strip() if isinstance(row_tref_raw, str) and row_tref_raw.strip() else None
+            if requested_target is not None:
+                if row_tref == requested_target or (row.coalesce_key == legacy_key_str and row_tref is None):
+                    existing = row
+                    break
+            elif row_tref is None and row.coalesce_key == legacy_key_str:
                 existing = row
                 break
 
@@ -1357,12 +1661,22 @@ def upsert_report_publication_obligation(
         else old_reason
     ) or reason
 
-    target_ref = policy.target_ref or (
-        str(old_ctx["target_ref"]) if isinstance(old_ctx.get("target_ref"), str) and old_ctx["target_ref"] else None
+    target_ref = requested_target or (
+        str(old_ctx["target_ref"]).strip()
+        if isinstance(old_ctx.get("target_ref"), str) and old_ctx["target_ref"].strip()
+        else None
     )
-    extra_target = extra_context.get("target_ref") if isinstance(extra_context, Mapping) else None
-    if isinstance(extra_target, str) and extra_target.strip():
-        target_ref = extra_target.strip()
+    extra_tid = extra_context.get("target_id") if isinstance(extra_context, Mapping) else None
+    target_id = (
+        extra_tid.strip()
+        if isinstance(extra_tid, str) and extra_tid.strip()
+        else (
+            str(old_ctx["target_id"]).strip()
+            if isinstance(old_ctx.get("target_id"), str) and old_ctx["target_id"].strip()
+            else None
+        )
+    )
+    eff_coalesce_key = _coalesce_key(study.study_id, target_ref)
 
     report_stale = bool(old_ctx.get("report_stale")) or reason == "report_stale"
     eff_age = (
@@ -1377,8 +1691,23 @@ def upsert_report_publication_obligation(
         priority = _max_priority(existing.priority_class, desired_priority)
         opened_at = str(old_ctx.get("opened_at_utc") or now_iso)
     else:
-        cycle_no = len(study_report_obs) + 1
-        ob_id = f"report-pub:{d.content_digest((study.study_id, cycle_no))[:16]}"
+        existing_ids = {row.obligation_id for row in study_report_obs}
+        same_target_hist = [
+            row for row in study_report_obs
+            if (
+                str(row.envelope.context.get("target_ref")).strip()
+                if isinstance(row.envelope.context.get("target_ref"), str)
+                and row.envelope.context.get("target_ref").strip()
+                else None
+            ) == target_ref
+        ]
+        cycle_no = len(same_target_hist) + 1
+        while True:
+            digest_in = (study.study_id, target_ref, cycle_no) if target_ref else (study.study_id, cycle_no)
+            ob_id = f"report-pub:{d.content_digest(digest_in)[:16]}"
+            if ob_id not in existing_ids:
+                break
+            cycle_no += 1
         priority = desired_priority
         opened_at = now_iso
 
@@ -1392,6 +1721,7 @@ def upsert_report_publication_obligation(
         "settled_attempt_ids": settled_ids,
         "attempt_events": attempt_events,
         "target_ref": target_ref,
+        "target_id": target_id,
         "connector_id": policy.connector_id,
         "validator_cmd": list(policy.validator_cmd) if policy.validator_cmd else None,
         "validator_script": policy.validator_script,
@@ -1413,6 +1743,7 @@ def upsert_report_publication_obligation(
     }
     input_digest = d.content_digest({
         "study_id": study.study_id,
+        "target_ref": target_ref,
         "cycle": cycle_no,
         "pending_attempt_ids": pending_ids,
         "admitted_attempt_ids": admitted_ids,
@@ -1432,7 +1763,7 @@ def upsert_report_publication_obligation(
             existing,
             envelope=envelope,
             priority_class=priority,
-            coalesce_key=existing.coalesce_key or key_str,
+            coalesce_key=eff_coalesce_key,
         )
         return updated, False
     created = d.Obligation(
@@ -1444,7 +1775,7 @@ def upsert_report_publication_obligation(
         priority_class=priority,
         state=d.ObligationState.PENDING,
         acceptance=d.AcceptanceMode.SCHEMA_READBACK,
-        coalesce_key=key_str,
+        coalesce_key=eff_coalesce_key,
     )
     return created, True
 
@@ -1593,7 +1924,7 @@ def compute_reporting_debt(
     now_utc: datetime | None = None,
     external_publications: Sequence[Mapping[str, object]] = (),
 ) -> dict[str, Any]:
-    """Compute reporting freshness, pending obligations, and REPORT_STALE status."""
+    """Compute reporting freshness, pending obligations, and per-target REPORT_STALE status."""
     wire = _as_wire(snapshot)
     ref_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
 
@@ -1602,6 +1933,11 @@ def compute_reporting_debt(
     for rev in wire.get("revisions") or ():
         if isinstance(rev, Mapping) and rev.get("study_id") is not None and rev.get("protocol_rev") is not None:
             revisions_by_key[(str(rev["study_id"]), int(rev["protocol_rev"]))] = rev
+
+    experiments_by_id: dict[str, Mapping[str, object]] = {}
+    for exp in wire.get("experiments") or ():
+        if isinstance(exp, Mapping) and exp.get("experiment_id"):
+            experiments_by_id[str(exp["experiment_id"])] = exp
 
     obs_by_study: dict[str, list[Mapping[str, object]]] = {}
     for ob in wire.get("obligations") or ():
@@ -1649,6 +1985,7 @@ def compute_reporting_debt(
         pubs_by_study.setdefault(str(rec["study_id"]), []).append(rec)
 
     by_study: dict[str, dict[str, Any]] = {}
+    global_by_target: dict[str, dict[str, Any]] = {}
     all_open_obs: list[dict[str, Any]] = []
     all_pending_ids: list[str] = []
     all_admitted_ids: list[str] = []
@@ -1668,8 +2005,18 @@ def compute_reporting_debt(
         sid = str(st_row["study_id"])
         rev_no = int(st_row.get("protocol_rev", 1) or 1)
         rev = revisions_by_key.get((sid, rev_no))
+        merged_cfg = _merge_reporting_dict(reporting_config, rev)
         policy = resolve_reporting_policy(reporting_config, rev)
+        configured_targets = _normalize_target_entries(merged_cfg)
+        has_multi_targets = bool(configured_targets)
+        target_spec_by_ref: dict[str, dict[str, object]] = {
+            str(item["target_ref"]): item for item in configured_targets
+        }
         server_study_meta = existing_by_study.get(sid) if isinstance(existing_by_study.get(sid), Mapping) else {}
+        server_study_by_target = (
+            server_study_meta.get("by_target")
+            if isinstance(server_study_meta.get("by_target"), Mapping) else {}
+        )
 
         study_obs = obs_by_study.get(sid, [])
         open_obs = [ob for ob in study_obs if str(ob.get("state") or "") in _ACTIVE_OBLIGATION_STATES]
@@ -1683,16 +2030,7 @@ def compute_reporting_debt(
                 for st in stages_by_att.get(str(att.get("attempt_id") or ""), ())
             )
         ]
-        has_running = bool(running_atts)
         total_running += len(running_atts)
-
-        earliest_running_dt: datetime | None = None
-        for att in running_atts:
-            for st in stages_by_att.get(str(att.get("attempt_id") or ""), ()):
-                if str(st.get("state") or "") in _RUNNING_STAGE_STATES:
-                    dt = _parse_iso_utc(st.get("started_at_utc"))
-                    if dt is not None and (earliest_running_dt is None or dt < earliest_running_dt):
-                        earliest_running_dt = dt
 
         study_pubs = pubs_by_study.get(sid, [])
         last_pub = study_pubs[-1] if study_pubs else None
@@ -1702,15 +2040,25 @@ def compute_reporting_debt(
             latest_pub_dt = last_pub_dt
             latest_pub_iso = last_pub_iso
 
+        bucket_order: list[str | None] = []
+        buckets: dict[str | None, dict[str, Any]] = {}
+
+        def _ensure_bucket(tref: str | None) -> dict[str, Any]:
+            key = tref.strip() if isinstance(tref, str) and tref.strip() else None
+            if key not in buckets:
+                bucket_order.append(key)
+                buckets[key] = {
+                    "target_ref": key,
+                    "open_obs": [],
+                    "running_atts": [],
+                    "running_att_ids": set(),
+                }
+            return buckets[key]
+
         s_pending: list[str] = []
         s_admitted: list[str] = []
         s_settled: list[str] = []
         s_open_summaries: list[dict[str, Any]] = []
-        earliest_open_dt: datetime | None = None
-        ob_max_silence: float | None = None
-        ob_target_ref: str | None = None
-        ob_has_validator = bool(policy.validator_cmd or policy.validator_script)
-        ob_marked_stale = False
         highest_prio: str | None = None
         validation_failures = 0
         last_failure_reason: str | None = None
@@ -1734,17 +2082,13 @@ def compute_reporting_debt(
             for x in t_ids:
                 if x not in s_settled:
                     s_settled.append(x)
-            odt = _parse_iso_utc(ctx.get("opened_at_utc") or ctx.get("updated_at_utc"))
-            if odt is not None and (earliest_open_dt is None or odt < earliest_open_dt):
-                earliest_open_dt = odt
-            if ob_max_silence is None:
-                ob_max_silence = _finite_pos_float(ctx.get("max_silence_hours"))
-            if ob_target_ref is None and isinstance(ctx.get("target_ref"), str) and ctx["target_ref"].strip():
-                ob_target_ref = ctx["target_ref"].strip()
-            if ctx.get("validator_cmd") or ctx.get("validator_script"):
-                ob_has_validator = True
-            if ctx.get("report_stale") is True:
-                ob_marked_stale = True
+            raw_ob_tref = ctx.get("target_ref")
+            this_ob_tref = (
+                raw_ob_tref.strip()
+                if isinstance(raw_ob_tref, str) and raw_ob_tref.strip()
+                else (policy.target_ref if not has_multi_targets else None)
+            )
+            _ensure_bucket(this_ob_tref)["open_obs"].append(ob)
             prio = str(ob.get("priority_class") or "should")
             if highest_prio is None or _PRIORITY_RANK.get(prio, 0) > _PRIORITY_RANK.get(highest_prio, 0):
                 highest_prio = prio
@@ -1763,56 +2107,297 @@ def compute_reporting_debt(
                 "pending_attempt_ids": p_ids,
                 "admitted_attempt_ids": a_ids,
                 "settled_attempt_ids": t_ids,
-                "target_ref": ob_target_ref or policy.target_ref,
+                "target_ref": this_ob_tref,
+                "target_id": ctx.get("target_id") or (
+                    target_spec_by_ref[this_ob_tref]["id"]
+                    if this_ob_tref and this_ob_tref in target_spec_by_ref else None
+                ),
                 "opened_at_utc": ctx.get("opened_at_utc"),
                 "updated_at_utc": ctx.get("updated_at_utc"),
                 "last_failure_reason": fail_reason,
                 "description": ctx.get("description"),
             })
 
-        s_max_silence = (
-            policy.max_silence_hours
-            if policy.max_silence_hours is not None
-            else (
-                ob_max_silence
-                if ob_max_silence is not None
-                else _finite_pos_float(server_study_meta.get("max_silence_hours"))
+        for att in running_atts:
+            aid = str(att.get("attempt_id") or "")
+            exp = experiments_by_id.get(str(att.get("experiment_id") or ""))
+            arm_name = str(
+                (exp.get("arm_name") if isinstance(exp, Mapping) else None)
+                or att.get("arm_name")
+                or ""
+            ) or None
+            tags = extract_attempt_report_tags(attempt=att, experiment=exp, merged_cfg=merged_cfg)
+            routed = resolve_report_targets(merged_cfg, sid, arm_name, tags=tags)
+            for tspec in routed:
+                raw_tr = tspec.get("target_ref")
+                tref = raw_tr.strip() if isinstance(raw_tr, str) and raw_tr.strip() else None
+                b = _ensure_bucket(tref)
+                if aid not in b["running_att_ids"]:
+                    b["running_att_ids"].add(aid)
+                    b["running_atts"].append(att)
+
+        for rec in study_pubs:
+            p_tref = rec.get("target_ref")
+            if isinstance(p_tref, str) and p_tref.strip():
+                if p_tref.strip() in buckets or has_multi_targets or not buckets:
+                    _ensure_bucket(p_tref.strip())
+
+        if not buckets:
+            study_level_targets = resolve_report_targets(
+                merged_cfg, sid, None, tags=extract_attempt_report_tags(merged_cfg=merged_cfg),
             )
+            for tspec in study_level_targets:
+                raw_tr = tspec.get("target_ref")
+                tref = raw_tr.strip() if isinstance(raw_tr, str) and raw_tr.strip() else None
+                _ensure_bucket(tref)
+
+        study_by_target: dict[str, dict[str, Any]] = {}
+        bucket_results: list[dict[str, Any]] = []
+        single_legacy_bucket = (not has_multi_targets) and len(buckets) == 1
+
+        for b_tref in bucket_order:
+            b = buckets[b_tref]
+            b_open_obs: list[Mapping[str, object]] = b["open_obs"]
+            b_running_atts: list[Mapping[str, object]] = b["running_atts"]
+            b_has_running = bool(b_running_atts)
+            tspec = target_spec_by_ref.get(b_tref) if b_tref is not None else None
+            b_policy = policy_for_target(policy, tspec) if tspec is not None else policy
+
+            if b_tref is None:
+                b_pubs = list(study_pubs)
+            elif single_legacy_bucket:
+                b_pubs = [
+                    rec for rec in study_pubs
+                    if rec.get("target_ref") == b_tref or rec.get("target_ref") is None
+                ]
+            else:
+                b_pubs = [rec for rec in study_pubs if rec.get("target_ref") == b_tref]
+            b_last_pub = b_pubs[-1] if b_pubs else None
+            b_last_pub_dt: datetime | None = b_last_pub["_dt"] if b_last_pub is not None else None
+            b_last_pub_iso: str | None = b_last_pub["published_at_utc"] if b_last_pub is not None else None
+
+            b_earliest_running_dt: datetime | None = None
+            for att in b_running_atts:
+                for st in stages_by_att.get(str(att.get("attempt_id") or ""), ()):
+                    if str(st.get("state") or "") in _RUNNING_STAGE_STATES:
+                        dt = _parse_iso_utc(st.get("started_at_utc"))
+                        if dt is not None and (b_earliest_running_dt is None or dt < b_earliest_running_dt):
+                            b_earliest_running_dt = dt
+
+            b_pending: list[str] = []
+            b_admitted: list[str] = []
+            b_settled: list[str] = []
+            b_earliest_open_dt: datetime | None = None
+            b_ob_max_silence: float | None = None
+            b_ob_has_validator = bool(b_policy.validator_cmd or b_policy.validator_script)
+            b_ob_marked_stale = False
+            b_target_id: str | None = str(tspec["id"]) if tspec is not None and tspec.get("id") else None
+
+            for ob in b_open_obs:
+                env = ob.get("envelope") if isinstance(ob.get("envelope"), Mapping) else {}
+                ctx = env.get("context") if isinstance(env.get("context"), Mapping) else {}
+                for x in _dedupe_str_list(
+                    ctx.get("pending_attempt_ids") if isinstance(ctx.get("pending_attempt_ids"), (list, tuple)) else ()
+                ):
+                    if x not in b_pending:
+                        b_pending.append(x)
+                for x in _dedupe_str_list(
+                    ctx.get("admitted_attempt_ids") if isinstance(ctx.get("admitted_attempt_ids"), (list, tuple)) else ()
+                ):
+                    if x not in b_admitted:
+                        b_admitted.append(x)
+                for x in _dedupe_str_list(
+                    ctx.get("settled_attempt_ids") if isinstance(ctx.get("settled_attempt_ids"), (list, tuple)) else ()
+                ):
+                    if x not in b_settled:
+                        b_settled.append(x)
+                odt = _parse_iso_utc(ctx.get("opened_at_utc") or ctx.get("updated_at_utc"))
+                if odt is not None and (b_earliest_open_dt is None or odt < b_earliest_open_dt):
+                    b_earliest_open_dt = odt
+                if b_ob_max_silence is None:
+                    b_ob_max_silence = _finite_pos_float(ctx.get("max_silence_hours"))
+                if ctx.get("validator_cmd") or ctx.get("validator_script"):
+                    b_ob_has_validator = True
+                if ctx.get("report_stale") is True:
+                    b_ob_marked_stale = True
+                if b_target_id is None and isinstance(ctx.get("target_id"), str) and ctx["target_id"].strip():
+                    b_target_id = ctx["target_id"].strip()
+
+            srv_t_meta = (
+                server_study_by_target.get(b_tref)
+                if b_tref is not None and isinstance(server_study_by_target.get(b_tref), Mapping)
+                else {}
+            )
+            if tspec is not None:
+                b_max_silence = b_policy.max_silence_hours
+            else:
+                b_max_silence = (
+                    b_policy.max_silence_hours
+                    if b_policy.max_silence_hours is not None
+                    else (
+                        b_ob_max_silence
+                        if b_ob_max_silence is not None
+                        else (
+                            _finite_pos_float(srv_t_meta.get("max_silence_hours"))
+                            if srv_t_meta
+                            else _finite_pos_float(server_study_meta.get("max_silence_hours"))
+                        )
+                    )
+                )
+
+            b_age_hours: float | None = None
+            if b_last_pub_dt is not None:
+                b_age_hours = round(max(0.0, (ref_now - b_last_pub_dt).total_seconds() / 3600.0), 2)
+            elif b_has_running and b_earliest_running_dt is not None:
+                b_age_hours = round(max(0.0, (ref_now - b_earliest_running_dt).total_seconds() / 3600.0), 2)
+            elif b_earliest_open_dt is not None:
+                b_age_hours = round(max(0.0, (ref_now - b_earliest_open_dt).total_seconds() / 3600.0), 2)
+
+            b_report_stale = bool(
+                (b_has_running or bool(b_open_obs))
+                and (
+                    (b_max_silence is not None and b_age_hours is not None and b_age_hours >= b_max_silence)
+                    or b_ob_marked_stale
+                )
+            )
+            b_has_debt = bool(b_open_obs or b_report_stale)
+            b_status = "REPORT_STALE" if b_report_stale else ("DEBT" if b_open_obs else "FRESH")
+            b_hint = _remediation_hint(sid, b_tref, has_validator_cmd=b_ob_has_validator) if b_has_debt else None
+
+            b_summary: dict[str, Any] = {
+                "target_ref": b_tref,
+                "target_id": b_target_id,
+                "study_id": sid,
+                "status": b_status,
+                "has_debt": b_has_debt,
+                "report_stale": b_report_stale,
+                "stale_severity": b_policy.stale_severity,
+                "pending_obligations_count": len(b_open_obs),
+                "open_obligation_ids": [str(o.get("obligation_id") or "") for o in b_open_obs],
+                "pending_attempt_ids": b_pending,
+                "pending_admitted_attempts": b_admitted,
+                "pending_settled_attempts": b_settled,
+                "pending_admitted_count": len(b_admitted),
+                "pending_settled_count": len(b_settled),
+                "running_attempts_count": len(b_running_atts),
+                "last_published_at_utc": b_last_pub_iso,
+                "last_publication_version": b_last_pub["version"] if b_last_pub is not None else None,
+                "last_publication_evidence_ref": b_last_pub["evidence_ref"] if b_last_pub is not None else None,
+                "never_published": b_last_pub is None,
+                "report_age_hours": b_age_hours,
+                "max_silence_hours": b_max_silence,
+                "hint": b_hint,
+                "_last_pub_dt": b_last_pub_dt,
+            }
+            bucket_results.append(b_summary)
+
+            if b_tref is not None:
+                pub_entry = {k: v for k, v in b_summary.items() if k != "_last_pub_dt"}
+                study_by_target[b_tref] = pub_entry
+                g_entry = global_by_target.get(b_tref)
+                if g_entry is None:
+                    global_by_target[b_tref] = {
+                        "target_ref": b_tref,
+                        "target_id": b_target_id,
+                        "studies": [sid],
+                        "status": b_status,
+                        "has_debt": b_has_debt,
+                        "report_stale": b_report_stale,
+                        "stale_severity": b_policy.stale_severity,
+                        "pending_obligations_count": len(b_open_obs),
+                        "pending_admitted_count": len(b_admitted),
+                        "pending_settled_count": len(b_settled),
+                        "running_attempts_count": len(b_running_atts),
+                        "last_published_at_utc": b_last_pub_iso,
+                        "last_publication_version": b_last_pub["version"] if b_last_pub is not None else None,
+                        "never_published": b_last_pub is None,
+                        "report_age_hours": b_age_hours,
+                        "max_silence_hours": b_max_silence,
+                        "hint": b_hint,
+                        "_last_pub_dt": b_last_pub_dt,
+                    }
+                else:
+                    if sid not in g_entry["studies"]:
+                        g_entry["studies"].append(sid)
+                    if b_target_id and not g_entry.get("target_id"):
+                        g_entry["target_id"] = b_target_id
+                    g_entry["pending_obligations_count"] += len(b_open_obs)
+                    g_entry["pending_admitted_count"] += len(b_admitted)
+                    g_entry["pending_settled_count"] += len(b_settled)
+                    g_entry["running_attempts_count"] += len(b_running_atts)
+                    if b_report_stale:
+                        g_entry["report_stale"] = True
+                        if b_policy.stale_severity == "error":
+                            g_entry["stale_severity"] = "error"
+                    if b_has_debt:
+                        g_entry["has_debt"] = True
+                    g_entry["status"] = (
+                        "REPORT_STALE"
+                        if g_entry["report_stale"]
+                        else ("DEBT" if g_entry["pending_obligations_count"] > 0 else "FRESH")
+                    )
+                    if b_last_pub_dt is not None and (
+                        g_entry["_last_pub_dt"] is None or b_last_pub_dt > g_entry["_last_pub_dt"]
+                    ):
+                        g_entry["_last_pub_dt"] = b_last_pub_dt
+                        g_entry["last_published_at_utc"] = b_last_pub_iso
+                        g_entry["last_publication_version"] = b_last_pub["version"]
+                        g_entry["never_published"] = False
+                    if b_age_hours is not None and (
+                        g_entry["report_age_hours"] is None or b_age_hours > g_entry["report_age_hours"]
+                    ):
+                        g_entry["report_age_hours"] = b_age_hours
+                    if b_max_silence is not None and (
+                        g_entry["max_silence_hours"] is None or b_max_silence < g_entry["max_silence_hours"]
+                    ):
+                        g_entry["max_silence_hours"] = b_max_silence
+                    if g_entry["hint"] is None and b_hint is not None:
+                        g_entry["hint"] = b_hint
+
+        stale_buckets = [b for b in bucket_results if b["report_stale"]]
+        indebted_buckets = [b for b in bucket_results if b["has_debt"]]
+        active_buckets = [b for b in bucket_results if b["running_attempts_count"] > 0 or b["has_debt"]]
+        report_stale = bool(stale_buckets)
+        has_debt = bool(open_obs or report_stale)
+        s_status = "REPORT_STALE" if report_stale else ("DEBT" if open_obs else "FRESH")
+        s_stale_sev = (
+            "error"
+            if any(b["stale_severity"] == "error" for b in stale_buckets)
+            else policy.stale_severity
         )
+
+        age_pool = stale_buckets or indebted_buckets or active_buckets or bucket_results
+        age_vals = [float(b["report_age_hours"]) for b in age_pool if b["report_age_hours"] is not None]
+        report_age_hours: float | None = max(age_vals) if age_vals else None
+
+        sil_pool = stale_buckets or indebted_buckets or active_buckets or bucket_results
+        sil_vals = [float(b["max_silence_hours"]) for b in sil_pool if b["max_silence_hours"] is not None]
+        s_max_silence: float | None = min(sil_vals) if sil_vals else policy.max_silence_hours
+
         srv_target = server_study_meta.get("target_ref")
         srv_target_str = str(srv_target) if isinstance(srv_target, str) and srv_target else None
+        primary_bucket = (
+            stale_buckets[0]
+            if stale_buckets
+            else (indebted_buckets[0] if indebted_buckets else (bucket_results[0] if bucket_results else None))
+        )
         s_target_ref = (
-            policy.target_ref
-            or ob_target_ref
+            (primary_bucket["target_ref"] if primary_bucket is not None else None)
+            or policy.target_ref
             or srv_target_str
             or (last_pub["target_ref"] if last_pub is not None else None)
         )
-
-        report_age_hours: float | None = None
-        if last_pub_dt is not None:
-            report_age_hours = round(max(0.0, (ref_now - last_pub_dt).total_seconds() / 3600.0), 2)
-        elif has_running and earliest_running_dt is not None:
-            report_age_hours = round(max(0.0, (ref_now - earliest_running_dt).total_seconds() / 3600.0), 2)
-        elif earliest_open_dt is not None:
-            report_age_hours = round(max(0.0, (ref_now - earliest_open_dt).total_seconds() / 3600.0), 2)
-
-        report_stale = bool(
-            (has_running or bool(open_obs))
-            and (
-                (s_max_silence is not None and report_age_hours is not None and report_age_hours >= s_max_silence)
-                or ob_marked_stale
-            )
+        s_hint = (
+            (primary_bucket["hint"] if primary_bucket is not None and primary_bucket.get("hint") else None)
+            or next((b["hint"] for b in indebted_buckets if b.get("hint")), None)
         )
-        has_debt = bool(open_obs or report_stale)
-        s_status = "REPORT_STALE" if report_stale else ("DEBT" if open_obs else "FRESH")
-        s_hint = _remediation_hint(sid, s_target_ref, has_validator_cmd=ob_has_validator) if has_debt else None
 
         by_study[sid] = {
             "study_id": sid,
             "status": s_status,
             "has_debt": has_debt,
             "report_stale": report_stale,
-            "stale_severity": policy.stale_severity,
+            "stale_severity": s_stale_sev,
             "auto_obligations": policy.auto_obligations,
             "pending_obligations_count": len(open_obs),
             "open_obligation_ids": [o["obligation_id"] for o in s_open_summaries],
@@ -1830,6 +2415,8 @@ def compute_reporting_debt(
             "report_age_hours": report_age_hours,
             "max_silence_hours": s_max_silence,
             "target_ref": s_target_ref,
+            "active_targets": list(study_by_target.keys()),
+            "by_target": study_by_target,
             "validation_failures": validation_failures,
             "last_failure_reason": last_failure_reason,
             "hint": s_hint,
@@ -1847,7 +2434,7 @@ def compute_reporting_debt(
                 all_settled_ids.append(x)
         if report_stale:
             any_stale = True
-            if policy.stale_severity == "error":
+            if s_stale_sev == "error":
                 stale_severity_worst = "error"
         if open_obs:
             any_open = True
@@ -1859,6 +2446,15 @@ def compute_reporting_debt(
             primary_target_ref = s_target_ref
         if primary_hint is None and s_hint is not None:
             primary_hint = s_hint
+
+    clean_global_by_target: dict[str, dict[str, Any]] = {}
+    for tref, g_entry in global_by_target.items():
+        clean_global_by_target[tref] = {k: v for k, v in g_entry.items() if k != "_last_pub_dt"}
+    stale_targets = [tref for tref, g in clean_global_by_target.items() if g.get("report_stale")]
+    if stale_targets and primary_target_ref not in stale_targets:
+        primary_target_ref = stale_targets[0]
+        if clean_global_by_target[primary_target_ref].get("hint"):
+            primary_hint = clean_global_by_target[primary_target_ref]["hint"]
 
     has_debt_overall = any_open or any_stale
     warning_code = "REPORT_STALE" if any_stale else ("REPORT_DEBT" if any_open else None)
@@ -1879,6 +2475,9 @@ def compute_reporting_debt(
         "report_age_hours": worst_age,
         "max_silence_hours": eff_max_silence,
         "target_ref": primary_target_ref,
+        "active_targets": list(clean_global_by_target.keys()),
+        "stale_targets": stale_targets,
+        "by_target": clean_global_by_target,
         "open_obligations": all_open_obs,
         "by_study": by_study,
         "hint": primary_hint,
@@ -1893,7 +2492,8 @@ def compact_reporting_debt_for_meter(debt: Mapping[str, object] | None) -> dict[
     report_stale = bool(debt.get("report_stale"))
     last_pub = debt.get("last_published_at_utc")
     max_sil = debt.get("max_silence_hours")
-    if not has_debt and not report_stale and last_pub is None and max_sil is None:
+    by_target = debt.get("by_target") if isinstance(debt.get("by_target"), Mapping) else {}
+    if not has_debt and not report_stale and last_pub is None and max_sil is None and not by_target:
         return None
     compact: dict[str, object] = {
         "status": str(debt.get("status") or ("REPORT_STALE" if report_stale else ("DEBT" if has_debt else "FRESH"))),
@@ -1906,4 +2506,10 @@ def compact_reporting_debt_for_meter(debt: Mapping[str, object] | None) -> dict[
         compact["age_h"] = debt["report_age_hours"]
     if max_sil is not None:
         compact["max_h"] = max_sil
+    if by_target:
+        compact["targets"] = {
+            str(tref)[:40]: str(tinfo.get("status") or "FRESH")
+            for tref, tinfo in list(by_target.items())[:6]
+            if isinstance(tinfo, Mapping)
+        }
     return compact

@@ -46,34 +46,62 @@ def _format_reporting_debt_section(debt: Mapping[str, Any] | None) -> str | None
     has_debt = bool(debt.get("has_debt"))
     report_stale = bool(debt.get("report_stale"))
     by_study = debt.get("by_study") if isinstance(debt.get("by_study"), Mapping) else {}
-    if not by_study and not has_debt and not report_stale and debt.get("last_published_at_utc") is None:
+    by_target = debt.get("by_target") if isinstance(debt.get("by_target"), Mapping) else {}
+    if not by_study and not by_target and not has_debt and not report_stale and debt.get("last_published_at_utc") is None:
         return None
     rows: list[list[str]] = []
     if by_study:
         for sid, info in sorted(by_study.items()):
             if not isinstance(info, Mapping):
                 continue
-            age = info.get("report_age_hours")
-            max_h = info.get("max_silence_hours")
-            age_txt = f"{float(age):.2f}h" if _is_num(age) else "—"
-            if _is_num(max_h):
-                age_txt = f"{age_txt}/{float(max_h):.1f}h"
-            rows.append([
-                str(sid)[:24],
-                str(info.get("status") or "FRESH"),
-                str(info.get("pending_obligations_count") or 0),
-                str(info.get("pending_admitted_count") or 0),
-                str(info.get("pending_settled_count") or 0),
-                str(info.get("last_published_at_utc") or "never")[:20],
-                age_txt,
-                str(info.get("target_ref") or "—")[:28],
-            ])
+            study_targets = info.get("by_target") if isinstance(info.get("by_target"), Mapping) else {}
+            if len(study_targets) > 1:
+                for tref, tinfo in study_targets.items():
+                    if not isinstance(tinfo, Mapping):
+                        continue
+                    age = tinfo.get("report_age_hours")
+                    max_h = tinfo.get("max_silence_hours")
+                    age_txt = f"{float(age):.2f}h" if _is_num(age) else "—"
+                    if _is_num(max_h):
+                        age_txt = f"{age_txt}/{float(max_h):.1f}h"
+                    rows.append([
+                        str(sid)[:24],
+                        str(tinfo.get("status") or "FRESH"),
+                        str(tinfo.get("pending_obligations_count") or 0),
+                        str(tinfo.get("pending_admitted_count") or 0),
+                        str(tinfo.get("pending_settled_count") or 0),
+                        str(tinfo.get("last_published_at_utc") or "never")[:20],
+                        age_txt,
+                        str(tref)[:28],
+                    ])
+            else:
+                age = info.get("report_age_hours")
+                max_h = info.get("max_silence_hours")
+                age_txt = f"{float(age):.2f}h" if _is_num(age) else "—"
+                if _is_num(max_h):
+                    age_txt = f"{age_txt}/{float(max_h):.1f}h"
+                rows.append([
+                    str(sid)[:24],
+                    str(info.get("status") or "FRESH"),
+                    str(info.get("pending_obligations_count") or 0),
+                    str(info.get("pending_admitted_count") or 0),
+                    str(info.get("pending_settled_count") or 0),
+                    str(info.get("last_published_at_utc") or "never")[:20],
+                    age_txt,
+                    str(info.get("target_ref") or "—")[:28],
+                ])
     else:
         age = debt.get("report_age_hours", debt.get("age_h"))
         max_h = debt.get("max_silence_hours", debt.get("max_h"))
         age_txt = f"{float(age):.2f}h" if _is_num(age) else "—"
         if _is_num(max_h):
             age_txt = f"{age_txt}/{float(max_h):.1f}h"
+        compact_targets = debt.get("targets") if isinstance(debt.get("targets"), Mapping) else {}
+        t_label = (
+            ", ".join(f"{k}:{v}" for k, v in compact_targets.items())[:28]
+            if compact_targets
+            else str(debt.get("target_ref") or "—")[:28]
+        )
         rows.append([
             "—",
             str(debt.get("status") or ("REPORT_STALE" if report_stale else ("DEBT" if has_debt else "FRESH"))),
@@ -82,7 +110,7 @@ def _format_reporting_debt_section(debt: Mapping[str, Any] | None) -> str | None
             str(debt.get("pending_settled_count", debt.get("settled", 0)) or 0),
             str(debt.get("last_published_at_utc") or "never")[:20],
             age_txt,
-            str(debt.get("target_ref") or "—")[:28],
+            t_label,
         ])
     cols = ["STUDY", "STATUS", "OPEN_OBS", "ADMITTED", "SETTLED", "LAST_PUBLISHED", "AGE/MAX", "TARGET"]
     lines = [
@@ -90,11 +118,24 @@ def _format_reporting_debt_section(debt: Mapping[str, Any] | None) -> str | None
         _render_grid(cols, rows),
     ]
     if report_stale:
-        age_v = debt.get("report_age_hours", debt.get("age_h"))
-        max_v = debt.get("max_silence_hours", debt.get("max_h"))
-        age_disp = f"{float(age_v):.2f}h" if _is_num(age_v) else "overdue"
-        max_disp = f"{float(max_v):.1f}h" if _is_num(max_v) else "threshold"
-        lines.append(f"WARN: REPORT_STALE (age={age_disp} >= {max_disp})")
+        stale_t_rows = [
+            (str(tref), tinfo)
+            for tref, tinfo in by_target.items()
+            if isinstance(tinfo, Mapping) and tinfo.get("report_stale")
+        ]
+        if stale_t_rows:
+            for tref, tinfo in stale_t_rows:
+                age_v = tinfo.get("report_age_hours")
+                max_v = tinfo.get("max_silence_hours")
+                age_disp = f"{float(age_v):.2f}h" if _is_num(age_v) else "overdue"
+                max_disp = f"{float(max_v):.1f}h" if _is_num(max_v) else "threshold"
+                lines.append(f"WARN: REPORT_STALE [{tref}] (age={age_disp} >= {max_disp})")
+        else:
+            age_v = debt.get("report_age_hours", debt.get("age_h"))
+            max_v = debt.get("max_silence_hours", debt.get("max_h"))
+            age_disp = f"{float(age_v):.2f}h" if _is_num(age_v) else "overdue"
+            max_disp = f"{float(max_v):.1f}h" if _is_num(max_v) else "threshold"
+            lines.append(f"WARN: REPORT_STALE (age={age_disp} >= {max_disp})")
     if debt.get("hint"):
         lines.append(f"HINT: {debt['hint']}")
     return "\n".join(lines)
@@ -117,7 +158,10 @@ def _format_reporting_debt_banner(debt: Mapping[str, Any] | None) -> str | None:
     max_h = debt.get("max_silence_hours")
     if _is_num(age):
         parts.append(f"age={float(age):.2f}h" + (f"/{float(max_h):.1f}h" if _is_num(max_h) else ""))
-    if debt.get("target_ref"):
+    active_targets = debt.get("active_targets")
+    if isinstance(active_targets, Sequence) and not isinstance(active_targets, str) and len(active_targets) > 1:
+        parts.append(f"targets={','.join(str(t) for t in active_targets)}")
+    elif debt.get("target_ref"):
         parts.append(f"target={debt['target_ref']}")
     banner = f"{tag}: " + " | ".join(parts)
     if debt.get("hint"):
