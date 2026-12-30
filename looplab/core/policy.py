@@ -1029,6 +1029,7 @@ class ReportingPolicy:
     priority_on_settle: d.PriorityClass = d.PriorityClass.MUST
     priority_on_stale: d.PriorityClass = d.PriorityClass.MUST
     stale_severity: str = "warning"
+    review_every_settled_attempts: int | None = None
 
 
 def _utc_iso(value: datetime | None = None) -> str:
@@ -1151,8 +1152,23 @@ def resolve_reporting_policy(
     """Resolve effective universal reporting obligation & freshness policy for a study."""
     merged = _merge_reporting_dict(reporting_config, revision)
     auto_obligations = bool(merged.get("auto_obligations") is True)
-    on_admit = merged.get("on_admit") is not False
-    on_settle = merged.get("on_settle") is not False
+    raw_on_admit = merged.get("on_admit")
+    if raw_on_admit is None:
+        raw_on_admit = merged.get("trigger_on_admitted")
+    raw_on_settle = merged.get("on_settle")
+    if raw_on_settle is None:
+        raw_on_settle = merged.get("trigger_on_settled")
+    on_admit = raw_on_admit is not False
+    on_settle = raw_on_settle is not False
+
+    raw_rev_cadence = merged.get("review_every_settled_attempts")
+    if raw_rev_cadence is None:
+        raw_rev_cadence = merged.get("redteam_every_settled_attempts")
+    review_every_settled_attempts = (
+        int(raw_rev_cadence)
+        if type(raw_rev_cadence) is int and raw_rev_cadence > 0
+        else None
+    )
 
     raw_silence = merged.get("max_silence_hours")
     if raw_silence is None:
@@ -1193,6 +1209,7 @@ def resolve_reporting_policy(
         priority_on_settle=prio_settle,
         priority_on_stale=prio_stale,
         stale_severity=stale_severity,
+        review_every_settled_attempts=review_every_settled_attempts,
     )
 
 
@@ -1780,7 +1797,7 @@ def compute_reporting_debt(
             report_age_hours = round(max(0.0, (ref_now - earliest_open_dt).total_seconds() / 3600.0), 2)
 
         report_stale = bool(
-            has_running
+            (has_running or bool(open_obs))
             and (
                 (s_max_silence is not None and report_age_hours is not None and report_age_hours >= s_max_silence)
                 or ob_marked_stale

@@ -507,6 +507,10 @@ class KernelService:
             return None, False
         policy = rep_mod.resolve_reporting_policy(self._reporting_config, revision)
         if not force:
+            if study.state in {d.StudyState.ABORTING, d.StudyState.ABORTED}:
+                return None, False
+            if attempt is not None and attempt.attempt_kind == "eval":
+                return None, False
             if not policy.auto_obligations:
                 return None, False
             if reason == "attempt_admitted" and not policy.on_admit:
@@ -3305,9 +3309,20 @@ class KernelService:
                 ),)
             changes = d.AuthorityChanges(studies=(study,))
             outbox = ()
+            extra_obligations: list[d.Obligation] = []
             if begin and abort:
                 attempts, stages, outbox = self._abort(snapshot, study, key)
                 changes = replace(changes, attempts=attempts, stages=stages)
+            if abort or request.skip_report_obligations or bool(request.force_reason):
+                for ob_row in snapshot.obligations:
+                    if (
+                        ob_row.study_id == study.study_id
+                        and ob_row.kind == "report_publication"
+                        and ob_row.state not in self._rules.state_machine.TERMINAL_OBLIGATIONS
+                    ):
+                        extra_obligations.append(
+                            self._rules.state_machine.transition_obligation(ob_row, d.ObligationState.CANCELLED)
+                        )
             if begin and not abort and revision.publishers:
                 publications = []
                 for target_id in dict.fromkeys(revision.publishers):
@@ -3322,19 +3337,39 @@ class KernelService:
                                               "looplab.human_approval/v1", context)
                     publications.append(d.Obligation(ob_id, study.namespace_id, study.study_id, "publish", envelope,
                                                      acceptance=d.AcceptanceMode.HUMAN_APPROVAL))
-                changes = replace(changes, obligations=tuple(publications))
+                extra_obligations.extend(publications)
+            if extra_obligations:
+                changes = replace(changes, obligations=tuple(extra_obligations))
             changes, terminal = self._settle_study(snapshot, changes, study, key, access, time)
             current = changes.studies[0]
+            projected_after = self._project(snapshot, changes)
             blockers = () if terminal else self._rules.state_machine.completion_blockers(
-                self._project(snapshot, changes), study, abort=abort,
+                projected_after, study, abort=abort,
             )
             result_body: dict[str, object] = {"study": current, "blockers": blockers}
+            finish_warnings: list[str] = []
             if not abort and pending_verdicts:
                 result_body["pending_verdict_attempts"] = pending_verdicts
-                result_body["warnings"] = [
+                finish_warnings.append(
                     f"{len(pending_verdicts)} settled attempt(s) still have PENDING scientific_assessment "
                     f"({', '.join(pending_verdicts[:5])}). Post-run SubmitVerdict remains open on COMPLETED studies."
-                ]
+                )
+            blocking_rep_obs = [
+                ob_row.obligation_id for ob_row in projected_after.obligations
+                if ob_row.study_id == study.study_id
+                and ob_row.kind == "report_publication"
+                and ob_row.obligation_id in blockers
+            ]
+            if not abort and blocking_rep_obs:
+                result_body["pending_report_obligations"] = blocking_rep_obs
+                finish_warnings.append(
+                    f"Study {study.study_id!r} entered DRAINING waiting for report_publication "
+                    f"({', '.join(blocking_rep_obs)}). Run 'll report record --study {study.study_id} ...' "
+                    f"to complete automatically, or 'll finish {study.study_id} --no-require-report' "
+                    f"(or '--force-reason ...') to close immediately."
+                )
+            if finish_warnings:
+                result_body["warnings"] = finish_warnings
             return result_body, events + terminal, changes, outbox
 
         return self._write("finish", request, access, request.study_id, apply).receipt

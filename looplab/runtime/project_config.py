@@ -266,15 +266,25 @@ def load_project_templates(workspace: Path) -> dict[str, Path]:
 def _validate_reporting_fields(doc: Mapping[str, object], filename: str) -> None:
     from math import isfinite
 
-    for bkey in ("auto_obligations", "on_admit", "on_settle", "require_validator_pass"):
+    for bkey in (
+        "auto_obligations", "on_admit", "on_settle",
+        "trigger_on_admitted", "trigger_on_settled", "require_validator_pass",
+    ):
         if bkey in doc and doc[bkey] is not None and type(doc[bkey]) is not bool:
             raise ProtocolError(ErrorCode.INVALID_REQUEST, f"{filename}: {bkey!r} must be a boolean")
-    for hkey in ("max_silence_hours", "stale_report_hours"):
+    for hkey in ("max_silence_hours", "stale_report_hours", "validator_timeout_s"):
         if hkey in doc and doc[hkey] is not None and doc[hkey] is not False:
             val = doc[hkey]
             if type(val) not in (int, float) or not isfinite(float(val)) or float(val) < 0.0:
                 raise ProtocolError(
                     ErrorCode.INVALID_REQUEST, f"{filename}: {hkey!r} must be a nonnegative finite number or false",
+                )
+    for ikey in ("review_every_settled_attempts", "redteam_every_settled_attempts"):
+        if ikey in doc and doc[ikey] is not None and doc[ikey] is not False:
+            ival = doc[ikey]
+            if type(ival) is not int or ival < 0:
+                raise ProtocolError(
+                    ErrorCode.INVALID_REQUEST, f"{filename}: {ikey!r} must be a nonnegative integer or false",
                 )
     if "stale_severity" in doc and doc["stale_severity"] is not None:
         sev = str(doc["stale_severity"]).strip().lower()
@@ -399,6 +409,31 @@ def load_project_gates(workspace: Path) -> dict[str, dict[str, object]]:
     return found
 
 
+def load_project_default_gate_id(workspace: Path) -> str | None:
+    """Return configured `default_gate` from `.looplab/gates.yaml` (or sole discovered gate ID)."""
+    cfg_dir = locate_project_config_dir(workspace)
+    if cfg_dir is None:
+        return None
+    gates_file = cfg_dir / "gates.yaml"
+    discovered = load_project_gates(workspace)
+    if not discovered:
+        return None
+    if gates_file.exists():
+        doc = _read_yaml_object(gates_file)
+        raw_def = doc.get("default_gate")
+        if isinstance(raw_def, str) and raw_def.strip():
+            def_id = raw_def.strip()
+            if def_id not in discovered:
+                raise ProtocolError(
+                    ErrorCode.INVALID_REQUEST,
+                    f"gates.yaml default_gate {def_id!r} not found in discovered gates {sorted(discovered)}",
+                )
+            return def_id
+    if len(discovered) == 1:
+        return next(iter(discovered))
+    return None
+
+
 def load_project_snapshot_config(workspace: Path) -> dict[str, object]:
     """Load optional .looplab/snapshot.yaml (explicit snapshot_include allowlist for untracked artifacts)."""
     cfg_dir = locate_project_config_dir(workspace)
@@ -463,6 +498,7 @@ __all__ = [
     "SNAPSHOT_SCHEMA_ID",
     "compute_closure_digest",
     "discover_project_config",
+    "load_project_default_gate_id",
     "load_project_doctor",
     "load_project_evaluators",
     "load_project_gates",

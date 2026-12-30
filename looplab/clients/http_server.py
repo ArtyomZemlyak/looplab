@@ -433,7 +433,12 @@ def evaluate_verdict_on_service(
             },
         })
 
-    raw_receipt = canonical_json(gate_eval)
+    raw_receipt = canonical_json({
+        "schema": "looplab.gate_receipt/v1",
+        "study_id": resolved_study,
+        "attempt_id": resolved_aid,
+        "gate_evaluation": gate_eval,
+    })
     receipt_sha = sha256(raw_receipt).hexdigest()
     if service.artifacts is None:
         raise ProtocolError(ErrorCode.EXECUTION_UNKNOWN, "Server artifact store is unavailable for gate_receipt")
@@ -561,6 +566,9 @@ def create_app(service: KernelService, *, auth: HeaderAuth | None = None) -> Fas
         state_dir = getattr(app.state, "state_dir", None)
         if state_dir is not None:
             body["state_dir"] = str(state_dir)
+        workspace = getattr(app.state, "workspace", None)
+        if workspace is not None:
+            body["workspace"] = str(workspace)
         return json_response(body)
 
     @app.get("/api/attempts/{attempt_id}/logs", include_in_schema=False)

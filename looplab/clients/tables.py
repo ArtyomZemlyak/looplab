@@ -334,6 +334,28 @@ def format_knowledge_table(body: Mapping[str, Any]) -> str:
 
 
 def format_verdict_eval_table(body: Mapping[str, Any]) -> str:
+    if body.get("schema") == "looplab.gate_batch_receipt/v1":
+        header = (
+            f"Batch Gate {body.get('gate_id')!r}: pending={body.get('total_pending', 0)}, "
+            f"evaluated={body.get('evaluated_count', 0)}, recorded={body.get('recorded_count', 0)} "
+            f"(pass={body.get('passed_count', 0)}, fail={body.get('failed_count', 0)}, "
+            f"missing={body.get('missing_count', 0)})"
+        )
+        items = [r for r in (body.get("results") or ()) if isinstance(r, Mapping)]
+        if not items:
+            return header
+        rows = [
+            [
+                str(r.get("study_id") or "—")[:20],
+                str(r.get("attempt_id") or "—")[:24],
+                str(r.get("arm_name") or "—")[:24],
+                str(r.get("gate_status") or "—"),
+                str(r.get("decision") or ("SKIPPED" if r.get("gate_status") == "MISSING" else "—")),
+                "yes" if r.get("recorded_verdict") else "no",
+            ]
+            for r in items
+        ]
+        return header + "\n" + _render_grid(["STUDY", "ATTEMPT", "ARM", "GATE", "DECISION", "RECORDED"], rows)
     ge = body.get("gate_evaluation") if isinstance(body.get("gate_evaluation"), Mapping) else body
     header = (
         f"Gate {ge.get('gate_id')!r} on {body.get('attempt_id') or 'candidate'}: "
@@ -426,7 +448,10 @@ def format_reply_table(verb: str, body: Mapping[str, Any]) -> str:
         return format_queue_table(body)
     if verb == "knowledge" and "items" in body:
         return format_knowledge_table(body)
-    if verb == "verdict" and ("gate_evaluation" in body or body.get("schema") == "looplab.gate_receipt/v1"):
+    if verb == "verdict" and (
+        "gate_evaluation" in body
+        or body.get("schema") in {"looplab.gate_receipt/v1", "looplab.gate_batch_receipt/v1"}
+    ):
         return format_verdict_eval_table(body)
     return canonical_json(body).decode()
 

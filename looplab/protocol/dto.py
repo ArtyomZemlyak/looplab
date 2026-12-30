@@ -628,16 +628,24 @@ def experiment_strategy_defaults(
         if not isinstance(rpol, Mapping):
             raise ValueError("reporting_policy must be a JSON object")
         allowed_rpol = {
-            "auto_obligations", "enabled", "on_admit", "on_settle", "max_silence_hours",
-            "stale_report_hours", "target_ref", "connector_id", "validator_cmd", "validator_script",
-            "renderer_script", "require_validator_pass", "priority_on_admit", "priority_on_settle",
-            "priority_on_stale", "stale_severity",
+            "auto_obligations", "enabled", "on_admit", "on_settle", "trigger_on_admitted",
+            "trigger_on_settled", "max_silence_hours", "stale_report_hours",
+            "redteam_every_settled_attempts", "validator_timeout_s", "target_ref", "connector_id",
+            "validator_cmd", "validator_script", "renderer_script", "require_validator_pass",
+            "priority_on_admit", "priority_on_settle", "priority_on_stale", "stale_severity",
         }
         if set(rpol) - allowed_rpol:
             raise ValueError("Unknown field in reporting_policy")
-        for bkey in ("auto_obligations", "enabled", "on_admit", "on_settle", "require_validator_pass"):
+        for bkey in (
+            "auto_obligations", "enabled", "on_admit", "on_settle",
+            "trigger_on_admitted", "trigger_on_settled", "require_validator_pass",
+        ):
             if bkey in rpol and type(rpol[bkey]) is not bool:
                 raise ValueError(f"reporting_policy.{bkey} must be a boolean")
+        if "redteam_every_settled_attempts" in rpol and rpol["redteam_every_settled_attempts"] is not None:
+            rt_n = rpol["redteam_every_settled_attempts"]
+            if type(rt_n) is not int or rt_n < 0:
+                raise ValueError("reporting_policy.redteam_every_settled_attempts must be a nonnegative integer")
     return result
 
 

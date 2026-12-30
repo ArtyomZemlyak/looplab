@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import io
 import json
@@ -835,3 +836,323 @@ def test_v272_publisher_yaml_strategy_policy_and_legacy_db_compat(
     _chk(parsed_srv.auto_report_obligations is True, "serve --auto-report-obligations failed")
     _chk(parsed_srv.report_max_silence_hours == pytest.approx(2.5), "serve --report-max-silence-hours failed")
     _chk(parsed_srv.report_target_ref == "wiki:served-report", "serve --report-target-ref failed")
+
+
+def test_v272_basket1_workspace_timeout_risk_batch_verdict_and_fast_finish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Basket-1 fixes: /api/health workspace, TIMEOUT_RISK unlatching, --all-pending verdicts, fast finish."""
+    state_dir = tmp_path / "state_b1"
+    ws = tmp_path / "project_repo"
+    scratch_cwd = tmp_path / "scratch_cwd"
+    scratch_cwd.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("LOOPLAB_STATE_DIR", str(state_dir))
+    monkeypatch.delenv("LOOPLAB_WORKSPACE", raising=False)
+    monkeypatch.delenv("LOOPLAB_PROJECT_DIR", raising=False)
+
+    # Dynamic CPU evaluator producing PASS on arm-pass/arm-pass2 and FAIL on arm-low
+    eval_body = (
+        "import json, os, pathlib\n"
+        "aid = os.environ.get('LOOPLAB_ATTEMPT_ID', '')\n"
+        "val = 0.50 if 'arm-low' in aid else 0.95\n"
+        "pathlib.Path(os.environ['LOOPLAB_METRICS_PATH']).write_text(json.dumps({'score': val}))\n"
+    )
+    _setup_workspace(
+        ws,
+        eval_script_body=eval_body,
+        reporting_doc={
+            "schema_version": "looplab.reporting/v1",
+            "auto_obligations": True,
+            "trigger_on_admitted": True,
+            "trigger_on_settled": True,
+            "redteam_every_settled_attempts": 4,
+            "max_silence_hours": 3.0,
+            "target_ref": "wiki:basket1-report",
+        },
+    )
+    (ws / ".looplab" / "gates.yaml").write_text(
+        yaml.safe_dump({
+            "schema_version": "looplab.gates/v1",
+            "default_gate": "main_gate_v1",
+            "gates": {
+                "main_gate_v1": {
+                    "description": "Primary quality gate",
+                    "require_valid_measurement": True,
+                    "blocks": [{
+                        "id": "guardrails",
+                        "checks": [{"id": "G01_score", "expr": "metrics.score >= 0.80"}],
+                    }],
+                },
+            },
+        }, sort_keys=False),
+        encoding="utf-8",
+    )
+    (ws / "fit_val.py").write_text(
+        "import os, pathlib, sys\n"
+        "out = pathlib.Path(os.environ['LOOPLAB_OUT_DIR'])\n"
+        "out.mkdir(parents=True, exist_ok=True)\n"
+        "(out / 'val.txt').write_text(sys.argv[1], encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+
+    # External dataset symlink living inside scratch_cwd (must NOT be misclassified as inside project_repo!)
+    ext_data_real = scratch_cwd / "real_dataset"
+    ext_data_real.mkdir(parents=True, exist_ok=True)
+    ext_symlink = scratch_cwd / "dataset_symlink"
+    ext_symlink.symlink_to(ext_data_real)
+
+    ext_recipe = scratch_cwd / "wave_recipe.json"
+    ext_recipe.write_text(
+        json.dumps({
+            "schema_version": RECIPE_SCHEMA_V23,
+            "study_id": "s-b1",
+            "eval_contract_id": "cpu_eval",
+            "arms": [
+                {
+                    "arm_id": "arm-pass",
+                    "stages": [
+                        {
+                            "id": "fit",
+                            "role": "fit",
+                            "argv": ["python3", "fit_val.py", "0.95", "--data", str(ext_symlink)],
+                            "resources": {"cpu_cores": 1},
+                        },
+                        {"id": "score", "role": "score", "needs": ["fit"], "evaluator_ref": "contract:cpu_eval"},
+                    ],
+                },
+                {
+                    "arm_id": "arm-pass2",
+                    "stages": [
+                        {
+                            "id": "fit",
+                            "role": "fit",
+                            "argv": ["python3", "fit_val.py", "0.95", "--data", str(ext_symlink)],
+                            "resources": {"cpu_cores": 1},
+                        },
+                        {"id": "score", "role": "score", "needs": ["fit"], "evaluator_ref": "contract:cpu_eval"},
+                    ],
+                },
+                {
+                    "arm_id": "arm-low",
+                    "stages": [
+                        {
+                            "id": "fit",
+                            "role": "fit",
+                            "argv": ["python3", "fit_val.py", "0.50", "--data", str(ext_symlink)],
+                            "resources": {"cpu_cores": 1},
+                        },
+                        {"id": "score", "role": "score", "needs": ["fit"], "evaluator_ref": "contract:cpu_eval"},
+                    ],
+                },
+            ],
+        }),
+        encoding="utf-8",
+    )
+
+    current_time = [datetime(2026, 12, 30, 9, 0, 0, tzinfo=timezone.utc)]
+    sim_inv = SimulatedAcceleratorProvider("nvidia", count=2, cpu_cores=8, ram_mib=32000)
+
+    with build_local_runtime(
+        state_dir, volatile_demo=True, workspace=ws, inventory_provider=sim_inv, clock=lambda: current_time[0],
+    ) as runtime:
+        client = LoopLabClient(runtime.service, runtime.owner)
+
+        # (1) Verify GET /api/health returns daemon workspace
+        auth = HeaderAuth(owners={"tok-owner": runtime.owner})
+        app = runtime.create_http_app(auth=auth)
+        with TestClient(app) as http_client:
+            r_health = http_client.get("/api/health", headers={"X-LoopLab-Owner": "tok-owner"})
+            _chk(r_health.status_code == 200, f"/api/health failed: {r_health.text}")
+            _chk(
+                r_health.json().get("workspace") == str(ws.resolve()),
+                f"Missing workspace in health: {r_health.json()}",
+            )
+
+        # Move cwd into scratch_cwd (no .looplab, no .git) and omit --workspace everywhere!
+        monkeypatch.chdir(scratch_cwd)
+
+        rc_st, _ = _run_cli(
+            ["start", "s-b1", "--preset", "classic-ml-fast", "--contract", "cpu_eval", "--json"],
+            client=client,
+        )
+        _chk(rc_st == 0, "ll start without --workspace failed to resolve daemon workspace")
+
+        rc_doc0, doc0 = _run_cli(["doctor", "--json"], client=client)
+        _chk(rc_doc0 == 0, f"ll doctor from scratch_cwd failed: {doc0}")
+        pc_chk = next((c for c in doc0["checks"] if c["check"] == "project_config"), None)
+        _chk(
+            pc_chk is not None and pc_chk.get("config_dir") == str((ws / ".looplab").resolve()),
+            f"ll doctor did not auto-resolve daemon .looplab/: {pc_chk}",
+        )
+        _chk("main_gate_v1" in pc_chk.get("gates", ()), f"ll doctor missed gates.yaml: {pc_chk}")
+
+        # Preview & submit recipe from scratch_cwd with symlink into scratch_cwd -> passes cleanly!
+        rc_prev, prev_body = _run_cli(
+            ["submit", "--recipe", str(ext_recipe), "--preview", "--json"], client=client,
+        )
+        _chk(
+            rc_prev == 0 and prev_body.get("ready") is True and prev_body.get("errors") == [],
+            f"submit --preview failed from scratch_cwd: {prev_body}",
+        )
+
+        rc_sub, sub_body = _run_cli(["submit", "--recipe", str(ext_recipe), "--json"], client=client)
+        _chk(rc_sub == 0, f"submit --recipe failed from scratch_cwd: {sub_body}")
+        aid_pass = sub_body["arms"]["arm-pass"]["response"]["attempt"]["attempt_id"]
+        aid_pass2 = sub_body["arms"]["arm-pass2"]["response"]["attempt"]["attempt_id"]
+        aid_low = sub_body["arms"]["arm-low"]["response"]["attempt"]["attempt_id"]
+
+        runtime.supervisor._interval = 0.04
+        runtime.supervisor.start()
+        try:
+            client.wait(targets=[aid_pass, aid_pass2, aid_low], timeout_s=20.0)
+        finally:
+            _chk(runtime.supervisor.stop(timeout_s=5.0), "supervisor stop failed")
+        for _ in range(5):
+            runtime.supervisor.tick()
+
+        # (2) Fix 3: Batch verdict backfill `ll verdict evaluate --all-pending --record` using default_gate!
+        rc_vb, vb_body = _run_cli(["verdict", "evaluate", "--all-pending", "--record", "--json"], client=client)
+        _chk(rc_vb == 0, f"verdict evaluate --all-pending --record failed: {vb_body}")
+        _chk(vb_body.get("gate_id") == "main_gate_v1", f"Expected default_gate main_gate_v1, got {vb_body}")
+        _chk(vb_body.get("recorded_count") == 3, f"Expected 3 verdicts recorded, got {vb_body}")
+        _chk(vb_body.get("passed_count") == 2 and vb_body.get("failed_count") == 1, f"Unexpected counts: {vb_body}")
+
+        snap_v = client.status(study_id="s-b1", detail="full")
+        by_aid = {a["attempt_id"]: a for a in snap_v["attempts"]}
+        _chk(by_aid[aid_pass]["scientific_assessment"] == "GO", f"Expected GO on arm-pass: {by_aid[aid_pass]}")
+        _chk(by_aid[aid_pass2]["scientific_assessment"] == "GO", f"Expected GO on arm-pass2: {by_aid[aid_pass2]}")
+        _chk(by_aid[aid_low]["scientific_assessment"] == "INCONCLUSIVE", f"Expected INCONCLUSIVE: {by_aid[aid_low]}")
+
+        # (3) Settled unpublished debt exceeding max_silence_hours STILL flags REPORT_STALE!
+        current_time[0] += timedelta(hours=3, minutes=20)
+        snap_overdue = client.status(study_id="s-b1", detail="full")
+        _chk(
+            snap_overdue["reporting_debt"]["report_stale"] is True,
+            f"Settled unpublished debt >3h must stay REPORT_STALE: {snap_overdue['reporting_debt']}",
+        )
+
+        # (4) Fast study close via `ll finish s-b1 --no-require-report` completes immediately & clears debt!
+        rc_fin_hold, fin_hold = _run_cli(["finish", "s-b1", "--summary", "Hold check", "--json"], client=client)
+        _chk(rc_fin_hold == 0, f"finish failed: {fin_hold}")
+        _chk(fin_hold["response"]["study"]["state"] == "DRAINING", "Default finish should hold DRAINING on MUST report")
+        _chk(bool(fin_hold["response"].get("pending_report_obligations")), "Expected pending_report_obligations hint")
+
+        rc_fin_fast, fin_fast = _run_cli(
+            ["finish", "s-b1", "--no-require-report", "--summary", "Fast close", "--json"], client=client,
+        )
+        _chk(rc_fin_fast == 0, f"fast finish --no-require-report failed: {fin_fast}")
+        _chk(
+            fin_fast["response"]["study"]["state"] == "COMPLETED",
+            f"Expected COMPLETED after --no-require-report, got {fin_fast}",
+        )
+        snap_closed = client.status(study_id="s-b1", detail="full")
+        _chk(snap_closed["reporting_debt"]["has_debt"] is False, "Cancelled report obligation must clear debt")
+
+        # (5) Fix 2: TIMEOUT_RISK 120s/20-step warmup filter AND explicit unlatching else-branch!
+        rc_s2, _ = _run_cli(
+            ["start", "s-trisk", "--preset", "classic-ml-fast", "--contract", "cpu_eval", "--json"], client=client,
+        )
+        _chk(rc_s2 == 0, "start s-trisk failed")
+        (ws / "noop_long.py").write_text("print('ok')\n", encoding="utf-8")
+        rep_tr = submit_multi_arm(client, {
+            "schema_version": RECIPE_SCHEMA_V23,
+            "study_id": "s-trisk",
+            "eval_contract_id": "cpu_eval",
+            "arms": [{
+                "arm_id": "arm-tr",
+                "stages": [{
+                    "id": "fit",
+                    "role": "fit",
+                    "argv": ["python3", "noop_long.py"],
+                    "timeout_s": 54000,
+                    "resources": {"cpu_cores": 1},
+                }],
+            }],
+        }, workspace=ws)
+        tr_inv = rep_tr["arm-tr"].body["response"]["stages"][0]["invocation_key"]
+        tr_aid = rep_tr["arm-tr"].body["response"]["attempt"]["attempt_id"]
+
+        snap_tr0 = runtime.authority.snapshot(d.AuthorityQuery(runtime.namespace_id, "s-trisk"), runtime.owner)
+        st_tr = next(s for s in snap_tr0.stages if s.invocation_key == tr_inv)
+        plan_tr = runtime.allocator.plan(st_tr.spec.resources, runtime.allocator.inventory(d.PoolRef("local")))
+        _chk(isinstance(plan_tr, d.AllocationPlan), "alloc plan failed")
+        res_tr = runtime.allocator.reserve(plan_tr, d.ActionKey(d.content_digest(("place", tr_inv))))
+        bnd_tr = runtime.isolation.prepare(
+            d.BoundaryPlan(
+                d.IsolationRequest(d.IsolationContour.L0, (), st_tr.spec.resources),
+                tr_inv,
+                d.ExecutionFence(snap_tr0.store_incarnation_id, 1),
+            ),
+            d.ActionKey(d.content_digest(("bnd", tr_inv))),
+        )
+        att_tr = runtime.isolation.attest(bnd_tr.ref, bnd_tr.nonce)
+        gr_tr = runtime.service.grant_stage(
+            d.StagePlacement(tr_inv, res_tr, bnd_tr, att_tr, snap_tr0.store_incarnation_id, "gr-tr"),
+            runtime.owner,
+        )
+        tr_fence = gr_tr.response["grant"].fence
+        exec_ref = d.ExecutionRef(tr_inv, "pid:9191", "boot-tr")
+        runtime.service.observe_stage(
+            d.StageUpdate(d.ExecutionObservation(tr_inv, tr_fence, d.StageState.STARTING, ref=exec_ref), "tr-s"),
+            runtime.owner,
+        )
+        runtime.service.observe_stage(
+            d.StageUpdate(d.ExecutionObservation(tr_inv, tr_fence, d.StageState.RUNNING, ref=exec_ref), "tr-r"),
+            runtime.owner,
+        )
+
+        prog_holder: list[dict[str, Any]] = []
+        monkeypatch.setattr(
+            runtime.supervisor, "_reconcile",
+            lambda st: (replace(st, state=d.StageState.RUNNING), 0),
+        )
+        monkeypatch.setattr(
+            runtime.supervisor._stage_files, "read_live_progress",
+            lambda st, log_path=None: dict(prog_holder[0]),
+        )
+        monkeypatch.setattr(runtime.supervisor, "_utcnow", lambda: current_time[0])
+        runtime.supervisor._progress_interval_s = 0.0
+
+        # Step 5 (<20 steps and elapsed=15s < 120s) with huge warmup eta_s=155000 -> warmup filter suppresses risk!
+        current_time[0] += timedelta(seconds=15)
+        prog_holder[:] = [{"stage_id": "fit", "step": 5, "total_steps": 16000, "sec_per_step": 9.7, "eta_s": 155000.0}]
+        runtime.supervisor._observe_active(snap_tr0.store_incarnation_id, [])
+        att_w = next(
+            a for a in client.status(study_id="s-trisk", detail="full")["attempts"] if a["attempt_id"] == tr_aid
+        )
+        _chk(
+            att_w["progress"].get("timeout_risk") is False,
+            f"Warmup step 5 must NOT latch timeout_risk: {att_w['progress']}",
+        )
+
+        # Step 50 (past warmup!) with high eta_s=60000 (> 0.9 * 53800) -> timeout_risk=True!
+        current_time[0] += timedelta(seconds=200)
+        prog_holder[:] = [{"stage_id": "fit", "step": 50, "total_steps": 16000, "sec_per_step": 3.8, "eta_s": 60000.0}]
+        runtime.supervisor._observe_active(snap_tr0.store_incarnation_id, [])
+        att_hi = next(
+            a for a in client.status(study_id="s-trisk", detail="full")["attempts"] if a["attempt_id"] == tr_aid
+        )
+        _chk(
+            att_hi["progress"].get("timeout_risk") is True,
+            f"Step 50 overrun must set timeout_risk=True: {att_hi['progress']}",
+        )
+
+        # Step 100 with healthy eta_s=28000 (<= 0.9 * 53700) -> timeout_risk MUST unlatch back to False!
+        current_time[0] += timedelta(seconds=90)
+        prog_holder[:] = [{"stage_id": "fit", "step": 100, "total_steps": 16000, "sec_per_step": 1.8, "eta_s": 28000.0}]
+        runtime.supervisor._observe_active(snap_tr0.store_incarnation_id, [])
+        att_ok = next(
+            a for a in client.status(study_id="s-trisk", detail="full")["attempts"] if a["attempt_id"] == tr_aid
+        )
+        _chk(
+            att_ok["progress"].get("timeout_risk") is False,
+            f"Healthy ETA failed to unlatch timeout_risk! {att_ok['progress']}",
+        )
+        _chk(
+            att_ok["progress"].get("recommended_timeout_s") is None,
+            f"Stale recommended_timeout_s remained: {att_ok['progress']}",
+        )
+        _chk(
+            att_ok["progress"].get("projected_overrun_s") == 0.0,
+            f"Stale projected_overrun_s remained: {att_ok['progress']}",
+        )

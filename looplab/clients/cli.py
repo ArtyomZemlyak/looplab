@@ -378,6 +378,13 @@ def _parser() -> argparse.ArgumentParser:
         if name == "finish":
             command.add_argument("--abort", action="store_true", default=False,
                                  help="Shortcut for --intent abort (default intent is complete)")
+            command.add_argument(
+                "--require-report",
+                dest="require_report",
+                action=argparse.BooleanOptionalAction,
+                default=None,
+                help="Hold DRAINING until MUST report_publication is satisfied (--no-require-report closes fast)",
+            )
         if name == "submit":
             _stage_flags(command)
             _branch_flags(command)
@@ -831,7 +838,10 @@ def _parser() -> argparse.ArgumentParser:
         help="Record a scoped scientific decision or evaluate a multi-metric gate on a settled attempt",
         epilog="Example: ll verdict <attempt_id> --study s1 --decision GO --impl CLEAN --summary 'Beats control'",
     )
-    verdict.add_argument("attempt_id", help="Attempt ID (or 'evaluate' to run automated multi-metric gate check)")
+    verdict.add_argument(
+        "attempt_id", nargs="?", default=None,
+        help="Attempt ID (or 'evaluate' to run automated multi-metric gate check)",
+    )
     verdict.add_argument("eval_target", nargs="?", default=None, help="Target attempt ID when first arg is 'evaluate'")
     verdict.add_argument("--study", "--study-id", dest="study_id")
     verdict.add_argument("--decision", choices=["GO", "PIVOT", "KILL", "INCONCLUSIVE"], default=None)
@@ -844,6 +854,10 @@ def _parser() -> argparse.ArgumentParser:
     verdict.add_argument("--gate", default=None, help="Gate ID in .looplab/gates.yaml, @path, or inline JSON/YAML")
     verdict.add_argument("--vs", dest="vs_anchor", default=None,
                          help="Baseline anchor (<study:attempt> or <attempt/arm>) for delta gate clauses")
+    verdict.add_argument(
+        "--all-pending", dest="all_pending", action="store_true", default=False,
+        help="Batch-evaluate all settled VALID_OBSERVED/VALID_PROTECTED attempts with PENDING scientific verdict",
+    )
     verdict.add_argument("--record", action="store_true", default=False,
                          help="Persist verified gate receipt in CAS and submit formal verdict on PASS/FAIL")
     verdict.add_argument("--on-fail", choices=["INCONCLUSIVE", "PIVOT", "KILL"], default="INCONCLUSIVE",
@@ -1227,7 +1241,9 @@ def _stage_dag(options: argparse.Namespace, *, cache_dir: Path) -> StageDAG:
     return StageDAG(stages, cache_dir=cache_dir)
 
 
-def _expand_start_shorthand(arguments: dict, options: argparse.Namespace) -> dict:
+def _expand_start_shorthand(
+    arguments: dict, options: argparse.Namespace, client: LoopLabClient | None = None,
+) -> dict:
     """Expand 1-line `ll start <id> --preset ... --contract ...` flags into a canonical StartCommand."""
     from looplab.protocol.dto import to_wire
     from looplab.runtime.project_config import discover_project_config
@@ -1273,7 +1289,7 @@ def _expand_start_shorthand(arguments: dict, options: argparse.Namespace) -> dic
     study_id = arguments.pop("study_id", None)
     if not study_id:
         raise ValueError("Shorthand study creation requires a study ID: ll start <study_id> --contract <id>")
-    ws = getattr(options, "workspace", None) or Path.cwd()
+    ws = _resolve_effective_workspace(getattr(options, "workspace", None), client, require_safe_root=False)
     discovered_map: dict[str, dict[str, Any]] = {}
     raw_cfg_warnings: tuple[str, ...] = ()
     if (ws / ".looplab" / "evaluators.yaml").is_file():
@@ -1355,7 +1371,7 @@ def _command_arguments(verb: str, options: argparse.Namespace, source: TextIO, c
                      "gpus", "topology", "vendor", "cpus", "ram_mib", "gpu_indices", "stage_timeout_s",
                      "quiet_host", "override_all", "workspace", "contract_ids", "all_contracts", "task_key",
                      "endpoint", "direction", "release_id", "device_hours_cap", "usd_cap", "prefetch_depth",
-                     "no_contract", "wait_any", "recipe", "only_arms", "abort",
+                     "no_contract", "wait_any", "recipe", "only_arms", "abort", "require_report",
                      "preview", "priority", "allow_gpu_indices", "submission_id",
                      "global_socket", "global_url", "global_state_dir", "state_dir",
                      "_config_warnings", "_registered_contracts", "_skipped_project_contracts"):
@@ -1374,10 +1390,15 @@ def _command_arguments(verb: str, options: argparse.Namespace, source: TextIO, c
             arguments["intent"] = "abort"
         elif options.request is None and "intent" not in arguments:
             arguments["intent"] = "complete"
+        req_rep = getattr(options, "require_report", None)
+        if req_rep is False:
+            arguments["skip_report_obligations"] = True
+        elif req_rep is True:
+            arguments.pop("skip_report_obligations", None)
     if verb == "wait" and getattr(options, "wait_any", False):
         arguments["mode"] = "any"
     if verb == "start":
-        arguments = _expand_start_shorthand(arguments, options)
+        arguments = _expand_start_shorthand(arguments, options, client=client)
         proto_obj = arguments.get("protocol")
         if isinstance(proto_obj, Mapping) and proto_obj.get("prefetch_depth") is not None:
             if int(proto_obj["prefetch_depth"]) < 0:
@@ -1498,30 +1519,74 @@ def _mount_fstype(target: Path) -> str:
     return best_fs
 
 
-def _resolve_workspace(options: argparse.Namespace, *, strict: bool = False) -> Path:
-    explicit_raw = getattr(options, "workspace", None)
-    raw = explicit_raw if explicit_raw is not None else Path.cwd()
-    workspace = raw.resolve(strict=strict)
-    if explicit_raw is None:
-        shared_roots = {Path("/")}
-        for candidate in ("/tmp", "/var/tmp", "/dev/shm", "/home"):
-            p = Path(candidate)
-            if p.exists():
-                shared_roots.add(p.resolve())
-        with suppress(OSError, RuntimeError):
-            shared_roots.add(Path.home().resolve())
-        if workspace in shared_roots:
-            raise ValueError(
-                f"Refusing to snapshot shared root directory {str(workspace)!r} by default; "
-                "cd into a project directory or pass --workspace <PROJECT_DIR> explicitly"
-            )
-        fstype = _mount_fstype(workspace)
-        if fstype.startswith("fuse.") or fstype in {"fuse", "nfs", "nfs4", "cifs", "smb3", "glusterfs", "ceph"}:
-            raise ValueError(
-                f"Refusing to snapshot remote/FUSE mount {str(workspace)!r} ({fstype}) by default; "
-                "use a local working directory or pass --workspace <PROJECT_DIR> explicitly"
-            )
-    return workspace
+def _shared_root_paths() -> set[Path]:
+    roots = {Path("/")}
+    for candidate in ("/tmp", "/var/tmp", "/dev/shm", "/home"):
+        p = Path(candidate)
+        if p.exists():
+            roots.add(p.resolve())
+    with suppress(OSError, RuntimeError):
+        roots.add(Path.home().resolve())
+    return roots
+
+
+def _validate_safe_snapshot_workspace(workspace: Path) -> None:
+    if workspace in _shared_root_paths():
+        raise ValueError(
+            f"Refusing to snapshot shared root directory {str(workspace)!r} by default; "
+            "cd into a project directory or pass --workspace <PROJECT_DIR> explicitly"
+        )
+    fstype = _mount_fstype(workspace)
+    if fstype.startswith("fuse.") or fstype in {"fuse", "nfs", "nfs4", "cifs", "smb3", "glusterfs", "ceph"}:
+        raise ValueError(
+            f"Refusing to snapshot remote/FUSE mount {str(workspace)!r} ({fstype}) by default; "
+            "use a local working directory or pass --workspace <PROJECT_DIR> explicitly"
+        )
+
+
+def _resolve_effective_workspace(
+    explicit: Path | str | None,
+    client: LoopLabClient | None = None,
+    *,
+    require_safe_root: bool = False,
+    strict: bool = False,
+) -> Path:
+    if explicit is not None and str(explicit).strip():
+        return Path(explicit).resolve(strict=strict)
+    for env_key in ("LOOPLAB_WORKSPACE", "LOOPLAB_PROJECT_DIR"):
+        env_raw = os.getenv(env_key, "").strip()
+        if env_raw:
+            return Path(env_raw).resolve(strict=strict)
+    cwd = Path.cwd().resolve()
+    shared_roots = _shared_root_paths()
+    for candidate in (cwd, *cwd.parents):
+        if candidate in shared_roots:
+            break
+        if (candidate / ".looplab").is_dir():
+            if require_safe_root:
+                _validate_safe_snapshot_workspace(candidate)
+            return candidate
+    if client is not None:
+        health = _probe_health_api(client)
+        raw_daemon_ws = health.get("workspace") if isinstance(health, Mapping) else None
+        if isinstance(raw_daemon_ws, str) and raw_daemon_ws.strip():
+            daemon_ws = Path(raw_daemon_ws.strip())
+            if daemon_ws.is_dir():
+                resolved_daemon = daemon_ws.resolve()
+                if require_safe_root:
+                    _validate_safe_snapshot_workspace(resolved_daemon)
+                return resolved_daemon
+    if require_safe_root:
+        _validate_safe_snapshot_workspace(cwd)
+    return cwd
+
+
+def _resolve_workspace(
+    options: argparse.Namespace, *, strict: bool = False, client: LoopLabClient | None = None,
+) -> Path:
+    return _resolve_effective_workspace(
+        getattr(options, "workspace", None), client, require_safe_root=True, strict=strict,
+    )
 
 
 def _resolve_cas_store(
@@ -1594,7 +1659,7 @@ def _staged_arguments(arguments: dict, options: argparse.Namespace, stages: tupl
     contract = _contract_id(revision, options.eval_contract_id)
     attempt = arguments.get("idempotency_key") or uuid4().hex
     experiment = os.getenv("LOOPLAB_EXPERIMENT_ID") or attempt
-    workspace = _resolve_workspace(options)
+    workspace = _resolve_workspace(options, client=client)
     source, provenance, skills = _source_reference(
         workspace, snapshot["namespace_id"],
         forbid_dirty_git=getattr(options, "forbid_dirty_git", False),
@@ -1975,10 +2040,8 @@ def _amend_protocol(options: argparse.Namespace, client: LoopLabClient) -> Reply
                 raise ValueError("Protocol file must contain only ProtocolSpec fields")
             merged_proto.update(update)
         if add_contracts:
-            ws = (
-                Path(options.workspace).resolve(strict=True)
-                if getattr(options, "workspace", None) is not None
-                else Path.cwd().resolve()
+            ws = _resolve_effective_workspace(
+                getattr(options, "workspace", None), client, require_safe_root=False, strict=True,
             )
             cfg = discover_project_config(ws)
             cfg_warnings = list(cfg.warnings)
@@ -2275,15 +2338,26 @@ def _submit_with_branch(client: LoopLabClient, arguments: dict, options: argpars
     return client.invoke("submit", _prepare_branch(client, arguments, _branch_options(options)))
 
 
-def _load_gate_spec_arg(gate_ref: str, *, workspace: Path | None = None) -> dict[str, Any]:
-    """Resolve a gate specification from .looplab/gates.yaml, @path, or inline JSON/YAML."""
+def _load_gate_spec_arg(
+    gate_ref: str | None,
+    *,
+    workspace: Path | None = None,
+    client: LoopLabClient | None = None,
+) -> dict[str, Any]:
+    """Resolve a gate specification from .looplab/gates.yaml (or default_gate), @path, or inline JSON/YAML."""
     from looplab.core.policy import validate_gate_spec
-    from looplab.runtime.project_config import load_project_gates
+    from looplab.runtime.project_config import load_project_default_gate_id, load_project_gates
 
+    ws = _resolve_effective_workspace(workspace, client, require_safe_root=False)
     token = str(gate_ref or "").strip()
     if not token:
-        raise ValueError("--gate requires a gate ID, @file, or JSON/YAML object")
-    ws = Path(workspace).resolve() if workspace is not None else Path.cwd().resolve()
+        default_gid = load_project_default_gate_id(ws)
+        if not default_gid:
+            raise ValueError(
+                "--gate requires a gate ID, @file, or JSON/YAML object "
+                "(or configure default_gate in .looplab/gates.yaml)"
+            )
+        token = default_gid
     if not token.startswith(("@", "{")):
         discovered = load_project_gates(ws)
         if token in discovered:
@@ -2309,7 +2383,7 @@ def verdict_evaluate_cmd(
     client: LoopLabClient,
     *,
     attempt_ref: str,
-    gate_ref: str,
+    gate_ref: str | None,
     study_id: str | None = None,
     vs: str | None = None,
     workspace: Path | None = None,
@@ -2325,7 +2399,7 @@ def verdict_evaluate_cmd(
     from looplab.clients.http_server import evaluate_verdict_on_service
     from looplab.runtime.compare import compare_attempts
 
-    gate_spec = _load_gate_spec_arg(gate_ref, workspace=workspace)
+    gate_spec = _load_gate_spec_arg(gate_ref, workspace=workspace, client=client)
     if getattr(client, "_service", None) is not None:
         actor = getattr(client, "_access", None) or AccessContext("local-owner", "local", "local-cli", "owner")
         return evaluate_verdict_on_service(
@@ -2397,7 +2471,12 @@ def verdict_evaluate_cmd(
             },
         })
 
-    raw_receipt = canonical_json(gate_eval)
+    raw_receipt = canonical_json({
+        "schema": "looplab.gate_receipt/v1",
+        "study_id": resolved_study,
+        "attempt_id": resolved_aid,
+        "gate_evaluation": gate_eval,
+    })
     receipt_sha = sha256(raw_receipt).hexdigest()
     artifacts = _resolve_cas_store(client, state_dir)
     ns = str(snap.get("namespace_id") or "local")
@@ -2461,26 +2540,148 @@ def verdict_evaluate_cmd(
     return Reply(200, out_body)
 
 
+def verdict_evaluate_all_pending_cmd(
+    client: LoopLabClient,
+    *,
+    gate_ref: str | None = None,
+    study_id: str | None = None,
+    vs: str | None = None,
+    workspace: Path | None = None,
+    record: bool = False,
+    on_fail: str = "INCONCLUSIVE",
+    summary: str | None = None,
+    state_dir: Path | None = None,
+) -> Reply:
+    """Batch-evaluate (and optionally record verdicts for) all settled VALID_OBSERVED/VALID_PROTECTED PENDING runs."""
+    eff_ws = _resolve_effective_workspace(workspace, client, require_safe_root=False)
+    gate_spec = _load_gate_spec_arg(gate_ref, workspace=eff_ws, client=client)
+    resolved_gate_id = str(gate_spec.get("gate_id") or gate_ref or "default")
+    eff_gate_arg = gate_ref if (gate_ref and str(gate_ref).strip()) else resolved_gate_id
+
+    snap = client.status(study_id=study_id, detail="full") if study_id else client.status(detail="full")
+    candidates = [
+        row for row in (snap.get("attempts") or ())
+        if isinstance(row, Mapping)
+        and row.get("attempt_kind") != "eval"
+        and row.get("state") in {"SUCCEEDED", "REUSED"}
+        and row.get("measurement_validity") in {"VALID_OBSERVED", "VALID_PROTECTED"}
+        and row.get("scientific_assessment") == "PENDING"
+        and row.get("attempt_id")
+    ]
+    results: list[dict[str, Any]] = []
+    skipped_missing: list[str] = []
+    errors: list[dict[str, Any]] = []
+    passed_count = 0
+    failed_count = 0
+    missing_count = 0
+    recorded_count = 0
+
+    for att in candidates:
+        aid = str(att["attempt_id"])
+        sid = str(att.get("study_id") or study_id or "")
+        rep = verdict_evaluate_cmd(
+            client,
+            attempt_ref=aid,
+            gate_ref=eff_gate_arg,
+            study_id=sid or None,
+            vs=vs,
+            workspace=eff_ws,
+            record=record,
+            on_fail=on_fail,
+            summary=summary,
+            state_dir=state_dir,
+        )
+        r_body = rep.body if isinstance(rep.body, Mapping) else {}
+        ge = r_body.get("gate_evaluation") if isinstance(r_body.get("gate_evaluation"), Mapping) else {}
+        g_status = str(ge.get("status") or ("ERROR" if rep.status >= 400 else "UNKNOWN"))
+        if g_status == "PASS":
+            passed_count += 1
+        elif g_status == "FAIL":
+            failed_count += 1
+        elif g_status == "MISSING":
+            missing_count += 1
+            skipped_missing.append(aid)
+        if r_body.get("recorded_verdict") is True:
+            recorded_count += 1
+        if rep.status >= 400 and g_status != "MISSING":
+            err_msg = (
+                (r_body.get("error") or {}).get("message")
+                if isinstance(r_body.get("error"), Mapping)
+                else str(r_body)
+            )
+            errors.append({"attempt_id": aid, "study_id": sid, "http_status": rep.status, "message": err_msg})
+        results.append({
+            "study_id": sid,
+            "attempt_id": aid,
+            "arm_name": r_body.get("arm_name") or att.get("arm_name"),
+            "gate_status": g_status,
+            "passed_count": ge.get("passed_count", 0),
+            "failed_count": ge.get("failed_count", 0),
+            "missing_count": ge.get("missing_count", 0),
+            "recorded_verdict": bool(r_body.get("recorded_verdict")),
+            "decision": r_body.get("decision"),
+            "gate_receipt_ref": r_body.get("gate_receipt_ref"),
+        })
+
+    batch_body: dict[str, Any] = {
+        "schema": "looplab.gate_batch_receipt/v1",
+        "gate_id": resolved_gate_id,
+        "study_id": study_id,
+        "record": bool(record),
+        "on_fail": str(on_fail),
+        "total_pending": len(candidates),
+        "evaluated_count": len(results),
+        "recorded_count": recorded_count,
+        "passed_count": passed_count,
+        "failed_count": failed_count,
+        "missing_count": missing_count,
+        "skipped_missing": skipped_missing,
+        "errors": errors,
+        "results": results,
+    }
+    return Reply(422 if errors else 200, batch_body)
+
+
 def _verdict(options: argparse.Namespace, client: LoopLabClient) -> Reply:
     from looplab.protocol.commands import VerdictPayload, decode_value
 
-    if options.attempt_id == "evaluate" or getattr(options, "gate", None):
+    all_pending = bool(getattr(options, "all_pending", False))
+    sdir = getattr(options, "state_dir", None) or getattr(options, "global_state_dir", None)
+    if all_pending or options.attempt_id == "evaluate" or getattr(options, "gate", None):
+        if all_pending:
+            if options.attempt_id not in {None, "evaluate"} or options.eval_target is not None:
+                raise ValueError("Do not combine --all-pending with a single <attempt_id> target")
+            return verdict_evaluate_all_pending_cmd(
+                client,
+                gate_ref=getattr(options, "gate", None),
+                study_id=options.study_id,
+                vs=getattr(options, "vs_anchor", None),
+                workspace=getattr(options, "workspace", None),
+                record=bool(getattr(options, "record", False)),
+                on_fail=str(getattr(options, "on_fail", "INCONCLUSIVE")),
+                summary=options.summary,
+                state_dir=sdir,
+            )
         target_ref = options.eval_target if options.attempt_id == "evaluate" else options.attempt_id
         if not target_ref:
-            raise ValueError("Usage: ll verdict evaluate <attempt_id> --gate <gate_id|@file> [--vs <anchor>] [--record]")
-        if not getattr(options, "gate", None):
-            raise ValueError("'ll verdict evaluate' requires --gate <gate_id|@file|json>")
+            raise ValueError(
+                "Usage: ll verdict evaluate (<attempt_id> | --all-pending) [--gate <gate_id|@file>] [--record]"
+            )
         return verdict_evaluate_cmd(
             client,
             attempt_ref=target_ref,
-            gate_ref=options.gate,
+            gate_ref=getattr(options, "gate", None),
             study_id=options.study_id,
             vs=getattr(options, "vs_anchor", None),
             workspace=getattr(options, "workspace", None),
             record=bool(getattr(options, "record", False)),
             on_fail=str(getattr(options, "on_fail", "INCONCLUSIVE")),
             summary=options.summary,
+            state_dir=sdir,
         )
+
+    if not options.attempt_id:
+        raise ValueError("Provide an <attempt_id>, or use 'll verdict evaluate --all-pending [--record]'")
 
     if not options.decision or not options.impl or not options.summary:
         raise ValueError("ll verdict requires --decision, --impl, and --summary (or use 'll verdict evaluate --gate')")
@@ -3298,7 +3499,7 @@ def _run_stages(options: argparse.Namespace, client: LoopLabClient) -> Reply:
     contour, required = _stage_profile(options, requested, study, revision, launch_bound)
     isolated = contour != IsolationContour.L0
     attempt = uuid4().hex
-    workspace = _resolve_workspace(options, strict=True)
+    workspace = _resolve_workspace(options, strict=True, client=client)
     _require_clean_source(options, workspace)
     run_dir = _outside_git(options.run_dir or _state_dir() / "runs" / attempt)
     scope = content_digest((snapshot["namespace_id"], options.study_id))
@@ -3857,10 +4058,8 @@ def _submit_recipe(options: argparse.Namespace, client: LoopLabClient) -> Reply:
         load_recipe_file, parse_priority, preview_multi_arm, submit_multi_arm,
     )
 
-    workspace = (
-        Path(options.workspace).resolve(strict=True)
-        if getattr(options, "workspace", None) is not None
-        else Path.cwd().resolve()
+    workspace = _resolve_effective_workspace(
+        getattr(options, "workspace", None), client, require_safe_root=True, strict=True,
     )
     resolved_recipe = _resolve_recipe_path(options.recipe, workspace)
     recipe = load_recipe_file(resolved_recipe)
@@ -3988,10 +4187,8 @@ def _stage_retry(options: argparse.Namespace, client: LoopLabClient) -> Reply:
     recipe_specs_by_id: dict[str, StageSpec] = {}
     recipe_path_opt = getattr(options, "from_recipe", None)
     if recipe_path_opt is not None:
-        rec_ws = (
-            Path(options.workspace).resolve(strict=True)
-            if getattr(options, "workspace", None) is not None
-            else Path.cwd().resolve()
+        rec_ws = _resolve_effective_workspace(
+            getattr(options, "workspace", None), client, require_safe_root=True, strict=True,
         )
         resolved_rec_file = _resolve_recipe_path(Path(recipe_path_opt), rec_ws)
         rec_doc = load_recipe_file(resolved_rec_file, workspace=rec_ws)
@@ -4223,7 +4420,7 @@ def _stage_retry(options: argparse.Namespace, client: LoopLabClient) -> Reply:
         fresh_ws = (
             Path(options.workspace).resolve(strict=True)
             if options.workspace is not None
-            else _resolve_workspace(options, strict=True)
+            else _resolve_workspace(options, strict=True, client=client)
         )
         if cas_store is None:
             cas_store = _resolve_cas_store(client)
@@ -4595,7 +4792,7 @@ def _study_amend_pipeline(options: argparse.Namespace, client: LoopLabClient) ->
     if options.workspace is not None:
         lint_ws = Path(options.workspace).resolve(strict=True)
     elif options.with_snapshot:
-        lint_ws = _resolve_workspace(options, strict=True)
+        lint_ws = _resolve_workspace(options, strict=True, client=client)
     if lint_ws is not None:
         probe_stages = tuple(
             StageSpec(str(sid), "postprocess", tuple(patch["argv"]))
@@ -4624,7 +4821,7 @@ def _study_amend_pipeline(options: argparse.Namespace, client: LoopLabClient) ->
     if options.with_snapshot:
         from looplab.runtime.managed_stage import read_source_snapshot_includes
 
-        ws = lint_ws if lint_ws is not None else _resolve_workspace(options, strict=True)
+        ws = lint_ws if lint_ws is not None else _resolve_workspace(options, strict=True, client=client)
         cas_store = _resolve_cas_store(client)
         access = AccessContext("local-runtime", snapshot["namespace_id"], role="owner")
         inherited_inc: list[str] = []
@@ -4732,10 +4929,8 @@ def _queue_cmd(options: argparse.Namespace, client: LoopLabClient) -> Reply:
         return _compact_amend_reply(client.invoke("submit", request), full=False)
 
     if options.recipe:
-        ws = (
-            Path(options.workspace).resolve(strict=True)
-            if options.workspace is not None
-            else Path.cwd().resolve()
+        ws = _resolve_effective_workspace(
+            options.workspace, client, require_safe_root=True, strict=True,
         )
         recipe = load_recipe_file(_resolve_recipe_path(options.recipe, ws))
         if options.study_id:
@@ -4855,6 +5050,9 @@ def _probe_health_api(client: LoopLabClient | None) -> dict[str, Any] | None:
         }
         if inferred_sdir is not None:
             out["state_dir"] = inferred_sdir
+        svc_ws = getattr(svc, "_workspace", None)
+        if svc_ws is not None:
+            out["workspace"] = str(svc_ws)
         return out
     if client.http is not None:
         try:
@@ -4890,7 +5088,7 @@ def compare_cmd(
         format_comparison_table,
     )
 
-    gate_spec = _load_gate_spec_arg(gate_ref, workspace=workspace) if gate_ref else None
+    gate_spec = _load_gate_spec_arg(gate_ref, workspace=workspace, client=client) if gate_ref else None
     need_full = (
         study_id is None
         or (vs is not None and ":" in vs)
@@ -5032,7 +5230,7 @@ def leaderboard_cmd(
         format_leaderboard_table,
     )
 
-    gate_spec = _load_gate_spec_arg(gate_ref, workspace=workspace) if gate_ref else None
+    gate_spec = _load_gate_spec_arg(gate_ref, workspace=workspace, client=client) if gate_ref else None
     max_items = max(1, int(limit))
     report: dict[str, Any] | None = None
     if gate_spec is None and getattr(client, "_service", None) is None and client.http is not None:
@@ -5505,9 +5703,10 @@ def report_status_cmd(
 
     snap = client.status(study_id=study_id, detail="full") if study_id else client.status(detail="full")
     local_reporting: dict[str, object] = {}
-    if workspace is not None:
+    eff_rep_ws = _resolve_effective_workspace(workspace, client, require_safe_root=False)
+    if workspace is not None or (eff_rep_ws / ".looplab").is_dir():
         with suppress(Exception):
-            local_reporting = load_project_reporting(Path(workspace).resolve())
+            local_reporting = load_project_reporting(eff_rep_ws)
     server_debt = snap.get("reporting_debt") if isinstance(snap.get("reporting_debt"), Mapping) else None
     if server_debt is not None and not local_reporting:
         debt = dict(server_debt)
@@ -5625,7 +5824,7 @@ def report_record_cmd(
         None,
     )
 
-    ws_root = Path(workspace).resolve() if workspace is not None else Path.cwd().resolve()
+    ws_root = _resolve_effective_workspace(workspace, client, require_safe_root=False)
     local_rep_cfg: dict[str, object] = {}
     if getattr(client, "_service", None) is not None:
         local_rep_cfg.update(getattr(client._service, "_reporting_config", {}) or {})
@@ -6044,7 +6243,7 @@ def batch_eval_cmd(
     if eval_contract_id not in active_contracts:
         hint = f"ll amend {study_id} --add-contract {eval_contract_id}"
         msg = f"Contract {eval_contract_id!r} is not registered in active ProtocolRevision of study {study_id!r}"
-        ws = Path(workspace).resolve() if workspace is not None else Path.cwd().resolve()
+        ws = _resolve_effective_workspace(workspace, client, require_safe_root=False)
         if (ws / ".looplab" / "evaluators.yaml").is_file():
             try:
                 cfg = discover_project_config(ws)
@@ -6819,6 +7018,7 @@ def run_doctor(
     min_free_gib: float = 1.0,
     explicit_state_dir: bool | None = None,
     socket_path: str | None = None,
+    auto_resolve_workspace: bool = False,
 ) -> Reply:
     """Run fast read-only local health, database, disk, control-plane, and .looplab/ diagnostics."""
     import shutil
@@ -7057,7 +7257,50 @@ def run_doctor(
         if pending_verdict_cnt > 0:
             warnings.append(
                 f"{pending_verdict_cnt} settled attempt(s) still have PENDING scientific_assessment "
-                "(record verdicts via 'll verdict' or 'll verdict evaluate --record')"
+                "(record verdicts via 'll verdict' or 'll verdict evaluate --all-pending --record')"
+            )
+
+        # Check 2c: active study budgets & review_cycle cadence
+        study_budgets: dict[str, dict[str, Any]] = {}
+        active_revs = {
+            (str(r.get("study_id")), int(r.get("protocol_rev", 1) or 1)): r
+            for r in body.get("revisions", ())
+            if isinstance(r, Mapping) and r.get("study_id") is not None
+        }
+        for st_row in body.get("studies", ()):
+            if not isinstance(st_row, Mapping) or st_row.get("state") != "OPEN":
+                continue
+            sid_b = str(st_row["study_id"])
+            rev_b = active_revs.get((sid_b, int(st_row.get("protocol_rev", 1) or 1)), {})
+            bud_obj = rev_b.get("budget") if isinstance(rev_b.get("budget"), Mapping) else {}
+            spent_h = round(sum(
+                float(a.get("device_hours_spent") or 0.0)
+                for a in body.get("attempts", ())
+                if isinstance(a, Mapping) and a.get("study_id") == sid_b
+            ), 2)
+            study_budgets[sid_b] = {
+                "device_hours_spent": spent_h,
+                "device_hours_cap": bud_obj.get("device_hours_cap"),
+                "usd_cap": bud_obj.get("usd_cap"),
+            }
+        open_review_obs = [
+            str(o["obligation_id"])
+            for o in body.get("obligations", ())
+            if isinstance(o, Mapping)
+            and o.get("kind") == "review_cycle"
+            and o.get("state") in {"PENDING", "OPEN", "CLAIMED", "RUNNING", "RETRY_WAIT", "NEEDS_BACKFILL"}
+            and o.get("obligation_id")
+        ]
+        checks.append({
+            "check": "study_budget_and_review",
+            "ok": not open_review_obs,
+            "study_budgets": study_budgets,
+            "open_review_obligations": open_review_obs,
+        })
+        if open_review_obs:
+            warnings.append(
+                f"{len(open_review_obs)} open review_cycle obligation(s) ({', '.join(open_review_obs[:3])}); "
+                "inspect with 'll review status'"
             )
 
         # Check 3: prefetch_advisory
@@ -7139,9 +7382,19 @@ def run_doctor(
         checks.append({"check": "control_plane", "ok": False, "reachable": False, "authenticated": False})
         warnings.append("Control plane is not reachable (start with 'll serve' or set LOOPLAB_STATE_DIR / LOOPLAB_URL)")
 
+    effective_doc_ws: Path | None = None
     if workspace is not None:
-        ws = Path(workspace).resolve()
-        cfg = None
+        effective_doc_ws = Path(workspace).resolve()
+    elif auto_resolve_workspace:
+        effective_doc_ws = _resolve_effective_workspace(None, probe_client, require_safe_root=False)
+    elif isinstance(health_info, Mapping) and isinstance(health_info.get("workspace"), str):
+        cand_h_ws = Path(str(health_info["workspace"]).strip())
+        if (cand_h_ws / ".looplab").is_dir():
+            effective_doc_ws = cand_h_ws.resolve()
+
+    cfg = None
+    if effective_doc_ws is not None:
+        ws = effective_doc_ws
         try:
             cfg = discover_project_config(ws)
             checks.append({
@@ -7249,7 +7502,7 @@ def run_doctor(
         if getattr(probe_client, "_service", None) is not None:
             doc_rep_cfg.update(getattr(probe_client._service, "_reporting_config", {}) or {})
         ws_cfg_reporting = (
-            cfg.reporting if workspace is not None and "cfg" in locals() and cfg is not None and cfg.reporting else {}
+            cfg.reporting if cfg is not None and cfg.reporting else {}
         )
         doc_rep_cfg.update(ws_cfg_reporting)
         server_debt = (
@@ -7411,11 +7664,14 @@ def main(
                 active_studies = [
                     r["study_id"] for r in probe_reply.body.get("studies", ()) if r.get("state") == "OPEN"
                 ] if probe_reply.status < 400 else []
+                compact_ws = _resolve_effective_workspace(
+                    options.workspace, probe_client, require_safe_root=False,
+                )
                 compact_text = guide.render_compact(
                     state_dir=live_state,
                     endpoint=sock or url or "http://127.0.0.1:8765",
                     reachable=probe_reply.status < 500,
-                    workspace=options.workspace or Path.cwd(),
+                    workspace=compact_ws,
                     active_studies=active_studies,
                     version=live_ver,
                 )
@@ -7433,7 +7689,8 @@ def main(
                     raise ValueError("Choose workspace skill discovery or guide generation")
                 if options.skill is not None and not options.skill.strip():
                     raise ValueError("Skill topic must be nonempty")
-                skills = guide.discover_skills(options.workspace or Path.cwd(), role=options.role, guidance=dial)
+                skill_ws = _resolve_effective_workspace(options.workspace, client, require_safe_root=False)
+                skills = guide.discover_skills(skill_ws, role=options.role, guidance=dial)
                 if options.skill is not None:
                     selected_key = options.skill
                     if selected_key not in skills and f"builtin/{selected_key}" in skills:
@@ -7494,14 +7751,14 @@ def main(
                 verb, _verify_state(options.state_dir), as_json=options.as_json, out=target, as_table=as_table,
             )
         if verb == "doctor":
-            ws = options.workspace or Path.cwd()
             reply = run_doctor(
                 state_dir=options.state_dir,
-                workspace=ws,
+                workspace=options.workspace,
                 client=client,
                 min_free_gib=options.min_free_gib,
                 explicit_state_dir=had_explicit_state_dir,
                 socket_path=eff_socket,
+                auto_resolve_workspace=True,
             )
             return _print_reply(verb, reply, as_json=options.as_json, out=target, as_table=as_table)
         if verb == "study" and getattr(options, "study_action", None) == "compact":

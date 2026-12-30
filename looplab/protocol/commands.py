@@ -321,6 +321,7 @@ class FinishCommand(FrozenDTO):
     driver_term: PositiveInt | None = None
     idempotency_key: Identifier | None = None
     require_verdicts: bool = field(default=False, metadata={"omit_empty": True})
+    skip_report_obligations: bool = field(default=False, metadata={"omit_empty": True})
 
 
 @dataclass(frozen=True, slots=True)

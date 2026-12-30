@@ -637,7 +637,7 @@ class RuntimeSupervisor:
                     comp_wal("PASSIVE")
 
     def _check_stale_reports(self, snapshot: d.AuthoritySnapshot, now_mono: float, *, force: bool = False) -> bool:
-        """Open/update report_publication obligations when running studies exceed max_silence_hours."""
+        """Open/update report_publication obligations when active/indebted studies exceed max_silence_hours."""
         if not force and (now_mono - self._last_stale_report_check_at) < self._stale_report_interval_s:
             return False
         has_running = any(
@@ -646,7 +646,17 @@ class RuntimeSupervisor:
             st.state in {d.StageState.RUNNING, d.StageState.STARTING} and not st.termination_confirmed
             for st in snapshot.stages
         )
-        if not has_running:
+        terminal_obs = {
+            d.ObligationState.SATISFIED,
+            d.ObligationState.FAILED,
+            d.ObligationState.SUPERSEDED,
+            d.ObligationState.CANCELLED,
+        }
+        has_open_rep = any(
+            ob.kind == "report_publication" and ob.state not in terminal_obs
+            for ob in snapshot.obligations
+        )
+        if not has_running and not has_open_rep:
             return False
         self._last_stale_report_check_at = now_mono
         ensure_fn = getattr(self.service, "ensure_stale_report_obligations", None)
@@ -1756,8 +1766,17 @@ class RuntimeSupervisor:
                             )
                             rem_timeout = max(0.0, t_limit - elapsed_now)
                             raw_eta_val = live_progress.get("eta_s")
+                            step_num = live_progress.get("step")
+                            tot_num = live_progress.get("total_steps")
+                            past_warmup = t_limit < 600.0 or elapsed_now >= 120.0 or (
+                                type(step_num) in (int, float)
+                                and type(tot_num) in (int, float)
+                                and float(tot_num) > 0
+                                and (float(step_num) >= 20 or float(step_num) >= 0.05 * float(tot_num))
+                            )
                             if (
-                                type(raw_eta_val) in (int, float)
+                                past_warmup
+                                and type(raw_eta_val) in (int, float)
                                 and isfinite(float(raw_eta_val))
                                 and float(raw_eta_val) > 0.0
                                 and float(raw_eta_val) > rem_timeout * 0.90
@@ -1771,6 +1790,10 @@ class RuntimeSupervisor:
                                 live_progress["recommended_timeout_s"] = int(
                                     ceil((elapsed_now + eta_f) * 1.25 / 600.0) * 600
                                 )
+                            else:
+                                live_progress["timeout_risk"] = False
+                                live_progress["projected_overrun_s"] = 0.0
+                                live_progress["recommended_timeout_s"] = None
                         inv_key = reconciled_stage.invocation_key
                         stable_progress = {
                             k: v for k, v in live_progress.items()

@@ -731,6 +731,10 @@ def build_local_runtime(
             record_external_publication=_record_external_publication,
             list_external_publications=_list_external_publications,
         )
+        if project_config is not None and project_config.workspace is not None:
+            service._workspace = str(project_config.workspace)
+        elif workspace is not None:
+            service._workspace = str(Path(workspace).resolve())
         supervisor = RuntimeSupervisor(
             service, default_owner, state_path=root / "supervisor.sqlite",
             dispatcher=dispatcher, publications=publications, stage_files=stage_files,

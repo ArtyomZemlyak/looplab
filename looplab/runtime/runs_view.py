@@ -385,13 +385,31 @@ def build_runs_payload(
                     log_age_out = round(float(prog["last_log_age_s"]), 1)
                     p_parts.append(f"log={int(round(log_age_out))}s")
                 if prog.get("timeout_risk") is True:
-                    timeout_risk_out = True
-                    if _is_num(prog.get("recommended_timeout_s")):
-                        rec_timeout_out = int(prog["recommended_timeout_s"])
-                    over_s = prog.get("projected_overrun_s")
-                    p_parts.append(
-                        f"TIMEOUT_RISK(+{int(round(float(over_s)))}s)" if _is_num(over_s) else "TIMEOUT_RISK"
-                    )
+                    cur_spec = cur_stage.get("spec") if isinstance(cur_stage.get("spec"), Mapping) else {}
+                    stg_t_lim = cur_spec.get("timeout_s")
+                    still_at_risk = True
+                    if _is_num(stg_t_lim) and float(stg_t_lim) > 0.0 and cur_elapsed_s is not None:
+                        t_lim_f = float(stg_t_lim)
+                        rem_t = max(0.0, t_lim_f - cur_elapsed_s)
+                        in_warmup = (
+                            t_lim_f >= 600.0
+                            and cur_elapsed_s < 120.0
+                            and total_steps_out is not None
+                            and total_steps_out > 0
+                            and step_out is not None
+                            and step_out < 20
+                            and step_out < 0.05 * total_steps_out
+                        )
+                        if in_warmup or (eta_out is not None and eta_out <= rem_t * 0.90):
+                            still_at_risk = False
+                    if still_at_risk:
+                        timeout_risk_out = True
+                        if _is_num(prog.get("recommended_timeout_s")):
+                            rec_timeout_out = int(prog["recommended_timeout_s"])
+                        over_s = prog.get("projected_overrun_s")
+                        p_parts.append(
+                            f"TIMEOUT_RISK(+{int(round(float(over_s)))}s)" if _is_num(over_s) else "TIMEOUT_RISK"
+                        )
                 progress_summary = " ".join(p_parts)
             else:
                 if cur_elapsed_s is not None:
