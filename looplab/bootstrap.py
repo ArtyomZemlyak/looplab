@@ -14,10 +14,10 @@ from pathlib import Path
 import os
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
 from looplab import create_kernel
+from looplab.protocol.scratch import resolve_scratch_dir, scratch_tempdir
 from looplab.adapters.agents.exec_backend import BackendRegistry, ExecBackend
 from looplab.adapters.agents.worker_pool import WorkerPool
 from looplab.adapters.artifacts.local_cas import LocalCASArtifactStore
@@ -268,7 +268,7 @@ def _make_reporting_subprocess_validator(
         timeout_s = 20.0
 
     def _validate(_obligation: d.Obligation, target: Mapping[str, object]) -> d.AcceptanceReceipt:
-        with TemporaryDirectory(prefix="looplab-report-val-") as tmp:
+        with scratch_tempdir(prefix="looplab-report-val-") as tmp:
             tmp_dir = Path(tmp)
             draft_json = tmp_dir / "report_card.json"
             content_path = tmp_dir / "content.body"
@@ -504,6 +504,7 @@ def build_local_runtime(
     min_root_free_gib: float | None = None,
     min_shm_free_gib: float | None = None,
     min_state_free_gib: float | None = None,
+    scratch_dir: str | Path | None = None,
     auto_report_obligations: bool | None = None,
     report_max_silence_hours: float | None = None,
     report_target_ref: str | None = None,
@@ -556,6 +557,7 @@ def build_local_runtime(
                 if inventory_provider is not None
                 else LocalInventoryProvider(accelerators=() if volatile_demo else None)
             )
+        resolved_scratch = resolve_scratch_dir(scratch_dir=scratch_dir, state_dir=root)
         compute = CompositeComputeBackend(
             local=None,
             local_inventory=local_inventory,
@@ -567,6 +569,7 @@ def build_local_runtime(
             min_root_free_gib=min_root_free_gib,
             min_shm_free_gib=min_shm_free_gib,
             min_state_free_gib=min_state_free_gib,
+            scratch_dir=resolved_scratch,
         )
         allocator = GangResourceAllocator(
             compute, database=allocator_path, prefetch_depth=effective_prefetch, store_incarnation=incarnation,
@@ -579,6 +582,11 @@ def build_local_runtime(
                 allocator=allocator,
                 store_incarnation=incarnation,
                 local_inventory=local_inventory,
+                min_free_disk_gib=min_free_disk_gib,
+                min_root_free_gib=min_root_free_gib,
+                min_shm_free_gib=min_shm_free_gib,
+                min_state_free_gib=min_state_free_gib,
+                disk_health_provider=compute.local_disk_health,
             )
             compute.attach_local(local_compute)
         compute.attach_allocator(allocator)
@@ -735,6 +743,19 @@ def build_local_runtime(
             service._workspace = str(project_config.workspace)
         elif workspace is not None:
             service._workspace = str(Path(workspace).resolve())
+        if getattr(service, "_workspace", None):
+            from looplab.runtime.project_config import load_project_default_gate_id, load_project_gates
+
+            _gate_ws = Path(str(service._workspace))
+
+            def _load_default_gate_spec() -> Mapping[str, object] | None:
+                gid = load_project_default_gate_id(_gate_ws)
+                if not gid:
+                    return None
+                gates_map = load_project_gates(_gate_ws)
+                return gates_map.get(gid)
+
+            service._default_gate_spec_loader = _load_default_gate_spec
         supervisor = RuntimeSupervisor(
             service, default_owner, state_path=root / "supervisor.sqlite",
             dispatcher=dispatcher, publications=publications, stage_files=stage_files,

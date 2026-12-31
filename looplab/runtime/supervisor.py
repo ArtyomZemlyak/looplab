@@ -1506,6 +1506,14 @@ class RuntimeSupervisor:
         self._last_prune_at = time.monotonic()
         with suppress(Exception):
             full_snap = self._snapshot()
+            attempts_by_id = {
+                a.attempt_id: {
+                    "attempt_id": a.attempt_id,
+                    "study_id": a.study_id,
+                    "state": a.state.value,
+                }
+                for a in full_snap.attempts
+            }
             stage_rows = [
                 {
                     "invocation_key": s.invocation_key,
@@ -1516,10 +1524,32 @@ class RuntimeSupervisor:
                 }
                 for s in full_snap.stages
             ]
-            prune_completed_stage_work(self._stage_files.root, stage_rows, keep_last=4, keep_failed=True)
+            locks_dir = self._journal.path.parent / "locks"
+            prune_completed_stage_work(
+                self._stage_files.root,
+                stage_rows,
+                attempts_by_id=attempts_by_id,
+                locks_dir=locks_dir,
+                keep_last=4,
+                keep_failed=True,
+            )
             prune_remote = getattr(self.service.compute, "prune_workers", None)
             if callable(prune_remote):
-                prune_remote(keep_last=4, keep_failed=True)
+                active_attempts = {
+                    a.attempt_id for a in full_snap.attempts
+                    if a.state not in {
+                        d.AttemptState.SUCCEEDED, d.AttemptState.REUSED, d.AttemptState.FAILED,
+                        d.AttemptState.CRASHED, d.AttemptState.CANCELLED, d.AttemptState.SUPERSEDED,
+                    }
+                }
+                protected_invocations = sorted({
+                    s.invocation_key for s in full_snap.stages
+                    if s.attempt_id in active_attempts
+                    or s.state not in TERMINAL_STAGES
+                    or not s.termination_confirmed
+                    or s.release_pending
+                })
+                prune_remote(keep_last=4, keep_failed=True, protected_invocations=protected_invocations)
 
     def _release(self, item: d.OutboxItem, snapshot: d.AuthoritySnapshot, stage: d.StageRun) -> bool:
         proof = item.payload.get("proof")

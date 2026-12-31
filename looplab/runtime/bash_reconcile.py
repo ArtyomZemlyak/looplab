@@ -229,10 +229,10 @@ def _run_supervised_command(
     *, timeout_s: float | None = None,
 ) -> tuple[int, bool]:
     """Run a command under native process-tree custody before collecting its output."""
-    from tempfile import TemporaryDirectory
     from looplab.adapters.compute.local_process import _BOOTSTRAP
+    from looplab.protocol.scratch import scratch_tempdir
 
-    with TemporaryDirectory(prefix="looplab-wrap-") as directory, stdout.open("xb") as out, stderr.open("xb") as err:
+    with scratch_tempdir(prefix="looplab-wrap-") as directory, stdout.open("xb") as out, stderr.open("xb") as err:
         result = Path(directory) / "stage.result"
         bootstrap = Path(__file__).resolve().parents[2]
         config = {"argv": tuple(argv), "cwd": str(cwd), "timeout_s": timeout_s, "grace_s": 0.2}

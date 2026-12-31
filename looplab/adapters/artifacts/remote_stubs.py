@@ -10,6 +10,8 @@ from pathlib import Path
 from tempfile import SpooledTemporaryFile
 from typing import BinaryIO, Protocol
 
+from looplab.protocol.scratch import resolve_scratch_dir
+
 from .local_cas import CHUNK_SIZE, ArtifactIntegrityError, LocalCASArtifactStore, file_chunks
 
 
@@ -109,7 +111,7 @@ class S3ParquetArtifactStore(LocalCASArtifactStore):
             with super()._open_blob(digest) as source:
                 yield source
             return
-        with SpooledTemporaryFile(max_size=CHUNK_SIZE) as snapshot:
+        with SpooledTemporaryFile(max_size=CHUNK_SIZE, dir=str(resolve_scratch_dir())) as snapshot:
             hashed = sha256()
             with self._read(f"cas/sha256/{digest[:2]}/{digest}") as source:
                 for chunk in file_chunks(source):

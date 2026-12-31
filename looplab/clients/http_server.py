@@ -483,9 +483,16 @@ def evaluate_verdict_on_service(
     raw_decision = "GO" if status == "PASS" else str(on_fail).upper()
     sci_decision = "INCONCLUSIVE" if raw_decision == "PIVOT" else raw_decision
     ev_refs = list(dict.fromkeys([*(att_obj.get("evidence_refs") or ()), receipt_sha]))
+    layer_b_total = int(gate_eval.get("layer_b_total") or 0)
+    layer_suffix = (
+        f"Layer A: {gate_eval.get('layer_a_passed', 0)}/{gate_eval.get('layer_a_total', 0)}, "
+        f"Layer B: {gate_eval.get('layer_b_passed', 0)}/{layer_b_total}; "
+        if layer_b_total > 0
+        else ""
+    )
     auto_summary = summary or (
         f"Gate {gate_eval.get('gate_id')} {status} "
-        f"(pass={gate_eval.get('passed_count')}, fail={gate_eval.get('failed_count')})"
+        f"({layer_suffix}pass={gate_eval.get('passed_count')}, fail={gate_eval.get('failed_count')})"
     )
     v_payload: dict[str, Any] = {
         "attempt_id": resolved_aid,
@@ -703,8 +710,40 @@ def create_app(service: KernelService, *, auth: HeaderAuth | None = None) -> Fas
         keep_last = max(0, int(arguments.get("keep_last", 4)))
         keep_failed = bool(arguments.get("keep_failed", True))
         keep_cas_last = max(1, int(arguments.get("keep_cas_last", 16)))
+        protected_set: set[str] = set()
+        raw_prot = arguments.get("protected_invocations")
+        if isinstance(raw_prot, (list, tuple)):
+            for item in raw_prot:
+                if isinstance(item, str) and item.strip():
+                    protected_set.add(item.strip())
+        with suppress(Exception):
+            snap = service.status(StatusCommand(None, "full"), access)
+            if not isinstance(snap, Mapping):
+                term_att = {
+                    "SUCCEEDED", "REUSED", "FAILED", "CRASHED", "CANCELLED", "SUPERSEDED",
+                }
+                term_stg = {
+                    "SUCCEEDED", "REUSED", "FAILED", "CRASHED", "CANCELLED", "TIMED_OUT", "SKIPPED",
+                }
+                active_atts = {
+                    a.attempt_id for a in snap.attempts if a.state.value not in term_att
+                }
+                for st in snap.stages:
+                    if (
+                        st.attempt_id in active_atts
+                        or st.state.value not in term_stg
+                        or not st.termination_confirmed
+                        or st.release_pending
+                    ):
+                        protected_set.add(st.invocation_key)
+        protected_invocations = sorted(protected_set)
         results = await run_in_threadpool(
-            lambda: prune_fn(keep_last=keep_last, keep_failed=keep_failed, keep_cas_last=keep_cas_last),
+            lambda: prune_fn(
+                keep_last=keep_last,
+                keep_failed=keep_failed,
+                keep_cas_last=keep_cas_last,
+                protected_invocations=protected_invocations,
+            ),
         )
         return json_response({"ok": True, "workers": results})
 

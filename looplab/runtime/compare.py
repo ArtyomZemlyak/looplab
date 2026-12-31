@@ -787,7 +787,14 @@ def format_comparison_gate_matrix(
                 p_cnt = ge.get("passed_count", 0)
                 f_cnt = ge.get("failed_count", 0)
                 m_cnt = ge.get("missing_count", 0)
-                gate_row.append(f"**`{st}`** ({p_cnt}P/{f_cnt}F/{m_cnt}M)")
+                lb_tot = int(ge.get("layer_b_total") or 0)
+                if lb_tot > 0:
+                    la_p = ge.get("layer_a_passed", 0)
+                    la_t = ge.get("layer_a_total", 0)
+                    lb_p = ge.get("layer_b_passed", 0)
+                    gate_row.append(f"**`{st}`** (A:{la_p}/{la_t} B:{lb_p}/{lb_tot}; {p_cnt}P/{f_cnt}F/{m_cnt}M)")
+                else:
+                    gate_row.append(f"**`{st}`** ({p_cnt}P/{f_cnt}F/{m_cnt}M)")
             else:
                 gate_row.append("—")
         lines.append("| " + " | ".join(gate_row) + " |")
@@ -1001,10 +1008,19 @@ def build_leaderboard(
         ge = row.get("gate_evaluation") if isinstance(row.get("gate_evaluation"), Mapping) else None
         gate_summary: str | None = None
         if ge is not None:
-            gate_summary = (
-                f"{ge.get('status', '—')} "
-                f"({ge.get('passed_count', 0)}P/{ge.get('failed_count', 0)}F/{ge.get('missing_count', 0)}M)"
-            )
+            lb_tot = int(ge.get("layer_b_total") or 0)
+            if lb_tot > 0:
+                gate_summary = (
+                    f"{ge.get('status', '—')} "
+                    f"(A:{ge.get('layer_a_passed', 0)}/{ge.get('layer_a_total', 0)} "
+                    f"B:{ge.get('layer_b_passed', 0)}/{lb_tot}; "
+                    f"{ge.get('passed_count', 0)}P/{ge.get('failed_count', 0)}F/{ge.get('missing_count', 0)}M)"
+                )
+            else:
+                gate_summary = (
+                    f"{ge.get('status', '—')} "
+                    f"({ge.get('passed_count', 0)}P/{ge.get('failed_count', 0)}F/{ge.get('missing_count', 0)}M)"
+                )
 
         flat_metrics = {
             str(mk): mc.get("value")
@@ -1028,6 +1044,10 @@ def build_leaderboard(
             "delta_vs_anchor": delta_val,
             "gate_status": ge.get("status") if ge is not None else None,
             "gate_summary": gate_summary,
+            "layer_a_passed": ge.get("layer_a_passed") if ge is not None else None,
+            "layer_a_total": ge.get("layer_a_total") if ge is not None else None,
+            "layer_b_passed": ge.get("layer_b_passed") if ge is not None else None,
+            "layer_b_total": ge.get("layer_b_total") if ge is not None else None,
             "metrics": flat_metrics,
         }
         if ge is not None:

@@ -88,7 +88,7 @@ def test_v272_trigger1_admit_dedupe_and_trigger2_settle_upgrade(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Trigger 1 creates/coalesces per study; Trigger 2 upgrades priority on SUCCEEDED/FAILED/CANCELLED."""
-    _chk(__version__ in {"2.7.2", "2.7.3"}, f"Expected version 2.7.2/2.7.3, got {__version__}")
+    _chk(__version__ in {"2.7.2", "2.7.3", "2.8.0"}, f"Expected version 2.7.2/2.7.3/2.8.0, got {__version__}")
     state_dir = tmp_path / "state"
     ws = tmp_path / "ws"
     monkeypatch.setenv("LOOPLAB_STATE_DIR", str(state_dir))

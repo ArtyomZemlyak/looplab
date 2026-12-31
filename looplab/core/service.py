@@ -545,6 +545,8 @@ class KernelService:
         working_snap = snapshot
         for tspec in resolved_targets:
             t_policy = rep_mod.policy_for_target(policy, tspec)
+            if not force and not t_policy.auto_obligations and (reason != "report_stale" or t_policy.max_silence_hours is None):
+                continue
             t_extra: dict[str, object] = dict(extra_context) if isinstance(extra_context, Mapping) else {}
             if tspec.get("target_ref"):
                 t_extra["target_ref"] = tspec["target_ref"]
@@ -3093,6 +3095,90 @@ class KernelService:
                 return {"obligation": None, "cursor": cursor}
             self._wait_change(cursor, remaining, access)
 
+    def _compact_gate_summary_for_meter(
+        self, snapshot: d.AuthoritySnapshot, study_id: str | None,
+    ) -> dict[str, object] | None:
+        rep_mod = self._rules.policy
+        if rep_mod is None:
+            return None
+        eval_fn = getattr(rep_mod, "evaluate_gate_spec", None)
+        if not callable(eval_fn):
+            return None
+        if study_id is not None:
+            study = next((row for row in snapshot.studies if row.study_id == study_id), None)
+        elif snapshot.studies:
+            active_states = {d.StageState.RUNNING, d.StageState.STARTING, d.StageState.GRANTED, d.StageState.READY}
+            attempt_study = {row.attempt_id: row.study_id for row in snapshot.attempts}
+            active_by_study: dict[str, int] = {}
+            for st in snapshot.stages:
+                if st.state in active_states:
+                    sid_st = attempt_study.get(st.attempt_id)
+                    if sid_st is not None:
+                        active_by_study[sid_st] = active_by_study.get(sid_st, 0) + 1
+            attempts_by_study: dict[str, int] = {}
+            for att in snapshot.attempts:
+                attempts_by_study[att.study_id] = attempts_by_study.get(att.study_id, 0) + 1
+            study = max(
+                enumerate(snapshot.studies),
+                key=lambda pair: (
+                    active_by_study.get(pair[1].study_id, 0),
+                    1 if pair[1].state == d.StudyState.OPEN else 0,
+                    attempts_by_study.get(pair[1].study_id, 0),
+                    pair[0],
+                ),
+            )[1]
+        else:
+            return None
+        if study is None:
+            return None
+        revision = next(
+            (row for row in snapshot.revisions if (row.study_id, row.protocol_rev) == (study.study_id, study.protocol_rev)),
+            None,
+        )
+        gate_spec: Mapping[str, object] | None = None
+        if revision is not None and isinstance(revision.experiment_strategy, Mapping):
+            raw_gs = revision.experiment_strategy.get("gate_spec")
+            if isinstance(raw_gs, Mapping):
+                gate_spec = raw_gs
+        if gate_spec is None:
+            loader = getattr(self, "_default_gate_spec_loader", None)
+            if callable(loader):
+                with suppress(Exception):
+                    loaded_spec = loader()
+                    if isinstance(loaded_spec, Mapping):
+                        gate_spec = loaded_spec
+        if gate_spec is None:
+            return None
+        measured = [
+            att for att in snapshot.attempts
+            if att.study_id == study.study_id
+            and att.attempt_kind != "eval"
+            and att.state in {d.AttemptState.SUCCEEDED, d.AttemptState.REUSED}
+            and att.measurement_validity in {d.MeasurementValidity.VALID_OBSERVED, d.MeasurementValidity.VALID_PROTECTED}
+            and att.metrics
+        ]
+        if not measured:
+            return None
+        target_att = max(measured, key=lambda row: (row.attempt_no, row.attempt_id))
+        with suppress(Exception):
+            ge = eval_fn(
+                gate_spec,
+                candidate_metrics=target_att.metrics,
+                measurement_validity=target_att.measurement_validity.value,
+            )
+            if int(ge.get("checks_passed", 0)) + int(ge.get("checks_failed", 0)) <= 0:
+                return None
+            return {
+                "gate_id": ge.get("gate_id"),
+                "attempt_id": target_att.attempt_id,
+                "status": ge.get("status"),
+                "layer_a_passed": ge.get("layer_a_passed", 0),
+                "layer_a_total": ge.get("layer_a_total", 0),
+                "layer_b_passed": ge.get("layer_b_passed", 0),
+                "layer_b_total": ge.get("layer_b_total", 0),
+            }
+        return None
+
     def status(self, request: cmd.StatusCommand, access: d.AccessContext) -> d.AuthoritySnapshot | dict[str, object]:
         self._require(access, "read")
         query = d.AuthorityQuery(access.namespace_id, request.study_id, cursor=request.cursor)
@@ -3125,8 +3211,10 @@ class KernelService:
             rep_mod.compact_reporting_debt_for_meter(debt)
             if (rep_mod is not None and debt is not None) else None
         )
+        gate_summary = self._compact_gate_summary_for_meter(snapshot, request.study_id)
         return self._rules.meter.build_meter(
-            snapshot, request.study_id, scope_key=request.scope_key, reporting_debt=compact_debt,
+            snapshot, request.study_id, scope_key=request.scope_key,
+            reporting_debt=compact_debt, gate_summary=gate_summary,
         )
 
     @staticmethod

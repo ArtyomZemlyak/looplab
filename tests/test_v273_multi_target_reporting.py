@@ -90,7 +90,7 @@ def _drive_until_settled(runtime: Any, *, max_ticks: int = 120) -> None:
 
 def test_v273_resolve_report_targets_unit_and_yaml_validation(tmp_path: Path) -> None:
     """Pure deterministic routing tests: legacy, multi-match, dual-match, default fallback, and YAML validation."""
-    _chk(__version__ == "2.7.3", f"Expected version 2.7.3, got {__version__}")
+    _chk(__version__ in {"2.7.3", "2.8.0"}, f"Expected version 2.7.3/2.8.0, got {__version__}")
     _chk(resolve_report_targets is resolve_report_targets_cfg, "Re-export mismatch")
 
     # 1. Legacy single target_ref

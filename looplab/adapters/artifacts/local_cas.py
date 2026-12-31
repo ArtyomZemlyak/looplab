@@ -21,6 +21,7 @@ from looplab.protocol.dto import (
     MaterializationReceipt, MaterializationTarget, canonical_json,
 )
 from looplab.protocol.errors import ErrorCode, ProtocolError
+from looplab.protocol.scratch import resolve_scratch_dir
 
 CHUNK_SIZE = 1024 * 1024
 _SHA256 = re.compile(r"[a-f0-9]{64}")
@@ -339,7 +340,11 @@ class LocalCASArtifactStore:
             raise ProtocolError(ErrorCode.INVALID_REQUEST, "An artifact media type is required")
         hashed = sha256()
         size = 0
-        with SpooledTemporaryFile(max_size=CHUNK_SIZE) as source:
+        cas_obj = getattr(self, "cas", None)
+        state_hint = cas_obj.root.parent if cas_obj is not None and hasattr(cas_obj, "root") else None
+        with SpooledTemporaryFile(
+            max_size=CHUNK_SIZE, dir=str(resolve_scratch_dir(state_dir=state_hint)),
+        ) as source:
             for chunk in chunks:
                 if not isinstance(chunk, bytes):
                     raise ProtocolError(ErrorCode.INVALID_REQUEST, "Artifact chunks must be bytes")
@@ -392,7 +397,11 @@ class LocalCASArtifactStore:
             if type(span.start) is not int or type(end) is not int or not 0 <= span.start <= end <= info.size_bytes:
                 raise ProtocolError(ErrorCode.INVALID_REQUEST, "Byte range lies outside the artifact")
             source.seek(span.start)
-            with SpooledTemporaryFile(max_size=CHUNK_SIZE) as limited:
+            cas_obj = getattr(self, "cas", None)
+            state_hint = cas_obj.root.parent if cas_obj is not None and hasattr(cas_obj, "root") else None
+            with SpooledTemporaryFile(
+                max_size=CHUNK_SIZE, dir=str(resolve_scratch_dir(state_dir=state_hint)),
+            ) as limited:
                 remaining = end - span.start
                 while remaining:
                     data = source.read(min(CHUNK_SIZE, remaining))

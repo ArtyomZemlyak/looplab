@@ -178,19 +178,39 @@ def format_report_status_table(body: Mapping[str, Any]) -> str:
     return "REPORTING DEBT\nStatus: FRESH (no pending report_publication obligations)."
 
 
+def _format_gate_layers_cell(gs: Mapping[str, Any] | None) -> str:
+    if not isinstance(gs, Mapping) or not gs:
+        return "—"
+    st = str(gs.get("status") or "—")
+    la_t = int(gs.get("layer_a_total") or 0)
+    lb_t = int(gs.get("layer_b_total") or 0)
+    if la_t > 0 and lb_t > 0:
+        return f"{st} A:{gs.get('layer_a_passed', 0)}/{la_t} B:{gs.get('layer_b_passed', 0)}/{lb_t}"
+    if la_t > 0:
+        return f"{st} A:{gs.get('layer_a_passed', 0)}/{la_t}"
+    if lb_t > 0:
+        return f"{st} B:{gs.get('layer_b_passed', 0)}/{lb_t}"
+    return st
+
+
 def format_status_table(body: Mapping[str, Any]) -> str:
     """Format `ll status --table` into concise Studies, Active Stages, and Attempts tables."""
     if "studies" not in body and "study" in body:
         res = body.get("resources") if isinstance(body.get("resources"), Mapping) else {}
         sci = body.get("science") if isinstance(body.get("science"), Mapping) else {}
-        rows = [[
+        gates_info = sci.get("gates") if isinstance(sci.get("gates"), Mapping) else None
+        headers = ["STUDY", "STATE", "ATTEMPTS", "ACTIVE_SLOTS", "DEV_HOURS"]
+        row = [
             str(body.get("study") or "—"),
             str(body.get("state") or "—"),
             str(sci.get("attempts") or 0),
             str(res.get("active_slots") or 0),
             f"{float(res.get('gpu_h_spent') or 0.0):.2f}h",
-        ]]
-        out = "STUDY METER\n" + _render_grid(["STUDY", "STATE", "ATTEMPTS", "ACTIVE_SLOTS", "DEV_HOURS"], rows)
+        ]
+        if gates_info:
+            headers.append("GATES")
+            row.append(_format_gate_layers_cell(gates_info))
+        out = "STUDY METER\n" + _render_grid(headers, [row])
         debt_sec = _format_reporting_debt_section(
             body.get("reporting_debt") if isinstance(body.get("reporting_debt"), Mapping) else None
         )
@@ -267,6 +287,10 @@ def format_status_table(body: Mapping[str, Any]) -> str:
         live_atts = [a for a in attempts if a.get("state") in live_states]
         done_atts = [a for a in attempts if a.get("state") not in live_states]
         display_atts = live_atts + done_atts[-max(0, 30 - len(live_atts)):]
+        has_gate_summary = any(
+            isinstance(a.get("gate_summary"), Mapping) or isinstance(a.get("gate_evaluation"), Mapping)
+            for a in display_atts[:30]
+        )
         a_rows = []
         for att in display_atts[:30]:
             aid_str = str(att.get("attempt_id") or "")
@@ -299,16 +323,28 @@ def format_status_table(body: Mapping[str, Any]) -> str:
                     prog_str = f"{prog['step']}/{prog['total_steps']}"
                 else:
                     prog_str = "—"
-            a_rows.append([
+            a_row = [
                 str(att.get("study_id") or "—"),
                 arm[:32],
                 str(att.get("state") or "—"),
                 str(att.get("measurement_validity") or "—"),
                 str(att.get("scientific_assessment") or "—"),
-                prog_str,
-            ])
+            ]
+            if has_gate_summary:
+                g_src = (
+                    att.get("gate_summary")
+                    if isinstance(att.get("gate_summary"), Mapping)
+                    else (att.get("gate_evaluation") if isinstance(att.get("gate_evaluation"), Mapping) else None)
+                )
+                a_row.append(_format_gate_layers_cell(g_src))
+            a_row.append(prog_str)
+            a_rows.append(a_row)
+        att_headers = ["STUDY", "ARM", "STATE", "VALIDITY", "VERDICT"]
+        if has_gate_summary:
+            att_headers.append("GATES")
+        att_headers.append("PROGRESS / METRIC")
         sections.append(
-            "ATTEMPTS\n" + _render_grid(["STUDY", "ARM", "STATE", "VALIDITY", "VERDICT", "PROGRESS / METRIC"], a_rows)
+            "ATTEMPTS\n" + _render_grid(att_headers, a_rows)
         )
     debt_sec = _format_reporting_debt_section(
         body.get("reporting_debt") if isinstance(body.get("reporting_debt"), Mapping) else None
@@ -388,37 +424,63 @@ def format_verdict_eval_table(body: Mapping[str, Any]) -> str:
         items = [r for r in (body.get("results") or ()) if isinstance(r, Mapping)]
         if not items:
             return header
-        rows = [
-            [
+        has_layers = any(int(r.get("layer_b_total") or 0) > 0 for r in items)
+        rows = []
+        for r in items:
+            row = [
                 str(r.get("study_id") or "—")[:20],
                 str(r.get("attempt_id") or "—")[:24],
                 str(r.get("arm_name") or "—")[:24],
                 str(r.get("gate_status") or "—"),
+            ]
+            if has_layers:
+                la_t = int(r.get("layer_a_total") or 0)
+                lb_t = int(r.get("layer_b_total") or 0)
+                row.append(f"{r.get('layer_a_passed', 0)}/{la_t}" if la_t > 0 else "—")
+                row.append(f"{r.get('layer_b_passed', 0)}/{lb_t}" if lb_t > 0 else "—")
+            row.extend([
                 str(r.get("decision") or ("SKIPPED" if r.get("gate_status") == "MISSING" else "—")),
                 "yes" if r.get("recorded_verdict") else "no",
-            ]
-            for r in items
-        ]
-        return header + "\n" + _render_grid(["STUDY", "ATTEMPT", "ARM", "GATE", "DECISION", "RECORDED"], rows)
+            ])
+            rows.append(row)
+        headers = ["STUDY", "ATTEMPT", "ARM", "GATE"]
+        if has_layers:
+            headers.extend(["LAYER A", "LAYER B"])
+        headers.extend(["DECISION", "RECORDED"])
+        return header + "\n" + _render_grid(headers, rows)
     ge = body.get("gate_evaluation") if isinstance(body.get("gate_evaluation"), Mapping) else body
+    la_t = int(ge.get("layer_a_total") or 0)
+    lb_t = int(ge.get("layer_b_total") or 0)
+    layer_txt = ""
+    if lb_t > 0:
+        layer_txt = (
+            f" | Layer A={ge.get('layer_a_passed', 0)}/{la_t}, "
+            f"Layer B={ge.get('layer_b_passed', 0)}/{lb_t}"
+        )
+    elif la_t > 0:
+        layer_txt = f" | Layer A={ge.get('layer_a_passed', 0)}/{la_t}"
     header = (
         f"Gate {ge.get('gate_id')!r} on {body.get('attempt_id') or 'candidate'}: "
-        f"{ge.get('status')} (pass={ge.get('passed_count')}, fail={ge.get('failed_count')}, "
+        f"{ge.get('status')}{layer_txt} (pass={ge.get('passed_count')}, fail={ge.get('failed_count')}, "
         f"missing={ge.get('missing_count')})"
     )
     clauses = [c for c in (ge.get("clauses") or ()) if isinstance(c, Mapping)]
     if not clauses:
         return header
-    rows = [
-        [
-            str(c.get("id") or "—"),
+    has_opt = any(c.get("required") is False for c in clauses)
+    rows = []
+    for c in clauses:
+        row = [str(c.get("id") or "—")]
+        if has_opt:
+            row.append("req" if c.get("required", True) else "opt")
+        row.extend([
             str(c.get("status") or "—"),
             str(c.get("predicate") or "—")[:56],
             str(c.get("reason") or "ok")[:48],
-        ]
-        for c in clauses
-    ]
-    lines = [header, _render_grid(["CLAUSE", "STATUS", "PREDICATE", "REASON"], rows)]
+        ])
+        rows.append(row)
+    c_headers = ["CLAUSE", "TIER", "STATUS", "PREDICATE", "REASON"] if has_opt else ["CLAUSE", "STATUS", "PREDICATE", "REASON"]
+    lines = [header, _render_grid(c_headers, rows)]
     if body.get("recorded_verdict"):
         lines.append(f"Recorded verdict: {body.get('decision')} (gate_receipt={str(body.get('gate_receipt_ref'))[:12]})")
     return "\n".join(lines)

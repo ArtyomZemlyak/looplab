@@ -7,6 +7,7 @@ import fcntl
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -576,6 +577,11 @@ class LocalProcessBackend:
         telemetry_cache_ttl_s: float = 5.0,
         on_exit: Callable[[], None] | None = None,
         local_inventory: object | None = None,
+        min_free_disk_gib: float | None = None,
+        min_root_free_gib: float | None = None,
+        min_shm_free_gib: float | None = None,
+        min_state_free_gib: float | None = None,
+        disk_health_provider: Callable[[], Mapping[str, object]] | None = None,
     ) -> None:
         if not isfinite(term_grace_s) or term_grace_s < 0:
             raise ValueError("Termination grace must be finite and nonnegative")
@@ -592,8 +598,84 @@ class LocalProcessBackend:
         self._telemetry_cache: dict[tuple[str, ExecutionFence, ExecutionRef | None], tuple[float, ProcessTelemetry]] = {}
         self._capabilities_cache: tuple[float, tuple[AcceleratorVendor, ...]] | None = None
         self._exit_listeners: list[Callable[[], None]] = []
+        self._min_free_disk_gib = float(min_free_disk_gib) if min_free_disk_gib is not None else None
+        self._min_root_free_gib = float(min_root_free_gib) if min_root_free_gib is not None else None
+        self._min_shm_free_gib = float(min_shm_free_gib) if min_shm_free_gib is not None else None
+        self._min_state_free_gib = float(min_state_free_gib) if min_state_free_gib is not None else None
+        self._disk_health_provider = disk_health_provider if callable(disk_health_provider) else None
         if callable(on_exit):
             self._exit_listeners.append(on_exit)
+
+    def check_disk_pressure(self) -> dict[str, object]:
+        """Re-evaluate disk free space against configured thresholds immediately before spawn."""
+        if self._disk_health_provider is not None:
+            raw = self._disk_health_provider()
+            if isinstance(raw, Mapping):
+                return dict(raw)
+        reasons: list[str] = []
+        disks: dict[str, float] = {}
+        root_low = False
+        shm_low = False
+        state_low = False
+        if self._min_root_free_gib is not None:
+            with suppress(OSError):
+                root_free = round(shutil.disk_usage(Path("/")).free / (1024**3), 2)
+                disks["root"] = root_free
+                if root_free < self._min_root_free_gib:
+                    root_low = True
+                    reasons.append(f"root '/' low: {root_free} GiB < {self._min_root_free_gib} GiB")
+        shm_path = Path("/dev/shm")
+        if self._min_shm_free_gib is not None and shm_path.exists():
+            with suppress(OSError):
+                shm_free = round(shutil.disk_usage(shm_path).free / (1024**3), 2)
+                disks["shm"] = shm_free
+                if shm_free < self._min_shm_free_gib:
+                    shm_low = True
+                    reasons.append(f"shm '/dev/shm' low: {shm_free} GiB < {self._min_shm_free_gib} GiB")
+        if self._min_state_free_gib is not None or self._min_free_disk_gib is not None:
+            with suppress(OSError):
+                state_free = round(shutil.disk_usage(self._custody.path).free / (1024**3), 2)
+                disks["state_dir"] = state_free
+                if self._min_state_free_gib is not None and state_free < self._min_state_free_gib:
+                    state_low = True
+                    reasons.append(f"state_dir low: {state_free} GiB < {self._min_state_free_gib} GiB")
+                if self._min_free_disk_gib is not None and state_free < self._min_free_disk_gib:
+                    state_low = True
+                    reasons.append(f"state_dir low: {state_free} GiB < {self._min_free_disk_gib} GiB")
+        blocked = bool(root_low or shm_low or state_low or reasons)
+        return {
+            "disk_pressure": blocked,
+            "admitting": not blocked,
+            "root_low": root_low,
+            "shm_low": shm_low,
+            "state_low": state_low,
+            "reasons": reasons,
+            "disks": disks,
+        }
+
+    def _enforce_disk_pressure_before_spawn(self) -> None:
+        if (
+            self._disk_health_provider is None
+            and self._min_root_free_gib is None
+            and self._min_shm_free_gib is None
+            and self._min_state_free_gib is None
+            and self._min_free_disk_gib is None
+        ):
+            return
+        health = self.check_disk_pressure()
+        if health.get("disk_pressure") is True or health.get("admitting") is False:
+            raw_reasons = health.get("reasons")
+            if isinstance(raw_reasons, Sequence) and not isinstance(raw_reasons, (str, bytes)) and raw_reasons:
+                detail = "; ".join(str(r) for r in raw_reasons)
+            else:
+                detail = "disk pressure threshold breached"
+            err = ProtocolError(
+                ErrorCode.RESOURCE_BUSY,
+                f"Spawn refused due to disk pressure: {detail}",
+                retryable=True,
+            )
+            err.never_spawned = True  # type: ignore[attr-defined]
+            raise err
 
     def add_exit_listener(self, callback: Callable[[], None]) -> None:
         """Register a fast wake callback invoked immediately when a supervised stage exits."""
@@ -669,6 +751,7 @@ class LocalProcessBackend:
                 if previous["grant_digest"] != digest or previous["boot_id"] != self._boot or not previous.get("ref"):
                     raise _unknown("Stored invocation requires reconciliation before launch")
                 return LaunchReceipt(ExecutionRef(**previous["ref"]), grant.fence)
+            self._enforce_disk_pressure_before_spawn()
             needs = _requirements(grant.stage.resources)
             devices = assigned_devices
             if devices is None:

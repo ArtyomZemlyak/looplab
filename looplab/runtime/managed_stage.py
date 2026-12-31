@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from datetime import datetime, timezone
 import errno
+import fcntl
 import json
 from math import isfinite
 import os
@@ -16,7 +17,6 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 from looplab.core.ports import ArtifactStore
 from looplab.protocol import dto as d
@@ -25,6 +25,7 @@ from looplab.runtime.project_config import LoadedEvaluator, compute_closure_dige
 from looplab.runtime.receipts import (
     MAX_OUTPUT_RECEIPT_BYTES, OUTPUT_RECEIPT_SCHEMA_ID, validate_output_receipt,
 )
+from looplab.protocol.scratch import scratch_tempdir
 from looplab.runtime.stage_dag import (
     OutputTree, _capture, _capture_outputs, _project, _put_json, _read_manifest, _verify_tree,
 )
@@ -154,19 +155,21 @@ def _scan_argv_output_candidates(argv: Sequence[str], rel_out: str, out_dir: Pat
 def capture_source(
     source: Path, store: ArtifactStore, access: d.AccessContext, *, excluded: set[Path],
     snapshot_include: Sequence[str] | None = None,
+    scratch_dir: Path | None = None,
 ) -> d.ArtifactRef:
     return capture_source_with_git(
-        source, store, access, excluded=excluded, snapshot_include=snapshot_include,
+        source, store, access, excluded=excluded, snapshot_include=snapshot_include, scratch_dir=scratch_dir,
     )[0]
 
 
 def capture_source_with_git(
     source: Path, store: ArtifactStore, access: d.AccessContext, *, excluded: set[Path],
     snapshot_include: Sequence[str] | None = None,
+    scratch_dir: Path | None = None,
 ) -> tuple[d.ArtifactRef, dict]:
     """Freeze bytes and return the Git diagnostics collected during that same snapshot."""
     effective_includes = _load_workspace_snapshot_includes(Path(source), snapshot_include)
-    with TemporaryDirectory(prefix="looplab-source-") as directory:
+    with scratch_tempdir(prefix="looplab-source-", scratch_dir=scratch_dir) as directory:
         tree = Path(directory) / "source"
         snapshot = snapshot_workspace(
             source, tree, excluded=frozenset(excluded), snapshot_include=snapshot_include,
@@ -1412,6 +1415,7 @@ def _dir_size_bytes(directory: Path) -> int:
 
 
 _CLEAN_SUCCESS_STAGE_VALUES = frozenset({"SUCCEEDED", "REUSED", "SKIPPED"})
+_TERMINAL_ATTEMPT_VALUES = frozenset({"SUCCEEDED", "REUSED", "FAILED", "CRASHED", "CANCELLED", "SUPERSEDED"})
 
 
 def prune_completed_stage_work(
@@ -1419,6 +1423,8 @@ def prune_completed_stage_work(
     stages: list[Mapping[str, object]] | tuple[Mapping[str, object], ...],
     *,
     attempts_by_id: Mapping[str, Mapping[str, object]] | None = None,
+    active_attempt_ids: Sequence[str] | set[str] | None = None,
+    locks_dir: Path | None = None,
     study_id: str | None = None,
     keep_last: int = 0,
     keep_failed: bool = False,
@@ -1428,7 +1434,7 @@ def prune_completed_stage_work(
 ) -> dict[str, object]:
     """
     Safely prune completed stage-work/<invocation_key> directories without ever touching
-    active, non-terminal, unconfirmed, release-pending, or unrecognized directories.
+    active, queued, launching, non-terminal, unconfirmed, release-pending, or unrecognized directories.
     """
     if type(keep_last) is not int or keep_last < 0:
         raise ValueError("keep_last must be a non-negative integer")
@@ -1439,6 +1445,27 @@ def prune_completed_stage_work(
     now_val = time.time() if now_ts is None else float(now_ts)
     min_age_s = float(older_than_hours) * 3600.0
 
+    protected_attempts: set[str] = {
+        str(aid).strip() for aid in (active_attempt_ids or ()) if str(aid).strip()
+    }
+    if attempts_by_id is not None:
+        for aid_key, att_row in attempts_by_id.items():
+            if not isinstance(att_row, Mapping):
+                continue
+            att_state = str(att_row.get("state") or "")
+            if att_state and att_state not in _TERMINAL_ATTEMPT_VALUES:
+                protected_attempts.add(str(att_row.get("attempt_id") or aid_key))
+
+    for row in stages:
+        aid_val = str(row.get("attempt_id") or "").strip()
+        if not aid_val:
+            continue
+        state_val = str(row.get("state") or "")
+        term_ok = bool(row.get("termination_confirmed", False)) or state_val == "REUSED"
+        rel_pending = bool(row.get("release_pending", False))
+        if state_val not in _TERMINAL_STAGE_VALUES or not term_ok or rel_pending:
+            protected_attempts.add(aid_val)
+
     protected: set[str] = set()
     kept_failed_set: set[str] = set()
     eligible_meta: dict[str, Mapping[str, object]] = {}
@@ -1446,10 +1473,11 @@ def prune_completed_stage_work(
         inv = str(row.get("invocation_key") or "").strip()
         if not inv:
             continue
+        aid_val = str(row.get("attempt_id") or "").strip()
         state_val = str(row.get("state") or "")
         term_ok = bool(row.get("termination_confirmed", False)) or state_val == "REUSED"
         rel_pending = bool(row.get("release_pending", False))
-        if state_val not in _TERMINAL_STAGE_VALUES or not term_ok or rel_pending:
+        if state_val not in _TERMINAL_STAGE_VALUES or not term_ok or rel_pending or aid_val in protected_attempts:
             protected.add(inv)
             continue
         if keep_failed and state_val not in _CLEAN_SUCCESS_STAGE_VALUES:
@@ -1457,7 +1485,7 @@ def prune_completed_stage_work(
             kept_failed_set.add(inv)
             continue
         if study_id is not None and attempts_by_id is not None:
-            att = attempts_by_id.get(str(row.get("attempt_id") or ""))
+            att = attempts_by_id.get(aid_val)
             if att is None or str(att.get("study_id") or "") != study_id:
                 protected.add(inv)
                 continue
@@ -1496,6 +1524,9 @@ def prune_completed_stage_work(
         except (OSError, ValueError):
             result["kept_unknown"].append(name)
             continue
+        if (entry / ".preparing.json").exists():
+            result["kept_active"].append(name)
+            continue
         if name in kept_failed_set:
             result["kept_failed"].append(name)
             continue
@@ -1518,6 +1549,9 @@ def prune_completed_stage_work(
     for _mtime, name, _entry in kept_by_count:
         result["kept_recent"].append(name)
 
+    eff_locks_dir = Path(locks_dir).resolve() if locks_dir is not None else (root.parent / "locks")
+    use_shard_locks = eff_locks_dir.is_dir()
+
     freed_total = 0
     for mtime, name, entry in candidates[keep_last:]:
         age_s = max(0.0, now_val - mtime)
@@ -1526,11 +1560,33 @@ def prune_completed_stage_work(
             continue
         sz = _dir_size_bytes(entry)
         if not dry_run:
-            try:
-                shutil.rmtree(entry)
-            except OSError as exc:
-                result["errors"].append(f"{name}: {exc}")
-                continue
+            if use_shard_locks:
+                shard = int(d.content_digest(name)[:2], 16) % 16
+                lock_path = eff_locks_dir / f"launch-shard-{shard:02x}.lock"
+                try:
+                    with lock_path.open("a") as lock_fh:
+                        try:
+                            fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except OSError:
+                            result["kept_active"].append(name)
+                            continue
+                        try:
+                            if (entry / ".preparing.json").exists():
+                                result["kept_active"].append(name)
+                                continue
+                            shutil.rmtree(entry)
+                        finally:
+                            with suppress(OSError):
+                                fcntl.flock(lock_fh, fcntl.LOCK_UN)
+                except OSError as exc:
+                    result["errors"].append(f"{name}: {exc}")
+                    continue
+            else:
+                try:
+                    shutil.rmtree(entry)
+                except OSError as exc:
+                    result["errors"].append(f"{name}: {exc}")
+                    continue
         freed_total += sz
         result["removed"].append({"invocation_key": name, "bytes": sz})
 

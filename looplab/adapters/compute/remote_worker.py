@@ -36,6 +36,7 @@ from looplab.protocol.dto import (
     ReleaseProof, ReservationRef, ResourceSpec, StageSpec, StageState, canonical_json, content_digest,
 )
 from looplab.protocol.errors import ErrorCode, ProtocolError
+from looplab.protocol.scratch import resolve_scratch_dir, scratch_tempdir
 
 from .accelerators import (
     AcceleratorVendor, CPUProvider, GPUTelemetry, InventoryProvider, LocalInventoryProvider, normalize_vendor,
@@ -548,6 +549,7 @@ class WorkerHTTPApp:
         min_shm_free_gib: float = 5.0,
         min_state_free_gib: float = 2.0,
         min_free_disk_gib: float | None = None,
+        scratch_dir: str | Path | None = None,
     ) -> None:
         self.host_id = validate_host_id(host_id)
         if not isinstance(token, str) or not token.strip():
@@ -561,18 +563,23 @@ class WorkerHTTPApp:
         self.stage_work_dir.mkdir(parents=True, exist_ok=True)
         self.processes_dir = self.state_dir / "processes"
         self.processes_dir.mkdir(parents=True, exist_ok=True)
+        self.scratch_dir = resolve_scratch_dir(scratch_dir=scratch_dir, state_dir=self.state_dir)
         self.inventory_provider = (
             inventory_provider
             if inventory_provider is not None
             else LocalInventoryProvider(cpu=CPUProvider(node=self.host_id))
         )
-        self.backend = LocalProcessBackend(self.processes_dir, term_grace_s=term_grace_s)
         self.max_snapshot_bytes = int(max_snapshot_bytes)
         self.disk_watch_paths = tuple(str(Path(p)) for p in disk_watch_paths if str(p).strip())
         self.min_root_free_gib = float(min_root_free_gib)
         self.min_shm_free_gib = float(min_shm_free_gib)
         self.min_state_free_gib = float(min_state_free_gib)
         self.min_free_disk_gib = float(min_free_disk_gib) if min_free_disk_gib is not None else None
+        self.backend = LocalProcessBackend(
+            self.processes_dir,
+            term_grace_s=term_grace_s,
+            disk_health_provider=lambda: self._collect_disk_health()[3],
+        )
         if isinstance(telemetry_sampler, GPUTelemetry):
             self._gpu_telemetry = telemetry_sampler
         elif callable(telemetry_sampler):
@@ -580,20 +587,26 @@ class WorkerHTTPApp:
         else:
             self._gpu_telemetry = GPUTelemetry(ttl_s=5.0)
         self._cas_lock = Lock()
+        self._lifecycle_lock = RLock()
+        self._inflight_stage_digests: dict[str, int] = {}
+        self._inflight_cas_digests: dict[str, int] = {}
         self._launch_locks_guard = Lock()
         self._launch_locks: dict[str, Lock] = {}
 
-    def _invocation_lock(self, invocation_key: str) -> Lock:
+    def _digest_lock(self, stage_digest: str) -> Lock:
         with self._launch_locks_guard:
-            lock = self._launch_locks.get(invocation_key)
+            lock = self._launch_locks.get(stage_digest)
             if lock is None:
                 if len(self._launch_locks) > 4096:
                     self._launch_locks = {
                         k: lk for k, lk in self._launch_locks.items() if lk.locked()
                     }
                 lock = Lock()
-                self._launch_locks[invocation_key] = lock
+                self._launch_locks[stage_digest] = lock
             return lock
+
+    def _invocation_lock(self, invocation_key: str) -> Lock:
+        return self._digest_lock(content_digest(invocation_key))
 
     def check_auth(self, auth_header: str | None) -> bool:
         """Verify strict Bearer token using constant-time comparison."""
@@ -757,6 +770,7 @@ class WorkerHTTPApp:
             "disk_free_gib_by_path": by_path,
             "disks": disks,
             "pressure": pressure,
+            "scratch_dir": str(self.scratch_dir),
         }
 
     def snapshot_exists(self, digest: str) -> bool:
@@ -783,6 +797,17 @@ class WorkerHTTPApp:
         with self._cas_lock:
             if self.snapshot_exists(clean):
                 return HTTPStatus.OK, {"ok": True, "digest": clean, "cached": True}
+            _, _, disks, pressure = self._collect_disk_health()
+            if pressure.get("disk_pressure") or pressure.get("admitting") is False:
+                reasons = "; ".join(str(r) for r in (pressure.get("reasons") or ())) or "disk pressure threshold breached"
+                return HTTPStatus.CONFLICT, {
+                    "ok": False,
+                    "code": ErrorCode.RESOURCE_BUSY.value,
+                    "error": f"Worker {self.host_id} refused snapshot upload due to disk pressure: {reasons}",
+                    "disk_pressure": True,
+                    "pressure": pressure,
+                    "disks": disks,
+                }
             target_dir = self.cas_dir / clean
             ready_marker = self.cas_dir / f"{clean}.ready"
             extract_dir = self.cas_dir / f".extract-{clean}-{uuid4().hex}"
@@ -853,104 +878,163 @@ class WorkerHTTPApp:
         raw_eval = payload.get("evaluator")
         evaluator = tuple(str(x) for x in raw_eval) if isinstance(raw_eval, (list, tuple)) else None
 
+        stage_digest = content_digest(grant.invocation_key)
         stage_root = self._stage_root(grant.invocation_key)
         work_dir = stage_root / "work"
         inputs_dir = stage_root / "inputs"
+        clean_digest: str | None = None
+        if source_digest:
+            try:
+                clean_digest = _validate_digest(str(source_digest))
+            except ValueError as exc:
+                return HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)}
 
         try:
-            with self._invocation_lock(grant.invocation_key):
-                if not work_dir.exists():
+            with self._digest_lock(stage_digest):
+                existing_rec = _read(self.processes_dir / f"{stage_digest}.json")
+                already_launched = isinstance(existing_rec, Mapping) and bool(existing_rec.get("ref"))
+                if not already_launched:
+                    _, _, disks, pressure = self._collect_disk_health()
+                    if pressure.get("disk_pressure") or pressure.get("admitting") is False:
+                        reasons = (
+                            "; ".join(str(r) for r in (pressure.get("reasons") or ()))
+                            or "disk pressure threshold breached"
+                        )
+                        return HTTPStatus.CONFLICT, {
+                            "ok": False,
+                            "code": ErrorCode.RESOURCE_BUSY.value,
+                            "error": f"Worker {self.host_id} refused spawn due to disk pressure: {reasons}",
+                            "disk_pressure": True,
+                            "pressure": pressure,
+                            "disks": disks,
+                        }
+
+                # Atomically verify CAS presence and pin both stage_digest and CAS digest against concurrent prune.
+                with self._cas_lock:
+                    if not work_dir.exists() and clean_digest is not None and not self.snapshot_exists(clean_digest):
+                        return HTTPStatus.NOT_FOUND, {
+                            "ok": False, "error": f"Snapshot {clean_digest} not found on worker",
+                        }
+                    with self._lifecycle_lock:
+                        self._inflight_stage_digests[stage_digest] = (
+                            self._inflight_stage_digests.get(stage_digest, 0) + 1
+                        )
+                        if clean_digest is not None:
+                            self._inflight_cas_digests[clean_digest] = (
+                                self._inflight_cas_digests.get(clean_digest, 0) + 1
+                            )
+
+                preparing_marker = stage_root / ".preparing.json"
+                try:
                     stage_root.mkdir(parents=True, exist_ok=True)
-                    if source_digest:
-                        clean_digest = _validate_digest(str(source_digest))
-                        if not self.snapshot_exists(clean_digest):
-                            return HTTPStatus.NOT_FOUND, {
-                                "ok": False, "error": f"Snapshot {clean_digest} not found on worker",
-                            }
-                        tmp_work = stage_root / f".work-{uuid4().hex}"
-                        try:
-                            shutil.copytree(self.cas_dir / clean_digest, tmp_work, symlinks=True)
-                            os.replace(tmp_work, work_dir)
-                        except BaseException:
-                            shutil.rmtree(tmp_work, ignore_errors=True)
-                            raise
-                    else:
-                        work_dir.mkdir(parents=True, exist_ok=True)
-
-                cwd = _contained_target(work_dir, stage_cwd_rel)
-                cwd.mkdir(parents=True, exist_ok=True)
-
-                total_in = 0
-                if raw_inputs:
-                    inputs_dir.mkdir(parents=True, exist_ok=True)
-                    for rel_name, entry in raw_inputs.items():
-                        target = _contained_target(inputs_dir, str(rel_name))
-                        if isinstance(entry, Mapping):
-                            raw_b64 = str(entry.get("content_b64", ""))
-                            executable = bool(entry.get("executable", False))
+                    _write(preparing_marker, {
+                        "invocation_key": grant.invocation_key,
+                        "stage_id": grant.stage.stage_id,
+                        "source_digest": clean_digest,
+                        "pid": os.getpid(),
+                        "started_at": time.time(),
+                    })
+                    if not work_dir.exists():
+                        if clean_digest is not None:
+                            tmp_work = stage_root / f".work-{uuid4().hex}"
+                            try:
+                                shutil.copytree(self.cas_dir / clean_digest, tmp_work, symlinks=True)
+                                os.replace(tmp_work, work_dir)
+                            except BaseException:
+                                shutil.rmtree(tmp_work, ignore_errors=True)
+                                raise
                         else:
-                            raw_b64 = str(entry)
-                            executable = False
-                        blob = base64.b64decode(raw_b64.encode("ascii"))
-                        total_in += len(blob)
-                        if total_in > MAX_INPUT_FILES_BYTES:
-                            return HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {
-                                "ok": False, "error": "Input files exceed 16 MiB limit",
-                            }
-                        _atomic_write_bytes(target, blob, mode=0o755 if executable else 0o644)
+                            work_dir.mkdir(parents=True, exist_ok=True)
 
-                metrics_rel = str(payload.get("metrics_rel") or "metrics.json")
-                progress_rel = str(payload.get("progress_rel") or "PROGRESS.json")
-                metrics_path = _contained_target(cwd, metrics_rel)
-                progress_path = _contained_target(cwd, progress_rel)
+                    cwd = _contained_target(work_dir, stage_cwd_rel)
+                    cwd.mkdir(parents=True, exist_ok=True)
 
-                effective_env: dict[str, str] = _sanitize_prepared_environment({
-                    str(k): str(v) for k, v in raw_env_overrides.items()
-                })
-                effective_env["LOOPLAB_RUN_DIR"] = str(stage_root)
-                effective_env["LOOPLAB_STAGE_DIR"] = str(stage_root)
-                effective_env["LOOPLAB_OUT_DIR"] = str(cwd)
-                effective_env["LOOPLAB_METRICS_PATH"] = str(metrics_path)
-                effective_env["LOOPLAB_PROGRESS_PATH"] = str(progress_path)
-                effective_env["LOOPLAB_HOST_ID"] = self.host_id
+                    total_in = 0
+                    if raw_inputs:
+                        inputs_dir.mkdir(parents=True, exist_ok=True)
+                        for rel_name, entry in raw_inputs.items():
+                            target = _contained_target(inputs_dir, str(rel_name))
+                            if isinstance(entry, Mapping):
+                                raw_b64 = str(entry.get("content_b64", ""))
+                                executable = bool(entry.get("executable", False))
+                            else:
+                                raw_b64 = str(entry)
+                                executable = False
+                            blob = base64.b64decode(raw_b64.encode("ascii"))
+                            total_in += len(blob)
+                            if total_in > MAX_INPUT_FILES_BYTES:
+                                return HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {
+                                    "ok": False, "error": "Input files exceed 16 MiB limit",
+                                }
+                            _atomic_write_bytes(target, blob, mode=0o755 if executable else 0o644)
 
-                if raw_inputs_map:
-                    resolved_inputs: dict[str, str] = {}
-                    for label, rel_target in raw_inputs_map.items():
-                        resolved_inputs[str(label)] = str(_contained_target(inputs_dir, str(rel_target)))
-                    effective_env["LOOPLAB_STAGE_INPUTS"] = canonical_json(resolved_inputs).decode("utf-8")
-                    for label, path_str in resolved_inputs.items():
-                        clean_label = re.sub(r"[^A-Za-z0-9]+", "_", label).upper().strip("_")
-                        if clean_label:
-                            effective_env[f"LOOPLAB_INPUT_{clean_label}"] = path_str
-                    if len(resolved_inputs) == 1 and "predictions" not in resolved_inputs:
-                        effective_env.setdefault("LOOPLAB_INPUT_PREDICTIONS", next(iter(resolved_inputs.values())))
+                    metrics_rel = str(payload.get("metrics_rel") or "metrics.json")
+                    progress_rel = str(payload.get("progress_rel") or "PROGRESS.json")
+                    metrics_path = _contained_target(cwd, metrics_rel)
+                    progress_path = _contained_target(cwd, progress_rel)
 
-                raw_assigned = payload.get("assigned_devices")
-                if raw_assigned is not None:
-                    assigned_devices: tuple[JSONMap, ...] = tuple(
-                        {**dict(row), "node": "local"} for row in raw_assigned
+                    effective_env: dict[str, str] = _sanitize_prepared_environment({
+                        str(k): str(v) for k, v in raw_env_overrides.items()
+                    })
+                    effective_env["LOOPLAB_RUN_DIR"] = str(stage_root)
+                    effective_env["LOOPLAB_STAGE_DIR"] = str(stage_root)
+                    effective_env["LOOPLAB_OUT_DIR"] = str(cwd)
+                    effective_env["LOOPLAB_METRICS_PATH"] = str(metrics_path)
+                    effective_env["LOOPLAB_PROGRESS_PATH"] = str(progress_path)
+                    effective_env["LOOPLAB_HOST_ID"] = self.host_id
+
+                    if raw_inputs_map:
+                        resolved_inputs: dict[str, str] = {}
+                        for label, rel_target in raw_inputs_map.items():
+                            resolved_inputs[str(label)] = str(_contained_target(inputs_dir, str(rel_target)))
+                        effective_env["LOOPLAB_STAGE_INPUTS"] = canonical_json(resolved_inputs).decode("utf-8")
+                        for label, path_str in resolved_inputs.items():
+                            clean_label = re.sub(r"[^A-Za-z0-9]+", "_", label).upper().strip("_")
+                            if clean_label:
+                                effective_env[f"LOOPLAB_INPUT_{clean_label}"] = path_str
+                        if len(resolved_inputs) == 1 and "predictions" not in resolved_inputs:
+                            effective_env.setdefault("LOOPLAB_INPUT_PREDICTIONS", next(iter(resolved_inputs.values())))
+
+                    raw_assigned = payload.get("assigned_devices")
+                    if raw_assigned is not None:
+                        assigned_devices: tuple[JSONMap, ...] = tuple(
+                            {**dict(row), "node": "local"} for row in raw_assigned
+                        )
+                    else:
+                        assigned_devices = self._select_local_devices(grant.stage.resources)
+
+                    meta = {
+                        "invocation_key": grant.invocation_key,
+                        "stage_id": grant.stage.stage_id,
+                        "source_digest": clean_digest,
+                        "cwd": str(cwd),
+                        "metrics_rel": metrics_rel,
+                        "progress_rel": progress_rel,
+                        "outputs": outputs_map,
+                    }
+                    _write(stage_root / "meta.json", meta)
+
+                    receipt = self.backend._launch(
+                        grant,
+                        assigned_devices=assigned_devices,
+                        prepared=(cwd, effective_env),
+                        evaluator=evaluator,
                     )
-                else:
-                    assigned_devices = self._select_local_devices(grant.stage.resources)
-
-                meta = {
-                    "invocation_key": grant.invocation_key,
-                    "stage_id": grant.stage.stage_id,
-                    "source_digest": source_digest,
-                    "cwd": str(cwd),
-                    "metrics_rel": metrics_rel,
-                    "progress_rel": progress_rel,
-                    "outputs": outputs_map,
-                }
-                _write(stage_root / "meta.json", meta)
-
-                receipt = self.backend._launch(
-                    grant,
-                    assigned_devices=assigned_devices,
-                    prepared=(cwd, effective_env),
-                    evaluator=evaluator,
-                )
+                finally:
+                    with suppress(OSError):
+                        preparing_marker.unlink(missing_ok=True)
+                    with self._lifecycle_lock:
+                        rem_s = self._inflight_stage_digests.get(stage_digest, 0) - 1
+                        if rem_s > 0:
+                            self._inflight_stage_digests[stage_digest] = rem_s
+                        else:
+                            self._inflight_stage_digests.pop(stage_digest, None)
+                        if clean_digest is not None:
+                            rem_c = self._inflight_cas_digests.get(clean_digest, 0) - 1
+                            if rem_c > 0:
+                                self._inflight_cas_digests[clean_digest] = rem_c
+                            else:
+                                self._inflight_cas_digests.pop(clean_digest, None)
             return HTTPStatus.OK, {"ok": True, "receipt": json.loads(canonical_json(receipt))}
         except ValueError as exc:
             return HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)}
@@ -1188,9 +1272,26 @@ class WorkerHTTPApp:
         except (TypeError, ValueError) as exc:
             return HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Invalid prune options: {exc}"}
 
-        active_digests: set[str] = set()
+        protected_digests: set[str] = set()
+        raw_prot_inv = payload.get("protected_invocations")
+        if isinstance(raw_prot_inv, Sequence) and not isinstance(raw_prot_inv, (str, bytes)):
+            for inv in raw_prot_inv:
+                inv_s = str(inv or "").strip()
+                if inv_s:
+                    protected_digests.add(content_digest(inv_s))
+        raw_prot_dig = payload.get("protected_digests")
+        if isinstance(raw_prot_dig, Sequence) and not isinstance(raw_prot_dig, (str, bytes)):
+            for dig in raw_prot_dig:
+                dig_s = str(dig or "").strip()
+                if _DIGEST_RE.fullmatch(dig_s):
+                    protected_digests.add(dig_s)
+
+        active_digests: set[str] = set(protected_digests)
         active_cas_digests: set[str] = set()
         settled_entries: list[tuple[float, str, bool]] = []
+        with self._lifecycle_lock:
+            active_digests.update(self._inflight_stage_digests.keys())
+            active_cas_digests.update(self._inflight_cas_digests.keys())
         for entry in self.processes_dir.glob("*.json"):
             if entry.name.startswith("."):
                 continue
@@ -1231,23 +1332,59 @@ class WorkerHTTPApp:
                     continue
                 if child.name in kept_digests:
                     continue
-                if not (self.processes_dir / f"{child.name}.json").is_file():
-                    # Do not remove an unknown stage-work directory whose custody file hasn't been written yet
-                    with suppress(OSError):
-                        if (time.time() - child.stat().st_mtime) < 60.0:
+                # Synchronize per stage digest with handle_launch so prune can never race a preparing/active launch.
+                with self._digest_lock(child.name):
+                    with self._lifecycle_lock:
+                        if child.name in self._inflight_stage_digests or child.name in protected_digests:
                             continue
-                dir_bytes = 0
-                for r_dir, _d, f_names in os.walk(child, followlinks=False):
-                    for fn in f_names:
+                    if (child / ".preparing.json").exists():
+                        continue
+                    proc_file = self.processes_dir / f"{child.name}.json"
+                    if proc_file.is_file():
+                        fresh_rec = _read(proc_file)
+                        if not isinstance(fresh_rec, Mapping) or not isinstance(fresh_rec.get("settled"), Mapping):
+                            continue
+                        fresh_state = str(fresh_rec["settled"].get("state") or "")
+                        if keep_failed and fresh_state in {"FAILED", "CRASHED", "TIMED_OUT"}:
+                            continue
+                    else:
+                        # Do not remove an unknown stage-work directory whose custody file hasn't been written yet.
                         with suppress(OSError):
-                            dir_bytes += os.lstat(os.path.join(r_dir, fn)).st_size
-                shutil.rmtree(child, ignore_errors=True)
-                if not child.exists():
-                    removed_stage_work.append(child.name)
-                    freed_bytes += dir_bytes
+                            if (time.time() - child.stat().st_mtime) < 60.0:
+                                continue
+                    dir_bytes = 0
+                    for r_dir, _d, f_names in os.walk(child, followlinks=False):
+                        for fn in f_names:
+                            with suppress(OSError):
+                                dir_bytes += os.lstat(os.path.join(r_dir, fn)).st_size
+                    shutil.rmtree(child, ignore_errors=True)
+                    if not child.exists():
+                        removed_stage_work.append(child.name)
+                        freed_bytes += dir_bytes
 
         removed_cas: list[str] = []
         with self._cas_lock:
+            # Refresh protected CAS digests atomically under _cas_lock -> _lifecycle_lock to prevent TOCTOU vs launch.
+            with self._lifecycle_lock:
+                live_cas_digests = set(active_cas_digests) | set(self._inflight_cas_digests.keys())
+            for entry in self.processes_dir.glob("*.json"):
+                if entry.name.startswith("."):
+                    continue
+                rec = _read(entry)
+                if isinstance(rec, Mapping) and not isinstance(rec.get("settled"), Mapping):
+                    meta = _read(self.stage_work_dir / entry.stem / "meta.json")
+                    if isinstance(meta, Mapping) and meta.get("source_digest"):
+                        live_cas_digests.add(str(meta["source_digest"]))
+            if self.stage_work_dir.is_dir():
+                for prep_file in self.stage_work_dir.glob("*/.preparing.json"):
+                    prep = _read(prep_file)
+                    if isinstance(prep, Mapping) and prep.get("source_digest"):
+                        live_cas_digests.add(str(prep["source_digest"]))
+                for p_dig in protected_digests:
+                    meta = _read(self.stage_work_dir / p_dig / "meta.json")
+                    if isinstance(meta, Mapping) and meta.get("source_digest"):
+                        live_cas_digests.add(str(meta["source_digest"]))
+
             cas_entries: list[tuple[float, str]] = []
             for marker in self.cas_dir.glob("*.ready"):
                 cas_dig = marker.stem
@@ -1259,7 +1396,7 @@ class WorkerHTTPApp:
                 cas_entries.append((mtime, cas_dig))
             cas_entries.sort(key=lambda t: t[0], reverse=True)
             for idx, (_mtime, cas_dig) in enumerate(cas_entries):
-                if idx < keep_cas_last or cas_dig in active_cas_digests:
+                if idx < keep_cas_last or cas_dig in live_cas_digests:
                     continue
                 snap_dir = self.cas_dir / cas_dig
                 ready_file = self.cas_dir / f"{cas_dig}.ready"
@@ -1419,6 +1556,28 @@ class _WorkerRequestHandler(BaseHTTPRequestHandler):
                     HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"ok": False, "error": "Snapshot exceeds maximum size"},
                 )
                 return
+            cached_already = False
+            with suppress(ValueError):
+                cached_already = self.worker_app.snapshot_exists(digest)
+            if not cached_already:
+                _, _, disks, pressure = self.worker_app._collect_disk_health()
+                if pressure.get("disk_pressure") or pressure.get("admitting") is False:
+                    reasons = (
+                        "; ".join(str(r) for r in (pressure.get("reasons") or ()))
+                        or "disk pressure threshold breached"
+                    )
+                    self._send_json(
+                        HTTPStatus.CONFLICT,
+                        {
+                            "ok": False,
+                            "code": ErrorCode.RESOURCE_BUSY.value,
+                            "error": f"Worker {self.worker_app.host_id} refused snapshot upload due to disk pressure: {reasons}",
+                            "disk_pressure": True,
+                            "pressure": pressure,
+                            "disks": disks,
+                        },
+                    )
+                    return
             tmp_tar = self.worker_app.cas_dir / f".upload-{uuid4().hex}.tar"
             try:
                 remaining = length
@@ -1534,6 +1693,7 @@ def serve_worker(
     min_shm_free_gib: float = 5.0,
     min_state_free_gib: float = 2.0,
     min_free_disk_gib: float | None = None,
+    scratch_dir: str | Path | None = None,
 ) -> None:
     """Run the remote HTTP worker daemon until SIGINT/SIGTERM."""
     resolved_token = load_worker_token(token=token, token_file=token_file)
@@ -1549,6 +1709,7 @@ def serve_worker(
         min_shm_free_gib=min_shm_free_gib,
         min_state_free_gib=min_state_free_gib,
         min_free_disk_gib=min_free_disk_gib,
+        scratch_dir=scratch_dir,
     )
     server = WorkerHTTPServer((host, int(port)), app)
 
@@ -1584,6 +1745,7 @@ class RemoteHTTPComputeBackend:
         allocator: GangResourceAllocator | None = None,
         store_incarnation: Callable[[], str] | None = None,
         state_dir: str | Path | None = None,
+        scratch_dir: str | Path | None = None,
         timeout_s: float = 30.0,
         upload_timeout_s: float = 120.0,
         health_timeout_s: float = 5.0,
@@ -1600,6 +1762,7 @@ class RemoteHTTPComputeBackend:
         self._allocator = allocator
         self._store_incarnation = store_incarnation
         self._state_dir = Path(state_dir).resolve() if state_dir is not None else None
+        self._scratch_dir = Path(scratch_dir).resolve() if scratch_dir is not None else None
         if self._state_dir is not None:
             (self._state_dir / "sync").mkdir(parents=True, exist_ok=True)
         self._runner_id = f"remote-http:{self.host_id}:" + content_digest(self.url)
@@ -1711,6 +1874,10 @@ class RemoteHTTPComputeBackend:
                     err_text = err.read().decode("utf-8", errors="replace")
                 if err.code in {HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN}:
                     raise ProtocolError(ErrorCode.UNAUTHENTICATED, f"Worker {self.host_id} rejected auth") from err
+                if err.code == HTTPStatus.CONFLICT:
+                    raise ProtocolError(
+                        ErrorCode.RESOURCE_BUSY, f"Snapshot upload deferred: {err_text}", retryable=True,
+                    ) from err
                 if 400 <= err.code < 500:
                     raise ProtocolError(ErrorCode.INVALID_REQUEST, f"Snapshot upload rejected: {err_text}") from err
                 raise ProtocolError(
@@ -1726,7 +1893,7 @@ class RemoteHTTPComputeBackend:
         digest = _directory_snapshot_digest(directory)
         if self._head_snapshot(digest):
             return digest, True
-        with tempfile.TemporaryDirectory(prefix="looplab-snap-") as tmp:
+        with scratch_tempdir(prefix="looplab-snap-", scratch_dir=self._scratch_dir, state_dir=self._state_dir) as tmp:
             tar_path = Path(tmp) / f"{digest}.tar"
             _pack_directory_tar(directory, tar_path)
             resp = self._upload_snapshot(digest, tar_path)
@@ -2071,14 +2238,22 @@ class RemoteHTTPComputeBackend:
         return _decode_observation(resp["observation"])
 
     def prune(
-        self, *, keep_last: int = 4, keep_failed: bool = True, keep_cas_last: int = 16,
+        self,
+        *,
+        keep_last: int = 4,
+        keep_failed: bool = True,
+        keep_cas_last: int = 16,
+        protected_invocations: Sequence[str] = (),
     ) -> dict[str, Any]:
         """Trigger safe remote cleanup of settled stage-work and unused CAS snapshots."""
-        return self._http_json(
-            "POST",
-            "/worker/prune",
-            {"keep_last": int(keep_last), "keep_failed": bool(keep_failed), "keep_cas_last": int(keep_cas_last)},
-        )
+        body: dict[str, Any] = {
+            "keep_last": int(keep_last),
+            "keep_failed": bool(keep_failed),
+            "keep_cas_last": int(keep_cas_last),
+        }
+        if protected_invocations:
+            body["protected_invocations"] = [str(inv) for inv in protected_invocations if str(inv).strip()]
+        return self._http_json("POST", "/worker/prune", body)
 
     def telemetry(self, lookup: ExecutionLookup) -> ProcessTelemetry | None:
         self._validate_fence(lookup.invocation_key, lookup.fence)
@@ -2158,6 +2333,7 @@ class CompositeComputeBackend:
         min_root_free_gib: float | None = None,
         min_shm_free_gib: float | None = None,
         min_state_free_gib: float | None = None,
+        scratch_dir: str | Path | None = None,
     ) -> None:
         self._lock = RLock()
         self._local = local
@@ -2166,6 +2342,7 @@ class CompositeComputeBackend:
         self._store_incarnation = store_incarnation
         self._state_dir = Path(state_dir).resolve()
         self._state_dir.mkdir(parents=True, exist_ok=True)
+        self._scratch_dir = Path(scratch_dir).resolve() if scratch_dir is not None else None
         self._routes_path = self._state_dir / "remote_routes.json"
         self._workers_path = self._state_dir / "remote_workers.json"
         self._persist_workers = bool(persist_workers)
@@ -2257,6 +2434,7 @@ class CompositeComputeBackend:
                     allocator=self._allocator,
                     store_incarnation=self._store_incarnation,
                     state_dir=self._state_dir / "remote-workers" / host_id,
+                    scratch_dir=self._scratch_dir,
                 )
                 self._workers[host_id] = w_backend
                 meta_row: dict[str, Any] = {"host_id": host_id, "url": w_backend.url}
@@ -2305,6 +2483,19 @@ class CompositeComputeBackend:
         """Attach the local process backend after two-phase allocator construction."""
         with self._lock:
             self._local = local
+            if (
+                getattr(local, "_disk_health_provider", None) is None
+                and any(
+                    v is not None
+                    for v in (
+                        self._min_root_free_gib,
+                        self._min_shm_free_gib,
+                        self._min_state_free_gib,
+                        self._min_free_disk_gib,
+                    )
+                )
+            ):
+                local._disk_health_provider = self.local_disk_health
             for cb in self._exit_listeners:
                 local.add_exit_listener(cb)
 
@@ -2451,6 +2642,7 @@ class CompositeComputeBackend:
             allocator=self._allocator,
             store_incarnation=self._store_incarnation,
             state_dir=self._state_dir / "remote-workers" / clean_id,
+            scratch_dir=self._scratch_dir,
         )
         status_info: dict[str, Any] = {
             "host_id": clean_id,
@@ -2768,7 +2960,12 @@ class CompositeComputeBackend:
         return ExecutionObservation(lookup.invocation_key, lookup.fence, StageState.UNKNOWN, lookup.native_ref)
 
     def prune_workers(
-        self, *, keep_last: int = 4, keep_failed: bool = True, keep_cas_last: int = 16,
+        self,
+        *,
+        keep_last: int = 4,
+        keep_failed: bool = True,
+        keep_cas_last: int = 16,
+        protected_invocations: Sequence[str] = (),
     ) -> dict[str, dict[str, Any]]:
         """Trigger best-effort stage-work and CAS pruning across all registered remote workers."""
         with self._lock:
@@ -2777,7 +2974,10 @@ class CompositeComputeBackend:
         for host_id, worker in workers:
             try:
                 results[host_id] = worker.prune(
-                    keep_last=keep_last, keep_failed=keep_failed, keep_cas_last=keep_cas_last,
+                    keep_last=keep_last,
+                    keep_failed=keep_failed,
+                    keep_cas_last=keep_cas_last,
+                    protected_invocations=protected_invocations,
                 )
             except (ProtocolError, OSError) as exc:
                 msg = exc.detail.message if isinstance(exc, ProtocolError) else str(exc)

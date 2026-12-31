@@ -259,6 +259,7 @@ def _open_problems(snapshot: AuthoritySnapshot, study: Study) -> list[str]:
 def build_meter(
     snapshot: AuthoritySnapshot, study_id: str | None = None, *, scope_key: str = "default",
     reporting_debt: Mapping[str, object] | None = None,
+    gate_summary: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     """Return a JSON object bounded when serialized with canonical_json."""
     if study_id is not None:
@@ -393,6 +394,20 @@ def build_meter(
         output.add_field(resources, "pool", snapshot.resource_meter["pool"])
     if best is not None and "ci95" in best:
         output.add_field(best_summary, "ci95", best["ci95"])
+    if isinstance(gate_summary, Mapping) and gate_summary:
+        compact_gate: dict[str, object] = {}
+        for gk in (
+            "gate_id", "attempt_id", "status",
+            "layer_a_passed", "layer_a_total",
+            "layer_b_passed", "layer_b_total",
+        ):
+            if gk in gate_summary and gate_summary[gk] is not None:
+                compact_gate[gk] = compact(gate_summary[gk], 32)
+        if compact_gate:
+            science["gates"] = compact_gate
+            if not output._fits():
+                del science["gates"]
+                output.overflow["fields"] += 1
     provenance_rank = {
         "UNMANAGED_ADOPTED": 0,
         "WRAPPED_OBSERVED": 1,

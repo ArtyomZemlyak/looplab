@@ -16,6 +16,7 @@ import pyarrow.parquet as pq
 from looplab.core.ports import ArtifactStore
 from looplab.protocol.dto import AccessContext, ArtifactRef, BlobPut, canonical_json
 from looplab.protocol.errors import ErrorCode, ProtocolError
+from looplab.protocol.scratch import resolve_scratch_dir
 
 from .local_cas import CHUNK_SIZE, ArtifactIntegrityError, file_chunks, require_digest
 
@@ -142,7 +143,7 @@ class ParquetStore:
         _validate_table(table, kind, expected_row_ids, expected_cohorts)
         bound = _binding(kind, release_id, scorer_closure_sha256, attempt_id, expected_row_ids)
         table = table.replace_schema_metadata({_BINDING: canonical_json(bound)})
-        with SpooledTemporaryFile(max_size=CHUNK_SIZE) as stream:
+        with SpooledTemporaryFile(max_size=CHUNK_SIZE, dir=str(resolve_scratch_dir())) as stream:
             pq.write_table(table, stream, compression="zstd")
             size = stream.tell()
             stream.seek(0)

@@ -556,6 +556,12 @@ def evaluate_gate_spec(
     checks_failed = 0
     checks_missing = 0
     checks_total = 0
+    req_clause_pass = req_clause_fail = req_clause_miss = req_clause_total = 0
+    opt_clause_pass = opt_clause_fail = opt_clause_miss = opt_clause_total = 0
+    has_named_layer_a = False
+    has_named_layer_b = False
+    named_a_pass = named_a_fail = named_a_miss = named_a_total = 0
+    named_b_pass = named_b_fail = named_b_miss = named_b_total = 0
 
     for block in blocks_spec:
         bid = str(block["id"])
@@ -563,6 +569,7 @@ def evaluate_gate_spec(
         b_checks: list[dict[str, object]] = []
         b_pass = b_fail = b_miss = 0
         req_fail = req_miss = 0
+        b_req_total = b_opt_total = 0
         for check in block["checks"]:  # type: ignore[union-attr]
             cid = str(check["id"])
             expr = str(check["expr"])
@@ -571,6 +578,11 @@ def evaluate_gate_spec(
             req_base = bool(check.get("require_baseline", False))
             if req:
                 required_check_ids.append(cid)
+                b_req_total += 1
+                req_clause_total += 1
+            else:
+                b_opt_total += 1
+                opt_clause_total += 1
             paths = _extract_predicate_paths(expr)
             observed: dict[str, object] = {}
             missing_keys: list[str] = []
@@ -595,12 +607,19 @@ def evaluate_gate_spec(
                 checks_missing += 1
                 if req:
                     req_miss += 1
+                    req_clause_miss += 1
+                else:
+                    opt_clause_miss += 1
             else:
                 passed = compile_strategy_predicate(expr)(context)
                 if passed:
                     status = "PASS"
                     b_pass += 1
                     checks_passed += 1
+                    if req:
+                        req_clause_pass += 1
+                    else:
+                        opt_clause_pass += 1
                 else:
                     status = "FAIL"
                     reason_str = f"predicate false ({observed})"
@@ -608,6 +627,9 @@ def evaluate_gate_spec(
                     checks_failed += 1
                     if req:
                         req_fail += 1
+                        req_clause_fail += 1
+                    else:
+                        opt_clause_fail += 1
             checks_total += 1
             c_row: dict[str, object] = {
                 "id": cid,
@@ -630,6 +652,19 @@ def evaluate_gate_spec(
             b_status = "MISSING"
         else:
             b_status = "PASS"
+        bid_low = bid.lower()
+        if bid_low.startswith("layer_a"):
+            has_named_layer_a = True
+            named_a_pass += b_pass
+            named_a_fail += b_fail
+            named_a_miss += b_miss
+            named_a_total += len(b_checks)
+        elif bid_low.startswith("layer_b"):
+            has_named_layer_b = True
+            named_b_pass += b_pass
+            named_b_fail += b_fail
+            named_b_miss += b_miss
+            named_b_total += len(b_checks)
         block_reports.append({
             "id": bid,
             "label": blabel,
@@ -638,8 +673,20 @@ def evaluate_gate_spec(
             "failed_count": b_fail,
             "missing_count": b_miss,
             "total_count": len(b_checks),
+            "required_count": b_req_total,
+            "optional_count": b_opt_total,
+            "non_blocking": b_req_total == 0 and b_opt_total > 0,
             "checks": b_checks,
         })
+
+    layer_a_pass = named_a_pass if has_named_layer_a else req_clause_pass
+    layer_a_fail = named_a_fail if has_named_layer_a else req_clause_fail
+    layer_a_miss = named_a_miss if has_named_layer_a else req_clause_miss
+    layer_a_total = named_a_total if has_named_layer_a else req_clause_total
+    layer_b_pass = named_b_pass if has_named_layer_b else opt_clause_pass
+    layer_b_fail = named_b_fail if has_named_layer_b else opt_clause_fail
+    layer_b_miss = named_b_miss if has_named_layer_b else opt_clause_miss
+    layer_b_total = named_b_total if has_named_layer_b else opt_clause_total
 
     blocks_passed = sum(1 for b in block_reports if b["status"] == "PASS")
     blocks_total = len(block_reports)
@@ -690,6 +737,22 @@ def evaluate_gate_spec(
         "passed_count": checks_passed,
         "failed_count": checks_failed,
         "missing_count": checks_missing,
+        "required_passed": req_clause_pass,
+        "required_failed": req_clause_fail,
+        "required_missing": req_clause_miss,
+        "required_total": req_clause_total,
+        "optional_passed": opt_clause_pass,
+        "optional_failed": opt_clause_fail,
+        "optional_missing": opt_clause_miss,
+        "optional_total": opt_clause_total,
+        "layer_a_passed": layer_a_pass,
+        "layer_a_failed": layer_a_fail,
+        "layer_a_missing": layer_a_miss,
+        "layer_a_total": layer_a_total,
+        "layer_b_passed": layer_b_pass,
+        "layer_b_failed": layer_b_fail,
+        "layer_b_missing": layer_b_miss,
+        "layer_b_total": layer_b_total,
         "overall_pass": overall_pass,
         "recommended_decision": recommended,
     }
@@ -1203,7 +1266,16 @@ def _normalize_target_entries(
             t_conn = tref.split(":", 1)[0].strip().lower()
         else:
             t_conn = _resolve_connector_id(merged, tref)
-        t_max_silence = _resolve_silence_hours(item, default_if_auto=False, fallback=base_max_silence)
+        t_auto_obs = (
+            bool(item["auto_obligations"])
+            if "auto_obligations" in item and item.get("auto_obligations") is not None
+            else auto_obligations
+        )
+        t_max_silence = _resolve_silence_hours(
+            item,
+            default_if_auto=False,
+            fallback=(base_max_silence if t_auto_obs else None),
+        )
         t_val_cmd = (
             list(_parse_cmd(item.get("validator_cmd")))
             if "validator_cmd" in item and item.get("validator_cmd") is not None
@@ -1233,6 +1305,7 @@ def _normalize_target_entries(
             "id": tid,
             "target_ref": tref,
             "connector_id": t_conn,
+            "auto_obligations": t_auto_obs,
             "max_silence_hours": t_max_silence,
             "validator_cmd": t_val_cmd,
             "validator_script": t_vscript,
@@ -1357,11 +1430,16 @@ def policy_for_target(
     target_ref = raw_ref.strip() if isinstance(raw_ref, str) and raw_ref.strip() else base_policy.target_ref
     raw_conn = target_spec.get("connector_id")
     connector_id = raw_conn.strip() if isinstance(raw_conn, str) and raw_conn.strip() else base_policy.connector_id
+    auto_obs = (
+        bool(target_spec["auto_obligations"])
+        if "auto_obligations" in target_spec and target_spec.get("auto_obligations") is not None
+        else base_policy.auto_obligations
+    )
     if "max_silence_hours" in target_spec:
         raw_ms = target_spec.get("max_silence_hours")
         max_silence = _finite_pos_float(raw_ms) if raw_ms is not None else None
     else:
-        max_silence = base_policy.max_silence_hours
+        max_silence = base_policy.max_silence_hours if auto_obs else None
     raw_vcmd = target_spec.get("validator_cmd")
     validator_cmd = _parse_cmd(raw_vcmd) if raw_vcmd is not None else base_policy.validator_cmd
     if "validator_script" in target_spec:
@@ -1383,6 +1461,7 @@ def policy_for_target(
     stale_sev = raw_sev if raw_sev in {"warning", "error"} else base_policy.stale_severity
     return replace(
         base_policy,
+        auto_obligations=auto_obs,
         target_ref=target_ref,
         connector_id=connector_id,
         max_silence_hours=max_silence,

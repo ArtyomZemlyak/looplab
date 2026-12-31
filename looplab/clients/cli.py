@@ -12,7 +12,6 @@ from math import isfinite
 from time import monotonic
 from pathlib import Path
 import sys
-from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any, Protocol, TextIO
 from urllib.parse import quote, urlencode
 from uuid import uuid4
@@ -27,6 +26,7 @@ from looplab.protocol.dto import (
 )
 from looplab.protocol.errors import ErrorCode, ProtocolError
 from looplab.protocol.schema_gen import command_schema
+from looplab.protocol.scratch import resolve_scratch_dir, scratch_tempdir
 
 if TYPE_CHECKING:
     from looplab.core.ports import ArtifactStore, IsolationProvider
@@ -694,6 +694,10 @@ def _parser() -> argparse.ArgumentParser:
             help="Minimum free GiB on local state_dir before pausing new local stage admissions",
         )
         serve.add_argument(
+            "--scratch-dir", type=Path, default=None,
+            help="Scratch directory for temporary snapshots/archives (defaults to /dev/shm when state_dir is not on tmpfs)",
+        )
+        serve.add_argument(
             "--auto-report-obligations",
             action=argparse.BooleanOptionalAction,
             default=None,
@@ -749,6 +753,10 @@ def _parser() -> argparse.ArgumentParser:
     worker_parser.add_argument(
         "--min-state-free-gib", type=float, default=2.0,
         help="Minimum free GiB on worker state_dir before pausing new stage admissions (default: 2.0)",
+    )
+    worker_parser.add_argument(
+        "--scratch-dir", type=Path, default=None,
+        help="Scratch directory for temporary worker snapshots/archives (defaults to /dev/shm when state_dir is not on tmpfs)",
     )
     worker_parser.add_argument(
         "--term-grace-s", type=float, default=3.0,
@@ -1626,9 +1634,10 @@ def _source_reference(
 
     store = _resolve_cas_store(client, state_dir)
     access = AccessContext("local-runtime", namespace, role="owner")
-    excluded = frozenset({workspace / ".venv", _state_dir().resolve()})
+    resolved_scratch = resolve_scratch_dir(state_dir=state_dir)
+    excluded = frozenset({workspace / ".venv", _state_dir().resolve(), resolved_scratch})
     effective_includes = _load_workspace_snapshot_includes(workspace, snapshot_include)
-    with TemporaryDirectory(prefix="looplab-frozen-source-") as directory:
+    with scratch_tempdir(prefix="looplab-frozen-source-", scratch_dir=resolved_scratch) as directory:
         frozen = Path(directory) / "source"
         snapshot = snapshot_workspace(
             workspace, frozen, excluded=excluded, forbid_dirty_git=forbid_dirty_git,
@@ -1716,7 +1725,7 @@ def _verify_state(root: Path) -> Reply:
             before = {suffix: identity(item) for suffix, item in paths.items()}
             if before[""] is None or before[""][2] < 100:
                 raise ValueError("Missing or empty database")
-            with TemporaryDirectory(prefix="looplab-state-check-") as directory:
+            with scratch_tempdir(prefix="looplab-state-check-", state_dir=root) as directory:
                 copied = Path(directory) / "snapshot.sqlite"
                 for suffix in ("", "-wal", "-journal"):
                     if before[suffix] is None:
@@ -2510,9 +2519,16 @@ def verdict_evaluate_cmd(
     raw_decision = "GO" if status == "PASS" else str(on_fail).upper()
     sci_decision = "INCONCLUSIVE" if raw_decision == "PIVOT" else raw_decision
     ev_refs = list(dict.fromkeys([*(att_obj.get("evidence_refs") or ()), receipt_sha]))
+    layer_b_total = int(gate_eval.get("layer_b_total") or 0)
+    layer_suffix = (
+        f"Layer A: {gate_eval.get('layer_a_passed', 0)}/{gate_eval.get('layer_a_total', 0)}, "
+        f"Layer B: {gate_eval.get('layer_b_passed', 0)}/{layer_b_total}; "
+        if layer_b_total > 0
+        else ""
+    )
     auto_summary = summary or (
         f"Gate {gate_eval.get('gate_id')} {status} "
-        f"(pass={gate_eval.get('passed_count')}, fail={gate_eval.get('failed_count')})"
+        f"({layer_suffix}pass={gate_eval.get('passed_count')}, fail={gate_eval.get('failed_count')})"
     )
     v_payload: dict[str, Any] = {
         "attempt_id": resolved_aid,
@@ -2618,6 +2634,12 @@ def verdict_evaluate_all_pending_cmd(
             "passed_count": ge.get("passed_count", 0),
             "failed_count": ge.get("failed_count", 0),
             "missing_count": ge.get("missing_count", 0),
+            "layer_a_passed": ge.get("layer_a_passed", 0),
+            "layer_a_total": ge.get("layer_a_total", 0),
+            "layer_b_passed": ge.get("layer_b_passed", 0),
+            "layer_b_failed": ge.get("layer_b_failed", 0),
+            "layer_b_missing": ge.get("layer_b_missing", 0),
+            "layer_b_total": ge.get("layer_b_total", 0),
             "recorded_verdict": bool(r_body.get("recorded_verdict")),
             "decision": r_body.get("decision"),
             "gate_receipt_ref": r_body.get("gate_receipt_ref"),
@@ -3508,11 +3530,12 @@ def _run_stages(options: argparse.Namespace, client: LoopLabClient) -> Reply:
     requests = _stage_requests(dag, provider, contour, required)
     execution = _StageExecution(provider, launch_bound, contour, required, requests, attempt, scope)
 
-    excluded = {workspace / ".venv", _state_dir().resolve()}
+    resolved_scratch = resolve_scratch_dir(state_dir=_state_dir())
+    excluded = {workspace / ".venv", _state_dir().resolve(), resolved_scratch}
     if isolated:
         excluded.update(workspace / name for name in ("eval", "Lockbox", "lockbox"))
     source_exclusions = frozenset(path for path in excluded if path != workspace and path.is_relative_to(workspace))
-    with TemporaryDirectory(prefix="looplab-run-source-") as directory:
+    with scratch_tempdir(prefix="looplab-run-source-", scratch_dir=resolved_scratch) as directory:
         source = workspace
         if options.forbid_dirty_git or any(path.exists() or path.is_symlink() for path in source_exclusions):
             source = Path(directory) / "source"
@@ -3614,6 +3637,83 @@ def _stage_log_summary(
     if logs_cmd_hint and row.get("state") in failed_states:
         summary["logs_cmd"] = logs_cmd_hint
     return summary
+
+
+def _enrich_status_gate_summary(client: LoopLabClient, reply: Reply, *, workspace: Path | None = None) -> Reply:
+    if reply.status >= 400 or not isinstance(reply.body, Mapping):
+        return reply
+    raw_attempts = reply.body.get("attempts")
+    if not isinstance(raw_attempts, (list, tuple)) or not raw_attempts:
+        return reply
+    from looplab.core.policy import evaluate_gate_spec
+    from looplab.runtime.project_config import load_project_default_gate_id, load_project_gates
+
+    gate_by_study: dict[str, Mapping[str, object]] = {}
+    for rev in reply.body.get("revisions") or ():
+        if not isinstance(rev, Mapping):
+            continue
+        sid = str(rev.get("study_id") or "")
+        strat = rev.get("experiment_strategy")
+        if sid and isinstance(strat, Mapping) and isinstance(strat.get("gate_spec"), Mapping):
+            gate_by_study[sid] = strat["gate_spec"]
+
+    default_gate_spec: Mapping[str, object] | None = None
+    with suppress(Exception):
+        eff_ws = _resolve_effective_workspace(workspace, client, require_safe_root=False)
+        gid = load_project_default_gate_id(eff_ws)
+        if gid:
+            gates_map = load_project_gates(eff_ws)
+            if gid in gates_map:
+                default_gate_spec = gates_map[gid]
+
+    if not gate_by_study and default_gate_spec is None:
+        return reply
+
+    changed = False
+    updated_attempts: list[Any] = []
+    for att in raw_attempts:
+        if (
+            not isinstance(att, Mapping)
+            or att.get("attempt_kind") == "eval"
+            or att.get("state") not in {"SUCCEEDED", "REUSED"}
+            or att.get("measurement_validity") not in {"VALID_OBSERVED", "VALID_PROTECTED"}
+            or not isinstance(att.get("metrics"), Mapping)
+            or not att.get("metrics")
+        ):
+            updated_attempts.append(att)
+            continue
+        sid = str(att.get("study_id") or "")
+        gspec = gate_by_study.get(sid) or default_gate_spec
+        if gspec is None:
+            updated_attempts.append(att)
+            continue
+        try:
+            ge = evaluate_gate_spec(
+                gspec,
+                candidate_metrics=att["metrics"],
+                measurement_validity=str(att.get("measurement_validity") or "NOT_MEASURED"),
+            )
+            if int(ge.get("checks_passed", 0)) + int(ge.get("checks_failed", 0)) <= 0:
+                updated_attempts.append(att)
+                continue
+            enriched = dict(att)
+            enriched["gate_summary"] = {
+                "gate_id": ge.get("gate_id"),
+                "status": ge.get("status"),
+                "layer_a_passed": ge.get("layer_a_passed", 0),
+                "layer_a_total": ge.get("layer_a_total", 0),
+                "layer_b_passed": ge.get("layer_b_passed", 0),
+                "layer_b_failed": ge.get("layer_b_failed", 0),
+                "layer_b_missing": ge.get("layer_b_missing", 0),
+                "layer_b_total": ge.get("layer_b_total", 0),
+            }
+            updated_attempts.append(enriched)
+            changed = True
+        except Exception:  # noqa: BLE001 — optional display enrichment must never fail status
+            updated_attempts.append(att)
+    if not changed:
+        return reply
+    return Reply(reply.status, {**reply.body, "attempts": updated_attempts})
 
 
 def _enrich_status_failed_logs(client: LoopLabClient, reply: Reply) -> Reply:
@@ -3855,6 +3955,7 @@ def _serve(options: argparse.Namespace) -> int:
             min_root_free_gib=getattr(options, "min_root_free_gib", None),
             min_shm_free_gib=getattr(options, "min_shm_free_gib", None),
             min_state_free_gib=getattr(options, "min_state_free_gib", None),
+            scratch_dir=getattr(options, "scratch_dir", None),
             auto_report_obligations=getattr(options, "auto_report_obligations", None),
             report_max_silence_hours=getattr(options, "report_max_silence_hours", None),
             report_target_ref=getattr(options, "report_target_ref", None),
@@ -4670,6 +4771,7 @@ def _stage_cleanup(options: argparse.Namespace, client: LoopLabClient) -> Reply:
         state_dir / "stage-work",
         stages,
         attempts_by_id=attempts_by_id,
+        locks_dir=state_dir / "locks",
         study_id=options.study_id,
         keep_last=int(options.keep_last),
         keep_failed=bool(getattr(options, "keep_failed", False)),
@@ -4697,16 +4799,42 @@ def _stage_cleanup(options: argparse.Namespace, client: LoopLabClient) -> Reply:
     if not options.dry_run:
         keep_last_int = int(options.keep_last)
         keep_failed_b = bool(getattr(options, "keep_failed", False))
+        term_att = {"SUCCEEDED", "REUSED", "FAILED", "CRASHED", "CANCELLED", "SUPERSEDED"}
+        term_stg = {"SUCCEEDED", "REUSED", "FAILED", "CRASHED", "CANCELLED", "TIMED_OUT", "SKIPPED"}
+        active_att_ids = {
+            aid for aid, arow in attempts_by_id.items()
+            if str(arow.get("state") or "") not in term_att
+        }
+        protected_invocations = sorted({
+            str(s.get("invocation_key") or "")
+            for s in stages
+            if isinstance(s, Mapping)
+            and str(s.get("invocation_key") or "").strip()
+            and (
+                str(s.get("attempt_id") or "") in active_att_ids
+                or str(s.get("state") or "") not in term_stg
+                or not (bool(s.get("termination_confirmed", False)) or str(s.get("state") or "") == "REUSED")
+                or bool(s.get("release_pending", False))
+            )
+        })
         if getattr(client, "_service", None) is not None:
             prune_fn = getattr(client._service.compute, "prune_workers", None)
             if callable(prune_fn):
-                report["remote_workers"] = prune_fn(keep_last=keep_last_int, keep_failed=keep_failed_b)
+                report["remote_workers"] = prune_fn(
+                    keep_last=keep_last_int,
+                    keep_failed=keep_failed_b,
+                    protected_invocations=protected_invocations,
+                )
         elif client.http is not None:
             with suppress(Exception):
                 w_rep = client.http.request(
                     "POST",
                     "/api/workers/prune",
-                    {"keep_last": keep_last_int, "keep_failed": keep_failed_b},
+                    {
+                        "keep_last": keep_last_int,
+                        "keep_failed": keep_failed_b,
+                        "protected_invocations": protected_invocations,
+                    },
                 )
                 if w_rep.status < 400 and isinstance(w_rep.body, Mapping) and "workers" in w_rep.body:
                     report["remote_workers"] = dict(w_rep.body["workers"])
@@ -5613,7 +5741,6 @@ def _run_reporting_validator_cmd(
     """Run configured project report validator command strictly on CPU (CUDA_VISIBLE_DEVICES='')."""
     import json
     import subprocess
-    from tempfile import TemporaryDirectory
 
     from looplab.runtime.workspace import contained_path
 
@@ -5624,7 +5751,7 @@ def _run_reporting_validator_cmd(
         page_id = target_ref.rpartition(":")[2].strip()
     elif target_ref:
         page_id = target_ref.strip()
-    with TemporaryDirectory(prefix="looplab-rep-pub-val-") as tmp:
+    with scratch_tempdir(prefix="looplab-rep-pub-val-") as tmp:
         output_json = Path(tmp) / "validator_output.json"
         subs = {
             "study_id": study_id,
@@ -7856,10 +7983,23 @@ def main(
                 "min_shm_free_gib": float(getattr(options, "min_shm_free_gib", 5.0)),
                 "min_state_free_gib": float(getattr(options, "min_state_free_gib", 2.0)),
                 "min_free_disk_gib": getattr(options, "min_free_disk_gib", None),
+                "scratch_dir": getattr(options, "scratch_dir", None),
             }
             if had_explicit_state_dir and options.state_dir is not None:
                 w_kwargs["state_dir"] = options.state_dir
-            serve_worker(**w_kwargs)
+            prior_scratch = os.environ.get("LOOPLAB_SCRATCH_DIR")
+            eff_w_scratch = resolve_scratch_dir(
+                scratch_dir=getattr(options, "scratch_dir", None),
+                state_dir=w_kwargs.get("state_dir"),
+            )
+            os.environ["LOOPLAB_SCRATCH_DIR"] = str(eff_w_scratch)
+            try:
+                serve_worker(**w_kwargs)
+            finally:
+                if prior_scratch is None:
+                    os.environ.pop("LOOPLAB_SCRATCH_DIR", None)
+                else:
+                    os.environ["LOOPLAB_SCRATCH_DIR"] = prior_scratch
             return 0
         if verb in {"serve", "ui", "recover-local"}:
             from looplab.clients.http_server import _socket_lock
@@ -7867,7 +8007,13 @@ def main(
             root = options.state_dir.resolve()
             with _socket_lock(root / ".runtime"):
                 prior = os.environ.get("LOOPLAB_STATE_DIR")
+                prior_scratch = os.environ.get("LOOPLAB_SCRATCH_DIR")
                 os.environ["LOOPLAB_STATE_DIR"] = str(root)
+                eff_scratch = resolve_scratch_dir(
+                    scratch_dir=getattr(options, "scratch_dir", None),
+                    state_dir=root,
+                )
+                os.environ["LOOPLAB_SCRATCH_DIR"] = str(eff_scratch)
                 try:
                     if verb == "recover-local":
                         return _print_reply(
@@ -7879,6 +8025,10 @@ def main(
                         os.environ.pop("LOOPLAB_STATE_DIR", None)
                     else:
                         os.environ["LOOPLAB_STATE_DIR"] = prior
+                    if prior_scratch is None:
+                        os.environ.pop("LOOPLAB_SCRATCH_DIR", None)
+                    else:
+                        os.environ["LOOPLAB_SCRATCH_DIR"] = prior_scratch
         if verb in {"backup", "restore"}:
             from looplab.adapters.authority.state_backup import backup_state_bundle, restore_state_bundle
 
@@ -8045,6 +8195,9 @@ def main(
                 reply = active.invoke(verb, arguments)
             if verb == "status" and arguments.get("detail") == "full":
                 reply = _enrich_status_failed_logs(active, reply)
+                reply = _enrich_status_gate_summary(
+                    active, reply, workspace=getattr(options, "workspace", None),
+                )
             if verb == "status" and options.telemetry:
                 reply = _status_telemetry(active, reply)
             if verb == "start" and reply.status < 400:
